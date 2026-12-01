@@ -27,11 +27,13 @@ def home_config_parts(config_path, home):
 
 
 def catalogue_config_parts(rows, home):
-    """Yield normalized home-relative components from every host row."""
+    """Validate each host row's path shape before yielding normalized components."""
     for host in rows:
         paths = host.config_paths
         if type(paths) not in (tuple, list):
-            continue
+            raise AssertionError("catalogue-defect: config_paths must be a list or tuple")
+        if any(type(path) is not str for path in paths):
+            raise AssertionError("catalogue-defect: config_paths members must be strings")
         for config_path in paths:
             parts = home_config_parts(config_path, home)
             if parts is not None:
