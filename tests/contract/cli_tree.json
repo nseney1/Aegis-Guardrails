@@ -6607,7 +6607,7 @@
                     "required": false
                   }
                 ],
-                "description": "Live version reading is deferred. Receipt operations requiring it return version_unavailable.",
+                "description": "Live version reading is deferred. Receipt operations requiring it return version_unavailable. Retain the report until live version reading is available. The report-producing host IDs are codex-cli.",
                 "help": "Inspect receipt status or validate a submitted report"
               }
             },
