@@ -13,6 +13,14 @@ __all__ = [
 ]
 
 _LIMITS = {"status": 32, "reason": 64, "host": 128, "actor": 32, "command": 200}
+_HOST_HELP = "aegis team qualify host --help"
+_RETAIN_REPORT = "Retain the report until live version reading is available."
+_WAIT_ADVICE = f"See {_HOST_HELP}. {_RETAIN_REPORT}"
+_CLI_ADVICE = {
+    "missing_record": _WAIT_ADVICE,
+    "version_unavailable": _WAIT_ADVICE,
+    "no_probe_runner": _HOST_HELP,
+}
 
 
 def _unavailable_version():
@@ -55,12 +63,16 @@ def refuse_usage():
 
 def _payload(result):
     action = result.get("next_action") or {}
+    reason = result.get("reason")
+    command = action.get("command")
+    if type(reason) is str:
+        command = _CLI_ADVICE.get(reason, command)
     body = {
         "status": _present(result.get("status"), _LIMITS["status"]),
-        "reason": _present(result.get("reason"), _LIMITS["reason"]),
+        "reason": _present(reason, _LIMITS["reason"]),
         "next_action": {
             "actor": _present(action.get("actor"), _LIMITS["actor"]),
-            "command": _present(action.get("command"), _LIMITS["command"]),
+            "command": _present(command, _LIMITS["command"]),
         },
     }
     host = result.get("host")
@@ -115,8 +127,12 @@ def configure_parser(sub, common):
     parser = sub.add_parser("qualify", parents=[common], allow_abbrev=False,
                             help="Inspect host report receipt status")
     verbs = parser.add_subparsers(dest="qualify_action", required=True)
+    producers = ", ".join(qualify.probe_runner_ids()) or "none"
     host = verbs.add_parser("host", parents=[common], allow_abbrev=False,
-                            description="Live version reading is deferred. Receipt operations requiring it return version_unavailable.",
+                            description=(
+                                "Live version reading is deferred. Receipt operations requiring it return version_unavailable. "
+                                f"{_RETAIN_REPORT} The report-producing host IDs are {producers}."
+                            ),
                             help="Inspect receipt status or validate a submitted report")
     host.add_argument("kind", nargs="?", metavar="KIND", help="Host id or surface alias")
     host.add_argument("--report", help="Absolute path of the probe report to submit")
