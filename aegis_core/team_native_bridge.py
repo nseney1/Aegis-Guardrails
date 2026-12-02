@@ -30,20 +30,52 @@ from aegis_core.team_mailbox_store import Store, descriptor_supported
 __all__ = ["BridgeRefusal", "correlation", "NativeBridge", "ProcessBridge",
            "validate_process_provider", "process_provider_call", "process_supported"]
 
+_NEUTRAL_ADVICE = "Review the process bridge refusal before retrying."
 _ADVICE = {
     "invalid_correlation": "Supply a valid request identifier, SHA256 and operation identifier.",
     "evidence_only_required": "Declare evidence-only operation with owner-supplied process controls.",
     "invalid_input": "Supply a bounded plain JSON value matching the process-port schema.",
-    "unsupported_platform": "Use POSIX waitid WNOWAIT and descriptor-relative no-follow storage.",
-    "unsafe_path": "Select owner-held directories without symlinks or writable components.",
+    "unsupported_platform": (
+        "Use a POSIX host with PollSelector, waitid (P_PID, WEXITED, WNOHANG, WNOWAIT), "
+        "set_blocking, /dev/fd and descriptor-relative no-follow storage."
+    ),
+    "unsafe_path": _NEUTRAL_ADVICE,
+    "unsafe_evidence_path": "Choose an evidence directory whose full path is unchanged by display screening.",
     "too_large": "Reduce the input to the documented process-port limits.",
-    "io": "Restore evidence storage availability before retrying.",
+    "io": _NEUTRAL_ADVICE,
 }
 _RETRY = "Inspect retained evidence and reconcile possible effects before retrying."
 _UNQUALIFIED = "native identity, decision service, continuation and persistent executor are unqualified"
 _OVERFLOW = "process bridge output limit exceeded"
+_RESULT_OVERFLOW = "process bridge screened result exceeds wire limit"
 _OBSERVATION_FAILED = "process bridge observation failed"
+_LAUNCH_FAILED = "process bridge launch failed"
+_EVIDENCE_UNAVAILABLE = "process bridge evidence unavailable"
+_STOP_REQUESTED = "process bridge stop requested"
+_DEADLINE_REACHED = "process bridge deadline reached"
+_PLATFORM_REQUIRED = "process provider requires POSIX waitid WNOWAIT"
+_RESERVE_EXHAUSTED = "process provider cleanup reserve exceeds remaining budget"
+_CONTROLS_UNAVAILABLE = "process provider controls unavailable"
 _DISPLAY_LIMIT = 4096
+
+_DESCRIPTOR_CAPABILITY = "descriptor_capability"
+_CAUSE_ADVICE = {
+    _DESCRIPTOR_CAPABILITY: _ADVICE["unsupported_platform"],
+    "unsafe_evidence_path": _ADVICE["unsafe_evidence_path"],
+}
+_PRELAUNCH_ADVICE = {
+    _RESERVE_EXHAUSTED: "Allow a later deadline with time for the process call and its cleanup reserve.",
+    _STOP_REQUESTED: "Clear the stop request before retrying.",
+    _DEADLINE_REACHED: "Supply a later deadline before retrying.",
+}
+
+
+def _failure_advice(reason, spawned, *, cause=None):
+    if reason == _RESULT_OVERFLOW:
+        return "Reduce the child reply size. " + _RETRY
+    if spawned:
+        return _RETRY
+    return _CAUSE_ADVICE[cause] if cause else _PRELAUNCH_ADVICE.get(reason, _NEUTRAL_ADVICE)
 
 
 class _CreationInterrupted(Exception):
@@ -56,9 +88,10 @@ class _CreationParentRemoved(Exception):
 
 class BridgeRefusal(ValueError):
     """Fixed, input-free validation refusal with recovery advice."""
-    def __init__(self, reason):
+    def __init__(self, reason, *, _cause=None):
         self.reason = reason if type(reason) is str and reason in _ADVICE else "invalid_input"
-        self.next_action = _ADVICE[self.reason]
+        self._cause = _cause if type(_cause) is str and _cause in _CAUSE_ADVICE else None
+        self.next_action = _CAUSE_ADVICE[self._cause] if self._cause else _ADVICE[self.reason]
         super().__init__("native bridge refused: " + self.reason)
 
 
@@ -130,11 +163,14 @@ class NativeBridge:
 
 
 def process_supported():
-    return (descriptor_supported() and os.name == "posix"
-            and hasattr(selectors, "PollSelector") and hasattr(os, "waitid")
-            and hasattr(os, "P_PID") and hasattr(os, "WEXITED") and hasattr(os, "WNOHANG")
-            and hasattr(os, "WNOWAIT") and hasattr(os, "set_blocking")
-            and Path("/dev/fd").is_dir())
+    try:
+        return (descriptor_supported() and os.name == "posix"
+                and hasattr(selectors, "PollSelector") and hasattr(os, "waitid")
+                and hasattr(os, "P_PID") and hasattr(os, "WEXITED") and hasattr(os, "WNOHANG")
+                and hasattr(os, "WNOWAIT") and hasattr(os, "set_blocking")
+                and Path("/dev/fd").is_dir())
+    except OSError:
+        return False
 
 
 def _plain_json(value, *, limit=1048576):
@@ -166,14 +202,36 @@ def _path(value):
 def _directory_check(path, *, missing=False):
     try:
         with Store.from_parent(path):
-            pass
+            return
     except MailboxRefusal as error:
         if missing and error.reason == "missing":
-            _directory_check(path.parent, missing=True)
-        else:
-            raise BridgeRefusal("unsafe_path") from None
+            return _directory_check(path.parent, missing=True)
+        cause = _DESCRIPTOR_CAPABILITY if error.reason == "unsupported_platform" else None
+        raise BridgeRefusal("unsafe_path", _cause=cause) from None
     except OSError:
         raise BridgeRefusal("io") from None
+
+
+def _working_directory_info(fd):
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        raise BridgeRefusal("unsafe_path") from None
+    if info.st_nlink == 0 or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise BridgeRefusal("unsafe_path")
+    return info
+
+
+def _launch_directory(fd):
+    info = _working_directory_info(fd)
+    alias = "/dev/fd/" + str(fd)
+    try:
+        reachable = os.path.samestat(info, Path(alias).stat())
+    except OSError:
+        reachable = False
+    if not reachable:
+        raise BridgeRefusal("unsafe_path")
+    return alias
 
 
 def _anchor(path):
@@ -261,7 +319,8 @@ class ProcessBridge:
         _plain_json(list(argv), limit=262144)
         for value, maximum in ((timeout_seconds, 3600), (stop_grace, 2)):
             _require(type(value) in (int, float) and 0 < value <= maximum and math.isfinite(value))
-        _require(process_supported(), "unsupported_platform")
+        if not process_supported():
+            raise BridgeRefusal("unsupported_platform", _cause=_DESCRIPTOR_CAPABILITY)
         _require(Path(argv[0]).is_absolute())
         self.argv, self.cwd = list(argv), _path(cwd)
         self.evidence_dir = _path(evidence_dir)
@@ -280,9 +339,9 @@ class ProcessBridge:
 
     def _interruption(self, deadline):
         if self.stop_event is not None and self.stop_event.is_set():
-            return "process bridge stop requested"
+            return _STOP_REQUESTED
         if time.monotonic() >= deadline:
-            return "process bridge deadline reached"
+            return _DEADLINE_REACHED
         return None
 
     def _stop(self, process, selector, outputs, totals):
@@ -331,18 +390,21 @@ class ProcessBridge:
         return bool(ready)
 
     def _run(self, request_fd, outputs, cwd_fd, deadline):
+        if not process_supported():
+            return False, None, _LAUNCH_FAILED, _DESCRIPTOR_CAPABILITY
         try:
             selector = selectors.PollSelector()
         except (OSError, ValueError):
-            return False, None, _OBSERVATION_FAILED
+            return False, None, _OBSERVATION_FAILED, None
         try:
-            process = subprocess.Popen(self.argv, cwd="/dev/fd/" + str(cwd_fd), stdin=request_fd,
+            cwd = _launch_directory(cwd_fd)
+            process = subprocess.Popen(self.argv, cwd=cwd, stdin=request_fd,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True, close_fds=True, pass_fds=(cwd_fd,))
         except BaseException as error:
             selector.close()
             if isinstance(error, (OSError, ValueError)):
-                return False, None, "process bridge launch failed"
+                return False, None, _LAUNCH_FAILED, None
             raise
         reason, details, totals = None, None, [0, 0]
         try:
@@ -388,7 +450,7 @@ class ProcessBridge:
             reason = "process bridge cleanup unconfirmed"
         if max(totals) > self.MAX_OUTPUT:
             reason = _OVERFLOW
-        return True, details, reason
+        return True, details, reason, None
 
     def _response(self, fd, request, method, provider, details, folder):
         _require(os.fstat(fd).st_size <= self.MAX_OUTPUT, "too_large")
@@ -440,12 +502,13 @@ class ProcessBridge:
             shown["next_action"] = _RETRY
         return shown, None
 
-    def _failure(self, method, provider, spawned, reason, details, folder):
+    def _failure(self, method, provider, spawned, reason, details, folder, *, cause=None):
         if provider:
             return _provider_answer("uncertain" if spawned else "not_sent", reason,
-                                    process=details, evidence_dir=folder)
+                                    process=details, evidence_dir=folder, cause=cause)
         result = {"state": "hold" if method == "observe" else "unknown" if spawned else "refused",
-                  "reason": reason, "next_action": _RETRY, "native_qualified": False,
+                  "reason": reason, "next_action": _failure_advice(reason, spawned, cause=cause),
+                  "native_qualified": False,
                   "process": details, "evidence_dir": folder}
         if method != "observe":
             result["effect"] = "possible" if spawned else "none"
@@ -453,7 +516,10 @@ class ProcessBridge:
 
     def _evidence_candidate(self):
         path = _path(self.evidence_dir / uuid.uuid4().hex)
-        return path, _display(str(path), 32768)
+        spelling = str(path)
+        if _display(spelling, 32768) != spelling:
+            raise BridgeRefusal("unsafe_evidence_path", _cause="unsafe_evidence_path")
+        return path, spelling
 
     def _prepare_call(self, stack, cwd_store, deadline):
         """Reserve one evidence directory and retain its descriptor for the call."""
@@ -485,8 +551,7 @@ class ProcessBridge:
                     return folder_fd, folder, None
                 except _CreationParentRemoved:
                     # Rewalk a shared path removed by rollback from its trusted anchor.
-                    if os.fstat(cwd_store.fd).st_nlink == 0:
-                        raise BridgeRefusal("unsafe_path") from None
+                    _working_directory_info(cwd_store.fd)
         except _CreationInterrupted as error:
             return None, None, error.args[0]
 
@@ -524,8 +589,9 @@ class ProcessBridge:
                 _write(stdin, raw)
                 os.lseek(stdin, 0, os.SEEK_SET)
                 reason = self._interruption(deadline)
+                cause = None
                 if reason is None:
-                    spawned, details, reason = self._run(stdin, (stdout, stderr), cwd_store.fd, deadline)
+                    spawned, details, reason, cause = self._run(stdin, (stdout, stderr), cwd_store.fd, deadline)
                 result = None
                 if spawned and reason is None:
                     if details["returncode"] != 0:
@@ -533,14 +599,22 @@ class ProcessBridge:
                     else:
                         result, reason = self._response(stdout, request, method, provider, details, folder)
                 if reason:
-                    result = self._failure(method, provider, spawned, reason, details, folder)
-                _plain_json(result)
-                result_raw = _wire(result)
+                    result = self._failure(method, provider, spawned, reason, details, folder, cause=cause)
+                try:
+                    result_raw = _wire(result)
+                except BridgeRefusal as error:
+                    if error.reason != "too_large":
+                        raise
+                    result = self._failure(method, provider, spawned, _RESULT_OVERFLOW, details, folder)
+                    result_raw = _wire(result)
                 with _file(folder_fd, "result.json") as output:
                     _write(output, result_raw)
                 return result
-        except (MailboxRefusal, OSError, BridgeRefusal):
-            return self._failure(method, provider, spawned, "process bridge evidence unavailable", details, folder)
+        except (MailboxRefusal, OSError, BridgeRefusal) as error:
+            cause = error._cause if isinstance(error, BridgeRefusal) else None
+            if isinstance(error, MailboxRefusal) and error.reason == "unsupported_platform":
+                cause = _DESCRIPTOR_CAPABILITY
+            return self._failure(method, provider, spawned, _EVIDENCE_UNAVAILABLE, details, folder, cause=cause)
 
     def observe(self, request_id, request_sha256):
         return self._call("observe", request_id, request_sha256)
@@ -589,9 +663,10 @@ def validate_process_provider(spec):
     return spec
 
 
-def _provider_answer(transport, reason, *, result=None, process=None, evidence_dir=None):
+def _provider_answer(transport, reason, *, result=None, process=None, evidence_dir=None, cause=None):
+    advice = _failure_advice(reason, transport == "uncertain", cause=cause) if reason else ""
     return {"schema": "aegis.fixture-process-call-result/v1", "transport": transport,
-            "reason": reason, "next_action": _RETRY if transport != "received" else "",
+            "reason": reason, "next_action": advice,
             "result": _shown_tree(result), "process": process, "evidence_dir": evidence_dir, "native_qualified": False}
 
 
@@ -665,15 +740,15 @@ def process_provider_call(spec, method, request, request_sha256, *, actor, gener
     _plain_json(frame)
     _require(len(_wire(frame)) + 1 <= ProcessBridge.MAX_OUTPUT, "too_large")
     if not process_supported():
-        return _provider_answer("not_sent", "process provider requires POSIX waitid WNOWAIT")
+        return _provider_answer("not_sent", _PLATFORM_REQUIRED, cause=_DESCRIPTOR_CAPABILITY)
     reserve = 2 * spec["stop_grace"]
     remaining = deadline - time.monotonic() - reserve
     if remaining <= 0:
-        return _provider_answer("not_sent", "process provider cleanup reserve exceeds remaining budget")
+        return _provider_answer("not_sent", _RESERVE_EXHAUSTED)
     try:
         adapter = ProcessBridge(spec["argv"], cwd=spec["cwd"], evidence_dir=spec["evidence_dir"],
                                 timeout_seconds=remaining, stop_grace=spec["stop_grace"], evidence_only=True)
-    except BridgeRefusal:
-        return _provider_answer("not_sent", "process provider controls unavailable")
+    except BridgeRefusal as error:
+        return _provider_answer("not_sent", _CONTROLS_UNAVAILABLE, cause=error._cause)
     adapter = adapter.with_control(deadline=deadline - reserve, stop_event=None)
     return adapter._call(method, request["id"], request_sha256, _provider_frame=frame)
