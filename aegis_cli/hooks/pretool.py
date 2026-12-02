@@ -63,6 +63,7 @@ __all__ = [
     "EXIT_ALLOW",
     "EXIT_BLOCK",
     "MAX_PAYLOAD_BYTES",
+    "read_hook_payload",
     "run_hook_argv",
     "run_hook_run",
     "run_pre_tool",
@@ -182,8 +183,14 @@ def _scan_gate(call: hook_events.HookCall, environ: Mapping[str, str], now: Opti
     return _Decision(EXIT_BLOCK, message, root, "scan_gate", "block", detail)
 
 
+def read_hook_payload(payload: Union[bytes, BinaryIO]) -> Optional[bytes]:
+    """Read up to the byte limit plus one, returning None if oversized or unavailable."""
+    data = payload if isinstance(payload, bytes) else payload.read(MAX_PAYLOAD_BYTES + 1)
+    return None if data is None or len(data) > MAX_PAYLOAD_BYTES else data
+
+
 def _decide(host: str, data: bytes, environ: Mapping[str, str], now: Optional[datetime]) -> _Decision:
-    if host not in hook_events.HOSTS or len(data) > MAX_PAYLOAD_BYTES:
+    if host not in hook_events.HOSTS:
         return _ALLOW
     try:
         payload = json.loads(data.decode("utf-8-sig"))
@@ -219,7 +226,9 @@ def run_pre_tool(
     try:
         with _deadline(DEADLINE_SECONDS), redirect_stdout(io.StringIO()):
             try:
-                data = payload if isinstance(payload, bytes) else payload.read(MAX_PAYLOAD_BYTES + 1)
+                data = read_hook_payload(payload)
+                if data is None:
+                    return EXIT_ALLOW
                 decision = _decide(host, data, environ, now)
             except BaseException:
                 return EXIT_ALLOW
