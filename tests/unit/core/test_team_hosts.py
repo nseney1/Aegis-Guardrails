@@ -684,6 +684,75 @@ def measured_windows(short=10, long=75):
                         "7d": {"used_pct": long, "resets_at": WEEK_RESET}}}
 
 
+def test_nested_capacity_views_cannot_change_later_decisions():
+    config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
+        "usage_source": "subscription-window", "window_thresholds": {
+            "5h": {}, "7d": {"hold_pct": 90}},
+    }}}})
+    cases = (
+        ({"window": {"used_pct": 100, "resets_at": RESET}}, "at_limit", "known", RESET),
+        ({"windows": {"5h": measured_windows(10)["windows"]["5h"]}}, "unknown", "unknown", None),
+        ({"windows": {"5h": measured_windows(100)["windows"]["5h"]}}, "at_limit", "unknown", RESET),
+        (measured_windows(100, 90), "at_limit", "known", WEEK_RESET),
+    )
+    for snapshot, state, usage_status, reset in cases:
+        reader = hosts.FakeUsageAdapter({"primary": snapshot})
+        service = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET)
+        views = {
+            "usage": lambda: service.usage()[0],
+            "check": lambda: service.check("primary", "writer")["usage"],
+            "writer_capacity": lambda: service.writer_capacity()[0][0],
+            "status": lambda: service.status()[0],
+        }
+        expected = {name: deepcopy(view()) for name, view in views.items()}
+        before = service.check("primary", "writer")
+        assert before["decision"] == ("hold" if reset else "go")
+        assert before["usage"]["usage_status"] == usage_status
+        if reset:
+            assert before["next_action"] == f"Wait for the window reset at {reset}; rerun this check."
+        for name, view in views.items():
+            edited = view()
+            edited["thresholds"]["hold_pct"] = 0 if reset is None else 100
+            windows = edited["usage"].get("windows", {"legacy": edited["usage"].get("window")})
+            for measurement in windows.values():
+                measurement.update(used_pct=0 if reset else 100, resets_at=WEEK_RESET)
+            if name == "status":
+                edited["decisions"][0]["usage"]["usage"].clear()
+                assert edited["usage"], "status row and its decisions must own independent usage"
+            assert before == service.check("primary", "writer"), name
+            assert service.writer_capacity()[0][1] == state, name
+            assert {key: read() for key, read in views.items()} == expected, name
+            assert snapshot == expected["usage"]["usage"]
+        assert reader.calls == [("primary", "subscription-window")]
+
+
+def test_concurrent_cold_capacity_views_share_one_measurement():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    reader = hosts.FakeUsageAdapter({"primary": measured_windows(100, 100)})
+    service = hosts.HostCapacity(resolved("writer"), adapter=reader, now=BEFORE_RESET)
+    start = Barrier(4)
+
+    def read(view):
+        start.wait(timeout=5)
+        row = view()
+        assert row["usage"]["windows"]["7d"]["used_pct"] == 100
+        row["usage"]["windows"]["7d"]["used_pct"] = 0
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        futures = [workers.submit(read, view) for view in (
+            lambda: service.usage()[0],
+            lambda: service.check("primary", "writer")["usage"],
+            lambda: service.writer_capacity()[0][0],
+            lambda: service.status()[0],
+        )]
+        for future in futures:
+            future.result(timeout=5)
+    assert reader.calls.count(("primary", "subscription-window")) == 1
+    assert service.check("primary", "writer")["decision"] == "hold"
+
+
 @pytest.mark.parametrize("long,holds", [
     (60, {"doc"}), (75, {"doc", "review"}), (90, {"doc", "review", "writer"}),
 ])
