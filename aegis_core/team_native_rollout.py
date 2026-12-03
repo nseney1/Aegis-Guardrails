@@ -29,7 +29,7 @@ from aegis_core import team_roles
 __all__ = [
     "NativeRolloutRefusal", "MAX_ROLLOUT_BYTES", "MAX_RECORD_BYTES", "NATIVE_GAP",
     "EXEC_SCHEMA", "MULTI_AGENT_SCHEMA", "AGENT_NAMESPACE", "AGENT_TOOL_NAMES",
-    "PATCH_CALLS", "PATCH_HEADERS", "UNCONFIRMED_SHAPE", "codex_roles", "rollout_records",
+    "PATCH_CALLS", "PATCH_HEADERS", "UNCONFIRMED_SHAPE", "codex_roles", "rollout_call_boundary", "rollout_records",
     "witness_of", "event_type", "turn_start", "inspect_codex", "observed_permissions",
     "restricted_profile", "bounded_write_path", "check_profile", "assess_role",
     "text_or_absent", "command_execution", "patch_apply", "patch_input", "patch_paths",
@@ -82,8 +82,8 @@ class NativeRolloutRefusal(ValueError):
                 "reason": self.reason, "next_action": self.next_action}
 
 
-def _boundary(function):
-    """Check call shape explicitly, rather than introducing a TypeError handler."""
+def _boundary(function, *, translate_errors=True):
+    """Check argument binding before entering the rollout error translation."""
     parameters = signature(function).parameters
     names = frozenset(parameters)
     positional = tuple(name for name, parameter in parameters.items()
@@ -92,10 +92,14 @@ def _boundary(function):
                          if parameter.default is parameter.empty)
     @wraps(function)
     def call(*args, **kwargs):
+        if len(args) > len(positional) or not kwargs.keys() <= names:
+            raise NativeRolloutRefusal("invalid_record") from None
+        provided = frozenset(positional[:len(args)])
+        if provided & kwargs.keys() or not required <= provided | kwargs.keys():
+            raise NativeRolloutRefusal("invalid_record") from None
+        if not translate_errors:
+            return function(*args, **kwargs)
         try:
-            require(len(args) <= len(positional) and kwargs.keys() <= names)
-            provided = frozenset(positional[:len(args)])
-            require(not provided & kwargs.keys() and required <= provided | kwargs.keys())
             return function(*args, **kwargs)
         except NativeRolloutRefusal:
             raise
@@ -109,6 +113,11 @@ def _boundary(function):
         except (ValueError, KeyError, IndexError, AttributeError, RecursionError, OverflowError):
             raise NativeRolloutRefusal("invalid_record") from None
     return call
+
+
+def rollout_call_boundary(function):
+    """Give bad call shapes a typed refusal and propagate implementation errors."""
+    return _boundary(function, translate_errors=False)
 
 
 def _mapping(value):
