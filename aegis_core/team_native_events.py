@@ -11,7 +11,7 @@ from aegis_core.team_native_codemode import (
 from aegis_core.team_native_rollout import (
     AGENT_NAMESPACE, AGENT_TOOL_NAMES, EXEC_SCHEMA, MAX_RECORD_BYTES, MAX_ROLLOUT_BYTES, MULTI_AGENT_SCHEMA, NATIVE_GAP,
     PATCH_CALLS, NativeRolloutRefusal, command_execution, event_type, patch_apply, response_patch,
-    rollout_records, turn_start, witness_of,
+    rollout_call_boundary, rollout_records, turn_start, witness_of,
 )
 
 __all__ = ["CODE_MODE", "CODE_MODE_SAFE_OPTIONS", "MAX_OBSERVATION_BYTES", "exec_events", "multi_agent_state"]
@@ -234,6 +234,7 @@ class _ExecEvidence:
         return result
 
 
+@rollout_call_boundary
 def exec_events(rollout, cid, scope="current", tolerant=False, *, qualification_gate=None):
     """Return the host's recorded shell and patch observations for one or all turns.
 
@@ -314,6 +315,7 @@ class _Catalog:
                    and value.endswith(name) for value in names)
 
 
+@rollout_call_boundary
 def multi_agent_state(rollout, cid=None, tolerant=False):
     """Report catalog evidence and the last version observed in a turn context."""
     _request(cid, tolerant, optional_cid=True)
