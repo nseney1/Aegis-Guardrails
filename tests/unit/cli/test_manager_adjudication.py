@@ -83,8 +83,21 @@ def test_owner_prepares_and_verifies_through_module_command(manager_root):
         {"rule_id": rule["id"], "rule_revision": rule["revision"], "tp": 1, "fp": 0,
          "unresolved": 0, "eligible": 1},
     ]
+    assert projection["decisions"] == [{
+        "workspace_id": decision["workspace_id"], "activation_ref": decision["activation_ref"],
+        "decision_ref": decision["decision_ref"], "action": "handoff", "member_id": env["context"]["member_id"],
+        "worktree_id": env["context"]["worktree_id"], "rule_id": rule["id"], "rule_revision": rule["revision"],
+        "verdict": "tp", "episode_id": "[redacted-episode-1]", "adjudication_ref": payload["statement_digest"],
+    }]
+    assert projection["by_action"] == [
+        {"action": "handoff", "tp": 1, "fp": 0, "unresolved": 0, "eligible": 1, "covered": 1},
+    ]
     assert [item["decision_ref"] for item in projection["unsigned_tail"]["decisions"]] == [tail["decision_ref"]]
     assert projection["unsigned_tail"]["opportunities"] == []
+    assert projection["unsigned_tail"]["by_revision"] == []
+    assert projection["unsigned_tail"]["by_action"] == [
+        {"action": "checkpoint", "tp": 0, "fp": 0, "unresolved": 0, "eligible": 0, "covered": 0},
+    ]
     assert command("verify", *config, "--anchor", anchor, env=owner_home).stdout == verified.stdout
 
     audit = env["store"] / "audit.jsonl"
