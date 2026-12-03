@@ -182,20 +182,13 @@ def test_genesis_rechecks_pairs_in_order_and_releases_after_refusal(runtime, mon
     with refusal("ROLE_OPERATION_FORBIDDEN", "genesis requires the complete owned set"):
         host.bootstrap_fence(runtime, runtime.plan_data, (second, first))
 
-    read_witness = authority.ReservedEnrollment.witness.fget
     owns = authority.ReservedEnrollment.belongs_to
-    changed, foreign = set(), set()
-
-    def witness(reservation):
-        row = read_witness(reservation)
-        if reservation in changed:
-            row["generation"] += 1
-        return row
+    generation = first.witness["generation"]
+    foreign = set()
 
     def belongs_to(reservation, owner):
         return reservation not in foreign and owns(reservation, owner)
 
-    monkeypatch.setattr(authority.ReservedEnrollment, "witness", property(witness))
     monkeypatch.setattr(authority.ReservedEnrollment, "belongs_to", belongs_to)
     now = time.monotonic_ns()
     clock = SimpleNamespace(now=now, monotonic_ns=lambda: clock.now)
@@ -205,12 +198,12 @@ def test_genesis_rechecks_pairs_in_order_and_releases_after_refusal(runtime, mon
     with refusal("CANONICAL_CORRELATION_MISMATCH", "owned reservation changed"):
         with guard:
             with ThreadPoolExecutor(max_workers=1) as worker:
-                worker.submit(changed.add, first).result(timeout=3)
+                worker.submit(first._witness.update, generation=generation + 1).result(timeout=3)
                 worker.submit(foreign.add, second).result(timeout=3)
             # First witness drift wins over the second member's lost ownership.
             with refusal("CANONICAL_CORRELATION_MISMATCH", "owned reservation changed"):
                 guard.require_reserved_genesis_current()
-            changed.clear()
+            first._witness["generation"] = generation
             with refusal("ROLE_OPERATION_FORBIDDEN", "foreign owned reservation"):
                 guard.require_reserved_genesis_current()
             foreign.clear()
@@ -218,9 +211,9 @@ def test_genesis_rechecks_pairs_in_order_and_releases_after_refusal(runtime, mon
             with refusal("STALE_INVOCATION", "genesis reservation is expired or already issued"):
                 guard.require_reserved_genesis_current()
             second.stage = "reserved"
-            changed.add(first)  # Exit still has to recheck the first member.
+            first._witness["generation"] = generation + 1  # Exit still rechecks the first member.
 
-    changed.clear()
+    first._witness["generation"] = generation
     assert runtime.active_guard is None
     clock.now = first.witness["expires_monotonic_ns"]
     fresh = host.bootstrap_fence(runtime, runtime.plan_data, runtime.reservations)
@@ -453,6 +446,48 @@ def test_initial_recovery_identity_and_new_checks(runtime):
         assert state["initial_bootstrap"]["creations"] == {}
 
 
+def test_initial_checks_walk_live_witnesses_once(runtime, two_reservations, monkeypatch):
+    target, sibling = two_reservations
+    rows = [member.witness for member in two_reservations]
+    envelope = {"schema": "aegis.initial-bootstrap-envelope/v1", "id": "initial-genesis",
+                "event": {"type": "initial_reservations", "approved_plan": runtime.plan_data,
+                          "channel_witness": runtime.channel_data, "reservations": rows}}
+    receipt = {"event_id": "initial-genesis", "sequence": 1,
+               "event_sha256": authority.digest(envelope), "execution_enabled": False}
+    state = {"initial_bootstrap": {"genesis": {"envelope": envelope, "receipt": receipt},
+                                   "reservations": rows, "creations": {}},
+             "current": runtime.policy_data["current"]}
+    belongs_to = authority.ReservedEnrollment.belongs_to
+    read_witness = authority.ReservedEnrollment.witness.fget
+    ownership_reads, witness_reads = [], []
+
+    def owns(member, owner):
+        ownership_reads.append(member)
+        return belongs_to(member, owner)
+
+    def witness(member):
+        witness_reads.append(member)
+        return read_witness(member)
+
+    guard = enrollment_fence(runtime, "initial", two_reservations)
+    detached = sibling.witness
+    detached["generation"] += 1
+    monkeypatch.setattr(authority.ReservedEnrollment, "belongs_to", owns)
+    monkeypatch.setattr(authority.ReservedEnrollment, "witness", property(witness))
+    with guard:
+        guard.require_initial_creation_current(target, runtime.policy_data, state, rows[0])
+        guard.require_initial_creation_new(target, runtime.policy_data, state, rows[0])
+        assert ownership_reads == list(two_reservations) * 3
+        assert witness_reads == []
+
+        generation = rows[1]["generation"]
+        sibling._witness["generation"] = float(generation)
+        with refusal("CANONICAL_CORRELATION_MISMATCH", "owned reservation changed"):
+            guard.require_initial_creation_new(target, runtime.policy_data, state, rows[0])
+        sibling._witness["generation"] = generation
+        guard.require_initial_creation_new(target, runtime.policy_data, state, rows[0])
+
+
 def test_decision_command_and_retry_of_prebuilt_guard(runtime):
     host = runtime.authority
     invocation = Invocation(runtime)
@@ -599,18 +634,11 @@ def test_genesis_writer_persists_guarded_rows_and_allows_initial(canonical_runti
     target = next(member for member in runtime.reservations if member.actor_cid == "root-1")
     original = target.witness
     capture = authority.HostAuthority.bootstrap_fence
-    read_witness = authority.ReservedEnrollment.witness.fget
-    updated = dict(original, expires_monotonic_ns=original["expires_monotonic_ns"] + 1)
-    witness_updates = {}
-
-    def witness(member):
-        return witness_updates.get(member, read_witness(member)).copy()
 
     def fence(host, owned_runtime, plan, members):
-        witness_updates[target] = updated
+        target._witness["expires_monotonic_ns"] = original["expires_monotonic_ns"] + 1
         return capture(host, owned_runtime, plan, members)
 
-    monkeypatch.setattr(authority.ReservedEnrollment, "witness", property(witness))
     monkeypatch.setattr(authority.HostAuthority, "bootstrap_fence", fence)
     writer = writers.ProtectedCanonicalEnrollmentWriter(runtime.canonical_root, runtime.authority, **options)
     receipt = writer.initialize_reserved_genesis(runtime, runtime.reservations, runtime.plan_data)
@@ -834,25 +862,20 @@ def test_initial_writer_maps_live_sibling_drift(genesis_journal, site, change, m
     assert sibling is not root
     sibling.stage = "issued"
     shifted = changed_members(runtime, members, "replace")
-    read_witness = authority.ReservedEnrollment.witness.fget
+    generation = sibling.witness["generation"]
     belongs_to = authority.ReservedEnrollment.belongs_to
     active_changes = set()
-
-    def witness(member):
-        row = read_witness(member)
-        if "witness" in active_changes and member is sibling:
-            row["generation"] += 1
-        return row
 
     def owns(member, owner):
         return not ("ownership" in active_changes and member is sibling) and belongs_to(member, owner)
 
-    monkeypatch.setattr(authority.ReservedEnrollment, "witness", property(witness))
     monkeypatch.setattr(authority.ReservedEnrollment, "belongs_to", owns)
 
     def drift():
         active_changes.add(change)
-        if change == "replace":
+        if change == "witness":
+            sibling._witness["generation"] = float(generation)
+        elif change == "replace":
             runtime.reservations = shifted
 
     writer_options = options
@@ -867,6 +890,7 @@ def test_initial_writer_maps_live_sibling_drift(genesis_journal, site, change, m
         outcome = writer.commit_initial_creation(guard, root)
     assert runtime.active_guard is None
     active_changes.clear()
+    sibling._witness["generation"] = generation
     runtime.reservations = members
     assert outcome["receipt"] is None
     _, state = reader.load()
