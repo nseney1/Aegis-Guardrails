@@ -351,14 +351,44 @@ A passing deterministic check, an optional recorded test run and a credited rule
 
 A report without a matching passing test receipt is `claimed` and earns no rule credit. `aegis check --record` without `--tests` records Layer 1 only and earns none. If a scan returned no matching rule IDs, skip the outcome report; ordinary project test results remain useful without a rule receipt.
 
+1. In a registered MCP session, use `aegis_scan` on the paths you will change.
+2. Run `aegis check --record --tests --base <base-ref>` for the intended diff. Ensure the receipt records a passing test run.
+3. When the guidance calls for a report, call `aegis_report_outcome` from the session that served the matching rules before switching sessions or changing the checked tree. Keep the same idempotency key if you retry the report.
+4. Obtain any required governance approval and land the checked tree on the protected branch. Run the configured required workflow on the landing commit, then run `aegis sync` to verify CI.
+
+Recorded check output and `aegis status` show the available next operation. Their JSON
+views include `qualification.code` and `qualification.next_action` when a check or
+recording refusal supplies evidence for that guidance. Opposite results for the
+same tree, test command and environment produce `flaky`, even before the first
+report. An incomplete ledger produces `evidence_unavailable` when qualifying
+a receipt.
+
+A passing retry uses its own exact report or `empty_join` observation first.
+Otherwise, it can show the latest eligible report-linked receipt for the same
+tree from the ledger snapshot, including a link recorded while the check was
+finishing. After a squash or rebase, guidance can use a receipt whose recorded
+head reaches the protected landing. The new check keeps its ID in `check.id`,
+and `qualification.check` identifies the receipt supporting the next step.
+Status shows `report_unknown` when the snapshot supplies neither an eligible link
+nor an exact diagnostic.
+
+Status reads local evidence without recording an outcome or querying the forge.
+Use `aegis sync` to verify CI and see the resulting credit. A standalone
+`aegis status` process can still show `awaiting_ci` when it has only the recorded CI row.
+
 `check --record` retains `layer1.evidence` rows with each tool, target, verdict and language, plus a missing-driver reason when applicable. The row keeps the existing file/finding counts and omits source snippets. A passing aggregate result can still contain advisory coverage gaps.
 
 ### Test commands and complete evidence
 
 An explicit `tests.command` in user `~/.aegis/config.json` takes precedence and runs
 once per snapshot. Without it, Aegis selects supported language suites and keeps
-separate outcomes; every selected language needs complete passing evidence for an
-aggregate receipt. A passing suite cannot hide another language's unavailable run.
+separate outcomes. Qualification and rule credit require consistent aggregate
+counts and complete passing evidence from every selected suite. Collected
+counts cover executed and skipped cases. Deselected cases are counted separately.
+A suite with only skipped tests supplies incomplete passing evidence. Observed
+case failures remain visible when another suite is incomplete. A nonzero
+runner exit after passing cases can produce `tests_runner_error`.
+Historical receipts with aggregate counts alone keep their original evidence format.
 Repository config never chooses the command.
 
 Python defaults to `python -m pytest` under Aegis's interpreter. To choose another
@@ -380,7 +410,7 @@ configuration examples, precedence, timeouts, coverage readers and evidence code
 
 ### Landing and confirmation
 
-- **Credit states** (`aegis sync`, `aegis status`): a passing check row is `witnessed`, `landed` once its tree's commit is on the protected branch, and `confirmed` by a successful run, on that commit, of the workflow named in the user-scope `ci.workflow` key of `~/.aegis/config.json` (a bare `.yml` or `.yaml` file name; default `validate.yml`; the repository's config and ledger rows never choose it). A check is `voided` by one of three causes: a CI failure (a failed run of that workflow on the landing commit, or a CI rerun of the head commit's trailer that diverges, reason `ci_divergence`), a lane-gate failure (`aegis check --lane` failing its test-integrity check for that tree, reason `lane_integrity`) or a revert (a commit on the protected branch whose message says `This reverts commit <sha>`, found when `aegis sync` confirms credit, reason `reverted`). Of these, a later CI success supersedes a CI-failure void from a failed run; `void` rows (`ci_divergence`, `lane_integrity`, `reverted`) are terminal.
+- **Credit states** (`aegis sync`, `aegis status`): a report linked to a passing test receipt is `witnessed`, `landed` once its tree's commit is on the protected branch, and `confirmed` by a verified successful run, on that commit, of the workflow named in the user-scope `ci.workflow` key of `~/.aegis/config.json` (a bare `.yml` or `.yaml` file name; default `validate.yml`; the repository's config and ledger rows never choose it). A check is `voided` by one of three causes: a CI failure (a failed run of that workflow on the landing commit, or a CI rerun of the head commit's trailer that diverges, reason `ci_divergence`), a lane-gate failure (`aegis check --lane` failing its test-integrity check for that tree, reason `lane_integrity`) or a revert (a commit on the protected branch whose message says `This reverts commit <sha>`, found when `aegis sync` confirms credit, reason `reverted`). Of these, a later CI success supersedes a CI-failure void from a failed run; `void` rows (`ci_divergence`, `lane_integrity`, `reverted`) are terminal.
 
 - **Commit trailers** (`aegis check --ci`): the `Aegis-Check: tree=<tree> exit=<n>` trailer is verified for the head commit only, by rerunning the recorded check on that commit's tree. Only an equal tree whose outcome diverges twice is a failure; a tree mismatch, a head without a trailer or a timed-out rerun is `unbound`. In CI a divergence is a failed job; `record_void` writes the `ci_divergence` void to the ledger of the machine that ran the check, so it applies to a local `check --ci`.
 
