@@ -221,7 +221,7 @@ Lease lane paths for parallel agents (claim, renew, transfer, release, gc, list,
 
 Leases under refs/aegis/lanes/<lane> declare which paths a lane works on. A lease is cooperative conflict input, not a lock, not an identity and not proof that an agent is alive: claims of different lanes can race, and owner and role are display labels. The backstops are the post-lane gate (aegis check --lane) and aegis team metrics.
 
-Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`, `doctor`, `gc`, `hosts`, `isolation`, `list`, `mail`, `metrics`, `model`, `queue`, `release`, `renew`, `status`, `transfer`.
+Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`, `doctor`, `gc`, `hosts`, `isolation`, `list`, `mail`, `metrics`, `model`, `qualify`, `queue`, `release`, `renew`, `status`, `transfer`.
 
 ### `aegis team board`
 
@@ -471,6 +471,24 @@ Preview model selection as JSON; --record atomically selects and appends. Errors
 | `--lane-family` | `LANE_FAMILY` |  | Lane family required for T3; writer lanes must match team_family |
 | `--review-stage` | `REVIEW_STAGE` | `"primary"` | Review stage: primary, correctness, security, whole or second as allowed by the task |
 | `--record` |  |  | Atomically select and append under the history lock (60-second timeout); default preview |
+
+### `aegis team qualify`
+
+Inspect host report receipt status
+
+Subcommands: `host`.
+
+### `aegis team qualify host`
+
+Inspect receipt status or validate a submitted report
+
+Live version reading is deferred. Receipt operations requiring it return version_unavailable. Retain the report until live version reading is available. The report-producing host IDs are codex-cli.
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `kind` | `[KIND]` |  | Host id or surface alias |
+| `--report` | `REPORT` |  | Absolute path of the probe report to submit |
+| `--record` |  |  | Request recording of a passing report once a live version reader is available |
 
 ### `aegis team queue`
 
@@ -1195,13 +1213,14 @@ Input schema:
 
 **Report Outcome**
 
-After tests or `aegis check`, report rules from `aegis_scan`; corrections use `aegis_capture_insight`. A passing `aegis check --record --tests` row for this tree enables credit for scan-exposed rules matching the diff once CI passes on the landing commit; otherwise at most one uncredited claim per session/tree. Limit: 200 report rows per session and 5 calls per 60 seconds.
+Report aegis_scan evidence; use aegis_capture_insight for corrections. Matching tested changes earn credit once CI passes on the landing commit. Limit: one uncredited claim per session/tree, 200 report rows per session and 5 calls per 60 seconds.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `outcome` | string: one of `"success"`, `"partial"`, `"failure"`, `"tp"`, `"fp"`, `"pass"`, `"fail"` | yes | 'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive. |
 | `idempotency_key` | string | yes | Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails. |
-| `rules_used` | array of string | yes | Rule IDs from aegis_scan; credit comes from this session's scan exposure and the diff, not this list. |
+| `scan_ref` | string | no | Optional scan receipt from the same session. |
+| `rules_used` | array of string | yes | Rule IDs from aegis_scan. Exposure and the tested diff determine credit. |
 | `tests_passed` | boolean | no | Accepted for compatibility; ignored, never stored. |
 | `rework_count` | integer | no | Accepted for compatibility; ignored, never stored. |
 | `notes` | string | no | Accepted for compatibility; ignored, never stored. |
@@ -1232,13 +1251,20 @@ Input schema:
       "maxLength": 256,
       "description": "Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails."
     },
+    "scan_ref": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 32,
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "Optional scan receipt from the same session."
+    },
     "rules_used": {
       "type": "array",
       "items": {
         "type": "string"
       },
       "minItems": 1,
-      "description": "Rule IDs from aegis_scan; credit comes from this session's scan exposure and the diff, not this list."
+      "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit."
     },
     "tests_passed": {
       "type": "boolean",

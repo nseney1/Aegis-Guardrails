@@ -2,6 +2,7 @@
 import errno
 import os
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,56 @@ def make_store(root):
     if not storage.confined_descriptor_supported():
         pytest.skip("requires descriptor-relative nofollow operations")
     return root.resolve()
+
+
+class _CapabilityName:
+    def __init__(self, name):
+        self.__name__ = name
+
+
+def install_confined_os(monkeypatch, *, present, follow=True, name="posix",
+                        nofollow=True, directory=True, open_impl=None,
+                        close_impl=None, mkdir_impl=None):
+    """Replace this module's os seam. Process-wide os stays untouched.
+
+    Requested directory flags are always present on the seam: the host constant
+    when it exists, otherwise a distinct non-zero sentinel. Real opens on a
+    POSIX host therefore keep the host flag bits.
+    """
+    values = {
+        "name": name,
+        "supports_dir_fd": tuple(_CapabilityName(item) for item in present),
+        "supports_follow_symlinks": tuple(_CapabilityName(item) for item in (("stat",) if follow else ())),
+        "fsencode": os.fsencode,
+        "open": os.open if open_impl is None else open_impl,
+        "close": os.close if close_impl is None else close_impl,
+        "fstat": os.fstat,
+        "stat": os.stat,
+        "mkdir": os.mkdir if mkdir_impl is None else mkdir_impl,
+        "fsync": os.fsync,
+    }
+    if nofollow:
+        values["O_NOFOLLOW"] = os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 1
+    if directory:
+        values["O_DIRECTORY"] = os.O_DIRECTORY if hasattr(os, "O_DIRECTORY") else 2
+    if hasattr(os, "O_RDONLY"):
+        values["O_RDONLY"] = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        values["O_CLOEXEC"] = os.O_CLOEXEC
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**values))
+
+
+def _tracked_directory_io(live):
+    def opened(path, flags, *args, **kwargs):
+        fd = os.open(path, flags, *args, **kwargs)
+        live.add(fd)
+        return fd
+
+    def closed(fd):
+        live.discard(fd)
+        os.close(fd)
+
+    return opened, closed
 
 
 class ModuleOS(SimpleNamespace):
@@ -684,11 +735,436 @@ def test_directory_walk_refusals_and_retry(tmp_path, monkeypatch, case):
 
 def test_directory_walk_unsupported_refuses_before_open(tmp_path, monkeypatch):
     from aegis_core import storage_confined
-    monkeypatch.setattr("aegis_core.storage_confined.descriptor_supported", lambda: False)
-    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=lambda *a, **k: pytest.fail("opened")))
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=("mkdir", "link", "rename", "unlink", "stat"),
+                        open_impl=opened)
     with pytest.raises(storage_confined.ConfinedFileError) as refused:
-        storage_confined.open_directory(storage_confined.os.open, tmp_path)
+        storage_confined.open_directory(opened, tmp_path)
     assert refused.value.reason == "unsupported"
+
+
+_WALK_PRESENT = ("open", "mkdir", "link", "rename", "unlink", "stat")
+_PUBLICATION_ONLY = ("mkdir", "link", "rename", "unlink")
+
+
+@pytest.mark.parametrize("case", ["open", "stat", "nofollow_stat", "O_NOFOLLOW", "O_DIRECTORY", "posix"])
+def test_walk_refuses_each_missing_primitive_before_io(tmp_path, monkeypatch, case):
+    """Invariant: a walk refuses before I/O when its own primitive is absent."""
+    from aegis_core import storage_confined
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened")
+
+    present = [item for item in _WALK_PRESENT if item != case]
+    install_confined_os(
+        monkeypatch, present=tuple(present), follow=case != "nofollow_stat",
+        name="nt" if case == "posix" else "posix", nofollow=case != "O_NOFOLLOW",
+        directory=case != "O_DIRECTORY", open_impl=opened)
+    spelling = str(tmp_path)
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(opened, tmp_path)
+        assert refused.value.reason == "unsupported"
+        assert refused.value.code == "CONFINED_UNSUPPORTED"
+        assert str(refused.value) == "unsupported platform: confined file operations unavailable"
+        assert refused.value.directory_stage == "prepare"
+        assert spelling not in str(refused.value)
+        assert refused.value.__cause__ is None
+
+
+def test_walk_refuses_absent_nofollow_stat_while_publication_stays_available(tmp_path, monkeypatch):
+    """No-follow stat is the walk's own requirement, even when publication is available."""
+    from aegis_core import storage_confined
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=_WALK_PRESENT, follow=False, open_impl=opened)
+    assert storage_confined.descriptor_supported() is True
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(opened, tmp_path)
+        assert refused.value.reason == "unsupported"
+        assert refused.value.code == "CONFINED_UNSUPPORTED"
+
+
+def test_invalid_root_still_precedes_a_missing_walk_primitive(monkeypatch):
+    from aegis_core import storage_confined
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=(), open_impl=opened)
+    with pytest.raises(storage_confined.ConfinedFileError) as refused:
+        storage_confined.open_directory(opened, "relative")
+    assert refused.value.reason == "invalid_path"
+    assert str(refused.value) == "invalid confined file path"
+
+
+@pytest.mark.parametrize("case", [
+    "mkdir", "link", "rename", "unlink", "open", "stat", "posix", "O_NOFOLLOW", "O_DIRECTORY", "complete",
+])
+def test_publication_gate_keeps_its_full_predicate(monkeypatch, case):
+    """Publication still requires mkdir, link, rename, unlink, open and stat."""
+    from aegis_core import storage_confined
+    present = [item for item in _WALK_PRESENT if item != case]
+    install_confined_os(
+        monkeypatch, present=tuple(present), name="nt" if case == "posix" else "posix",
+        nofollow=case != "O_NOFOLLOW", directory=case != "O_DIRECTORY")
+    assert storage_confined.descriptor_supported() is (case == "complete")
+
+
+def test_walk_reads_when_publication_primitives_are_absent(tmp_path, monkeypatch):
+    """Permit a read when open and no-follow stat exist. Keep publication closed."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    nested = root / "parent" / "leaf"
+    nested.mkdir(parents=True)
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+
+    def module_open(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=("open", "stat"), open_impl=module_open)
+    assert storage_confined.descriptor_supported() is False
+    expected = (nested.stat().st_dev, nested.stat().st_ino)
+    for _ in range(2):
+        with storage_confined.open_directory(
+                opened, nested, close_fd=closed, stat_fd=os.fstat, stat_entry=os.stat) as held:
+            assert held.identity == expected
+            assert held.fd in live
+        assert not live
+    barrier = Barrier(2, timeout=5)
+
+    def once():
+        barrier.wait()
+        with storage_confined.open_directory(
+                os.open, nested, close_fd=os.close, stat_fd=os.fstat, stat_entry=os.stat) as held:
+            return held.identity
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == [expected, expected]
+    missing = root / "missing"
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(
+                opened, missing, close_fd=closed, stat_fd=os.fstat, stat_entry=os.stat)
+        assert refused.value.reason == "missing"
+        assert refused.value.code == "CONFINED_MISSING"
+        assert not live and not missing.exists()
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            with storage_confined.confined_file(root, ("state", "file"), create_parents=True):
+                pytest.fail("publication admitted")
+        assert refused.value.reason == "unsupported"
+        assert refused.value.code == "CONFINED_UNSUPPORTED"
+        assert not (root / "state").exists()
+
+
+def test_walk_without_publication_still_refuses_a_swapped_ancestor(tmp_path, monkeypatch):
+    from conftest import symlink_or_skip
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    parent, outside = root / "parent", root / "outside"
+    parent.mkdir()
+    (parent / "leaf").mkdir()
+    outside.mkdir()
+    (outside / "leaf").mkdir()
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+
+    def module_open(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=("open", "stat"), open_impl=module_open)
+    parent.rename(root / "original")
+    symlink_or_skip(root / "original", parent, target_is_directory=True)
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(
+                opened, parent / "leaf", close_fd=closed, stat_fd=os.fstat, stat_entry=os.stat)
+        assert refused.value.reason == "unsafe"
+        assert refused.value.code == "CONFINED_UNSAFE"
+        assert not live
+    with storage_confined.open_directory(
+            opened, root, close_fd=closed, stat_fd=os.fstat, stat_entry=os.stat) as held:
+        assert held.identity == (root.stat().st_dev, root.stat().st_ino)
+    assert not live
+
+
+def test_caller_creation_does_not_require_publication_primitives(tmp_path, monkeypatch):
+    """A caller handler still creates when descriptor-relative mkdir exists.
+
+    Link, rename and unlink stay unnecessary. A failed attempt closes
+    descriptors and can retry.
+    """
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    target = root / "created"
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+
+    def module_open(*args, **kwargs):
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=("open", "stat", "mkdir"), open_impl=module_open)
+
+    def failed(parent, name, observations):
+        raise OSError(errno.EIO, "token=secret\nprivate path")
+
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(
+                opened, target, on_missing=failed, close_fd=closed,
+                stat_fd=os.fstat, stat_entry=os.stat)
+        assert refused.value.reason == "io"
+        assert refused.value.code == "CONFINED_IO"
+        assert str(refused.value) == "confined file I/O failed"
+        assert not live and not target.exists()
+
+    def create(parent, name, observations):
+        os.mkdir(name, 0o700, dir_fd=parent)
+        os.fsync(parent)
+
+    with storage_confined.open_directory(
+            opened, target, on_missing=create, close_fd=closed,
+            stat_fd=os.fstat, stat_entry=os.stat) as held:
+        assert held.fd in live
+        assert stat.S_ISDIR(os.fstat(held.fd).st_mode)
+    assert not live
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+def _read_seam(monkeypatch, live, mkdir_calls):
+    def opened(path, flags, *args, **kwargs):
+        fd = os.open(path, flags, *args, **kwargs)
+        live.add(fd)
+        return fd
+
+    def closed(fd):
+        live.discard(fd)
+        os.close(fd)
+
+    def trapped_mkdir(*args, **kwargs):
+        mkdir_calls.append(args)
+        raise NotImplementedError("dir_fd mkdir")
+
+    install_confined_os(
+        monkeypatch, present=("open", "stat"), open_impl=opened, close_impl=closed,
+        mkdir_impl=trapped_mkdir)
+    return opened, closed
+
+
+def test_creation_without_dir_fd_mkdir_refuses_before_handler(tmp_path, monkeypatch):
+    """Reads stay open. Creation refuses before the handler or the walk mkdir."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    existing = root / "existing"
+    existing.mkdir(mode=0o700)
+    missing = root / "missing"
+    present = root / "present"
+    present.mkdir(mode=0o700)
+    live = set()
+    mkdir_calls = []
+    handler_calls = []
+    opened, closed = _read_seam(monkeypatch, live, mkdir_calls)
+    expected = (existing.stat().st_dev, existing.stat().st_ino)
+
+    for _ in range(2):
+        with storage_confined.open_directory(
+                opened, existing, close_fd=closed, stat_fd=os.fstat, stat_entry=os.stat) as held:
+            assert held.identity == expected
+        assert not live
+
+    def handler(parent, name, observations):
+        handler_calls.append(name)
+        raise AssertionError("handler")
+
+    spelling = str(missing)
+    for _ in range(2):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(
+                opened, missing, on_missing=handler, close_fd=closed,
+                stat_fd=os.fstat, stat_entry=os.stat)
+        assert refused.value.reason == "unsupported"
+        assert refused.value.code == "CONFINED_UNSUPPORTED"
+        assert str(refused.value) == "unsupported platform: confined file operations unavailable"
+        assert spelling not in str(refused.value)
+        assert refused.value.__cause__ is None
+        assert handler_calls == []
+        assert mkdir_calls == []
+        assert not live and not missing.exists()
+    barrier = Barrier(2, timeout=5)
+
+    def once():
+        barrier.wait()
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(
+                os.open, missing, on_missing=handler, close_fd=os.close,
+                stat_fd=os.fstat, stat_entry=os.stat)
+        return refused.value.reason
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == ["unsupported", "unsupported"]
+    assert handler_calls == [] and not missing.exists()
+    for parts in (("missing-parent",), ("present",)):
+        for _ in range(2):
+            with pytest.raises(storage_confined.ConfinedFileError) as refused:
+                storage_confined._open_parent(root, parts, True)
+            assert refused.value.reason == "unsupported"
+            assert refused.value.code == "CONFINED_UNSUPPORTED"
+            assert refused.value.__cause__ is None
+            assert mkdir_calls == []
+            assert not live
+    assert not (root / "missing-parent").exists() and present.is_dir()
+
+
+def test_manager_creation_without_dir_fd_mkdir_is_a_stable_refusal(tmp_path, monkeypatch):
+    """Manager append and transaction refuse before creating a missing store."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from aegis_core import storage_confined
+    from aegis_core.manager_policy import ManagerError
+    from aegis_core.manager_store import ManagerStore
+    root = make_store(tmp_path)
+    store_dir = root / "audit"
+    live = set()
+    mkdir_calls = []
+    _read_seam(monkeypatch, live, mkdir_calls)
+    store = ManagerStore(store_dir)
+    calls = []
+
+    def callback(rows):
+        calls.append(rows)
+        return {"kind": "scan"}, "done"
+
+    for _ in range(2):
+        with pytest.raises(ManagerError, match="^unsafe_store$") as refused:
+            store.append({"kind": "scan"})
+        assert type(refused.value.__cause__) is storage_confined.ConfinedFileError
+        assert refused.value.__cause__.reason == "unsupported"
+        assert not store_dir.exists() and mkdir_calls == [] and not live
+        with pytest.raises(ManagerError, match="^unsafe_store$") as refused:
+            store.transaction(callback)
+        assert calls == []
+        assert type(refused.value.__cause__) is storage_confined.ConfinedFileError
+        assert refused.value.__cause__.reason == "unsupported"
+        assert not store_dir.exists()
+    barrier = Barrier(2, timeout=5)
+
+    def once():
+        barrier.wait()
+        with pytest.raises(ManagerError, match="^unsafe_store$") as refused:
+            ManagerStore(store_dir).append({"kind": "scan"})
+        return refused.value.__cause__.reason
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == ["unsupported", "unsupported"]
+    assert not store_dir.exists() and mkdir_calls == []
+
+
+def test_manager_read_of_missing_store_without_dir_fd_mkdir_stays_empty(tmp_path, monkeypatch):
+    """A read registers no creating handler, so a missing store stays absent.
+
+    Append and transaction still refuse before any mkdir. A store that already
+    exists still reads. Retry and concurrent reads create nothing.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from aegis_core import storage_confined
+    from aegis_core.manager_policy import ManagerError
+    from aegis_core.manager_store import ManagerStore
+    root = make_store(tmp_path)
+    missing = root / "missing-audit"
+    existing = root / "existing-audit"
+    row = ManagerStore(existing).append({"kind": "scan"})
+    live = set()
+    mkdir_calls = []
+    _read_seam(monkeypatch, live, mkdir_calls)
+    store = ManagerStore(missing)
+    for _ in range(2):
+        assert store.read() == []
+        assert not missing.exists() and mkdir_calls == [] and not live
+    assert ManagerStore(existing).read() == [row]
+    assert existing.is_dir() and (existing / "audit.jsonl").is_file()
+    with pytest.raises(ManagerError, match="^unsafe_store$") as refused:
+        store.append({"kind": "scan"})
+    assert type(refused.value.__cause__) is storage_confined.ConfinedFileError
+    assert refused.value.__cause__.reason == "unsupported"
+    assert not missing.exists() and mkdir_calls == [] and not live
+    calls = []
+
+    def callback(rows):
+        calls.append(rows)
+        return {"kind": "scan"}, "done"
+
+    with pytest.raises(ManagerError, match="^unsafe_store$") as refused:
+        store.transaction(callback)
+    assert calls == []
+    assert type(refused.value.__cause__) is storage_confined.ConfinedFileError
+    assert refused.value.__cause__.reason == "unsupported"
+    assert not missing.exists() and mkdir_calls == []
+    barrier = Barrier(2, timeout=5)
+
+    def once():
+        barrier.wait()
+        return ManagerStore(missing).read()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == [[], []]
+    assert not missing.exists() and mkdir_calls == [] and not live
+
+
+def test_manager_missing_read_stays_empty_and_append_creates_with_dir_fd_mkdir(tmp_path):
+    """With descriptor-relative mkdir, a missing read stays empty and append creates."""
+    from aegis_core.manager_store import ManagerStore
+    root = make_store(tmp_path)
+    store_dir = root / "audit"
+    store = ManagerStore(store_dir)
+    for _ in range(2):
+        assert store.read() == []
+        assert not store_dir.exists()
+    row = store.append({"kind": "scan"})
+    assert store_dir.is_dir()
+    assert (store_dir.stat().st_mode & 0o777) == 0o700
+    assert store.read() == [row]
+
+
+def test_unsupported_walk_refusal_is_stable_across_threads(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from aegis_core import storage_confined
+    calls = []
+
+    def opened(*args, **kwargs):
+        calls.append(args)
+        pytest.fail("opened")
+
+    install_confined_os(monkeypatch, present=_PUBLICATION_ONLY, open_impl=opened)
+    barrier = Barrier(2, timeout=5)
+
+    def once():
+        barrier.wait()
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(opened, tmp_path)
+        return refused.value.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(once) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == ["CONFINED_UNSUPPORTED"] * 2
+    assert calls == []
 
 
 @pytest.mark.parametrize("after_open", [False, True])
@@ -1036,6 +1512,600 @@ def test_size_checked_before_read_and_growth_bounded(tmp_path, monkeypatch):
         with pytest.raises(storage.ConfinedFileError) as refused:
             handle.read_bytes(4)
         assert refused.value.reason == "too_large" and calls == [5]
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("policy", "CONFINED_UNSAFE"),
+    ("size", "CONFINED_TOO_LARGE"),
+    ("read", "CONFINED_IO"),
+    ("read-after-replace", "CONFINED_CHANGED"),
+    ("rewrite", "CONFINED_CHANGED"),
+    ("replace", "CONFINED_CHANGED"),
+    ("unlink", "CONFINED_MISSING"),
+    ("stat", "CONFINED_IO"),
+])
+def test_checked_read_validates_generation_closes_and_can_retry(tmp_path, monkeypatch, fault, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    opened, closed, checked, consumed = [], [], [], []
+
+    def open_at(*args, **kwargs):
+        if fault == "size":
+            target.write_bytes(b"larger")
+        fd = os.open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def close(fd):
+        closed.append(fd)
+        os.close(fd)
+
+    def policy(info):
+        checked.append(info)
+        assert info.st_ino == target.stat().st_ino
+        if fault == "policy":
+            raise storage.ConfinedFileError("unsafe")
+
+    def read(fd, count):
+        consumed.append(fd)
+        assert checked and checked[0].st_ino == os.fstat(fd).st_ino
+        if fault == "read":
+            raise OSError(errno.EIO, "private-value")
+        if fault == "read-after-replace":
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(b"other")
+            replacement.replace(target)
+            raise OSError(errno.EIO, "private-value")
+        data = os.read(fd, count)
+        if data and fault == "replace":
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(b"other")
+            replacement.replace(target)
+        if data and fault == "unlink":
+            target.unlink()
+        return data
+
+    def stat_at(*args, **kwargs):
+        if fault == "stat" and consumed:
+            raise OSError(errno.EIO, "private-value")
+        info = os.stat(*args, **kwargs)
+        if fault == "rewrite" and consumed:
+            target.write_bytes(b"other")
+            os.utime(target, ns=(0, 0))
+        return info
+
+    with storage.confined_file(root, ("file",)) as handle:
+        if fault == "size":
+            target.write_bytes(b"four")
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=open_at, close=close, read=read, stat=stat_at))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(4 if fault == "size" else 5, policy=policy)
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code and "private-value" not in str(caught.value)
+        assert len(opened) == 1 and closed == opened
+        if fault in ("size", "policy"):
+            assert not consumed
+        if fault == "size":
+            assert not checked
+            target.write_bytes(b"first")
+        if fault == "unlink":
+            target.write_bytes(b"first")
+        seen = []
+        raw, info = handle.read_checked(5, policy=seen.append)
+        assert raw == target.read_bytes()
+        assert seen == [info] and info.st_ino == target.stat().st_ino and info.st_size == len(raw)
+
+
+def test_checked_read_unsupported_name_probe_refuses_before_open(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+
+    parent_fd = 1  # Simulated handle. The absent capability must prevent any I/O.
+    opens = []
+
+    def open_at(*args, **kwargs):
+        assert kwargs["dir_fd"] is None
+        opens.append(args)
+        return parent_fd
+
+    install_confined_os(monkeypatch, present=("open", "stat", "mkdir", "link", "rename", "unlink"),
+                        follow=False, open_impl=open_at, close_impl=lambda fd: None)
+    with pytest.raises(storage.ConfinedFileError) as owned:
+        storage_confined.read_checked_file(Path(tmp_path.anchor), ("file",), 5)
+    assert owned.value.code == "CONFINED_UNSUPPORTED" and opens == []
+    with storage.confined_file(Path(tmp_path.anchor), ("file",)) as handle:
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5, policy=lambda _: pytest.fail("checked policy"))
+    assert caught.value.code == "CONFINED_UNSUPPORTED" and len(opens) == 1
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("unsafe", "CONFINED_UNSAFE"), ("missing", "CONFINED_MISSING"),
+    ("changed", "CONFINED_CHANGED"), ("io", "CONFINED_IO"),
+    ("unreadable", "CONFINED_UNSAFE"),
+    ("definite-missing", "CONFINED_MISSING"), ("definite-unsafe", "CONFINED_UNSAFE"),
+])
+def test_checked_read_classifies_failed_open(tmp_path, monkeypatch, fault, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    target.chmod(0o600)
+    uid = target.stat().st_uid
+    replacement = root / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.chmod(0o600)
+    name_checks = []
+
+    def fail_open(name, flags, *, dir_fd):
+        assert name == target.name and flags & os.O_NOFOLLOW and dir_fd == handle.parent_fd
+        if fault == "changed" or fault.startswith("definite-"):
+            replacement.replace(target)
+        if fault == "definite-missing":
+            raise OSError(errno.ENOENT, "private-value")
+        if fault == "definite-unsafe":
+            raise OSError(errno.ELOOP, "private-value")
+        if fault == "unreadable":
+            target.chmod(0o000)
+            raise OSError(errno.EACCES, "private-value")
+        if fault in ("missing", "unsafe"):
+            target.unlink()
+            if fault == "unsafe":
+                target.mkdir()
+        raise OSError(errno.EIO, "private-value")
+
+    def stat_at(name, *, dir_fd, follow_symlinks):
+        assert name == target.name and dir_fd == handle.parent_fd and follow_symlinks is False
+        name_checks.append(name)
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def reject_policy(info):
+        pytest.fail("failed open reached record policy")
+
+    with storage.confined_file(root, ("file",)) as handle:
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=fail_open, stat=stat_at))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5, owner_uid=uid, policy=reject_policy)
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code and "private-value" not in str(caught.value)
+        assert len(name_checks) == (1 if fault.startswith("definite-") else 2)
+        if fault == "unsafe":
+            target.rmdir()
+        if fault == "unreadable":
+            target.chmod(0o600)
+        target.write_bytes(b"first")
+        assert handle.read_checked(5, policy=lambda info: None)[0] == b"first"
+
+
+def test_checked_read_refuses_initial_oversize_before_open_io(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    opens = []
+
+    def open_at(*args, **kwargs):
+        opens.append(args)
+        raise OSError(errno.EIO, "private-value")
+
+    with storage.confined_file(root, ("file",)) as handle:
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=open_at))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(4, policy=lambda _: pytest.fail("descriptor policy ran"))
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == "CONFINED_TOO_LARGE"
+        assert opens == []
+        assert handle.read_checked(5, policy=lambda _: None)[0] == b"first"
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("missing", "CONFINED_MISSING"), ("unsafe", "CONFINED_UNSAFE"),
+    ("changed", "CONFINED_CHANGED"), ("stable", "CONFINED_IO"),
+    ("oversize", "CONFINED_TOO_LARGE"), ("nonprivate", "CONFINED_UNSAFE"),
+])
+def test_checked_read_classifies_failed_fstat_and_closes(tmp_path, monkeypatch, fault, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    target.chmod(0o600)
+    uid = target.stat().st_uid
+    replacement = root / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.chmod(0o600)
+    closed, inspected = [], []
+
+    def inspect(fd):
+        inspected.append(fd)
+        if fault == "changed":
+            replacement.replace(target)
+        elif fault == "oversize":
+            target.write_bytes(b"longer")
+        elif fault == "nonprivate":
+            target.chmod(0o640)
+        elif fault in ("missing", "unsafe"):
+            target.unlink()
+            if fault == "unsafe":
+                target.mkdir()
+        raise OSError(errno.EIO, "private-value")
+
+    def close(fd):
+        os.close(fd)
+        closed.append(fd)
+
+    with storage.confined_file(root, ("file",)) as handle:
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(fstat=inspect, close=close))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5, owner_uid=uid, policy=lambda _: pytest.fail("descriptor policy ran"))
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code and "private-value" not in str(caught.value)
+        assert closed == inspected and len(closed) == 1
+        if fault == "unsafe":
+            target.rmdir()
+        target.write_bytes(b"first")
+        assert handle.read_checked(5, policy=lambda _: None)[0] == b"first"
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("stable", "CONFINED_IO"), ("changed", "CONFINED_CHANGED"), ("detached", "CONFINED_CHANGED"),
+    ("nonprivate", "CONFINED_UNSAFE"), ("oversize", "CONFINED_TOO_LARGE"),
+])
+def test_checked_read_classifies_name_io_after_opened_stat(tmp_path, monkeypatch, fault, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    target.chmod(0o600)
+    replacement = root / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.chmod(0o600)
+    opened, closed = [], []
+
+    def open_at(name, flags, *, dir_fd):
+        if fault == "changed":
+            replacement.replace(target)
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        opened.append(fd)
+        if fault == "detached":
+            target.unlink()
+        elif fault == "nonprivate":
+            os.fchmod(fd, 0o640)
+        elif fault == "oversize":
+            target.write_bytes(b"longer")
+        return fd
+
+    def stat_at(name, *, dir_fd, follow_symlinks):
+        assert name == target.name and dir_fd == handle.parent_fd and follow_symlinks is False
+        if opened:
+            raise OSError(errno.EIO, "private-value")
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def close(fd):
+        os.close(fd)
+        closed.append(fd)
+        if fault in ("nonprivate", "oversize"):
+            raise OSError(errno.EIO, "private-value")
+
+    with storage.confined_file(root, ("file",)) as handle:
+        _, expected = handle.read_checked(5, owner_uid=target.stat().st_uid)
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=open_at, stat=stat_at, close=close))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5, owner_uid=expected.st_uid, expected=expected,
+                                policy=lambda _: pytest.fail("descriptor policy ran"))
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code and "private-value" not in str(caught.value)
+        assert closed == opened and len(closed) == 1
+        if fault == "nonprivate":
+            target.chmod(0o600)
+        if fault in ("detached", "oversize"):
+            target.write_bytes(b"first")
+            target.chmod(0o600)
+        assert handle.read_checked(5, owner_uid=expected.st_uid)[0] == target.read_bytes()
+
+
+def test_checked_read_keeps_descriptor_policy_off_named_metadata(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    target.chmod(0o600)
+    opened_stats = []
+
+    def inspect(fd):
+        info = os.fstat(fd)
+        opened_stats.append(info)
+        return info
+
+    with storage.confined_file(root, ("file",)) as handle:
+        uid = target.stat().st_uid
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(
+            open=lambda *a, **k: pytest.fail("opened a foreign record")))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5, owner_uid=uid + 1, policy=lambda _: pytest.fail("descriptor policy ran"))
+        assert caught.value.code == "CONFINED_UNSAFE"
+
+        def policy(info):
+            assert len(opened_stats) == 1 and info is opened_stats[0]
+
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(fstat=inspect))
+        raw, info = handle.read_checked(5, owner_uid=uid, policy=policy)
+        assert raw == b"first" and info is opened_stats[0]
+        assert len(opened_stats) == 2
+
+
+@pytest.mark.parametrize("surface", ["borrowed", "owned"])
+@pytest.mark.parametrize("defect,later_name,code", [
+    ("mode", "restored", "CONFINED_UNSAFE"),
+    ("size", "restored", "CONFINED_TOO_LARGE"),
+    ("mode", "different", "CONFINED_UNSAFE"),
+    ("size", "different", "CONFINED_TOO_LARGE"),
+    ("mode", "missing", "CONFINED_UNSAFE"),
+    ("size", "missing", "CONFINED_TOO_LARGE"),
+    ("detached", "different", "CONFINED_CHANGED"),
+    ("detached", "missing", "CONFINED_MISSING"),
+    ("detached", "io", "CONFINED_CHANGED"),
+])
+def test_checked_read_descriptor_defect_precedes_competing_name(
+        tmp_path, monkeypatch, surface, defect, later_name, code):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+    parent = root / "records"
+    parent.mkdir()
+    target = parent / "file"
+    target.write_bytes(b"first")
+    target.chmod(0o600)
+    uid = target.stat().st_uid
+    replacement = parent / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.chmod(0o600)
+    live = {}
+    closed, name_checks, inspected = [], [], []
+
+    def open_at(name, flags, *, dir_fd):
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        assert fd not in live
+        live[fd] = name
+        return fd
+
+    def inspect(fd):
+        assert live[fd] == target.name and not inspected
+        if defect == "mode":
+            os.fchmod(fd, 0o640)
+        elif defect == "size":
+            target.write_bytes(b"too long")
+        else:
+            target.unlink()
+        info = os.fstat(fd)
+        inspected.append(info)
+        if later_name == "restored":
+            if defect == "mode":
+                os.fchmod(fd, 0o600)
+            else:
+                target.write_bytes(b"first")
+        elif defect != "detached":
+            target.rename(parent / "displaced")
+        if later_name == "different":
+            replacement.replace(target)
+        return info
+
+    def stat_at(name, *, dir_fd, follow_symlinks):
+        assert name == target.name and live[dir_fd] == parent.name and follow_symlinks is False
+        name_checks.append(name)
+        if inspected and later_name == "io":
+            raise OSError(errno.EIO, "private-value")
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def close(fd):
+        name = live.pop(fd)
+        os.close(fd)
+        closed.append(name)
+        if name == target.name:
+            raise OSError(errno.EIO, "private-value")
+
+    def policy(info):
+        pytest.fail("refused record reached descriptor policy")
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(
+        open=open_at, fstat=inspect, stat=stat_at, close=close,
+        read=lambda *args: pytest.fail("refused record reached byte consumption")))
+    parts = (parent.name, target.name)
+    with pytest.raises(storage.ConfinedFileError) as caught:
+        if surface == "owned":
+            storage_confined.read_checked_file(root, parts, 5, owner_uid=uid, policy=policy)
+        else:
+            with storage.confined_file(root, parts) as handle:
+                handle.read_checked(5, owner_uid=uid, policy=policy)
+    assert caught.value.code == code and "private-value" not in str(caught.value)
+    assert len(inspected) == 1 and inspected[0].st_nlink == (0 if defect == "detached" else 1)
+    assert len(name_checks) == (2 if defect == "detached" else 1)
+    assert not live and closed.count(target.name) == closed.count(parent.name) == 1
+
+
+@pytest.mark.parametrize("read_fault,change,name_io,fd_io,close_io,code", [
+    (None, "rewrite", True, False, False, "CONFINED_CHANGED"),
+    ("io", "rewrite", True, False, False, "CONFINED_CHANGED"),
+    (None, None, True, True, False, "CONFINED_IO"),
+    (None, None, True, False, False, "CONFINED_IO"),
+    (None, "unlink", False, True, False, "CONFINED_MISSING"),
+    (None, "unlink", False, False, True, "CONFINED_MISSING"),
+    (None, None, False, True, False, "CONFINED_IO"),
+    ("io", None, False, False, False, "CONFINED_IO"),
+    ("short", None, False, False, True, "CONFINED_CHANGED"),
+    (None, None, False, False, True, "CONFINED_IO"),
+])
+def test_checked_read_decides_from_both_observations_and_leaf_cleanup(
+        tmp_path, monkeypatch, read_fault, change, name_io, fd_io, close_io, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    opened, closed, reads, final_fstats = [], [], [], []
+
+    def open_at(name, flags, *, dir_fd):
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        opened.append(fd)
+        return fd
+
+    def read(fd, count):
+        if not reads:
+            reads.append(fd)
+            if change == "rewrite":
+                os.utime(target, ns=(0, 0))
+            if change == "unlink":
+                target.unlink()
+            if read_fault == "io":
+                raise OSError(errno.EIO, "private-value")
+            if read_fault == "short":
+                return b""
+        return os.read(fd, count)
+
+    def stat_at(name, *, dir_fd, follow_symlinks):
+        assert name == target.name and dir_fd == handle.parent_fd and follow_symlinks is False
+        if reads and name_io:
+            raise OSError(errno.EIO, "private-value")
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def fstat(fd):
+        if reads:
+            final_fstats.append(fd)
+            if fd_io:
+                raise OSError(errno.EIO, "private-value")
+        return os.fstat(fd)
+
+    def close(fd):
+        os.close(fd)
+        closed.append(fd)
+        if close_io:
+            raise OSError(errno.EIO, "private-value")
+
+    with storage.confined_file(root, ("file",)) as handle:
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(
+            open=open_at, read=read, stat=stat_at, fstat=fstat, close=close))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(5)
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code and "private-value" not in str(caught.value)
+        assert len(opened) == 1 and closed == reads == final_fstats == opened
+        if change == "unlink":
+            target.write_bytes(b"first")
+        assert handle.read_checked(5)[0] == b"first"
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("ancestor-close", "CONFINED_IO"),
+    ("ancestor-close-and-missing-leaf", "CONFINED_MISSING"),
+    ("missing-parent", "CONFINED_MISSING"),
+    ("parent-policy", "CONFINED_UNSAFE"),
+    ("missing-leaf", "CONFINED_MISSING"),
+    ("read-io", "CONFINED_IO"),
+    ("close-only", "CONFINED_IO"),
+])
+def test_checked_file_preserves_decision_through_parent_cleanup(tmp_path, monkeypatch, fault, code):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+    directory = root / "records"
+    directory.mkdir()
+    parts = ("records", "absent", "file") if fault == "missing-parent" else ("records", "file")
+    target = root.joinpath(*parts)
+    if fault not in ("missing-parent", "ancestor-close-and-missing-leaf"):
+        target.write_bytes(b"first")
+    close_name = root.name if fault.startswith("ancestor-close") else directory.name
+    opened, closed, live = [], [], {}
+
+    def open_at(name, flags, *, dir_fd):
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        assert fd not in live
+        live[fd] = name
+        opened.append(name)
+        return fd
+
+    def close(fd):
+        name = live.pop(fd)
+        os.close(fd)
+        closed.append(name)
+        if name == close_name:
+            raise OSError(errno.EIO, "private-value")
+
+    def read(fd, count):
+        if fault == "read-io":
+            raise OSError(errno.EIO, "private-value")
+        data = os.read(fd, count)
+        if data and fault == "missing-leaf":
+            target.unlink()
+        return data
+
+    def parent_policy(info):
+        assert info.st_ino == directory.stat().st_ino
+        if fault == "parent-policy":
+            raise storage.ConfinedFileError("unsafe")
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(open=open_at, read=read, close=close))
+    with pytest.raises(storage.ConfinedFileError) as caught:
+        storage_confined.read_checked_file(root, parts, 5, parent_policy=parent_policy)
+    monkeypatch.setattr("aegis_core.storage_confined.os", os)
+    assert caught.value.code == code and "private-value" not in str(caught.value)
+    assert not live and sorted(closed) == sorted(opened) and closed.count(close_name) == 1
+    if fault.startswith("ancestor-close"):
+        assert target.name not in opened
+    if fault.endswith("missing-leaf") or fault == "missing-parent":
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(b"first")
+    assert storage_confined.read_checked_file(root, parts, 5)[0] == b"first"
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("short", "CONFINED_CHANGED"), ("growth", "CONFINED_CHANGED"),
+    ("replace", "CONFINED_CHANGED"), ("unlink", "CONFINED_MISSING"),
+])
+def test_checked_read_refuses_length_drift_and_detached_inode(tmp_path, monkeypatch, fault, code):
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+    replacement = root / "replacement"
+    replacement.write_bytes(b"other")
+    opened, closed, checked, counts = [], [], [], []
+
+    def open_at(name, flags, *, dir_fd):
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        opened.append(fd)
+        return fd
+
+    def inspect_opened(fd):
+        if fault == "replace":
+            replacement.replace(target)
+        if fault == "unlink":
+            target.unlink()
+        return os.fstat(fd)
+
+    def close(fd):
+        closed.append(fd)
+        os.close(fd)
+
+    def policy(info):
+        checked.append(info)
+        if info.st_nlink != 1:
+            raise storage.ConfinedFileError("unsafe")
+
+    def read(fd, count):
+        assert checked and fd == opened[0]
+        counts.append(count)
+        if fault == "short":
+            return os.read(fd, 2) if len(counts) == 1 else b""
+        if len(counts) == 1:
+            target.write_bytes(b"first-and-more")
+        return os.read(fd, count)
+
+    with storage.confined_file(root, ("file",)) as handle:
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(
+            open=open_at, close=close, fstat=inspect_opened, read=read))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(8, policy=policy)
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert caught.value.code == code
+        assert len(opened) == 1 and opened == closed
+        if fault in ("replace", "unlink"):
+            assert not checked and not counts
+        else:
+            assert counts[0] == 6
+        target.write_bytes(b"first")
+        raw, info = handle.read_checked(8, policy=policy)
+        assert raw == b"first" and len(raw) == info.st_size
 
 
 @pytest.mark.parametrize("component", [0, 1, 2])

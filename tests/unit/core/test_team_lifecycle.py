@@ -132,6 +132,392 @@ def test_policy_refusals_name_only_fixed_field(core, field):
     assert core.validate_policy(policy()) == policy()
 
 
+def test_continuation_refusals_serialize_closed_causes_and_fixed_advice(core):
+    exercise_authority_advice(core)
+    exercise_prerequisite_advice(core)
+    exercise_superseded_prerequisite_advice(core)
+    exercise_plan_advice(core)
+    exercise_succession_advice(core)
+
+    participant_advice = "Bind the plan to the current participants and their generations."
+    cases = {
+        "a delegation authorizes the Decider, not work": "Publish a fresh, correctly scoped work request for approval.",
+        "actor cumulative active cap reached": "Use authorized actor succession or escalate the cap to the owner.",
+        "bounded authority exhausted": "Publish a fresh, correctly scoped request with starts available for approval.",
+        "bounded authority expired": "Publish a fresh, correctly scoped request with a current expiry for approval.",
+        "canonical request is denied": "Publish a fresh, correctly scoped request and register its small-change plan for approval.",
+        "invalid small-change participant generation": participant_advice,
+        "no approved bounded authority": (
+            "Obtain approval if the eligible authority request awaits its first decision. "
+            "If authority is missing or denied, publish a fresh, correctly scoped request for approval."
+        ),
+        "prerequisite lacks accepted delivery": "After acceptance and delivery, record each prerequisite's canonical completion.",
+        "prerequisite has been superseded": (
+            "Publish a fresh dependent request with corrected prerequisites and register a fresh plan where applicable, "
+            "then obtain approval. If corrected prerequisites need an owner decision, record a hold and escalate to the owner."
+        ),
+        "request is outside approved continuation": "Publish a fresh request with scope covering this work for approval.",
+        "small-change participant generation mismatch": participant_advice,
+        "small-change participant is no longer current": (
+            "Before dispatch, publish a fresh request and register a plan with current participants. "
+            "For already-started work, record the canonical disposition."
+        ),
+        "small-change participant role mismatch": participant_advice,
+        "small-change plan lacks admission": "Record admission for the approved small-change plan.",
+        "small-change plan lacks approval": (
+            "Obtain approval if the eligible plan awaits its first decision. "
+            "If denied, publish a fresh, correctly scoped request and register its plan for approval."
+        ),
+        "small-change reviewer must be independent": "Bind an independent reviewer to the small-change plan.",
+    }
+    reason = "lifecycle refused: invalid_record"
+    generic = {"state": "refused", "code": "invalid_record", "reason": reason, "field": None,
+               "next_action": "Reconcile the lifecycle input and canonical history before retrying."}
+
+    @core.boundary
+    def check(condition, message):
+        core.require(condition, message)
+
+    def attempt(message):
+        with pytest.raises(core.LifecycleRefusal) as caught:
+            check(False, message)
+        return caught.value.as_dict(), str(caught.value)
+
+    unknown = ("", "untrusted-input", "bounded authority expired\nuntrusted-input", "x" * 4096, [])
+    messages = [*cases, *unknown]
+    expected = [({**generic, "continuation_reason": cause, "next_action": advice}, reason)
+                for cause, advice in cases.items()] + [(generic, reason)] * len(unknown)
+    assert core.LifecycleRefusal().as_dict() == generic
+    assert attempt(messages[0]) == expected[0]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(attempt, message) for message in messages]
+        results = [future.result(timeout=10) for future in futures]
+    assert results == expected
+    assert check(True, messages[0]) is None
+    assert attempt(messages[0]) == expected[0]
+
+    p = policy()
+    blockers = (
+        ("no approved bounded authority", False, NOW, 0, []),
+        ("bounded authority expired", True, "2099-01-02T00:00:00Z", 0, []),
+        ("bounded authority exhausted", True, NOW, 1, []),
+        ("prerequisite lacks accepted delivery", True, NOW, 0, ["prior-work"]),
+    )
+    for cause, approved, at, starts, prerequisites in blockers:
+        state = core.initial_state(p)
+        value = {**request(), "prerequisites": prerequisites}
+        core.reduce_event(p, state, event("publish", request=raw(value)), NOW)
+        if approved:
+            core.reduce_event(p, state, event("decision", "root-1", decision="approve", reason="approved",
+                                             request_id="work", request_sha256=raw(value)["sha256"]), NOW)
+        state["consumed"]["work"] = starts
+        if cause == "bounded authority expired":
+            assert core.approved_authority(state, state["requests"]["work"], NOW) == "work"
+        before = copy.deepcopy(state)
+        with pytest.raises(core.LifecycleRefusal) as caught:
+            core.approved_authority(state, state["requests"]["work"], at)
+        assert caught.value.as_dict() == {**generic, "continuation_reason": cause, "next_action": cases[cause]}
+        assert str(caught.value) == reason
+        assert state == before
+
+
+def continuation_reducer(core, p):
+    state = core.initial_state(p)
+
+    def record(kind, actor="coordinator-1", *, value=None, at=NOW, **payload):
+        if value is not None:
+            payload.update(request_id=value["id"], request_sha256=raw(value)["sha256"])
+        envelope = event(kind, actor, **payload)
+        envelope["generation"] = p["actors"][actor]["generation"]
+        return core.reduce_event(p, state, envelope, at)
+
+    def refuse(kind, actor="coordinator-1", *, cause=None, **kwargs):
+        before = copy.deepcopy(state)
+        with pytest.raises(core.LifecycleRefusal) as caught:
+            record(kind, actor, **kwargs)
+        refusal = caught.value.as_dict()
+        assert refusal["code"] == "invalid_record"
+        assert refusal.get("continuation_reason") == cause
+        assert state == before
+        return refusal
+
+    return state, record, refuse
+
+
+def continuation_request(identifier, **changes):
+    return {**request(), "id": identifier, "authority": identifier, **changes}
+
+
+def record_authority_decision(record, value, decision="approve", **timing):
+    record("decision", "root-1", value=value, decision=decision, reason=decision, **timing)
+
+
+def admit_continuation(record, p, value, actor="operator-1", **timing):
+    record("admit", actor, value=value, source=SOURCE,
+           gates={gate: p["authority"] for gate in legacy.GATES}, **timing)
+
+
+def exercise_authority_advice(core):
+    p = policy()
+    after_expiry = "2099-01-02T00:00:00Z"
+    no_approval = "no approved bounded authority"
+    cases = (
+        ("pending", no_approval),
+        ("missing", no_approval),
+        ("denied", no_approval),
+        ("expired", "bounded authority expired"),
+        ("exhausted", "bounded authority exhausted"),
+        ("delegation", "a delegation authorizes the Decider, not work"),
+        ("excluded", "request is outside approved continuation"),
+    )
+    for scenario, cause in cases:
+        state, record, refuse = continuation_reducer(core, p)
+        at = after_expiry if scenario == "expired" else NOW
+        needs_grant = scenario in {"missing", "exhausted", "delegation", "excluded"}
+        value = continuation_request("work", authority="grant" if needs_grant else "work")
+        grant = value
+        if needs_grant:
+            grant = continuation_request("grant")
+            if scenario == "delegation":
+                grant["operation"] = "delegate-merge"
+            if scenario == "exhausted":
+                member = {"id": value["id"], "sha256": raw(value)["sha256"],
+                          "phase": value["phase"], "operation": value["operation"]}
+                grant["continuation"]["members"] = [member]
+            if scenario != "missing":
+                record("publish", request=raw(grant))
+        record("publish", request=raw(value))
+        if scenario not in {"pending", "missing"}:
+            record_authority_decision(record, grant, "deny" if scenario == "denied" else "approve")
+        if scenario == "exhausted":
+            admit_continuation(record, p, grant)
+            record("intent", "operator-1", value=grant, intent_id="used-start")
+        gates = {gate: p["authority"] for gate in legacy.GATES}
+        refuse("admit", "operator-1", value=value, at=at, source=SOURCE, gates=gates, cause=cause)
+        if scenario == "pending":
+            record_authority_decision(record, value)
+            admit_continuation(record, p, value)
+            assert state["requests"]["work"]["admission"] is not None
+            continue
+        if scenario != "missing":
+            refuse("decision", "root-1", value=grant, at=at, decision="approve", reason="approve")
+        fresh = continuation_request("fresh-work")
+        fresh["continuation"]["expires_at"] = "2099-02-01T00:00:00Z"
+        record("publish", request=raw(fresh), at=at)
+        record_authority_decision(record, fresh, at=at)
+        admit_continuation(record, p, fresh, at=at)
+        assert state["requests"]["fresh-work"]["admission"]["at"] == at
+        refuse("admit", "operator-1", value=value, at=at, source=SOURCE, gates=gates, cause=cause)
+
+
+def record_passed_continuation(record, p, value):
+    result = raw({"request_sha256": raw(value)["sha256"], "intent_id": "attempt",
+                  "outcome": "passed", "exit_code": 0, "source": SOURCE, "evidence": p["authority"]})
+    record("terminal", "operator-1", value=value, result=result)
+    return result["sha256"]
+
+
+def exercise_prerequisite_advice(core):
+    p = policy()
+    state, record, refuse = continuation_reducer(core, p)
+    prior = continuation_request("prior-work")
+    dependent = continuation_request("dependent", prerequisites=["prior-work"])
+    for value in (prior, dependent):
+        record("publish", request=raw(value))
+        record_authority_decision(record, value)
+    admit_continuation(record, p, prior)
+    record("intent", "operator-1", value=prior, intent_id="attempt")
+    record("start", "operator-1", value=prior, intent_id="attempt")
+    result_sha = record_passed_continuation(record, p, prior)
+    record("review", "reviewer-1", value=prior, source=SOURCE, result_sha256=result_sha,
+           verdict="accept", evidence=p["authority"])
+    record("delivery", value=prior, evidence=p["authority"])
+    refuse("admit", "operator-1", value=dependent, source=SOURCE,
+           gates={gate: p["authority"] for gate in legacy.GATES}, cause="prerequisite lacks accepted delivery")
+    record("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": p["authority"]})
+    admit_continuation(record, p, dependent)
+    assert state["requests"]["dependent"]["admission"] is not None
+
+
+def continuation_plan(record, p, value, writer="operator-1", reviewer="reviewer-1"):
+    request_raw = raw(value)
+    proposal = raw({"schema": legacy.SMALL_CHANGE_PLAN, "request": request_raw, "plan": {
+        "request_sha256": request_raw["sha256"], "projects": ["alpha"],
+        "writing_lanes": [{"lane": "work", "writer": writer}], "path_scopes": [value["paths"]],
+        "checks": ["unit"], "reviewer": reviewer, "shared_interface_change": False,
+        "migration": False, "governance_change": False, "budget_expansion": False, "scope_certain": True}})
+    participants = {role: {"cid": cid, "generation": p["actors"][cid]["generation"]}
+                    for role, cid in (("writer", writer), ("reviewer", reviewer))}
+    record("small_change_plan", value=value, proposal=proposal, participants=participants)
+    return {
+        "plan_sha256": proposal["sha256"], "source": SOURCE, "participants": participants,
+        "checks": [{"check": "unit", "recipe": "unit", "recipes_sha256": "f" * 64, "evidence": p["authority"]}],
+        "gates": {gate: p["authority"] for gate in legacy.GATES | {"reviewer"}},
+    }
+
+
+def record_plan_decision(record, value, plan, decision="approve"):
+    record("small_change_decision", "root-1", value=value, plan_sha256=plan["plan_sha256"],
+           decision=decision, reason=decision)
+
+
+def admit_continuation_plan(core, record, state, value, plan):
+    decision = state["requests"][value["id"]]["small_change"]["decisions"][-1]
+    record("small_change_admit", plan["participants"]["writer"]["cid"], value=value,
+           decision_sha256=core.digest(decision), **plan)
+
+
+def exercise_superseded_prerequisite_advice(core):
+    p = policy()
+    evidence = p["authority"]
+    missing = "prerequisite lacks accepted delivery"
+    superseded = "prerequisite has been superseded"
+    completion_advice = "After acceptance and delivery, record each prerequisite's canonical completion."
+    recovery_advice = (
+        "Publish a fresh dependent request with corrected prerequisites and register a fresh plan where applicable, "
+        "then obtain approval. If corrected prerequisites need an owner decision, record a hold and escalate to the owner."
+    )
+    for small_change in (False, True):
+        state, record, refuse = continuation_reducer(core, p)
+        prior = continuation_request("prior-work")
+        successor = continuation_request("successor-work")
+        record("publish", request=raw(prior))
+        record("disposition", value=prior, status="FINAL",
+               resolution={"kind": "next", "request": raw(successor), "evidence": evidence})
+        refuse("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
+
+        def prepare(value):
+            record("publish", request=raw(value))
+            if small_change:
+                plan = continuation_plan(record, p, value)
+                record_plan_decision(record, value, plan)
+                decided = state["requests"][value["id"]]["small_change"]["decisions"][-1]
+                return "small_change_admit", {**plan, "decision_sha256": core.digest(decided)}
+            record_authority_decision(record, value)
+            return "admit", {"source": SOURCE, "gates": {gate: evidence for gate in legacy.GATES}}
+
+        dependent = continuation_request("dependent", prerequisites=["prior-work"])
+        kind, arguments = prepare(dependent)
+        answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
+        assert answer["next_action"] == recovery_advice
+        replacement = continuation_request("fresh-dependent", prerequisites=["successor-work"])
+        fresh_kind, fresh_arguments = prepare(replacement)
+        answer = refuse(fresh_kind, "operator-1", value=replacement, cause=missing, **fresh_arguments)
+        assert answer["next_action"] == completion_advice
+
+        record_authority_decision(record, successor)
+        admit_continuation(record, p, successor)
+        record("intent", "operator-1", value=successor, intent_id="attempt")
+        record("start", "operator-1", value=successor, intent_id="attempt")
+        result_sha = record_passed_continuation(record, p, successor)
+        record("review", "reviewer-1", value=successor, source=SOURCE, result_sha256=result_sha,
+               verdict="accept", evidence=evidence)
+        record("delivery", value=successor, evidence=evidence)
+        record("disposition", value=successor, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
+
+        refuse("publish", request=raw({**dependent, "prerequisites": ["successor-work"]}))
+        answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
+        assert answer["next_action"] == recovery_advice
+        record(fresh_kind, "operator-1", value=replacement, **fresh_arguments)
+        fresh = state["requests"]["fresh-dependent"]
+        admission = fresh["small_change"]["admission"] if small_change else fresh["admission"]
+        assert admission["actor"] == "operator-1"
+        assert state["requests"]["dependent"]["request"]["prerequisites"] == ["prior-work"]
+
+        held = continuation_request("held-dependent", prerequisites=["unrecorded-work", "prior-work"])
+        hold_kind, hold_arguments = prepare(held)
+        answer = refuse(hold_kind, "operator-1", value=held, cause=superseded, **hold_arguments)
+        assert answer["next_action"] == recovery_advice
+        resolution = {"kind": "blocked", "owner": held["owner"], "next_decision": held["next_decision"],
+                      "condition": "owner decision on corrected prerequisites required", "evidence": evidence}
+        record("disposition", value=held, status="HOLD", resolution=resolution)
+        assert state["requests"]["held-dependent"]["resolution"] == resolution
+        refuse("intent", "operator-1", value=held, intent_id="held-attempt")
+
+
+def exercise_plan_advice(core):
+    p = policy()
+    for denial in (None, "canonical", "plan"):
+        state, record, refuse = continuation_reducer(core, p)
+        value = continuation_request("work")
+        record("publish", request=raw(value))
+        plan = continuation_plan(record, p, value)
+        if denial == "canonical":
+            record_authority_decision(record, value, "deny")
+        elif denial == "plan":
+            record_plan_decision(record, value, plan, "deny")
+        cause = "canonical request is denied" if denial == "canonical" else "small-change plan lacks approval"
+        refuse("small_change_admit", "operator-1", value=value, decision_sha256="a" * 64, cause=cause, **plan)
+        if denial:
+            refused_cause = cause if denial == "canonical" else None
+            refuse("small_change_decision", "root-1", value=value, plan_sha256=plan["plan_sha256"],
+                   decision="approve", reason="approve", cause=refused_cause)
+            value = continuation_request("fresh-work")
+            record("publish", request=raw(value))
+            plan = continuation_plan(record, p, value)
+        record_plan_decision(record, value, plan)
+        admit_continuation_plan(core, record, state, value, plan)
+        record("intent", "operator-1", value=value, intent_id="attempt")
+        assert state["requests"][value["id"]]["intent"]["id"] == "attempt"
+
+
+def exercise_succession_advice(core):
+    p = policy()
+    for role in ("operator", "reviewer"):
+        predecessor, successor = role + "-1", role + "-2"
+        p["actors"][successor] = {**p["actors"][predecessor], "generation": 2}
+        p["successors"][predecessor] = successor
+    core.validate_policy(p)
+    cause = "small-change participant is no longer current"
+    for started in (False, True):
+        state, record, refuse = continuation_reducer(core, p)
+        value = continuation_request("work")
+        record("publish", request=raw(value))
+        plan = continuation_plan(record, p, value)
+        record_plan_decision(record, value, plan)
+        admit_continuation_plan(core, record, state, value, plan)
+        role = "reviewer" if started else "operator"
+        if started:
+            record("intent", "operator-1", value=value, intent_id="attempt")
+            record("start", "operator-1", value=value, intent_id="attempt")
+            result_sha = record_passed_continuation(record, p, value)
+        record("succeed", role + "-2", predecessor=role + "-1", checkpoint_sha256=core.checkpoint(p, state)["sha256"])
+        if started:
+            refuse("review", "reviewer-2", value=value, source=SOURCE, result_sha256=result_sha,
+                   verdict="accept", evidence=p["authority"], cause=cause)
+            resolution = {"kind": "blocked", "owner": "coordinator", "next_decision": "review",
+                          "condition": "original reviewer rotated", "evidence": p["authority"]}
+            record("disposition", value=value, status="HOLD", resolution=resolution)
+            assert state["requests"]["work"]["resolution"] == resolution
+            assert state["requests"]["work"]["start"]["intent_id"] == "attempt"
+            refuse("intent", "operator-1", value=value, intent_id="replacement")
+        else:
+            refuse("intent", "operator-2", value=value, intent_id="attempt", cause=cause)
+            fresh = continuation_request("fresh-work")
+            record("publish", request=raw(fresh))
+            fresh_plan = continuation_plan(record, p, fresh, writer="operator-2")
+            record_plan_decision(record, fresh, fresh_plan)
+            admit_continuation_plan(core, record, state, fresh, fresh_plan)
+            record("intent", "operator-2", value=fresh, intent_id="attempt")
+            assert state["requests"]["fresh-work"]["intent"]["actor"] == "operator-2"
+            refuse("intent", "operator-2", value=value, intent_id="old-attempt", cause=cause)
+
+    state, record, refuse = continuation_reducer(core, p)
+    value = continuation_request("work")
+    record("publish", request=raw(value))
+    record_authority_decision(record, value)
+    cap = p["actors"]["operator-1"]["cap_seconds"]
+    record("meter", "operator-1", subject="operator-1", active_seconds=cap, open_since=None)
+    gates = {gate: p["authority"] for gate in legacy.GATES}
+    refuse("admit", "operator-1", value=value, source=SOURCE, gates=gates, cause="actor cumulative active cap reached")
+    record("meter", "operator-1", subject="operator-1", active_seconds=cap, open_since=None)
+    refuse("admit", "operator-1", value=value, source=SOURCE, gates=gates, cause="actor cumulative active cap reached")
+    record("succeed", "operator-2", predecessor="operator-1", checkpoint_sha256=core.checkpoint(p, state)["sha256"])
+    admit_continuation(record, p, value, "operator-2")
+    assert state["requests"]["work"]["admission"]["actor"] == "operator-2"
+    assert state["meters"]["operator-1"]["active_seconds"] == cap
+
+
 def test_unknown_event_is_atomic_and_retry_succeeds(core):
     p = policy()
     state = core.initial_state(p)
@@ -160,6 +546,142 @@ def test_boundary_checks_call_shape_without_inference_from_parameter_names(core)
         with pytest.raises(core.LifecycleRefusal) as caught:
             accept(*args, **kwargs)
         assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+
+
+@pytest.mark.parametrize("use_factory", [False, True], ids=["direct", "factory"])
+def test_boundary_refuses_unknown_checker_at_registration_and_allows_retry(core, use_factory):
+    def accept(value):
+        local = value
+        return local
+
+    checked = []
+    checks = {"value": checked.append, "local": checked.append}
+    if use_factory:
+        decorate = core.boundary(checks=checks)
+    with pytest.raises(core.LifecycleRefusal) as caught:
+        if use_factory:
+            decorate(accept)
+        else:
+            core.boundary(accept, checks=checks)
+    assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+    assert checked == []
+
+    del checks["local"]
+    assert core.boundary(accept, checks=checks)(42) == 42
+    assert checked == [42]
+
+
+@pytest.mark.parametrize("mutation", ["add", "remove"])
+def test_boundary_factory_freezes_checks_before_decoration(core, mutation):
+    def integer(value):
+        if type(value) is not int:
+            raise core.LifecycleRefusal()
+
+    def accept(first, second):
+        return first, second
+
+    checks = {"first": integer, "second": integer}
+    decorate = core.boundary(checks=checks)
+
+    def mutate():
+        if mutation == "add":
+            checks["unknown"] = integer
+        else:
+            del checks["second"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(mutate).result(timeout=10)
+
+    wrapped = decorate(accept)
+    with pytest.raises(core.LifecycleRefusal) as caught:
+        wrapped(1, "invalid")
+    assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+    assert wrapped(1, 2) == (1, 2)
+
+
+def test_boundary_factory_refuses_keyword_override_and_allows_retry(core):
+    checked = []
+
+    def accept(value):
+        return value
+
+    decorate = core.boundary(checks={"value": checked.append})
+    with pytest.raises(TypeError, match="unexpected keyword argument 'checks'"):
+        decorate(accept, checks=None)
+    assert checked == []
+    assert decorate(accept)(42) == 42
+    assert checked == [42]
+
+
+def test_boundary_preserves_signature_defaults_supplied_order_and_refusals(core):
+    checked = []
+
+    def accept(first, second=2, *, third, fourth=4):
+        return first, second, third, fourth
+
+    checks = {name: checked.append for name in ("first", "second", "third", "fourth")}
+    wrapped = core.boundary(checks=checks)(accept)
+    assert inspect.signature(wrapped) == inspect.signature(accept)
+    assert wrapped("first", fourth="fourth", third="third", second="second") == (
+        "first", "second", "third", "fourth")
+    assert checked == ["first", "fourth", "third", "second"]
+
+    checked.clear()
+    for args, kwargs in [((1, 2, 3), {}), ((1,), {}), ((1,), {"third": 3, "extra": 5}),
+                         ((1,), {"first": 5, "third": 3}), ((), {"third": 3})]:
+        with pytest.raises(core.LifecycleRefusal) as caught:
+            wrapped(*args, **kwargs)
+        assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+    assert checked == []
+
+    assert wrapped(1, third=3) == (1, 2, 3, 4)
+    assert checked == [1, 3]
+
+
+def test_boundary_keeps_registered_checks_during_mutation_and_retry(core):
+    entered, release = Event(), Event()
+
+    def pause(value):
+        if value == "pause":
+            entered.set()
+            assert release.wait(timeout=10)
+
+    def integer(value):
+        if type(value) is not int:
+            raise core.LifecycleRefusal()
+
+    def accept(first, second):
+        return first, second
+
+    checks = {"first": pause, "second": integer}
+    wrapped = core.boundary(accept, checks=checks)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        in_flight = pool.submit(wrapped, "pause", "invalid")
+        try:
+            assert entered.wait(timeout=10)
+            checks.clear()
+            checks["first"] = integer
+            concurrent = pool.submit(wrapped, "concurrent", 2)
+            assert concurrent.result(timeout=10) == ("concurrent", 2)
+        finally:
+            release.set()
+        with pytest.raises(core.LifecycleRefusal) as caught:
+            in_flight.result(timeout=10)
+        assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+
+    assert wrapped("retry", 2) == ("retry", 2)
+
+
+def test_boundary_refuses_keyword_for_positional_only_parameter(core):
+    @core.boundary
+    def accept(value, /):
+        return value
+
+    with pytest.raises(core.LifecycleRefusal) as caught:
+        accept(value=7)
+    assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+    assert accept(7) == 7
 
 
 def test_public_reduction_shapes_each_input_once_on_publish_and_retry(core):
@@ -497,9 +1019,17 @@ def bootstrap(journal, core):
                 "profile_sha256": core.digest(actor["profile"]), "channel_instance_sha256": core.digest(channel),
                 "approved_plan_sha256": runtime.approved_plan_ref["sha256"], "reservation_sequence": sequence,
                 "expires_monotonic_ns": 1000000000}
-    class Guard:
+    class GenesisGuard:
+        def __init__(self, reservations):
+            self.rows = [copy.deepcopy(reservation.witness) for reservation in reservations]
+
         def require_reserved_genesis_current(self):
             pass
+
+        def reserved_genesis_rows(self):
+            return copy.deepcopy(self.rows)
+
+    class Guard:
         def require_initial_identity_current(self, *args):
             pass
         def require_initial_creation_current(self, *args):
@@ -509,8 +1039,8 @@ def bootstrap(journal, core):
     class Authority:
         owned_runtime = runtime
         @contextmanager
-        def bootstrap_fence(self, *args):
-            yield Guard()
+        def bootstrap_fence(self, owned_runtime, approved_plan_ref, reservations):
+            yield GenesisGuard(reservations)
     port = SimpleNamespace(HostAuthority=Authority, ReservedEnrollment=Reservation,
                            InitialCreationGuard=Guard, HostAuthorityError=HostError)
     reservations = tuple(Reservation(cid, i) for i, cid in enumerate(sorted(p["actors"]), 1))

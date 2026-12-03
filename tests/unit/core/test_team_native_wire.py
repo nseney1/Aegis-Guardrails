@@ -12,10 +12,12 @@ import os
 import select
 import threading
 from contextlib import ExitStack, closing, contextmanager
+from types import SimpleNamespace
 
 import pytest
 
 import aegis_core.team_native_wire as wire
+from aegis_core import team_native_keys, team_native_session
 
 
 legacy = importlib.import_module("tools.hierarchy_host_authority")
@@ -358,6 +360,14 @@ class _BlockFail:
 
     def set_blocking(self, fd, blocking):
         raise OSError("injected pipe setup failure")
+
+
+def test_frame_transport_stops_at_frames_and_protocol_client_keeps_the_session():
+    """Invariant: handshake and call correlation stay on ProtocolClient."""
+    assert issubclass(wire.ProtocolClient, wire.FrameTransport)
+    for name in ("initialize", "receive_call", "reply"):
+        assert hasattr(wire.ProtocolClient, name)
+        assert not hasattr(wire.FrameTransport, name)
 
 
 def test_public_surface_matches_the_legacy_constants_and_omits_dead_names():
@@ -1059,6 +1069,20 @@ def test_close_is_idempotent_and_a_fresh_client_can_retry():
         assert item.client.receive_call()["id"] == 7
 
 
+class _SearchBuffer(bytearray):
+    """Record each newline search as (start, length) for the public receiver."""
+
+    def __init__(self):
+        super().__init__()
+        self.spans = []
+
+    def find(self, needle, start=0, end=None):
+        self.spans.append((start, len(self)))
+        if end is None:
+            return bytearray.find(self, needle, start)
+        return bytearray.find(self, needle, start, end)
+
+
 def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatch):
     _posix()
     maximum = 512
@@ -1089,10 +1113,19 @@ def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatc
     with closing(Link(maximum=maximum)) as item:
         item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
         item.client.initialize()
+        observed = _SearchBuffer()
+        item.client._buffer = observed
         monkeypatch.setattr(wire, "os", FragmentedReader)
         item.to_client.write(incoming)
         assert item.client.receive_call() == first
+        during_fragments = list(observed.spans)
         assert item.client.receive_call() == second
+        after_consume = observed.spans[len(during_fragments):]
+        # A restart from zero on every fragment never records a positive start.
+        assert any(start > 0 for start, _length in during_fragments)
+        assert any(start == 4 and length >= 4 for start, length in during_fragments)
+        # The buffered successor is searched from its own beginning.
+        assert after_consume[0] == (0, len(frame(second)))
         assert requested == [maximum, maximum - 4, maximum - 4]
         item.to_client.write(frame(exact))
         assert item.client.receive_call() == exact
@@ -1106,6 +1139,188 @@ def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatc
         assert item.client.closed
         assert item._client_reader.closed and item._client_writer.closed
     assert recopied == []
+    monkeypatch.setattr(wire, "os", os)
+    with closing(Link()) as revoked:
+        revoked.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+        revoked.client.initialize()
+        revoked.to_client.write(frame(call(7)) + frame(call(8, "later")))
+        assert revoked.client.receive_call()["id"] == 7
+        revoked.client.close()
+        assert revoked.client.closed
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            revoked.client.receive_call()
+        assert (caught.value.code, caught.value.reason) == (
+            "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+        assert "later" not in caught.value.reason
+        assert "later" not in caught.value.next_action
+
+
+class _FrozenClock:
+    def __init__(self, now):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+
+class _ExpireOnDecode:
+    def __init__(self, clock):
+        self.clock = clock
+        self.armed = False
+
+    def loads(self, *args, **kwargs):
+        if self.armed:
+            self.clock.now = 100
+        return json.loads(*args, **kwargs)
+
+    def dumps(self, *args, **kwargs):
+        return json.dumps(*args, **kwargs)
+
+
+def test_protocol_client_keeps_interrupted_coalesced_reads_and_the_cursor_bound(monkeypatch):
+    """Ordinary ProtocolClient I/O stays on the shared transport.
+
+    Handshake and correlation stay on ProtocolClient. An interrupted read
+    retries, coalesced frames keep the cursor bound, and a buffered frame
+    remains deliverable when its decode crosses the readiness deadline.
+    """
+    _posix()
+    assert not any(hasattr(wire.FrameTransport, name)
+                   for name in ("initialize", "receive_call", "reply"))
+    clock = _FrozenClock(0)
+    parser = _ExpireOnDecode(clock)
+    monkeypatch.setattr(wire, "time", clock)
+    monkeypatch.setattr(wire, "json", parser)
+    maximum = 512
+    first, second, third = call(7, "first"), call(8, "second"), call(9, "third")
+    incoming = frame(first) + frame(second) + frame(third)
+    requested = []
+
+    class Fragmented:
+        @staticmethod
+        def read(fd, size):
+            requested.append(size)
+            if len(requested) == 1:
+                return os.read(fd, 4)
+            if len(requested) == 2:
+                raise InterruptedError
+            return os.read(fd, size)
+
+        @staticmethod
+        def write(fd, data):
+            return os.write(fd, data)
+
+        @staticmethod
+        def set_blocking(fd, blocking):
+            return os.set_blocking(fd, blocking)
+
+    with closing(Link(timeout=3, maximum=maximum)) as item:
+        item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+        item.client.initialize()
+        observed = _SearchBuffer()
+        item.client._buffer = observed
+        monkeypatch.setattr(wire, "os", Fragmented)
+        item.to_client.write(incoming)
+        assert item.client.receive_call() == first
+        during = list(observed.spans)
+        assert item.client.receive_call() == second
+        after = observed.spans[len(during):]
+        assert any(start > 0 for start, _length in during)
+        assert after[0] == (0, len(frame(second)) + len(frame(third)))
+        assert requested == [maximum, maximum - 4, maximum - 4]
+        parser.armed = True
+        assert item.client.receive_call() == third
+        assert not item.client.closed
+        assert requested == [maximum, maximum - 4, maximum - 4]
+
+
+@pytest.fixture(params=["standalone", "appserver"])
+def timed_pipe(request, monkeypatch):
+    clock = _FrozenClock(0)
+    monkeypatch.setattr(wire, "time", clock)
+    if request.param == "standalone":
+        with closing(Link(timeout=3)) as item:
+            yield clock, item
+        return
+
+    class Owner:
+        def __init__(self, reader, writer):
+            self.reader, self.writer = reader, writer
+            self.io_gate = threading.RLock()
+            self.fenced = False
+
+        def require_owner_process(self):
+            pass
+
+        def close(self):
+            with self.io_gate:
+                self.fenced = True
+                self.reader.close()
+                self.writer.close()
+
+    registry = team_native_keys.NativeIdentities()
+    registry.bind_type("binding", Owner)
+    monkeypatch.setattr(team_native_session, "native_identities", registry)
+    monkeypatch.setattr(team_native_session, "time",
+                        SimpleNamespace(monotonic_ns=lambda: clock.now * 10**9))
+
+    def appserver(reader, writer, **_limits):
+        owner = Owner(reader, writer)
+        registry.register_binding(team_native_keys.LIVE_KEY, owner)
+        return team_native_session.AppserverIO(owner)
+
+    with closing(Link(implementation=appserver)) as item:
+        with item.client.operation(3 * 10**9):
+            yield clock, item
+
+
+@pytest.mark.parametrize("operation", ["initialize", "receive", "reply", "replay"])
+def test_pipe_client_preserves_timing_after_readiness(monkeypatch, timed_pipe, operation):
+    clock, item = timed_pipe
+    original, repeat, later = call(7, "one"), call(8, "one"), call(9, "two")
+    answer = {"success": True, "contentItems": [{"type": "inputText", "text": "accepted"}]}
+    late_writes = []
+
+    class ReadyLate:
+        @staticmethod
+        def select(readable, writable, exceptional, timeout):
+            ready = select.select(readable, writable, exceptional, timeout)
+            if ready[1]:
+                late_writes.append(ready[1])
+                if operation != "initialize" or len(late_writes) == 2:
+                    clock.now = 100
+            return ready
+
+    os.set_blocking(item.to_peer, False)
+    item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+    if operation == "initialize":
+        monkeypatch.setattr(wire, "select", ReadyLate)
+    item.client.initialize()
+    assert json.loads(item.peer.line())["method"] == "initialize"
+    assert json.loads(item.peer.line()) == {"method": "initialized"}
+    if operation == "initialize":
+        assert len(late_writes) == 2
+    else:
+        item.to_client.write(frame(original) + frame(repeat) + frame(later))
+        assert item.client.receive_call() == original
+        if operation == "receive":
+            parser = _ExpireOnDecode(clock)
+            parser.armed = True
+            monkeypatch.setattr(wire, "json", parser)
+            # The duplicate is pending and the next distinct call is buffered.
+            assert item.client.receive_call() == later
+            assert clock.now == 100
+        else:
+            if operation == "reply":
+                monkeypatch.setattr(wire, "select", ReadyLate)
+            item.client.reply(original["id"], answer)
+            assert json.loads(item.peer.line()) == {"id": 7, "result": answer}
+            if operation == "replay":
+                monkeypatch.setattr(wire, "select", ReadyLate)
+                assert item.client.receive_call() == later
+                assert json.loads(item.peer.line()) == {"id": 8, "result": answer}
+            assert len(late_writes) == 1
+    assert not item.client.closed
 
 
 def test_close_during_blocked_write_does_not_write_a_reused_descriptor(tmp_path, monkeypatch):
@@ -1291,6 +1506,257 @@ def test_escaped_reply_over_the_cap_is_refused_before_encoding(monkeypatch):
         assert item.client.closed
         rows = _messages(item)
     assert all("result" not in row for row in rows)
+
+
+_REPAIR_REPLY = "Shorten the result to fit in one bounded host protocol frame."
+_RECONCILE_REPLY = "Reconcile the original call before attempting another host call."
+
+
+def _answer(text):
+    return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
+
+
+def _watch_reply_encoding(monkeypatch, encode_string, before_body=lambda: None):
+    bodies = []
+
+    def dumps(value, *args, **kwargs):
+        if type(value) is dict and set(value) == {"success", "contentItems"}:
+            before_body()
+            raw = json.dumps(value, *args, **kwargs)
+            bodies.append(raw.encode("ascii"))
+            return raw
+        return json.dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(wire, "json", SimpleNamespace(loads=json.loads, dumps=dumps))
+    monkeypatch.setattr(wire, "json_encoder", SimpleNamespace(encode_basestring_ascii=encode_string))
+    return bodies
+
+
+@pytest.mark.parametrize("extra", ["", "z"], ids=["exact", "over"])
+def test_reply_text_frame_limit_matches_stdlib_bytes(monkeypatch, extra):
+    text = ('a"\\\b\f\n\r\t\x00\x1f\x7fé\ud800😀' * 700) + "tail"
+    expected = _response_bytes(7, _answer(text))
+    chunks = []
+
+    def encode_string(piece):
+        if piece and piece in text + extra:
+            chunks.append(piece)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    bodies = _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=len(expected)) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == call()
+        if extra:
+            with pytest.raises(wire.HostAuthorityError) as caught:
+                item.client.reply(7, _answer(text + extra))
+            _assert_encoding_refusal_is_terminal(item, caught)
+            assert caught.value.next_action == _REPAIR_REPLY
+        else:
+            item.client.reply(7, _answer(text))
+    assert b"".join(item.seen[2:]) == (b"" if extra else expected)
+    assert len(bodies) == (0 if extra else 1)
+    if not extra:
+        assert ascii("".join(chunks)) == ascii(text)
+        assert len(chunks) > 1
+        assert max(map(len, chunks)) <= 8192
+
+
+def test_over_budget_escape_sizing_stops_before_the_text_tail(monkeypatch):
+    maximum = 8192
+    text = "😀" * 4000 + "unencoded tail"
+    chunks = []
+
+    def encode_string(piece):
+        if piece and (piece[0] == "😀" or "tail" in piece):
+            chunks.append(piece)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    bodies = _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=maximum) as item:
+        item.client.initialize()
+        item.client.receive_call()
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            item.client.reply(7, _answer(text))
+        _assert_encoding_refusal_is_terminal(item, caught)
+        assert caught.value.next_action == _REPAIR_REPLY
+    assert chunks and 0 < sum(map(len, chunks)) < len(text)
+    assert all("tail" not in piece for piece in chunks)
+    assert bodies == []
+    assert item.seen[2:] == []
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["pending", "cached"])
+@pytest.mark.parametrize("extra", ["", "z"], ids=["exact", "over"])
+def test_escaped_alias_frame_limit_preserves_fanout_and_replay(monkeypatch, replay, extra):
+    answer = _answer("private body " + "b" * 600)
+    alias = 'private id "\\\n\x7f\ud800😀'
+    expected_original = _response_bytes(7, answer)
+    expected_alias = _response_bytes(alias, answer)
+    original, duplicate, later = call(7), call(alias + extra), call(8, "later")
+    bodies = _watch_reply_encoding(monkeypatch, json.encoder.encode_basestring_ascii)
+    with link(frames=list(map(frame, (original, duplicate, later))),
+              maximum=len(expected_alias)) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == original
+        if replay:
+            item.client.reply(7, answer)
+            answer["contentItems"][0]["text"] = "changed after first reply"
+            operation = item.client.receive_call
+        else:
+            assert item.client.receive_call() == later
+
+            def operation():
+                item.client.reply(7, answer)
+
+        if extra:
+            with pytest.raises(wire.HostAuthorityError) as caught:
+                operation()
+            _assert_encoding_refusal_is_terminal(item, caught)
+            assert caught.value.next_action == (_RECONCILE_REPLY if replay else _REPAIR_REPLY)
+        else:
+            assert operation() == (later if replay else None)
+    expected = [expected_original] if replay or not extra else []
+    if not extra:
+        expected.append(expected_alias)
+    assert item.seen[2:] == expected
+    assert len(bodies) == (1 if expected else 0)
+
+
+@pytest.mark.parametrize("arrival,extra", [
+    ("encoding", "z"), ("writing", ""), ("writing", "z"),
+], ids=["encoding-over", "writing-exact", "writing-over"])
+def test_reply_preflights_aliases_admitted_during_fanout(monkeypatch, arrival, extra):
+    answer = _answer("body " + "b" * 600)
+    alias = "concurrent alias " + "😀" * 8
+    expected_original = _response_bytes(7, answer)
+    expected_alias = _response_bytes(alias, answer)
+    later = call(8, "later")
+    paused, resume = threading.Event(), threading.Event()
+    errors = []
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    def select_before_write(readers, writers, exceptional, timeout):
+        if writers and not paused.is_set():
+            pause()
+        return select.select(readers, writers, exceptional, timeout)
+
+    with link(frames=[frame(call())], maximum=len(expected_alias)) as item:
+        item.client.initialize()
+        item.client.receive_call()
+        if arrival == "encoding":
+            _watch_reply_encoding(monkeypatch, json.encoder.encode_basestring_ascii, pause)
+        else:
+            monkeypatch.setattr(wire, "select", SimpleNamespace(select=select_before_write))
+
+        def reply():
+            try:
+                item.client.reply(7, answer)
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        try:
+            assert paused.wait(5)
+            item.to_client.write(frame(call(alias + extra)) + frame(later))
+            assert item.client.receive_call() == later
+        finally:
+            resume.set()
+            worker.join(5)
+        assert not worker.is_alive()
+        if extra:
+            assert len(errors) == 1
+            assert type(errors[0]) is wire.HostAuthorityError
+            assert errors[0].code == "HOST_PROTOCOL_ERROR"
+            expected_action = _REPAIR_REPLY if arrival == "encoding" else _RECONCILE_REPLY
+            assert errors[0].next_action == expected_action
+            assert item.client.closed
+        else:
+            assert errors == []
+    expected = [] if arrival == "encoding" else [expected_original]
+    if not extra:
+        expected.append(expected_alias)
+    assert item.seen[2:] == expected
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["producer-mutation", "revocation"])
+def test_reply_preflight_uses_owned_text_and_obeys_revocation(monkeypatch, revoke):
+    text = "original " + "a" * 9000
+    answer = _answer(text)
+    expected = _response_bytes(7, answer)
+    sizing = threading.Event()
+    resume = threading.Event()
+    errors = []
+
+    def encode_string(piece):
+        if piece.startswith("original "):
+            sizing.set()
+            assert resume.wait(5)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=len(expected)) as item:
+        item.client.initialize()
+        item.client.receive_call()
+
+        def reply():
+            try:
+                item.client.reply(7, answer)
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        try:
+            assert sizing.wait(5), "reply did not enter the bounded encoder"
+            if revoke:
+                item.client.close()
+            else:
+                answer["contentItems"][0]["text"] = "outside the cap " + text
+        finally:
+            resume.set()
+            worker.join(5)
+        assert not worker.is_alive()
+    if revoke:
+        assert len(errors) == 1
+        assert type(errors[0]) is wire.HostAuthorityError
+        assert (errors[0].code, str(errors[0])) == (
+            "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+        assert item.seen[2:] == []
+    else:
+        assert errors == []
+        assert item.seen[2:] == [expected]
+
+
+def test_size_refusal_advice_survives_transport_fencing(timed_pipe):
+    _clock, item = timed_pipe
+    item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+    item.client.initialize()
+    assert json.loads(item.peer.line())["method"] == "initialize"
+    assert json.loads(item.peer.line()) == {"method": "initialized"}
+    item.to_client.write(frame(call()))
+    item.client.receive_call()
+    with pytest.raises(wire.HostAuthorityError) as caught:
+        item.client.reply(7, _answer("x" * (wire.MAX_FRAME_BYTES + 1)))
+    assert caught.value.code == "HOST_PROTOCOL_ERROR"
+    assert caught.value.next_action == _REPAIR_REPLY
+    assert item._client_reader.closed and item._client_writer.closed
+    assert item.peer.line() == b""
+
+
+def test_malformed_inbound_frame_keeps_generic_recovery_advice():
+    with link(frames=[b'{"private input":\n']) as item:
+        item.client.initialize()
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            item.client.receive_call()
+        _assert_encoding_refusal_is_terminal(item, caught)
+        assert caught.value.next_action == (
+            "Close the transport and retry with one bounded host protocol frame.")
+    assert item.seen[2:] == []
 
 
 def test_pending_duplicate_is_one_dispatch_and_one_reply_covers_both_ids():

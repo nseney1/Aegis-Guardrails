@@ -8,7 +8,9 @@
 are tested are byte-for-byte the files that are published. It prints the
 verified file paths, one per line, for the caller to use.
 """
+from bisect import insort
 import hashlib
+import json
 import os
 from email.parser import BytesParser
 from pathlib import PurePosixPath
@@ -16,6 +18,7 @@ import re
 import stat
 import sys
 import tarfile
+from typing import NamedTuple, Optional
 import unicodedata
 import zipfile
 
@@ -26,7 +29,7 @@ TEMPLATE_PREFIX = "aegis_core/ast/drivers/templates/"
 TEMPLATES = {TEMPLATE_PREFIX + name for name in (
     "__init__.py", "go_ast.go", "go.mod")}
 ASSETS = {"aegis_sdk/py.typed", "aegis_core/benchmark_corpus/corpus.json",
-          "aegis_core/benchmark_corpus/ast.json"}
+          "aegis_core/benchmark_corpus/ast.json", "aegis_core/manager_starter.json"}
 ASSETS.update("aegis_core/_data/rules/" + name for name in (
     "__init__.py", "META.md", "cost-optimization.md", "destructive-ops.md", "no-eval.md",
     "providence.md", "subagent-delegation.md", ".oracles/architectural-tenets.md",
@@ -52,6 +55,9 @@ NAME_LIMIT = 4096
 ZIP_EXTRA_LIMIT = 65535
 METADATA_LIMIT = 1 << 20
 TEXT_LIMIT = 240
+DIST_SAMPLE_LIMIT = 5
+_WIN_FILE_NOT_FOUND = 2
+_WIN_PATH_NOT_FOUND = 3
 LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00"
 _SECRET_RE = re.compile(
     "(?i)(?<![A-Za-z0-9])"
@@ -81,10 +87,6 @@ def _fold_part(part):
     return unicodedata.normalize("NFC", part).casefold()
 
 
-def _fold_key(text):
-    return "/".join(_fold_part(part) for part in text.split("/"))
-
-
 def _canonical_components(prefixes):
     """Every component of the one prefix table, one spelling each."""
     mapping = {}
@@ -101,24 +103,21 @@ def _canonical_components(prefixes):
 _CANONICAL_COMPONENT = _canonical_components(_PROTECTED_PREFIXES)
 # A package root is a spelling constraint, not a location that hides children.
 _LOCATION_FOLDED = tuple(
-    (prefix, _fold_key(prefix)) for prefix in _PROTECTED_PREFIXES if "/" in prefix)
+    (prefix, _fold_part(prefix) + "/") for prefix in _PROTECTED_PREFIXES if "/" in prefix)
 
 
-def _matched_location(logical):
+def _matched_location(folded_logical):
     """Longest multi-component protected prefix that contains logical as a child."""
-    if not logical:
-        return None
-    folded = _fold_key(logical)
     best = None
     best_len = -1
     for prefix, folded_prefix in _LOCATION_FOLDED:
-        if len(folded_prefix) > best_len and folded.startswith(folded_prefix + "/"):
+        if len(folded_prefix) > best_len and folded_logical.startswith(folded_prefix):
             best = prefix
             best_len = len(folded_prefix)
     return best
 
 
-def _portable_component(part):
+def _portable_component(part, folded):
     """True when one component matches the portable allowlist."""
     if not part or part in (".", "..") or part.endswith("."):
         return False
@@ -129,93 +128,71 @@ def _portable_component(part):
                 unicodedata.normalize("NFKC", char) == char):
             continue
         return False
-    stem = unicodedata.normalize("NFC", part).split(".", 1)[0].casefold()
+    stem = folded.split(".", 1)[0]
     if stem in _DEVICE_STEMS or _DEVICE_NUMBERED.fullmatch(stem):
         return False
     return True
 
 
-def _canonical_component(part):
+def _canonical_component(part, folded):
     """Protected prefix components compare NFC plus casefold. Only one spelling passes."""
-    canonical = _CANONICAL_COMPONENT.get(_fold_part(part))
+    canonical = _CANONICAL_COMPONENT.get(folded)
     return canonical is None or part == canonical
 
 
-def _destination_key(key):
-    """Case-folded destination. Windows installs these as one path."""
-    return _fold_key(key)
+class _Component(NamedTuple):
+    spelling: str
+    kind: str
+    explicit: bool
+    children: Optional[dict]
 
 
-def _component_parent(parts, index):
-    """Folded path of the components before index. The root parent is empty."""
-    return _fold_key("/".join(parts[:index]))
-
-
-def _component_claim(parts, directory, state):
-    """Compare one member with the per-parent index. Do not mutate state.
-
-    Each destination component has one spelling and one kind. An explicit
-    directory needs a descendant that already admitted that directory.
-    """
-    index = state.get("components") or {}
-    absent = False
-    for offset, part in enumerate(parts):
-        parent = _component_parent(parts, offset)
-        folded = _fold_part(part)
-        leaf = offset == len(parts) - 1
-        kind = "file" if leaf and not directory else "directory"
-        explicit = bool(leaf and directory)
-        slot = index.get(parent, {}).get(folded)
-        if slot is None:
-            if directory:
-                absent = True
-            continue
-        spelling, previous_kind, previous_explicit = slot
-        if spelling != part or previous_kind != kind:
-            return "duplicate"
-        if kind == "file" or (explicit and previous_explicit):
-            return "duplicate"
-    if absent:
-        return "absent"
-    return "ok"
-
-
-def _record_components(parts, directory, state):
-    """Record spelling, kind and explicit-directory state under each parent."""
-    index = state.setdefault("components", {})
-    for offset, part in enumerate(parts):
-        parent = _component_parent(parts, offset)
-        folded = _fold_part(part)
-        leaf = offset == len(parts) - 1
-        kind = "file" if leaf and not directory else "directory"
-        explicit = bool(leaf and directory)
-        children = index.setdefault(parent, {})
+def _stage_components(parts, folded_parts, leaf_kind, children):
+    """Decide each component once. The caller applies changes after admission."""
+    changes = []
+    leaf_offset = len(parts) - 1
+    for offset, (part, folded) in enumerate(zip(parts, folded_parts)):
+        leaf = offset == leaf_offset
+        kind = leaf_kind if leaf else "directory"
+        explicit = leaf and kind == "directory"
         slot = children.get(folded)
         if slot is None:
-            children[folded] = (part, kind, explicit)
-            continue
-        spelling, previous_kind, previous_explicit = slot
-        children[folded] = (spelling, previous_kind, previous_explicit or explicit)
+            # An explicit directory needs a descendant that already implied it.
+            if leaf_kind == "directory":
+                return "absent", None, ()
+            slot = _Component(part, kind, explicit, {} if kind == "directory" else None)
+            changes.append((children, folded, slot))
+        elif slot.spelling != part or slot.kind != kind:
+            return "duplicate", (offset, slot.spelling, kind, slot.kind), ()
+        elif kind == "file" or (explicit and slot.explicit):
+            return "duplicate", None, ()
+        elif explicit:
+            changes.append((children, folded, slot._replace(explicit=True)))
+        children = slot.children
+    return "ok", None, changes
 
 
 def _explicit_directories_have_descendants(state):
     """Every explicit directory component has an admitted child."""
-    index = state.get("components") or {}
-    for parent, children in index.items():
-        for folded, (_spelling, kind, explicit) in children.items():
-            if not explicit or kind != "directory":
-                continue
-            child_key = folded if parent == "" else parent + "/" + folded
-            if not index.get(child_key):
+    pending = [state["components"]]
+    while pending:
+        for slot in pending.pop().values():
+            if slot.children:
+                pending.append(slot.children)
+            elif slot.explicit:
                 return False
     return True
 
 
+def _refuse_orphan_directory(archive_kind):
+    fail(f"unexpected {archive_kind} member: directory has no admitted file descendant. "
+         "Remove the directory entry or include an allowed file beneath it.")
+
+
 def _refuse_orphan_directories(archive_kind, state):
     """A directory entry with no admitted descendant is refused."""
-    if _explicit_directories_have_descendants(state):
-        return
-    fail("unexpected " + archive_kind + " member: directory")
+    if not _explicit_directories_have_descendants(state):
+        _refuse_orphan_directory(archive_kind)
 
 
 def _bounded_digest(value):
@@ -230,8 +207,8 @@ def _bounded_digest(value):
     return "member-sha256=" + hashlib.sha256(raw).hexdigest()[:16]
 
 
-def public_text(value):
-    """Canonicalize, redact, then truncate. Multi-line text is not joined."""
+def _screen_text(value):
+    """Canonicalize and redact the entire bounded value before display."""
     if not isinstance(value, str):
         return "member-sha256=unavailable"
     # Length and line breaks before encode or normalize. A break is refused, not folded.
@@ -241,36 +218,63 @@ def public_text(value):
         canonical = unicodedata.normalize("NFC", value)
     except (ValueError, UnicodeError):
         return _bounded_digest(value)
-    redacted = _SECRET_RE.sub("[REDACTED]", canonical)
-    if len(redacted) > TEXT_LIMIT:
-        return redacted[:TEXT_LIMIT]
-    return redacted
+    return _SECRET_RE.sub("[REDACTED]", canonical)
+
+
+def public_text(value):
+    return _screen_text(value)[:TEXT_LIMIT]
+
+
+def _component_excerpt(text, difference):
+    if len(text) <= TEXT_LIMIT:
+        return text
+    start = max(0, difference - TEXT_LIMIT // 2)
+    leading = "..." if start else ""
+    end = start + TEXT_LIMIT - len(leading)
+    if end < len(text):
+        return leading + text[start:end - 3] + "..."
+    return leading + text[start:end]
+
+
+def _component_excerpts(part, previous):
+    part, previous = _screen_text(part), _screen_text(previous)
+    if part == previous:
+        return part[:TEXT_LIMIT], previous[:TEXT_LIMIT]
+    difference = next((index for index, (left, right) in enumerate(zip(part, previous)) if left != right),
+                      min(len(part), len(previous)))
+    return _component_excerpt(part, difference), _component_excerpt(previous, difference)
+
+
+def _refuse_duplicate(archive_kind, name, parts, conflict):
+    message = "duplicate " + archive_kind + " member: " + public_text(name)
+    if conflict is not None:
+        offset, spelling, kind, previous_kind = conflict
+        part, existing = _component_excerpts(parts[offset], spelling)
+        prefix = "/".join(parts[:offset + 1])
+        previous = "/".join(parts[:offset] + [spelling])
+        reason = "spelling conflict" if kind == previous_kind else "file/directory conflict"
+        message += (f" ({reason}: component {part} [{kind}], "
+                    f"existing component {existing} [{previous_kind}], "
+                    f"conflicting prefix: {public_text(prefix)}, "
+                    f"existing prefix: {public_text(previous)})")
+    fail(message)
 
 
 def _admission_state():
-    return {"root": None, "names": set(), "components": {},
+    return {"root": None, "names": {}, "folded": set(), "components": {},
             "templates": set(), "info_roots": set()}
 
 
-def admit_member(archive_kind, name, effective_name, member_type, size, state,
-                 compressed_size=0, extra=b"", mode=0):
-    """The only member admission: (a) names, (b) shape, (c) refusals, (d) allowlists.
-
-    Adapters visit files before directories. Each folded component is indexed
-    under its parent with one spelling, one kind and an explicit-directory flag.
-    A directory entry is admitted only when a file already recorded that
-    component. No archive member is ignored; the only success result is 'admitted'.
-    """
+def _preflight_member_name(archive_kind, name, effective_name, extra):
+    """Validate the archive spelling and return its key and normalized components."""
     forbidden = "forbidden " + archive_kind + " member: "
-    unexpected = "unexpected " + archive_kind + " member: "
-    # (a) One name, on every supported Python version: some zipfile versions
-    # apply Unicode Path records, while others ignore them. Neither is allowed.
-    if not isinstance(effective_name, str) or name != effective_name:
-        fail(forbidden + public_text(name))
-    # (a) Bound before splitting, normalization or path parsing; validate the
-    # archive spelling, removing exactly one structural directory slash.
+    # Bound before comparison, splitting, normalization or path parsing.
     if (not isinstance(name, str) or not name or len(name) > NAME_LIMIT or
             any(char in name for char in LINE_BREAKS)):
+        fail(forbidden + public_text(name))
+    # Some zipfile versions apply Unicode Path records and others ignore them.
+    # Require one name in every version and reject the alternate-name field.
+    if not isinstance(effective_name, str) or name != effective_name:
         fail(forbidden + public_text(name))
     if not isinstance(extra, bytes) or len(extra) > ZIP_EXTRA_LIMIT:
         fail(forbidden + public_text(name))
@@ -292,32 +296,57 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
             unicodedata.normalize("NFC", name) != name or
             any(part.lower() in FORBIDDEN_DIRS for part in parts) or
             any(PurePosixPath(part).suffix.lower() in FORBIDDEN_SUFFIXES for part in parts) or
-            parts != raw_parts or
-            any(not _portable_component(part) for part in parts) or
-            any(not _canonical_component(part) for part in parts)):
+            parts != raw_parts):
         fail(forbidden + public_text(name))
+    folded_parts = [_fold_part(part) for part in parts]
+    if (any(not _portable_component(part, folded) for part, folded in zip(parts, folded_parts)) or
+            any(not _canonical_component(part, folded) for part, folded in zip(parts, folded_parts))):
+        fail(forbidden + public_text(name))
+    return key, parts, folded_parts
+
+
+def admit_member(archive_kind, name, effective_name, member_type, size, state,
+                 compressed_size=0, extra=b"", mode=0):
+    """The only member admission: (a) names, (b) shape, (c) refusals, (d) allowlists.
+
+    Adapters visit files before directories. Each folded component is indexed
+    under its parent with one spelling, one kind and an explicit-directory flag.
+    A directory entry is admitted only when a file already recorded that
+    component. No archive member is ignored; the only success result is 'admitted'.
+    """
+    key, parts, folded_parts = _preflight_member_name(archive_kind, name, effective_name, extra)
+    unexpected = "unexpected " + archive_kind + " member: "
     logical = key
+    root = state["root"]
     if archive_kind == "sdist":
-        if state["root"] is None:
+        if root is None:
             root = parts[0]
             if (root in PACKAGES or root.endswith(".dist-info") or
                     not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+!-]*", root)):
                 fail(unexpected + public_text(name))
-            state["root"] = root
-        if (parts[0] != state["root"] or
+        if (parts[0] != root or
                 (len(parts) == 1 and member_type != tarfile.DIRTYPE)):
             fail(unexpected + public_text(name))
-        logical = "/".join(parts[1:])
-    if key in state["names"] or _destination_key(key) in state.get("folded", ()):
-        fail("duplicate " + archive_kind + " member: " + public_text(name))
+        logical = key.partition("/")[2]
+    directory = name.endswith("/") if archive_kind == "wheel" else member_type == tarfile.DIRTYPE
+    leaf_kind = "directory" if directory else "file"
+    previous_kind = state["names"].get(key)
+    if previous_kind is not None:
+        # An exact full name has identical ancestors. Only its leaf kind can conflict.
+        conflict = None
+        if leaf_kind != previous_kind:
+            conflict = (len(parts) - 1, parts[-1], leaf_kind, previous_kind)
+        _refuse_duplicate(archive_kind, name, parts, conflict)
+    folded_key = "/".join(folded_parts)
+    if folded_key in state["folded"]:
+        _, conflict, _ = _stage_components(parts, folded_parts, leaf_kind, state["components"])
+        _refuse_duplicate(archive_kind, name, parts, conflict)
     # (b) A ZIP directory needs both the slash and consistent metadata, with
     # neither stored nor compressed bytes. Tar directories need zero size.
     if archive_kind == "wheel":
-        directory = name.endswith("/")
         valid_type = member_type in ((0, stat.S_IFDIR) if directory else (0, stat.S_IFREG))
         valid_shape = valid_type and (not directory or (size == 0 and compressed_size == 0))
     else:
-        directory = member_type == tarfile.DIRTYPE
         valid_shape = ((directory and size == 0) or
                        (member_type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not name.endswith("/")))
     if not valid_shape or size < 0 or compressed_size < 0:
@@ -327,7 +356,8 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
         fail(unexpected + public_text(name))
     # (c) The same prefix table, case-folded, before any generic admission.
     # An exact asset is a file permission, never a directory exception.
-    location = _matched_location(logical)
+    folded_logical = folded_key.partition("/")[2] if archive_kind == "sdist" else folded_key
+    location = _matched_location(folded_logical)
     if "_data" in parts and (directory or logical not in ASSETS):
         fail(unexpected + public_text(name))
     if location == _TEAM_TEMPLATES_LOCATION and not directory:
@@ -341,12 +371,12 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     # deliberately has no whole-tree file allowlist beyond (a)-(c).
     # Implied directories and explicit entries share one per-parent index.
     info = re.fullmatch(r"aegis_guardrails-[A-Za-z0-9_.+!-]+\.dist-info", parts[0])
-    claim = _component_claim(parts, directory, state)
+    claim, conflict, changes = _stage_components(parts, folded_parts, leaf_kind, state["components"])
     if claim == "duplicate":
-        fail("duplicate " + archive_kind + " member: " + public_text(name))
-    if directory:
-        allowed = claim == "ok"
-    elif archive_kind == "sdist":
+        _refuse_duplicate(archive_kind, name, parts, conflict)
+    if claim == "absent":
+        _refuse_orphan_directory(archive_kind)
+    if directory or archive_kind == "sdist":
         allowed = True
     elif location == _TEMPLATE_LOCATION:
         allowed = logical in TEMPLATES
@@ -360,9 +390,11 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     if not allowed:
         fail(unexpected + public_text(name))
     # (e) All checks completed. Record the member and its components together.
-    state["names"].add(key)
-    state.setdefault("folded", set()).add(_destination_key(key))
-    _record_components(parts, directory, state)
+    state["root"] = root
+    state["names"][key] = leaf_kind
+    state["folded"].add(folded_key)
+    for children, folded, slot in changes:
+        children[folded] = slot
     if not directory and archive_kind == "wheel":
         state["templates"].update({logical} & TEMPLATES)
         if info:
@@ -440,55 +472,106 @@ def _signed_basename(path):
 
 def _entry_kind(entry):
     """Classify one directory entry. Never follow a symlink to decide."""
-    try:
-        if entry.is_symlink():
-            return "symlink"
-    except OSError:
-        return "other"
-    try:
-        if entry.is_file(follow_symlinks=False):
-            return "file"
-    except OSError:
-        return "other"
+    if entry.is_symlink():
+        return "symlink"
+    if entry.is_file(follow_symlinks=False):
+        return "file"
+    if entry.is_dir(follow_symlinks=False):
+        return "directory"
+    # The predicates can all return false after an entry disappears.
+    mode = entry.stat(follow_symlinks=False).st_mode
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "directory"
     return "other"
 
 
-def _dist_matches(directory):
-    """Every wheel or sdist name, in any case, including a dot-prefixed name.
+def _missing_path(error):
+    return (isinstance(error, FileNotFoundError) and
+            getattr(error, "winerror", None) in (None, _WIN_FILE_NOT_FOUND, _WIN_PATH_NOT_FOUND))
 
-    The directory fd is closed when the scan ends, including on OSError.
-    A missing directory is an empty inventory, not a traceback.
-    """
-    found = []
+
+def _check_scan_open_error(directory, error, stat_directory):
+    """Resolve ambiguous Windows scan-open errors with one target probe."""
+    winerror = getattr(error, "winerror", None)
+    if winerror in (_WIN_FILE_NOT_FOUND, _WIN_PATH_NOT_FOUND):
+        try:
+            mode = stat_directory(directory).st_mode
+        except (OSError, ValueError) as probe_error:
+            if _missing_path(probe_error):
+                fail("distribution directory is missing")
+        else:
+            if winerror == _WIN_FILE_NOT_FOUND and stat.S_ISDIR(mode):
+                return
+    elif _missing_path(error):
+        fail("distribution directory is missing")
+    fail("distribution directory is unreadable")
+
+
+def _dist_matches(directory, scan_directory, stat_directory):
+    """Count matching entries and reserve a sample slot for the first irregular one."""
+    counts = {"wheel": 0, "sdist": 0, "irregular": 0}
+    sample = []
+    first_irregular = None
     try:
-        with os.scandir(directory) as scan:
-            for entry in scan:
+        scan = scan_directory(directory)
+    except OSError as error:
+        _check_scan_open_error(directory, error, stat_directory)
+        return counts, sample
+    except ValueError:
+        fail("distribution directory is unreadable")
+    try:
+        with scan as entries:
+            for entry in entries:
                 name = entry.name
                 if not isinstance(name, str):
                     continue
-                lowered = name.lower()
+                lowered = name[-7:].lower()
                 if lowered.endswith(".whl"):
                     kind = "wheel"
                 elif lowered.endswith(".tar.gz"):
                     kind = "sdist"
                 else:
                     continue
-                found.append((kind, _entry_kind(entry), name))
+                shape = _entry_kind(entry)
+                row = (name, kind, shape)
+                counts[kind if shape == "file" else "irregular"] += 1
+                if shape != "file" and (first_irregular is None or row < first_irregular):
+                    first_irregular = row
+                if len(sample) == DIST_SAMPLE_LIMIT:
+                    if name >= sample[-1][0]:
+                        continue
+                    sample.pop()
+                insort(sample, row)
     except OSError:
-        return []
-    return found
+        fail("distribution directory is unreadable")
+    if first_irregular is not None and first_irregular not in sample:
+        sample[-1] = first_irregular
+    return counts, sample
 
 
-def dists(d):
+def _inventory_name(name):
+    if len(name) > NAME_LIMIT or not name.isprintable():
+        screened = _bounded_digest(name)
+    else:
+        screened = public_text(name)
+    return json.dumps(screened, ensure_ascii=False)
+
+
+def dists(d, *, scan_directory=os.scandir, stat_directory=os.stat):
     """The one regular wheel and the one regular sdist. Anything else refuses."""
-    matches = _dist_matches(d)
-    wheels = [name for kind, shape, name in matches if kind == "wheel" and shape == "file"]
-    sdists = [name for kind, shape, name in matches if kind == "sdist" and shape == "file"]
-    irregular = [name for kind, shape, name in matches if shape != "file"]
-    if irregular or len(wheels) != 1 or len(sdists) != 1:
-        shown = ", ".join(public_text(name) for _kind, _shape, name in sorted(matches, key=lambda item: item[2]))
-        fail("expected exactly one wheel and one sdist, found " + shown)
-    return [os.path.join(d, wheels[0]), os.path.join(d, sdists[0])]
+    counts, sample = _dist_matches(d, scan_directory, stat_directory)
+    wheels, sdists, irregular = counts["wheel"], counts["sdist"], counts["irregular"]
+    if irregular or wheels != 1 or sdists != 1:
+        shown = ", ".join(f"{kind} {shape} {_inventory_name(name)}" for name, kind, shape in sample)
+        omitted = wheels + sdists + irregular - len(sample)
+        fail(f"expected exactly one wheel and one sdist, found wheels={wheels}, sdists={sdists}, "
+             f"irregular={irregular}, sample=[{shown}], omitted={omitted}")
+    paths = {kind: os.path.join(d, name) for name, kind, _shape in sample}
+    return [paths["wheel"], paths["sdist"]]
 
 
 def check_sdist(path):
@@ -505,8 +588,8 @@ def check_sdist(path):
         fail("invalid sdist: " + public_text(str(exc)))
 
 
-def record(d):
-    paths = dists(d)
+def record(d, *, discover=dists):
+    paths = discover(d)
     bases = [_signed_basename(path) for path in paths]
     check_wheel(paths[0])
     check_sdist(paths[1])
@@ -521,9 +604,11 @@ def record(d):
 _SUM_LINE_LIMIT = 64 + 2 + NAME_LIMIT + 1
 
 
-def _sums_entries(path):
-    """Read digest lines with a size cap before any name is parsed or opened."""
+def _sums_entries(path, present_names):
+    """Validate bounded lines through EOF and retain digests only for discovered names."""
     expected = {}
+    unexpected = 0
+    sample = []
     with open(path, "rb") as handle:
         while True:
             blob = handle.readline(_SUM_LINE_LIMIT + 1)
@@ -544,22 +629,31 @@ def _sums_entries(path):
             if len(parts) != 2:
                 fail("refused dist name: " + public_text(body))
             digest, name = parts
-            expected[_dist_member_name(name)] = digest
-    return expected
+            name = _dist_member_name(name)
+            if name in present_names:
+                expected[name] = digest
+            else:
+                unexpected += 1
+                if len(sample) < DIST_SAMPLE_LIMIT:
+                    sample.append(_inventory_name(name))
+    return expected, unexpected, sample
 
 
-def verify(d):
+def verify(d, *, discover=dists):
+    wheel, sdist = discover(d)
     sums_path = os.path.join(d, SUMS)
     if not os.path.isfile(sums_path):
         fail(public_text(sums_path) + " is missing")
-    expected = _sums_entries(sums_path)
-    wheel, sdist = dists(d)
     present = {os.path.basename(wheel): (wheel, check_wheel),
                os.path.basename(sdist): (sdist, check_sdist)}
-    if present.keys() != expected.keys():
-        found = ", ".join(public_text(item) for item in sorted(present))
-        listed = ", ".join(public_text(item) for item in sorted(expected))
-        fail("dist/ contents " + found + " do not match " + SUMS + " " + listed)
+    expected, unexpected, sample = _sums_entries(sums_path, present.keys())
+    missing = present.keys() - expected.keys()
+    if missing or unexpected:
+        found = ", ".join(_inventory_name(name) for name in sorted(present))
+        absent = ", ".join(_inventory_name(name) for name in sorted(missing))
+        shown = ", ".join(sample)
+        fail(f"dist/ contents {found} do not match {SUMS}: missing=[{absent}], "
+             f"unexpected={unexpected}, sample=[{shown}], omitted={unexpected - len(sample)}")
     for name, digest in sorted(expected.items()):
         path, check = present[name]
         actual = sha256(path)

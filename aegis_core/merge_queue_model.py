@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from hashlib import sha256
 import re
+from types import MappingProxyType
 
 from aegis_core import human_gate, team_qualify
 from aegis_core.merge_queue_types import (
@@ -20,7 +21,7 @@ __all__ = [
     "Completion", "HostedResult", "IssuedRecord", "Landing", "QueueEntry", "QueueState",
     "QueueStorage", "Review", "QueueRefused", "REFUSALS", "REQUIRED_LEGS", "MAX_ENTRIES",
     "MAX_RESULTS", "MAX_STATE_BYTES", "MAX_REPLAY_RESULTS", "MAX_REVIEWS", "MAX_PARENTS",
-    "CLEANUP_RESOLUTIONS",
+    "CLEANUP_RESOLUTIONS", "cleanup_handler",
     "valid_oid", "valid_lane", "ready_landing", "validate_configuration", "validate_entry",
     "check_acyclic", "valid_result", "merge_result", "retained_result", "check_result_capacity",
     "validate_completion", "pin_ref", "validate_state", "apply_result", "apply_observed_health",
@@ -33,8 +34,16 @@ MAX_STATE_BYTES = 32 * 1024 * 1024
 MAX_REPLAY_RESULTS = MAX_STATE_BYTES // 64
 MAX_REVIEWS = 32
 MAX_PARENTS = 32
-# Durable cleanup resolutions accepted on restart. Recovery tests own a separate table.
-CLEANUP_RESOLUTIONS = ("issuing", "aborted", "done", "not_applied", "released")
+# Durable cleanup labels and their recovery actions, in checkpoint compatibility order.
+_CLEANUP_ACTIONS = MappingProxyType({
+    "issuing": "abort",
+    "aborted": "abort",
+    "done": "acknowledge",
+    "not_applied": "settle",
+    "released": "release",
+})
+CLEANUP_RESOLUTIONS = tuple(_CLEANUP_ACTIONS)
+_MAX_CLEANUP_RESOLUTION_LENGTH = max(map(len, CLEANUP_RESOLUTIONS))
 REFUSALS = {
     "state_unavailable": "durable queue state is unavailable; reload before any effect",
     "state_capacity": "bounded queue state capacity reached; reconcile retained observations",
@@ -64,16 +73,57 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LANE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 
 
+def _pending_withdrawal(entry):
+    """True only for a fully validated pending record.
+
+    Lane and expected head are exact compare-and-swap tokens. An invalid
+    record contributes no custodian fields and is not echoed.
+    """
+    if type(entry) is not QueueEntry:
+        return False
+    try:
+        validate_entry(entry)
+    except QueueRefused:
+        return False
+    return True
+
+
 class QueueRefused(ValueError):
-    """Fixed input-free diagnostic; no transport or hostile text is echoed."""
+    """Fixed input-free diagnostic; no transport or hostile text is echoed.
+
+    archived_completion also carries the selected pending lane and expected
+    head on next_action. Those tokens stay out of the fixed recovery text.
+    """
 
     # Keep the qualified name used by callers of the original queue module.
     __module__ = "aegis_core.merge_queue"
 
-    def __init__(self, code):
-        super().__init__(REFUSALS[code])
+    def __init__(self, code, withdrawal=None, *, restore_cycle=False):
+        message = REFUSALS[code]
+        if code == "archived_completion":
+            if not _pending_withdrawal(withdrawal):
+                raise QueueRefused("state_unavailable")
+        elif withdrawal is not None:
+            raise QueueRefused("invalid_request")
+        super().__init__(message)
         self.code = code
-        self.next_action = {"actor": "custodian", "command": REFUSALS[code]}
+        self.restore_cycle = code == "state_unavailable" and restore_cycle is True
+        command = "reconcile durable queue dependencies before restarting" if self.restore_cycle else message
+        action = {"actor": "custodian", "command": command}
+        if code == "archived_completion":
+            action["lane"] = withdrawal.lane
+            action["expected_head"] = withdrawal.head
+        self.next_action = action
+
+
+def cleanup_handler(resolution):
+    """Return the action for an exact durable cleanup label."""
+    if type(resolution) is not str or len(resolution) > _MAX_CLEANUP_RESOLUTION_LENGTH:
+        raise QueueRefused("state_unavailable")
+    handler = _CLEANUP_ACTIONS.get(resolution)
+    if handler is None:
+        raise QueueRefused("state_unavailable")
+    return handler
 
 
 def valid_oid(value):
@@ -160,39 +210,34 @@ def check_acyclic(item, entries):
     """
     if type(entries) is not dict or len(entries) > MAX_ENTRIES:
         raise QueueRefused("state_unavailable" if item is None else "invalid_request")
-    if item is not None and (type(item) is not QueueEntry or len(item.parents) > MAX_PARENTS):
+    if item is not None and (type(item) is not QueueEntry or type(item.parents) is not tuple
+                             or len(item.parents) > MAX_PARENTS):
         raise QueueRefused("invalid_request")
-    pending = dict(entries)
-    code = "state_unavailable" if item is None else "parent_cycle"
-    if item is None:
-        starts = tuple(pending)
-    else:
-        pending[item.lane] = item
-        starts = (item.lane,)
+    # The candidate is already gray when a parent points back to it. It
+    # need not be inserted into the caller's map to detect a closing edge.
+    starts = entries.values() if item is None else (item,)
     # 0 unseen, 1 on the stack, 2 finished. A gray parent is a cycle.
     color = {}
     for start in starts:
-        if color.get(start) == 2:
+        if color.get(start.lane) == 2:
             continue
-        color[start] = 1
-        frame = [(start, 0)]
-        while frame:
-            lane, index = frame[-1]
-            parents = pending[lane].parents
-            if index >= len(parents):
+        color[start.lane] = 1
+        stack = [(start.lane, iter(start.parents))]
+        while stack:
+            lane, parents = stack[-1]
+            for parent in parents:
+                seen = color.get(parent, 0)
+                if seen == 1:
+                    if item is not None:
+                        raise QueueRefused("parent_cycle")
+                    raise QueueRefused("state_unavailable", restore_cycle=True)
+                if seen == 0 and parent in entries:
+                    color[parent] = 1
+                    stack.append((parent, iter(entries[parent].parents)))
+                    break
+            else:
                 color[lane] = 2
-                frame.pop()
-                continue
-            frame[-1] = (lane, index + 1)
-            parent = parents[index]
-            if parent not in pending:
-                continue
-            seen = color.get(parent, 0)
-            if seen == 1:
-                raise QueueRefused(code)
-            if seen == 0:
-                color[parent] = 1
-                frame.append((parent, 0))
+                stack.pop()
 
 
 def valid_result(value):
@@ -268,7 +313,7 @@ def validate_state(state, target, required, entry_legs, capacity):
     if (type(state) is not QueueState or type(state.target) is not str or state.target != target
             or type(state.required_legs) is not tuple or state.required_legs != required
             or type(state.entry_legs) is not tuple or state.entry_legs != entry_legs
-            or type(state.entries) is not tuple or len(state.entries) > capacity
+            or type(state.entries) is not tuple or len(state.entries) > min(capacity, MAX_ENTRIES)
             or type(state.results) is not tuple
             or type(state.red) is not bool or type(state.reconciliation_required) is not bool):
         raise QueueRefused("state_unavailable")
@@ -283,14 +328,16 @@ def validate_state(state, target, required, entry_legs, capacity):
         raise QueueRefused("state_unavailable")
     if state.red_order > state.green_order and not state.red:
         raise QueueRefused("state_unavailable")
+    pending = {}
     try:
         for item in state.entries:
             validate_entry(item)
+            pending[item.lane] = item
     except ValueError:
         raise QueueRefused("state_unavailable") from None
-    if len({item.lane for item in state.entries}) != len(state.entries):
+    if len(pending) != len(state.entries):
         raise QueueRefused("state_unavailable")
-    check_acyclic(None, {item.lane: item for item in state.entries})
+    check_acyclic(None, pending)
     if (any(not valid_result(item) for item in state.results)
             or len({item.commit for item in state.results}) != len(state.results)):
         raise QueueRefused("state_unavailable")
@@ -309,10 +356,11 @@ def validate_state(state, target, required, entry_legs, capacity):
         row = _record(record, target)
         if row.landing.issuance > state.serial:
             raise QueueRefused("state_unavailable")
-        if not cleanup and (record.resolution is not None or row.entry not in state.entries):
-            raise QueueRefused("state_unavailable")
-        if cleanup and (state.issued is not None or type(record.resolution) is not str
-                or record.resolution not in CLEANUP_RESOLUTIONS):
+        if cleanup:
+            if state.issued is not None:
+                raise QueueRefused("state_unavailable")
+            cleanup_handler(record.resolution)
+        elif record.resolution is not None or row.entry not in state.entries:
             raise QueueRefused("state_unavailable")
     return replace(state, reconciliation_required=True) if len(state.results) > MAX_RESULTS else state
 

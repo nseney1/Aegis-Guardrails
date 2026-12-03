@@ -1,8 +1,10 @@
 """Message tools through the public MCP transport and the shared CLI renderer."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import errno
 import re
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +16,8 @@ from aegis_core import message_codec as codec
 from aegis_core.workspace.base import Workspace
 from aegis_mcp import server
 from aegis_mcp.tools import execute_tool
-from tests.unit.core.test_message_codec import make_store
+from tests.unit.core.test_message_codec import (make_store, stored_log, _counting, _CANONICAL, _ISOLATE,
+                                                _LOOKUP, _PARSE, _STORE_READ, _STORE_VERIFIED)
 
 
 GOLDENS = json.loads((Path(__file__).parents[1] / "core" / "message_codec_goldens.json").read_text(encoding="utf-8"))
@@ -260,6 +263,59 @@ def test_first_write_creates_private_store_and_reads_back(workspace, tmp_path):
     assert directory.stat().st_mode & 0o777 == 0o700
     assert "*" in (directory.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert call("read", ref=rid)[1] is False
+
+
+@pytest.fixture
+def flat_default(store):
+    value = GOLDENS[0]["record"]
+    data = codec.canonical(value)
+    rid = codec.record_id(value)
+    path = store.root / (rid + ".json")
+    path.write_bytes(data)
+    (store.root.parent / ".gitignore").write_bytes(b"*\n")
+    expected = {"error": {"code": "E_AUTH", "message":
+        "flat message store layout is unsupported. Ask the workspace owner to preserve the old "
+        ".aegis/state/messages directory by moving it aside, then prepare a fresh default store. "
+        "Old references are unavailable in the fresh store."}}
+    return path, rid, data, expected
+
+
+def test_flat_default_store_owner_recovery(flat_default, tmp_path):
+    path, rid, data, expected = flat_default
+    for _ in range(2):
+        assert refuse("read", "E_AUTH", ref=rid) == expected
+        assert refuse("write", "E_AUTH", kind="text", content=CONTENT) == expected
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == data
+
+    retained = tmp_path / "retained-messages"
+    path.parent.rename(retained)
+    path.parent.mkdir(mode=0o700)
+    assert refuse("read", "E_REF", ref=rid) == codec.CodecError("E_REF", detail="resolution").as_dict()
+    result, failed = call("write", kind="text", content=CONTENT)
+    assert not failed
+    text, failed = call("read", ref=json.loads(result)["id"])
+    assert not failed
+    assert json.loads(text)["data"]["body"] == json.loads(CONTENT)["body"]
+    assert list(retained.iterdir()) == [retained / path.name]
+    assert (retained / path.name).read_bytes() == data
+
+
+def test_flat_default_store_concurrent_read_and_write_refuse(flat_default, workspace):
+    path, rid, data, expected = flat_default
+    bound = Workspace(workspace)
+    ready = Barrier(2, timeout=5)
+
+    def dispatch(action, **arguments):
+        ready.wait()
+        return execute_tool("aegis_msg_" + action, dict(arguments, workspace=bound))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reader = pool.submit(dispatch, "read", ref=rid)
+        writer = pool.submit(dispatch, "write", kind="text", content=CONTENT)
+        assert reader.result(timeout=5) == writer.result(timeout=5) == expected
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == data
 
 
 def test_projection_cursor_and_expansion_parity(store, capsys):
@@ -656,6 +712,72 @@ def test_real_unbound_host_roots_dispatch_gives_init_guidance(action, tmp_path, 
     assert refuse(action, "E_AUTH", **options) == {
         "error": {"code": "E_AUTH", "message": "workspace is not initialized; run aegis init"}}
     assert not (root / ".aegis").exists()
+
+
+def _canonical_calls():
+    import sys
+    seen = []
+    code = codec.canonical.__code__
+    previous = sys.getprofile()
+
+    def observe(frame, event, _arg):
+        if event == "call" and frame.f_code is code:
+            seen.append(1)
+
+    sys.setprofile(observe)
+    return seen, previous
+
+
+@pytest.mark.parametrize("fmt", ["json", "md", "tsv"])
+def test_mcp_pure_outline_encodes_once_and_matches_core(fmt, store, capsys):
+    import sys
+    value = dict(GOLDENS[0]["record"], body="mcp outline " + "y" * 1500)
+    rid = store.write(value)
+    seen, previous = _canonical_calls()
+    try:
+        text, failed = call("read", ref=rid[:16], outline=True, format=fmt)
+    finally:
+        sys.setprofile(previous)
+    assert not failed and len(seen) == 1
+    assert text == codec.read_view(store.read(rid), outline=True, format=fmt, store=store)
+    assert main(["msg", "read", rid[:16], "--outline", "--format", fmt]) == 0
+    assert capsys.readouterr().out == text
+
+
+def test_mcp_covered_outline_still_checks_the_value(store):
+    import sys
+    rid = store.write(GOLDENS[0]["record"])
+    seen, previous = _canonical_calls()
+    try:
+        text, failed = call("read", ref=rid, fields=["body"], outline=True)
+    finally:
+        sys.setprofile(previous)
+    assert not failed and len(seen) == 2
+    assert text == codec.read_view(store.read(rid), selectors=["body"], outline=True, store=store)
+
+
+@pytest.mark.parametrize("width", [16, 64])
+@pytest.mark.parametrize("options", [
+    {"outline": True}, {}, {"outline": True, "fields": ["body"]},
+    {"outline": True, "spans": [0]}, {"outline": True, "since": "0", "fields": ["rows.0"]},
+    {"outline": True, "expand": ["child"]},
+], ids=["outline", "default", "selected", "span", "cursor", "expand"])
+def test_mcp_stored_read_has_no_record_copy(store, width, options):
+    value, rid = stored_log(store, with_child="expand" in options)
+    with _counting(_LOOKUP, _PARSE, _CANONICAL, _ISOLATE, _STORE_READ, _STORE_VERIFIED) as seen:
+        text, failed = call("read", ref=rid[:width], **options)
+
+    core_options = dict(options)
+    core_options["selectors"] = core_options.pop("fields", ())
+    assert not failed and text == codec.read_view(value, store=store, **core_options)
+    child = list(value["refs"].values())
+    assert seen[_LOOKUP] == [rid[:width], *child]
+    assert len(seen[_PARSE]) == 1 + len(child)
+    assert len(seen[_ISOLATE]) == 0
+    verified = options == {"outline": True}
+    assert seen[_STORE_VERIFIED] == ([rid[:width]] if verified else [])
+    assert seen[_STORE_READ] == ([] if verified else [rid[:width], *child])
+    assert len(seen[_CANONICAL]) == (1 if verified else 2 + len(child))
 
 
 @pytest.mark.parametrize("existing_ignore", [False, True])

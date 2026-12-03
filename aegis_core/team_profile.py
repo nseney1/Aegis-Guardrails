@@ -19,7 +19,7 @@ import stat
 from typing import Any
 
 from aegis_core import hosts as host_registry, pathlookup, storage, team_profile_schema, team_supervisor
-from aegis_core.primitives import json_preflight, sanitize_display as sanitize_display
+from aegis_core.primitives import json_preflight
 from aegis_core.team_profile_display import (
     NEXT_ACTION_TEMPLATES, TERMINAL_NAMES as _TERMINALS,
     closed_object as _object, reject_terminal_hosts as _reject_terminal_hosts,
@@ -29,7 +29,8 @@ from aegis_core.team_profile_display import (
 from aegis_core.workspace.layout import AEGIS_DIRNAME, UserLayout
 
 __all__ = [
-    "CAPACITY_DEFAULTS", "CAPACITY_KINDS", "JSON_SCHEMA", "MAX_BYTES", "MAX_DEPTH", "MAX_ITEMS",
+    "CAPACITY_DEFAULTS", "CAPACITY_KINDS", "CAPACITY_WINDOW_PATTERN", "MAX_CAPACITY_WINDOWS",
+    "JSON_SCHEMA", "MAX_BYTES", "MAX_DEPTH", "MAX_ITEMS",
     "MAX_NODES", "MAX_STRING", "MAX_HOSTS", "MAX_FALLBACK_CHAIN", "MAX_LENSES", "MAX_FALLBACK_EDGES",
     "PRESET_DATA", "PROFILE_SCHEMA", "REPO_PATH", "USER_PATH", "USER_JSON_SCHEMA", "ProfileError",
     "capacity_thresholds", "descriptor_supported", "doctor", "plan", "governance_status", "initialize",
@@ -48,6 +49,8 @@ MAX_FALLBACK_EDGES = 64
 CAPACITY_KINDS = ("writer", "review", "extra-review", "doc", "research",
                   "reviewer.correctness", "reviewer.security", "lens.extra")
 CAPACITY_DEFAULTS = {"hold_pct": 99, "route_pct": 95, "flex_route_pct": 80}
+MAX_CAPACITY_WINDOWS = 8
+CAPACITY_WINDOW_PATTERN = r"^[1-9][0-9]{0,7}(?:s|m|h|d|w|mo)$"
 _CAPACITY_ALIASES = {"review": "reviewer.correctness", "extra-review": "lens.extra"}
 # Bounds, declarations and required bindings precede these route-kind checks.
 _ROUTE_REFUSAL_ORDER = {
@@ -81,7 +84,9 @@ PRESET_DATA = {
             "gates": [{"name": "full", "runner": "local", "selector": "whole", "must_pass": True,
                        "reuse_identical_tree": True}],
             "landing": {"target_branch": "main", "strategy": "combined-full", "batch_max": 1,
-                        "signature_required_for": ["main"], "publish": {"remote": "origin", "app": ""}},
+                        "signature_required_for": ["main"], "publish": {"remote": "origin", "app": ""},
+                        "registries": [], "jobs": {}, "flake_rerun_count": 0, "requalify_repeats": 1,
+                        "speculative_wait_s": 0, "speculative_enabled": False},
         },
         "model_settings": {
             "hosts": {}, "roles": {}, "capacity": {},
@@ -130,14 +135,18 @@ class ProfileError(ValueError):
         self.exit_code = exit_code
 
 
-def _map(items, limit=MAX_ITEMS, reserved=()):
-    return {"type": "object", "patternProperties": {_IDENTIFIER_PATTERN: items},
+def _map(items, limit=MAX_ITEMS, reserved=(), *, pattern=_IDENTIFIER_PATTERN):
+    return {"type": "object", "patternProperties": {pattern: items},
             "additionalProperties": False, "maxProperties": limit,
             **({"propertyNames": {"not": {"enum": list(reserved)}}} if reserved else {})}
 
 
 def _array(items, limit=MAX_ITEMS):
     return {"type": "array", "items": items, "maxItems": limit}
+
+
+def _landing_object(properties):
+    return {**_object(properties), "unknown_key_refusal": "profile_unavailable"}
 
 
 _TEXT = {"type": "string", "maxLength": MAX_STRING}
@@ -149,10 +158,14 @@ _HOST = _object({"kind": {"type": "string", "enum": list(PRESET_DATA["hosts"])},
                  "auth_mode": {"type": "string", "enum": ["sso", "api", "token"], "user_layer_only": True}})
 _ROLE = _object({"hosts": _array(_IDENTIFIER, MAX_HOSTS), "model": _TEXT, "effort": _TEXT,
                  "optional": _BOOL, "pinned_family": _BOOL})
-_CAPACITY = _object({"usage_source": {"type": "string", "enum": ["subscription-window", "credits", "none"]},
-                     "thresholds": _object({name: {"type": "number", "minimum": 0, "maximum": 100}
-                                            for name in ("hold_pct", "route_pct", "flex_route_pct")}),
-                     "fallback": _object({kind: _array(_IDENTIFIER, MAX_FALLBACK_CHAIN) for kind in CAPACITY_KINDS})})
+_THRESHOLDS = _object({name: {"type": "number", "minimum": 0, "maximum": 100} for name in CAPACITY_DEFAULTS})
+_USER_CAPACITY = _object({"usage_source": {"type": "string", "enum": ["subscription-window", "credits", "none"]},
+                          "thresholds": _THRESHOLDS,
+                          "fallback": _object({kind: _array(_IDENTIFIER, MAX_FALLBACK_CHAIN) for kind in CAPACITY_KINDS})})
+_CAPACITY = _object({**_USER_CAPACITY["properties"],
+                     "window_thresholds": {
+                         **_map(_THRESHOLDS, MAX_CAPACITY_WINDOWS, pattern=CAPACITY_WINDOW_PATTERN),
+                         "unknown_key_refusal": "invalid capacity window name"}})
 _RUNNER = _object({"cpus": _INT, "image": _TEXT, "provider": _TEXT,
                    "pool": _USER_TEXT, "credentials": _USER_TEXT,
                    "budget_usd_month": {"type": "number", "minimum": 0, "maximum": 1000000,
@@ -173,10 +186,28 @@ JSON_SCHEMA = {
                                      "selector": {"type": "string", "enum": ["impacted", "whole", "list"]},
                                      "tests": _array(_TEXT), "python": _TEXT, "must_pass": _BOOL,
                                      "reuse_identical_tree": _BOOL})),
-            "landing": _object({"target_branch": _TEXT,
-                                "strategy": {"type": "string", "enum": ["combined-full", "batch", "direct"]},
-                                "batch_max": _INT, "signature_required_for": _array(_TEXT),
-                                "publish": _object({"remote": _TEXT, "app": _TEXT})}),
+            "landing": _landing_object({
+                "target_branch": _TEXT,
+                "strategy": {"type": "string", "enum": ["combined-full", "batch", "direct"]},
+                "batch_max": _INT, "signature_required_for": _array(_TEXT),
+                "publish": _landing_object({"remote": _TEXT, "app": _TEXT}),
+                "registries": _array({**_landing_object({
+                    "path": {**_TEXT, "landing_path": "registry", "registry_display": "text"},
+                    "encoding": {"type": "string", "enum": ["line_table", "whole_file"]},
+                    "key": {**_TEXT, "landing_line": True, "registry_display": "text"},
+                    "separator": {"type": "string", "enum": ["\t", "|"], "registry_display": "enum"}}),
+                    "landing_order": 0}, 32),
+                "jobs": {**_map({**_landing_object({
+                    "marker_dir": {**_TEXT, "landing_path": "marker"},
+                    "slot": _IDENTIFIER, "encoding": {"type": "string", "enum": ["json_line"]}}),
+                    "landing_order": 1}),
+                    "unknown_key_refusal": "profile_unavailable"},
+                "flake_rerun_count": {"type": "integer", "minimum": 0, "maximum": 1},
+                "requalify_repeats": {"type": "integer", "minimum": 1, "maximum": 8},
+                "speculative_wait_s": {"type": "integer", "minimum": 0, "maximum": 3600},
+                "speculative_enabled": _BOOL, "reliable_slot": _IDENTIFIER,
+                "required_legs": _array({"type": "string", "maxLength": 128,
+                                         "pattern": r"[^\x00\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+"})}),
         }),
         "model_settings": {"validation_order": ("hosts", "roles", "capacity"), **_object({
             "hosts": _map(_HOST, MAX_HOSTS, reserved=_TERMINALS), "roles": _object({
@@ -197,7 +228,7 @@ _USER_SETTINGS = {**JSON_SCHEMA["properties"]["model_settings"], "properties": {
     **JSON_SCHEMA["properties"]["model_settings"]["properties"],
     "hosts": _object({kind: _object({"auth_mode": _HOST["properties"]["auth_mode"]})
                       for kind in PRESET_DATA["hosts"]}),
-    "capacity": _object({kind: _CAPACITY for kind in PRESET_DATA["hosts"]}),
+    "capacity": _object({kind: _USER_CAPACITY for kind in PRESET_DATA["hosts"]}),
 }}
 USER_JSON_SCHEMA = {**JSON_SCHEMA, "$id": "aegis.team.profile.user/v1",
                     "properties": {**JSON_SCHEMA["properties"], "model_settings": _USER_SETTINGS}}
@@ -211,9 +242,10 @@ def _context(error, layer, file=None):
     return error
 
 
-def _validate(value, schema, path, layer, *, required=None, resolved=False):
+def _validate(value, schema, path, layer, *, required=None, resolved=False, registry_fields=None):
     try:
-        return team_profile_schema.validate_input(value, schema, path, layer, required=required, resolved=resolved)
+        return team_profile_schema.validate_input(value, schema, path, layer, required=required,
+                                                  resolved=resolved, registry_fields=registry_fields)
     except team_supervisor.SupervisorError as error:
         raise _context(ProfileError(str(error), path=error.path, layer=error.layer), layer) from None
 
@@ -243,13 +275,25 @@ def _leaves(value, prefix=()):
             yield path, child
 
 
-def capacity_thresholds(capacity):
-    """Defaults fit a lower explicit hold/route threshold without changing it."""
+def capacity_thresholds(capacity, *, window=None):
+    """Inherited values fit a lower explicit hold/route threshold."""
     supplied = capacity.get("thresholds", {})
-    hold = supplied.get("hold_pct", CAPACITY_DEFAULTS["hold_pct"])
-    route = supplied.get("route_pct", min(hold, CAPACITY_DEFAULTS["route_pct"]))
-    flex = supplied.get("flex_route_pct", min(route, CAPACITY_DEFAULTS["flex_route_pct"]))
+    defaults = CAPACITY_DEFAULTS
+    if window is not None:
+        defaults = capacity_thresholds(capacity)
+        supplied = capacity.get("window_thresholds", {}).get(window, {})
+    hold = supplied.get("hold_pct", defaults["hold_pct"])
+    route = supplied.get("route_pct", min(hold, defaults["route_pct"]))
+    flex = supplied.get("flex_route_pct", min(route, defaults["flex_route_pct"]))
     return {"hold_pct": hold, "route_pct": route, "flex_route_pct": flex}
+
+
+def _invalid_threshold_path(capacity):
+    for window in (None, *sorted(capacity.get("window_thresholds", {}))):
+        thresholds = capacity_thresholds(capacity, window=window)
+        if not thresholds["flex_route_pct"] <= thresholds["route_pct"] <= thresholds["hold_pct"]:
+            return "thresholds" if window is None else "window_thresholds." + window
+    return None
 
 
 def _capacity_complete(settings):
@@ -259,10 +303,10 @@ def _capacity_complete(settings):
         path = "model_settings.capacity." + name
         if name not in hosts:
             raise ProfileError("capacity references undeclared host", path=path)
-        thresholds = capacity_thresholds(capacity)
-        if not thresholds["flex_route_pct"] <= thresholds["route_pct"] <= thresholds["hold_pct"]:
+        invalid_path = _invalid_threshold_path(capacity)
+        if invalid_path:
             raise ProfileError("capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
-                               path=path + ".thresholds")
+                               path=path + "." + invalid_path)
         fallbacks = capacity.get("fallback", {})
         for kind in sorted(fallbacks):
             chain = fallbacks[kind]
@@ -431,15 +475,17 @@ def _review_routes(profile, families):
                 refuse(rule, route, entry, allowed, cross)
 
 
-def _complete(profile):
+def _complete(profile, *, registry_fields=None):
     settings = profile["model_settings"]
     hosts, roles = settings["hosts"], settings["roles"]
     if len(hosts) > MAX_HOSTS:
         raise ProfileError("profile host limit exceeded", path="model_settings.hosts")
     try:
-        team_profile_schema.validate_input(profile, {**JSON_SCHEMA, "error_path": "", "node_budget": 4 * MAX_NODES}, resolved=True)
+        team_profile_schema.validate_input(
+            profile, {**JSON_SCHEMA, "error_path": "", "node_budget": 4 * MAX_NODES},
+            "", "repo", resolved=True, landing=True, registry_fields=registry_fields)
     except team_supervisor.SupervisorError as error:
-        raise ProfileError(str(error), path=error.path) from None
+        raise ProfileError(str(error), path=error.path) from None  # resolve() attributes the layer
     _reject_terminal_hosts(hosts, ProfileError, "model_settings.hosts")
     for name in sorted(hosts):
         host = hosts[name]
@@ -494,7 +540,8 @@ def _policy_layer(document, layer):
                 or any((name.startswith("reviewer.") or name == "lens.extra") and
                        any(key in value for key in ("hosts", "optional", "pinned_family"))
                        for name, value in settings.get("roles", {}).items())
-                or any("kind" in value for value in settings.get("hosts", {}).values()))
+                or any("kind" in value for value in settings.get("hosts", {}).values())
+                or any("window_thresholds" in value for value in settings.get("capacity", {}).values()))
     if governed:
         raise _context(ProfileError("governance policy is repository-only; use the approval-before-merge path"), layer)
 
@@ -519,9 +566,9 @@ def _set_leaf(document, path, value):
 def _user_threshold_hosts(repository, names, entry):
     compatible = []
     for name in names:
-        prior = repository["model_settings"]["capacity"].get(name, {}).get("thresholds", {})
-        thresholds = capacity_thresholds({"thresholds": {**prior, **entry.get("thresholds", {})}})
-        if thresholds["flex_route_pct"] <= thresholds["route_pct"] <= thresholds["hold_pct"]:
+        prior = repository["model_settings"]["capacity"].get(name, {})
+        thresholds = {**prior.get("thresholds", {}), **entry.get("thresholds", {})}
+        if _invalid_threshold_path({**prior, "thresholds": thresholds}) is None:
             compatible.append(name)
     return compatible
 
@@ -886,9 +933,13 @@ def initialize(root, preset, *, host=None, force=False):
 
 def validate_resolved(resolved, root=None):
     """Recheck route policy and supervisor bounds before consuming a resolved profile."""
+    _validate_resolved(resolved, root)
+
+
+def _validate_resolved(resolved, root=None, *, registry_fields=None):
     file = str(_repository_root(root).joinpath(*REPO_PATH)) if root is not None else None
     def complete(body):
-        _complete(body)
+        _complete(body, registry_fields=registry_fields)
         team_supervisor.require_resolved(body["supervisor"])
 
     try:
@@ -899,7 +950,7 @@ def validate_resolved(resolved, root=None):
         })}
         _validate(resolved, envelope, "", "repo",
                   required={"profile": {**PRESET_DATA["defaults"], "supervisor": team_supervisor.assemble({}, {})[0]},
-                            "values": {}, "write_scope": []}, resolved=True)
+                            "values": {}, "write_scope": []}, resolved=True, registry_fields=registry_fields)
     except ProfileError as error:
         raise _context(error, "repo", file)
     except team_supervisor.SupervisorError as error:
@@ -934,7 +985,8 @@ def doctor(resolved, root=None):
 def display_profile(value: Any, *, capacity=False) -> Any:
     """Render through the shared policy; capacity views opt into typed actions."""
     value, snapshot = _validate(value, {"type": "display", "profile_keys": tuple(JSON_SCHEMA["properties"])}, "", "repo")
+    registry_fields = {}
     if snapshot is not None:
-        validate_resolved(snapshot)
-    return _render_profile(value, capacity=capacity,
+        _validate_resolved(snapshot, registry_fields=registry_fields)
+    return _render_profile(value, capacity=capacity, registry_fields=registry_fields,
                            identifier_pattern=_IDENTIFIER_PATTERN, max_string=MAX_STRING)

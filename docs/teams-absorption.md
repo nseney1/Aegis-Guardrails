@@ -1,10 +1,8 @@
 # Teams tooling absorption
 
-TA-0 establishes the package boundary for the accepted tools absorption ADR
-(2026-11-11, sections 2 and 5). It adds the template resource namespace and a
-mandatory size rule. It does not move templates, port commands, register tools,
-switch an existing run, or change host-plan discovery. TA-4 owns the template
-move, including the currently leased model bindings.
+TA-0 established the package boundary and mandatory size rule for the accepted
+tools absorption ADR (2026-11-11, sections 2 and 5). TA-4 owns migration of the
+legacy templates, including the leased model bindings.
 
 ## Package layout and size rule
 
@@ -36,52 +34,366 @@ measurement matches.
 
 ## Templates and distribution
 
-`aegis_core.team_templates` is an explicitly registered Python package. Its
-package-data patterns cover root and nested assets; explicit package-data
-exclusions keep `__pycache__` contents and `.pyc`/`.pyo`/`.pyd` out of wheels
-built directly from dirty checkouts. The existing
-`recursive-include aegis_core *` in `MANIFEST.in` carries those sources into the
-sdist; no additional manifest directive is needed. Read installed trusted assets
-with `importlib.resources.files("aegis_core.team_templates").joinpath(...)` using
-fixed resource names. Python 3.9 supports this API. User paths must never become
-resource names. Do not resolve templates relative to the working directory or
-import from an editable checkout at runtime. `.github/scripts/verify_dist.py`
-uses one admission rule for wheel members and sdist members beneath their one
+`aegis_core.team_templates` ships `role-registry.json` and `job-recipes.json`.
+[`team_roles.registry()`](../aegis_core/team_roles.py) reads the installed role
+registry using a fixed resource name.
+
+1. Add the resource under `aegis_core/team_templates/`. The package-data
+   patterns in [`pyproject.toml`](../pyproject.toml) cover root and nested assets.
+   The `recursive-include aegis_core *` directive in
+   [`MANIFEST.in`](../MANIFEST.in) includes them in the sdist. Register any new
+   Python family package in the explicit setuptools package list.
+2. For a resource added at `roles/builder.md`, read the installed bytes with
+   one fixed child per `joinpath` call for Python 3.9 compatibility. Keep user
+   input out of resource lookup.
+
+   ```python
+   from importlib import resources
+
+   package = resources.files("aegis_core.team_templates")
+   template = package.joinpath("roles").joinpath("builder.md")
+   template_bytes = template.read_bytes()
+   ```
+
+3. Follow the [offline build and readback](#offline-build-and-readback) recipe.
+   It checks every selected template against the wheel, the sdist and the
+   installed package.
+   The real-source test snapshots reviewed templates before staging and checks
+   their exact inventories and bytes in both verified archives. The independent
+   dirty-checkout test checks for representative root and nested wheel members
+   and confirms cache and bytecode exclusions. A separate pattern test checks
+   root-only and recursive matches. Synthetic inventory and byte parity across
+   both archive formats moves from 5.0 to `TEAM-TEMPLATE-SYNTHETIC-ARCHIVE-PARITY`.
+   See the [packaging tests](../tests/unit/cli/test_install_package_data.py).
+
+### Offline build and readback
+
+Use a build environment with `build`, `setuptools>=68.0` and `wheel` already
+installed, including their own dependencies. Use Python with `venv` and `pip`
+available for the install check. The project has zero runtime dependencies.
+From the source root, set `TMPDIR` to the absolute path of a writable directory
+outside the checkout and run this POSIX shell recipe. It first reads the
+selected regular files from the reviewed checkout, including dot-prefixed
+files and directories. It rejects links and unsupported entries, prunes
+cache directories, and applies bytecode exclusions to files. The build uses
+a staged copy checked against that snapshot. It compares both verified
+archives with the snapshot before installing that wheel and checking the
+installed resources.
+
+```sh
+(
+    set -eu
+    umask 022
+    work=$(mktemp -d)
+    dist="$work/dist"
+    reviewed="$work/reviewed"
+    staged="$work/source"
+    verifier="$PWD/.github/scripts/verify_dist.py"
+
+    cat > "$work/check_templates.py" <<'PY'
+from contextlib import contextmanager
+import fnmatch
+from importlib import resources
+import os
+from pathlib import Path
+import runpy
+import shutil
+import stat
+import sys
+import tarfile
+import zipfile
+import zlib
+
+try:
+    from lzma import LZMAError
+except ImportError:
+    LZMAError = RuntimeError  # zipfile refuses the codec when it is unavailable.
+
+package = "aegis_core.team_templates"
+prefix = package.replace(".", "/")
+read_errors = (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error, LZMAError)
+
+
+def refuse(reason, path, public_text):
+    raise SystemExit(f"{reason}: {public_text(str(path))}")
+
+
+def supports_confined_walk():
+    return (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+            and os.stat in os.supports_follow_symlinks and os.scandir in os.supports_fd
+            and all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")))
+
+
+@contextmanager
+def open_at(parent, name, label, directory, public_text):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
+    try:
+        mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+        if stat.S_ISLNK(mode):
+            refuse("linked template path", label, public_text)
+        is_expected = stat.S_ISDIR if directory else stat.S_ISREG
+        if not is_expected(mode):
+            refuse("unsupported template entry", label, public_text)
+        fd = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        refuse("cannot open template path", label, public_text)
+    try:
+        if not is_expected(os.fstat(fd).st_mode):
+            refuse("unsupported template entry", label, public_text)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def walk_directory(parent, relative, excludes, consume, public_text):
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                path = relative / entry.name
+                label = Path(prefix) / path
+                try:
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                except OSError:
+                    refuse("cannot inspect template path", label, public_text)
+                if stat.S_ISLNK(mode):
+                    refuse("linked template path", label, public_text)
+                if stat.S_ISDIR(mode):
+                    if excludes is None or entry.name != "__pycache__":
+                        with open_at(parent, entry.name, label, True, public_text) as directory:
+                            walk_directory(directory, path, excludes, consume, public_text)
+                    continue
+                if not stat.S_ISREG(mode):
+                    refuse("unsupported template entry", label, public_text)
+                if excludes is not None and (entry.name == "__pycache__" or any(
+                        fnmatch.fnmatch(path.as_posix(), pattern) for pattern in excludes)):
+                    continue
+                with open_at(parent, entry.name, label, False, public_text) as fd:
+                    try:
+                        with open(fd, "rb", closefd=False) as member:
+                            consume(path, member)
+                    except OSError:
+                        refuse("cannot read template file", label, public_text)
+    except OSError:
+        refuse("cannot read template directory", Path(prefix) / relative, public_text)
+
+
+def walk_templates(checkout, excludes, consume, public_text, *, supports=supports_confined_walk):
+    if not supports():
+        raise SystemExit("template source scan requires descriptor-relative no-follow support")
+    with open_at(None, checkout, "checkout", True, public_text) as root:
+        with open_at(root, "aegis_core", "aegis_core", True, public_text) as core:
+            with open_at(core, "team_templates", prefix, True, public_text) as templates:
+                walk_directory(templates, Path(), excludes, consume, public_text)
+
+
+def snapshot_sources(checkout, reviewed, public_text):
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib  # A build dependency on Python 3.9 and 3.10.
+
+    with (checkout / "pyproject.toml").open("rb") as config:
+        settings = tomllib.load(config)["tool"]["setuptools"]
+    manifest = (checkout / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
+    if not settings.get("include-package-data") or "recursive-include aegis_core *" not in manifest:
+        raise SystemExit("template snapshot requires the recursive aegis_core package-data rule")
+    excludes = settings.get("exclude-package-data", {}).get(package, [])
+
+    def save(relative, member):
+        target = reviewed / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as handle:
+            shutil.copyfileobj(member, handle, length=64 * 1024)
+        target.chmod(stat.S_IMODE(os.fstat(member.fileno()).st_mode))
+
+    walk_templates(checkout, excludes, save, public_text)
+    if not reviewed.is_dir():
+        raise SystemExit("No selected Teams templates")
+
+
+def stage_checkout(checkout, staged, reviewed):
+    staged.mkdir()
+
+    def ignore(directory, names):
+        parent = Path(directory)
+        ignored = {name for name in names if name == "__pycache__"
+                   or (fnmatch.fnmatch(name, "*.py[cod]") and (parent / name).is_file())}
+        if parent == checkout / "aegis_core":
+            ignored.add("team_templates")
+        return ignored
+
+    for name in ("aegis_cli", "aegis_core", "aegis_mcp", "aegis_sdk", "rules", "skills"):
+        shutil.copytree(checkout / name, staged / name, symlinks=True, ignore=ignore)
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile"):
+        shutil.copyfile(checkout / name, staged / name)
+    shutil.copytree(reviewed, staged / prefix)
+
+
+def compare_streams(label, name, source, member, public_text):
+    with source.open("rb") as expected:
+        while True:
+            block = expected.read(64 * 1024)
+            if member.read(len(block) or 1) != block:
+                refuse(f"{label}: template bytes differ from source", name, public_text)
+            if not block:
+                return
+
+
+def compare(label, name, source, open_member, public_text, *args):
+    try:
+        member = open_member(*args)
+        if member is None:
+            refuse(f"{label}: missing template", name, public_text)
+        with member:
+            compare_streams(label, name, source, member, public_text)
+    except (FileNotFoundError, KeyError):
+        refuse(f"{label}: missing template", name, public_text)
+    except read_errors:
+        refuse(f"{label}: cannot read template", name, public_text)
+
+
+def check_staged(staged, reviewed, expected, public_text):
+    remaining = set(expected)
+
+    def check(relative, member):
+        if relative not in remaining:
+            refuse("staged: unexpected template", relative, public_text)
+        compare_streams("staged", relative, reviewed / relative, member, public_text)
+        remaining.remove(relative)
+
+    walk_templates(staged, None, check, public_text)
+    if remaining:
+        refuse("staged: missing template", min(remaining), public_text)
+
+
+def check_archives(wheel_path, sdist_path, reviewed, expected, public_text):
+    with zipfile.ZipFile(wheel_path) as wheel, tarfile.open(sdist_path, "r:gz") as sdist:
+        first = sdist.next()
+        if first is None:
+            raise SystemExit("sdist: no archive root")
+        tar_prefix = f"{first.name.split('/', 1)[0]}/{prefix}/"
+        wheel_prefix = f"{prefix}/"
+        members = {wheel_prefix + relative.as_posix() for relative in expected}
+        for relative in expected:
+            name = relative.as_posix()
+            source = reviewed / relative
+            compare("wheel", name, source, wheel.open, public_text, wheel_prefix + name)
+            compare("sdist", name, source, sdist.extractfile, public_text, tar_prefix + name)
+        wheel_members = {item.filename for item in wheel.infolist()
+                         if not item.is_dir() and item.filename.startswith(wheel_prefix)}
+        if wheel_members != members:
+            raise SystemExit("wheel: template inventory differs from source")
+        sdist_members = {item.name for item in sdist.getmembers()
+                         if item.isfile() and item.name.startswith(tar_prefix)}
+        if sdist_members != {tar_prefix + relative.as_posix() for relative in expected}:
+            raise SystemExit("sdist: template inventory differs from source")
+    print(f"Wheel and sdist match all {len(expected)} selected source templates")
+
+
+def check_installed(reviewed, expected, public_text):
+    installed = resources.files("aegis_core").joinpath("team_templates")
+    for relative in expected:
+        resource = installed
+        for part in relative.parts:
+            resource = resource.joinpath(part)
+        compare("installed wheel", relative.as_posix(), reviewed / relative, resource.open, public_text, "rb")
+    print(f"Installed wheel matches all {len(expected)} selected source templates")
+
+
+def main():
+    verifier, phase, snapshot, *inputs = sys.argv[1:]
+    public_text = runpy.run_path(verifier)["public_text"]
+    reviewed = Path(snapshot)
+    if phase == "snapshot":
+        snapshot_sources(Path("."), reviewed, public_text)
+        return
+    if phase == "stage":
+        stage_checkout(Path.cwd(), Path(inputs[0]), reviewed)
+        return
+
+    expected = sorted(path.relative_to(reviewed) for path in reviewed.rglob("*") if path.is_file())
+    if not expected:
+        raise SystemExit("No selected Teams templates")
+    if phase == "staged":
+        check_staged(Path(inputs[0]), reviewed, expected, public_text)
+    elif phase == "archives":
+        check_archives(*inputs, reviewed, expected, public_text)
+    elif phase == "installed":
+        check_installed(reviewed, expected, public_text)
+    else:
+        raise SystemExit("unknown template verification phase")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (*read_errors, ImportError, RuntimeError, ValueError):
+        raise SystemExit("cannot complete template verification") from None
+PY
+
+    python -I "$work/check_templates.py" "$verifier" snapshot "$reviewed"
+    python -I "$work/check_templates.py" "$verifier" stage "$reviewed" "$staged"
+    python -I "$work/check_templates.py" "$verifier" staged "$reviewed" "$staged"
+    (cd "$staged" && python -m build --no-isolation --outdir "$dist")
+    python "$verifier" record "$dist"
+    python "$verifier" verify "$dist"
+    set -- "$dist"/*.whl "$dist"/*.tar.gz
+    wheel=$1
+    python -I "$work/check_templates.py" "$verifier" archives "$reviewed" "$wheel" "$2"
+
+    python -m venv "$work/venv"
+    cd "$work"
+    "$work/venv/bin/python" -I -m pip install --no-index --no-deps "$wheel"
+    "$work/venv/bin/python" -I "$work/check_templates.py" "$verifier" installed "$reviewed"
+)
+```
+
+`record` checks both archives before writing `dist/SHA256SUMS`. `verify`
+checks the recorded digests and archive contents again. Use its printed paths
+only after it exits successfully. The [validation workflow](../.github/workflows/validate.yml)
+builds and records the artifacts. The [publish workflow](../.github/workflows/publish.yml)
+downloads that artifact and verifies it before staging files for upload.
+
+### Archive admission
+
+[`verify_dist.py`](../.github/scripts/verify_dist.py) shares checks for portable
+names, member shape, namespace collisions and protected locations across both
+formats. Member shape is checked against ZIP metadata for the wheel and tar
+metadata for the sdist. The sdist applies these checks beneath its single
 validated root. Every component must match one portable grammar (ASCII letters,
 digits, and `._+-`, or an NFKC-stable letter), must not be a Windows device name
 (`CON`, `NUL`, `AUX`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`) in any case or with
 any extension. One protected-prefix table lists `aegis_core/ast/drivers/templates`,
 `aegis_core/team_templates`, `aegis_core/_data`, the package roots (`aegis_core`,
 `aegis_cli`, `aegis_mcp`, `aegis_sdk`) and the forbidden directories. That table
-supplies both the canonical spelling of every component after NFC and casefold
-and the case-folded location match checked before generic package `.py`
-admission, so a noncanonical spelling of `ast`, `drivers` or `templates` is
-refused. A second member whose case-folded
-destination collides with an admitted member is refused in both formats. Template
-files under `aegis_core/team_templates/` must have regular-file metadata, one
-unchanged normalized relative POSIX name with no trailing space or dot in any
-component, no ZIP Unicode Path extra record, no `_data` component, a `.json`,
-`.md` or `.py` suffix, and no execute bit. Directory entries must have consistent
-metadata, zero bytes and an admitted descendant. The verifier refuses special
-members, traversal, `__pycache__`, bytecode and forbidden suffixes before
-admission. Both record and verify admit `dist/` only when it holds exactly one
-regular wheel and one regular sdist: a directory, symlink, dot-prefixed extra
-archive, or any other name matching either suffix in any case is refused.
+supplies canonical component spellings and protected location matches using
+NFC and case folding before generic package `.py` admission. Within each
+parent, files and directories share one case-folded namespace, including
+directories implied by children. A case alias, a file/directory collision or a
+duplicate archive entry is refused.
 
-The namespace is empty until TA-4 moves the templates. Its installation does not
-make legacy tooling available. Each future family package must be added to the
-explicit setuptools package list. Packaging tests catch an unlisted package and
-check anchored root/nested coverage with a top-level-only negative control and
-always check the parsed exclusion patterns against source-directory-joined
-cache, bytecode and nested template paths with `fnmatch`. They also build a
-wheel from a temporary dirty checkout to verify nested assets and reject
-bytecode. The wheel regression uses available declared build dependencies and
-skips explicitly if neither the test interpreter nor its base has them; it
-never installs dependencies. Family acceptance must also build a wheel from an
-sdist and read the moved assets from that wheel with the checkout hidden.
-`tools/`, the coordinator kit, GCP/VM runners and test harnesses are not added to
-the package list. Testing and GCP/VM tooling stay local; replay and fixture
-harnesses move to `tests/support/` in their owning items.
+Template files under `aegis_core/team_templates/` must be regular files with
+normalized relative POSIX names, a `.json`, `.md` or `.py` suffix and no execute
+bit. The verifier refuses trailing spaces or dots, ZIP Unicode Path extra
+records, `_data` components within the template tree, special members,
+traversal, `__pycache__`, bytecode and forbidden suffixes. Directory entries
+must have consistent metadata, zero bytes and an admitted descendant.
+
+Ordinary sdist source files that pass the shared checks are admitted without a
+whole-tree file allowlist. The wheel uses a closed file allowlist covering the
+named driver templates, permitted `.dist-info` entries, explicit assets,
+eligible package `.py` files and admitted team templates. The wheel must contain
+the complete driver-template inventory (`TEMPLATES`), one `.dist-info` root and
+exactly one `METADATA` file bounded to 1 MiB and validated for package name,
+extras and dependency declarations.
+
+Both commands require exactly one regular wheel and one regular sdist. Extra
+entries with either archive suffix count even when dot-prefixed or differently
+cased.
+
+`tools/`, the coordinator kit, GCP/VM runners and test harnesses stay outside
+the package list. Replay and fixture harnesses move to `tests/support/` in
+their owning items.
 
 ## CLI and MCP registration pattern
 
@@ -122,6 +434,41 @@ lines. MCP annotations advertise behavior; they do not authorize an operation.
 Native commands remain explicitly `unqualified` until TA-3's owner-run real-host
 qualification record passes. TA-0 registers no new CLI or MCP surface, so these
 are acceptance requirements for the family ports rather than new runtime claims.
+
+TA-7b stores a version 2 report receipt under the user Aegis state root from
+`UserLayout.aegis_dir`, at `host-qualification/<resolved-host-id>.json`, mode
+0600 and owner UID only. Recording and reading refuse when the record path lies
+inside the workspace or the workspace lies inside the record directory. The
+adapter accepts the producer's report without a top-level host and requires
+any explicit host to match the requested kind. A report must be bounded,
+completed, producer-reported passing and non-fake. ROOT settings and permission
+entries are producer data within the bounded JSON and ROOT observation
+envelopes. Reports with roles require login data. A ROOT-only report requires
+a complete ROOT observation and null login.
+
+The receipt carries the report digest, all reported role rows, owner
+timestamp, host version and version source. ROOT-only v2 receipts carry
+`root_only: true` and `roles: {}`. Role-bearing receipts retain their existing
+fields and format. The receipt's `enforcement_claim` is `report-only`, and
+`require_qualified` always raises `HostUnqualified`. Version 1 receipts are
+refused and their bytes are left in place. The record byte budget
+`MAX_RECORD_BYTES = 6 * MAX_REPORT_BYTES + 768` applies to encoding, reads,
+validation and replacement.
+
+An injected core version reader binds writes and matching reads to one live
+version. Those operations return unqualified `receipt_recorded` and
+`receipt_current`. A different version produces `version_changed`, and a
+recording request with a matching new version can atomically replace the
+prior v2 receipt. The shipping `aegis team qualify host` always supplies an
+unavailable reader. Operations requiring a live version return unqualified
+`version_unavailable` and exit 1 without publication or renewal. Native
+version transport and positive host qualification are deferred to
+TA-7B-RUNTIME-QUALIFICATION with TA-7c and TA-3.
+
+Team prefixes before child selection follow the integration-base parser and
+its composed policies for usage, help and workspace errors. The fixed qualify
+refusal applies once argparse enters the qualify child. A dedicated team
+prefix refusal is deferred to TA-7B-TEAM-PREFIX-REFUSAL.
 
 ## Install and upgrade switch contract
 

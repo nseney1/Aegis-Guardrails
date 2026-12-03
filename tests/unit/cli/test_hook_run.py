@@ -14,15 +14,21 @@ Payload shapes follow the host docs (cited in tests/unit/core/test_hook_events.p
 """
 from __future__ import annotations
 
+import ast
+import codecs
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import gc
+import io
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+from threading import Barrier
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -405,21 +411,210 @@ def test_an_oversized_payload_is_not_read_and_exits_0(ws, capsys, monkeypatch):
     assert _run(capsys, "claude-code", payload) == (0, "", "")
 
 
-def test_a_stdin_stream_is_read_up_to_the_cap_and_no_further(ws, capsys, monkeypatch):
-    """A payload of exactly MAX_PAYLOAD_BYTES is read whole and decided; one byte more is
-    oversized and allowed unread, even when its first MAX_PAYLOAD_BYTES are a payload."""
-    import io
+class RecordingHookStdin(io.BytesIO):
+    """Record the arguments passed to the binary stream's read method."""
 
-    body = json.dumps(claude(ws, "Bash", {"command": "git push --force"})).encode("utf-8")
-    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", len(body) + 8)
-    exact = body + b" " * 8
-    assert pretool.run_pre_tool("claude-code", io.BytesIO(exact), {}, now=NOW) == 2
-    assert pretool.run_pre_tool("claude-code", io.BytesIO(exact + b" "), {}, now=NOW) == 0
-    assert pretool.run_pre_tool("claude-code", io.BytesIO(body), {}, now=NOW) == 2
-    huge = io.BytesIO(exact + b" " * 1000)
-    assert pretool.run_pre_tool("claude-code", huge, {}, now=NOW) == 0
-    assert huge.tell() == len(exact) + 1  # the cap plus one byte, never the rest
-    capsys.readouterr()
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.read_sizes = []
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+# The reader may return only the original bytes after checking their length.
+# The caller templates permit arbitrary work only after accepting those bytes.
+_BOUNDED_READER = """
+data = payload if isinstance(payload, bytes) else payload.read(MAX_PAYLOAD_BYTES + 1)
+return None if data is None or len(data) > MAX_PAYLOAD_BYTES else data
+"""
+_STDIN_CALLERS = {
+    "runtime": {
+        "_run_safety_gate": """
+workspace = Path(args.workspace) if getattr(args, "workspace", None) else Path.cwd()
+cmd = getattr(args, "cmd", None)
+payload = None
+if cmd is None:
+    from aegis_cli.hooks.pretool import read_hook_payload
+    try:
+        stdin = sys.stdin
+        stream = getattr(stdin, "buffer", None)
+        if stream is not None and not stdin.isatty():
+            raw = read_hook_payload(stream)
+            if raw:
+                ...
+    except Exception:
+        pass
+rc, res = run_safety_gate(cmd=cmd, payload=payload, workspace=workspace)
+print(json.dumps(res))
+return rc
+""",
+    },
+    "pretool": {
+        "run_hook_run": """
+try:
+    if getattr(args, "event", None) not in EVENTS:
+        return EXIT_ALLOW
+    stdin = getattr(sys.stdin, "buffer", None)
+    if stdin is None:
+        return EXIT_ALLOW
+    return run_pre_tool(str(getattr(args, "host", None) or ""), stdin, os.environ)
+except BaseException:
+    return EXIT_ALLOW
+""",
+        "run_pre_tool": """
+try:
+    with _deadline(DEADLINE_SECONDS), redirect_stdout(io.StringIO()):
+        try:
+            data = read_hook_payload(payload)
+            if data is None:
+                return EXIT_ALLOW
+            decision = _decide(host, data, environ, now)
+        except BaseException:
+            return EXIT_ALLOW
+        ...
+except BaseException:
+    return EXIT_ALLOW
+""",
+    },
+}
+_DECODE_SPELLINGS = {
+    "method": 'decoded_stdin.append(data.decode("utf-8", "replace"))',
+    "str": 'decoded_stdin.append(str(data, "utf-8", "replace"))',
+    "codecs": 'decoded_stdin.append(codecs.decode(data, "utf-8", "replace"))',
+    "text-wrapper": """
+with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as text:
+    decoded_stdin.append(text.read())
+""",
+}
+STDIN_DECODE_CASES = pytest.mark.parametrize("decode, suffix", [
+    pytest.param(spelling, suffix, id=f"{name}-{shape}")
+    for name, spelling in _DECODE_SPELLINGS.items()
+    for shape, suffix in (("oversized-valid", b" "), ("oversized-invalid", b"\xff"), ("exact-limit", b""))
+])
+
+
+def _matches_stdin_source(actual, expected):
+    """Match the AST with a trailing ellipsis allowing a statement-list suffix."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        if (expected and isinstance(expected[-1], ast.Expr)
+                and isinstance(expected[-1].value, ast.Constant)
+                and expected[-1].value.value is Ellipsis):
+            expected = expected[:-1]
+            actual = actual[:len(expected)]
+        return len(actual) == len(expected) and all(
+            _matches_stdin_source(node, pattern) for node, pattern in zip(actual, expected)
+        )
+    if isinstance(expected, ast.AST):
+        return _matches_stdin_source(
+            [value for _, value in ast.iter_fields(actual)],
+            [value for _, value in ast.iter_fields(expected)],
+        )
+    return actual == expected
+
+
+def _stdin_function_body(function):
+    return function.body[1:] if ast.get_docstring(function) is not None else function.body
+
+
+def _assert_bounded_reader(function):
+    assert _matches_stdin_source(_stdin_function_body(function), ast.parse(_BOUNDED_READER).body), (
+        "the binary reader must check length before allowing any use of the bytes"
+    )
+
+
+def stdin_reader_variants(caller, decode):
+    """Check the product path and build the same reader with an early decode."""
+    source = ast.parse(Path(caller.__file__).read_text(encoding="utf-8"))
+    functions = {node.name: node for node in source.body if isinstance(node, ast.FunctionDef)}
+    for name, expected in _STDIN_CALLERS[caller.__name__.rsplit(".", 1)[-1]].items():
+        assert _matches_stdin_source(_stdin_function_body(functions[name]), ast.parse(expected).body), (
+            f"{caller.__name__}.{name} must accept only length-checked stdin"
+        )
+    source = ast.parse(Path(pretool.__file__).read_text(encoding="utf-8"))
+    reader = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "read_hook_payload")
+    _assert_bounded_reader(reader)
+    reader.body[-1:-1] = ast.parse(decode).body
+    with pytest.raises(AssertionError, match="must check length before allowing any use of the bytes"):
+        _assert_bounded_reader(reader)
+    module = ast.Module(body=[reader], type_ignores=[])
+    decoded_stdin = []
+    namespace = dict(vars(pretool), codecs=codecs, decoded_stdin=decoded_stdin)
+    exec(compile(module, "<early stdin decode>", "exec"), namespace)
+    return pretool.read_hook_payload, namespace["read_hook_payload"], decoded_stdin
+
+
+@STDIN_DECODE_CASES
+def test_stdin_size_guard_precedes_every_decode_spelling(ws, capsys, monkeypatch, decode, suffix):
+    payload = claude(ws, "Bash", {"command": "git push --force"})
+    body = json.dumps(payload).encode("utf-8")
+    limit = len(body)
+    data = body + suffix
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    monkeypatch.setattr(pretool, "os", SimpleNamespace(path=os.path, environ={"AEGIS_WORKSPACE": str(ws)}))
+    product, early_decode, decoded_stdin = stdin_reader_variants(pretool, decode)
+    args = SimpleNamespace(event="pre-tool", host="claude-code")
+    block = ("guard_match", "claude-code", "block", {"tier": "block", "action": "block", "rule": "git-push-force"})
+
+    for calls, reader in enumerate((product, early_decode), start=1):
+        monkeypatch.setattr(pretool, "read_hook_payload", reader)
+        with RecordingHookStdin(data) as stream:
+            monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
+            code = pretool.run_hook_run(args)
+            assert stream.read_sizes == [limit + 1]
+        out, err = capsys.readouterr()
+        if suffix:
+            assert (code, out, err) == (0, "", "")
+            assert _events(ws) == []
+        else:
+            assert (code, out) == (2, "")
+            assert err.startswith("aegis: blocked git-push-force:")
+            assert _events(ws) == [block] * calls
+        assert decoded_stdin == ([] if calls == 1 else [data.decode("utf-8", "replace")])
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "multibyte", "invalid-json", "invalid-utf8"])
+def test_a_stdin_stream_is_read_up_to_the_cap_and_no_further(ws, capsys, monkeypatch, encoding):
+    payload = claude(ws, "Bash", {"command": "git push --force"})
+    payload["session_id"] = "é" if encoding == "multibyte" else "marker"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if encoding == "invalid-json":
+        body = body[:-1]
+    if encoding == "invalid-utf8":
+        body = body.replace(b"marker", b"\xff")
+    limit = len(body) + 8
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    monkeypatch.setattr(pretool, "os", SimpleNamespace(path=os.path, environ={"AEGIS_WORKSPACE": str(ws)}))
+    args = SimpleNamespace(event="pre-tool", host="claude-code")
+    blocks = []
+    for size in (limit - 1, limit, limit + 1, limit + 100):
+        with RecordingHookStdin(body.ljust(size)) as stream:
+            monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
+            code = pretool.run_hook_run(args)
+            assert stream.tell() == min(size, limit + 1)
+            if size > limit:
+                assert stream.read_sizes == [limit + 1], "oversized stdin must use one bounded read"
+        out, err = capsys.readouterr()
+        if size <= limit and encoding in ("ascii", "multibyte"):
+            assert (code, out, err) == (
+                2, "", "aegis: blocked git-push-force: force push (--force, -f, --force-with-lease) "
+                "overwrites the remote branch. If it is intended, ask the user to run it.\n",
+            )
+            blocks.append(("guard_match", "claude-code", "block",
+                           {"tier": "block", "action": "block", "rule": "git-push-force"}))
+        else:
+            assert (code, out, err) == (0, "", "")
+        assert _events(ws) == blocks
+
+    stream = io.BytesIO()
+    stream.close()
+    monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
+    assert pretool.run_hook_run(args) == 0
+    assert capsys.readouterr() == ("", "")
+    assert _events(ws) == blocks
 
 
 @pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt(), SystemExit(2), MemoryError()])
@@ -478,7 +673,7 @@ def test_the_deadline_leaves_the_callers_timer_and_handler_as_they_were(ws, caps
 
 # ── through the CLI ──────────────────────────────────────────────────────────
 
-def _cli(args, payload, cwd, home, extra_env=None, timeout=60):
+def _cli(args, payload, cwd, home, extra_env=None, timeout=60, *, action="run"):
     env = dict(os.environ)
     env.update({"HOME": str(home), "USERPROFILE": str(home)})
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO), env.get("PYTHONPATH", "")) if p)
@@ -486,7 +681,7 @@ def _cli(args, payload, cwd, home, extra_env=None, timeout=60):
         env.pop(key, None)
     env.update(extra_env or {})
     data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-    return subprocess.run([sys.executable, "-m", "aegis_cli", "hook", "run", *args], input=data, cwd=str(cwd),
+    return subprocess.run([sys.executable, "-m", "aegis_cli", "hook", action, *args], input=data, cwd=str(cwd),
                           env=env, capture_output=True, timeout=timeout)
 
 
@@ -501,6 +696,43 @@ def test_the_cli_blocks_with_exit_2_and_nothing_on_stdout(ws, home):
     proc = _cli(["pre-tool", "--host", "claude-code"], claude(ws, "Bash", {"command": "git clean -fdx"}), ws, home)
     assert (proc.returncode, proc.stdout) == (2, b"")
     assert proc.stderr.decode().startswith("aegis: blocked git-clean-force")
+
+
+def test_the_cli_retries_after_concurrent_unusable_stdin(ws, home):
+    ready = Barrier(2, timeout=5)
+    reason = "Unable to parse command — requesting confirmation"
+
+    def run_manual_gate():
+        ready.wait()
+        bad = _cli([], b"\xff", ws, home, action="safety-gate")
+        assert (bad.returncode, json.loads(bad.stdout), bad.stderr) == (
+            0, {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}, b"",
+        )
+        good = _cli([], {"toolCall": {"args": {"CommandLine": "echo retry"}}}, ws, home, action="safety-gate")
+        assert (good.returncode, json.loads(good.stdout), good.stderr) == (0, {"decision": "allow"}, b"")
+
+    def run_registered_hook():
+        argv = ["pre-tool", "--host", "codex-cli"]
+        ready.wait()
+        bad = _cli(argv, b"\xff", ws, home)
+        assert (bad.returncode, bad.stdout, bad.stderr) == (0, b"", b"")
+        good = _cli(argv, codex(ws, "Bash", "git push --force"), ws, home)
+        assert (good.returncode, good.stdout) == (2, b"")
+        assert good.stderr.decode().startswith("aegis: blocked git-push-force:")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        manual = pool.submit(run_manual_gate)
+        registered = pool.submit(run_registered_hook)
+        manual.result()
+        registered.result()
+
+    rows = (ws / ".aegis" / "state" / "gate_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [(row["command"], row["decision"], row.get("reason")) for row in map(json.loads, rows)] == [
+        ("", "BLOCKED", reason), ("echo retry", "ALLOWED", None),
+    ]
+    assert _events(ws, "guard_match") == [
+        ("guard_match", "codex-cli", "block", {"tier": "block", "action": "block", "rule": "git-push-force"}),
+    ]
 
 
 @pytest.mark.parametrize("route", ["write", "direct-patch", "shell", "pure-patch", "compound-patch"])
@@ -790,7 +1022,9 @@ def test_a_scan_rows_time_is_read_as_strptime_reads_it(ws, capsys, stamp, counts
 # moved the ordinary-Git cache policy out of aegis_core.pathlookup into aegis_core.pathlookup_gitcache (moved code).
 # Reviewed PROPOSAL-CLEAN-DELETED-VIEW round 3c: the pattern leaf adds one module;
 # coordinator importtime measured 3.6-6.4 ms of regex compilation moved from the secret-masking module.
-_HOOK_MODULES_MAX, _HOOK_AEGIS_MODULES_MAX = 130, 30
+# Reviewed GITSAFE-LOSSLESS-PATHS: aegis_core.git_path_codec adds one module for
+# lossless Git path decoding during busy-log event layout.
+_HOOK_MODULES_MAX, _HOOK_AEGIS_MODULES_MAX = 130, 31
 
 
 @pytest.mark.parametrize("covered", [True, False], ids=["deep-scan-row", "no-scan-row"])

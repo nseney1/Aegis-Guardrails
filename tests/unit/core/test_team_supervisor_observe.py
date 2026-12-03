@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -195,6 +196,110 @@ def test_credits_capacity(tmp_path, services, credits, state):
     rows = observations(run(tmp_path, profile("credits"), reader))
     assert rows["capacity"]["state"] == state
     assert rows["usage"]["hosts"][0]["usage"] == {"credits_left": credits}
+
+
+def test_plural_window_observation_reports_the_weekly_limit(tmp_path, services):
+    snapshot = {"windows": {
+        "5h": {"used_pct": 10, "resets_at": "1970-01-01T05:00:00Z"},
+        "7d": {"used_pct": 100, "resets_at": "1970-01-08T00:00:00Z"},
+    }, "tokens": 40, "runs": 2}
+    reader = adapter(pair=True)
+    reader.snapshots["primary"] = snapshot
+    rows = observations(run(tmp_path, profile(pair=True), reader))
+    assert rows["usage"]["state"] == "known"
+    assert rows["usage"]["hosts"][0] == {
+        "host": "primary", "state": "known", "source": "subscription-window", "usage": snapshot,
+    }
+    assert rows["capacity"] == {"state": "at_limit", "hosts": [
+        {"host": "primary", "state": "at_limit"},
+        {"host": "review", "state": "available"},
+    ]}
+    assert reader.calls == [(host, "subscription-window") for host in ("primary", "review")]
+
+
+@pytest.mark.parametrize("short", ["absent", "expires"])
+def test_plural_window_observation_preserves_partial_evidence_and_known_blockers(tmp_path, services, short):
+    resolved = team_profile.resolve(preset="pair", repo={"model_settings": {"capacity": {
+        "primary": {"usage_source": "subscription-window", "window_thresholds": {
+            "5h": {}, "7d": {"hold_pct": 95},
+        }},
+        "review": {"usage_source": "subscription-window"},
+    }}})
+
+    def observe_window(used, now=100, *, renew=False):
+        windows = {"7d": {"used_pct": used, "resets_at": "1970-01-08T00:00:00Z"}}
+        if short == "expires" or renew:
+            reset = "1970-01-01T05:00:00Z" if renew else "1970-01-01T00:01:40Z"
+            windows["5h"] = {"used_pct": 10, "resets_at": reset}
+        snapshot = {"windows": windows}
+        reader = adapter(pair=True)
+        reader.snapshots["primary"] = snapshot
+        rows = observations(run(tmp_path, resolved, reader, now=now))
+        assert reader.calls == [(host, "subscription-window") for host in ("primary", "review")]
+        assert rows["usage"]["hosts"][0]["usage"] == snapshot
+        return rows
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        limited = workers.submit(observe_window, 95)
+        incomplete = workers.submit(observe_window, 94)
+        held, clear = limited.result(timeout=5), incomplete.result(timeout=5)
+
+    for rows, capacity in ((held, "at_limit"), (clear, "unknown")):
+        assert rows["usage"]["state"] == rows["usage"]["hosts"][0]["state"] == "unknown"
+        assert rows["usage"]["hosts"][0]["source"] == "subscription-window"
+        assert rows["capacity"]["state"] == rows["capacity"]["hosts"][0]["state"] == capacity
+        assert rows["capacity"]["hosts"][1] == {"host": "review", "state": "available"}
+
+    retried = observe_window(94, now=101, renew=True)
+    assert retried["usage"]["state"] == retried["usage"]["hosts"][0]["state"] == "known"
+    assert retried["capacity"]["state"] == retried["capacity"]["hosts"][0]["state"] == "available"
+    if short == "expires":
+        before_reset = observe_window(94, now=99)
+        assert before_reset["usage"]["state"] == "known"
+        assert before_reset["capacity"]["state"] == "available"
+
+
+@pytest.mark.parametrize("policy,baseline", [
+    ("default", ("available", "available", "available")),
+    ("override", ("at_limit", "unknown", "unknown")),
+    ("legacy", ("at_limit", "at_limit", "at_limit")),
+    ("multiple", ("at_limit", "at_limit", "at_limit")),
+])
+def test_supervisor_keeps_direct_capacity_parity_across_reset(tmp_path, services, policy, baseline):
+    reset = "1970-01-01T00:01:40Z"
+    later_reset = "1970-01-08T00:00:00Z"
+    short = {"used_pct": 95, "resets_at": reset}
+    long = {"used_pct": 80, "resets_at": later_reset}
+    config = {"usage_source": "subscription-window"}
+    snapshot = {"windows": {"5h": short, "7d": long}}
+    if policy == "override":
+        config["window_thresholds"] = {"5h": {"hold_pct": 95}}
+    elif policy == "legacy":
+        config["thresholds"] = {"hold_pct": 95}
+        snapshot = {"window": short}
+    elif policy == "multiple":
+        config["window_thresholds"] = {"5h": {}}
+        short["used_pct"] = long["used_pct"] = 100
+    body = team_profile.resolve(repo={"model_settings": {"capacity": {"primary": config}}})
+    reader = team_hosts.FakeUsageAdapter({"primary": snapshot})
+    for now, expected in zip((99, 100, 101), baseline):
+        service = team_hosts.HostCapacity(body, adapter=reader, now=datetime.fromtimestamp(now, timezone.utc))
+        decision = service.check("primary", "writer")
+        direct_row, direct_state = service.writer_capacity()[0]
+        rows = observations(run(tmp_path, body, reader, now=now))
+        assert rows["capacity"]["state"] == direct_state == expected
+        usage_status = "unknown" if policy in ("override", "multiple") and now >= 100 else "known"
+        assert rows["usage"]["state"] == direct_row["usage_status"] == usage_status
+        assert rows["usage"]["hosts"][0]["usage"] == direct_row["usage"] == snapshot
+        assert decision["decision"] == ("hold" if expected == "at_limit" else "go")
+        if expected == "at_limit":
+            blocking_reset = later_reset if policy == "multiple" else reset
+            assert decision["next_action"] == f"Wait for the window reset at {blocking_reset}; rerun this check."
+        rows["usage"]["hosts"][0]["usage"].clear()
+        retried = observations(run(tmp_path, body, reader, now=now))
+        assert retried["usage"]["hosts"][0]["usage"] == snapshot
+        assert retried["capacity"] == rows["capacity"]
+    assert reader.calls == [("primary", "subscription-window")] * 9
 
 
 @pytest.mark.parametrize("source", ["none", "missing", "bad", "raises"])

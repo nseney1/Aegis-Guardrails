@@ -386,7 +386,10 @@ def _stale(storage, directory):
     info = _stat(directory, ".write.lock", busy=True)
     _private(info)
     try:
-        raw = storage.read(storage.root / ".write.lock", parent=directory, key=_key_info(info))
+        try:
+            raw = storage.read(storage.root / ".write.lock", parent=directory, key=_key_info(info))
+        except FileNotFoundError:
+            raise WorkspaceRefusal("busy") from None
         record = strict_json(raw)
         fields(record, {"pid", "created_at", "grant_id", "dev", "ino", "identity", "released"})
         matching(record["grant_id"], re.compile(r"[0-9a-f]{32}"), "lock grant")
@@ -439,7 +442,10 @@ class WorkspaceStore:
                         require(attempt == 0, reason="busy")
                         key = _stale(self.storage, directory)
                         require(_key_info(_stat(directory, ".write.lock", busy=True)) == key, reason="busy")
-                        os.unlink(".write.lock", dir_fd=directory)
+                        try:
+                            os.unlink(".write.lock", dir_fd=directory)
+                        except FileNotFoundError:
+                            raise WorkspaceRefusal("busy") from None
             self._local.locked, self._local.committed, self._local.warnings = True, False, []
             record = None
             try:
@@ -556,6 +562,8 @@ class WorkspaceStore:
         _record(data)
         bounded_tree(data)
         require(ledger.seq < MAX_RECORDS, reason="too_large")
+        # Publication and the returned event keep this snapshot, not the caller's containers.
+        data = deepcopy(data)
         schema = SUPERSEDE_EVENT_SCHEMA if kind == "request" and "supersedes" in data else EVENT_SCHEMA
         event = {"schema": schema, "seq": ledger.seq + 1, "at": timestamp(), "kind": kind, "data": data}
         event = _events.validate_envelope(

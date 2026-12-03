@@ -33,6 +33,7 @@ from tests.helpers_reviewed_sources import (
 )
 
 from aegis_cli.hooks.redaction import redact_secrets
+from aegis_core.redaction import redact_command_secrets
 from aegis_core import insights as insight_module
 from aegis_core.gitsafe_policy import LOCAL_ENV
 from aegis_core.insights import redact_insight_text
@@ -48,6 +49,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_cli/doctor_git_report.py",
     "aegis_cli/hooks/redaction.py",
     "aegis_cli/language_capabilities.py",
+    "aegis_cli/manager_adjudication.py",
     "aegis_cli/status.py",
     "aegis_cli/team.py",
     "aegis_cli/ui/theme.py",
@@ -68,8 +70,10 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_core/team_board.py",
     "aegis_core/team_claims.py",
     "aegis_core/team_custody_checks.py",
+    "aegis_core/team_gate.py",
     "aegis_core/team_git.py",
     "aegis_core/team_jobs_recipes.py",
+    "aegis_core/team_land_plan.py",
     "aegis_core/team_mailbox_primitives.py",
     "aegis_core/team_paths.py",
     "aegis_core/team_profile_display.py",
@@ -98,6 +102,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "tests/unit/core/test_primitives.py",
     "tests/unit/core/test_proposals_store.py",
     "tests/unit/core/test_redaction.py",
+    "tests/unit/core/test_team_gate.py",
     "tests/unit/core/test_team_queue.py",
     "tests/unit/verification/test_redaction_parity.py",
     "tests/unit/verification/test_scanners.py",
@@ -1399,6 +1404,42 @@ def test_a_line_with_two_secrets_loses_both():
     assert redact_secrets(line) == "deploy --a ghp_REDACTED --b AKIA_REDACTED --next"
     assert redact_insight_text(line) == "deploy --a [REDACTED_VCS_TOKEN] --b [REDACTED_AWS] --next"
     assert _scan(line) == [("aws-access-key-id", "gate", snippet), ("github-pat", "gate", snippet)]
+
+
+def test_hook_redaction_withholds_a_candidate_at_an_incomplete_control_boundary():
+    from aegis_core.redaction import MAX_LINE_LENGTH
+
+    key = _samples()["aws-access-key-id"]
+    command = f"echo {key[:8]}\x1b[" + "7" * (MAX_LINE_LENGTH + 1) + f"m{key[8:]} --after"
+
+    assert redact_secrets(command) == "echo ..."
+
+
+@pytest.mark.parametrize("suffix", ["", "\x1b[0m"], ids=["plain-suffix", "control-suffix"])
+def test_hook_redaction_keeps_its_assignment_mask_when_repeated(suffix: str):
+    key = _samples()["aws-access-key-id"]
+    command = f"echo token={key[:4]}\r{key[4:]} --after{suffix}"
+
+    masked = redact_secrets(command)
+
+    assert redact_secrets(masked) == masked
+    # ROUND-1g ruling: stored text ends at the first ESC, and "after" at that cut is withheld by the existing marker.
+    if suffix:
+        assert masked == "echo token=REDACTED --..."
+        assert "\x1b" not in masked
+    else:
+        assert masked == "echo token=REDACTED --after"
+
+
+def test_core_and_gate_sinks_differ_on_the_same_c1_command():
+    """ROUND-1h: whole-field replacement keeps the field; the gate cuts at the first C1."""
+    prefix = "AK" + "IA"
+    token = _samples()["github-pat"]
+    command = f"echo {prefix}\x80{token} --after"
+
+    assert redact_command_secrets(command) == f"echo {prefix}\x80ghp_REDACTED --after"
+    assert redact_secrets(command) == "echo ..."
+    assert token not in redact_secrets(command)
 
 
 # ── One definition, at L0 ─────────────────────────────────────────────────────
