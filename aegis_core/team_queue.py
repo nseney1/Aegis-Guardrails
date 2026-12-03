@@ -27,6 +27,7 @@ __all__ = [
     "descriptor_supported", "valid_workspace_spelling", "valid_key", "valid_lane", "valid_revision",
     "check_capabilities", "normalize_branch", "parse_item", "list_argument_refusal", "refusal", "add", "list", "claim",
     "release", "unclaim", "done", "audit", "compact",
+    "read_assignments",
 ]
 
 MAX_BYTES = 1048576
@@ -886,6 +887,27 @@ def list(root, *, capabilities=None, include_done=False, view="full", now=None):
     if invalid is not None:
         return invalid
     return _run(root, "list", now, capabilities=capabilities, include_done=include_done, view=view)
+
+
+def read_assignments(root, *, now, lane=None):
+    """Return bounded raw claim evidence for a trusted caller's read-only join.
+
+    Apply the queue decoder and expiry rules without scheduling or rendering.
+    The caller owns repository identity checks and must screen displayed fields.
+    """
+    _require(type(now) is int and 0 <= now <= 4102444800, "invalid_arguments")
+    _require(lane is None or valid_lane(lane), "invalid_arguments")
+    state = _state(_root(root))
+    if "unclaim" in state:
+        raise QueueRefusal("unclaim_recovery_required")
+    assignments = {}
+    for identifier, row in state["items"].items():
+        if row["state"] == "claimed" and (lane is None or row["lane"] == lane):
+            assignments[identifier] = {
+                "id": identifier, "title": row["item"]["title"], "revision": row["revision"],
+                "lane": row["lane"], "branch": row.get("branch"), **_item_state(row, now),
+            }
+    return assignments
 
 
 def compact(root, *, now=None, caller=None):
