@@ -25,9 +25,9 @@ lineage:
 ---
 ## Do
 
-When a check refuses because of ambient input (environment variables, inherited descriptors, configuration found on the host), carry the refused names, never their values, through every wrapper to the error the caller sees. A wrapper that maps the refusal to its own error type keeps the names.
+When a check refuses because of ambient input (environment variables, inherited descriptors, configuration found on the host), carry the refused names, never their values, through every wrapper to the error the caller sees.
 
-Add a test for each such refusal that triggers it through the public caller and asserts that the names are in the caller's error. Cover names that the check refuses by class as well as by prefix: a program-selecting variable such as `PYTHONPATH` is refused by the same strict check as a Git variable, and nothing in a bare code tells the reader which one it was.
+A wrapper that maps the refusal to its own error type keeps the names. Add a test for each such refusal that triggers it through the public caller and asserts that the names are in the caller's error. Cover names that the check refuses by class as well as by prefix: a program-selecting variable such as `PYTHONPATH` is refused by the same strict check as a Git variable, and nothing in a bare code tells the reader which one it was.
 
 A test runner must give the code under test the environment that code accepts. Do not export interpreter or tool path variables into a process that runs strict Git operations; pass import paths another way.
 
