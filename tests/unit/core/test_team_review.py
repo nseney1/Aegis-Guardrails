@@ -1,7 +1,9 @@
 """Public evidence contract for review observations."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 import json
+import secrets
 import shutil
 from threading import Barrier
 from types import MappingProxyType
@@ -1507,3 +1509,205 @@ def test_canonical_refusal_requires_completed_brief_seen_launch(report, launch, 
     bound = _bind_checked(ledger, report, launch=launch)
     assert (bound["round"]["parsed_verdict"], bound["round"]["effective_gate"]) == (parsed, "hold")
     _refused(_vote(ledger, bound), "incomplete_evidence")
+
+
+def _hold(result, round_id):
+    return next(hold for hold in result["record"]["holds"] if hold["round_id"] == round_id)
+
+
+def _signed_disposition(result, round_id, action, key, *, items=(), basis=None):
+    hold = _hold(result, round_id)
+    target = (hold["review_object"], round_id, hold["owner"], result["record"]["generation"])
+    fields = {name: hold[name] for name in ("tree", "evidence_version", "incarnation")}
+    ruling = "Checked against the orchard review record."
+    body = ["aegis.team.review.disposition/v1", *target, *fields.values(), action, ruling, items, basis]
+    raw = json.dumps(body, separators=(",", ":")).encode("ascii")
+    return target, dict(fields, action=action, ruling=ruling, items=items, basis=basis,
+                        signature=hmac.digest(key, raw, "sha256").hex())
+
+
+def _managed_pair(report=REPORT, *, launch=None, proof=PROOF, policy=None, copy=None, number=1):
+    keys = {name: secrets.token_bytes(32) for name in ("owner-a", "owner-b")}
+    ledger = review.ReviewLedger(owner_keys=keys)
+    first = _vote(ledger, _bind_checked(ledger, policy=policy, identity=_round(number)))
+    peer = _bind_checked(ledger, report, launch=_launch(family="beta") if launch is None else launch,
+                        verified=proof, policy=policy, copy_evidence=copy,
+                        identity=_round(number, 2, round_id="peer", owner="owner-b"))
+    return ledger, keys, first, peer
+
+
+@pytest.mark.parametrize("field", ["launch", "verification", "both"])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_no_retry(field, replacement):
+    ledger, _, first, peer = _managed_pair()
+    attempt = "e" * 64
+    launch = _launch(family="beta" if replacement else "gamma")
+    proof = dict(PROOF)
+    if field in ("launch", "both"):
+        launch["attempt_id"] = attempt
+    if field in ("verification", "both"):
+        proof["attempt_id"] = attempt
+    identity = _round(generation=3, round_id="peer" if replacement else "alternate", owner="owner-b")
+    replaces = peer["round"]["evidence_version"] if replacement else None
+    for _ in range(2):
+        refused = _bind_checked(ledger, REPORT[:-1], launch=launch, verified=proof, identity=identity, replaces=replaces)
+        _refused(refused, "invalid_input")
+        assert attempt not in json.dumps(refused)
+    current = review.review_record(ledger, OBJECT)["record"]
+    assert current == peer["record"]
+    assert current["votes"] == first["record"]["votes"]
+
+
+@pytest.mark.parametrize("state", ["checked", "unchecked", "cancelled", "unavailable", "incomplete"])
+@pytest.mark.parametrize("tree,number", [(TREE, 2), (OTHER_TREE, 1), (OTHER_TREE, 2)])
+def test_no_rollover(state, tree, number):
+    launch = _launch(family="beta", state=state if state in ("cancelled", "unavailable") else "completed")
+    report = b"VERDICT: INCOMPLETE" if state == "incomplete" else REPORT
+    ledger, _, first, peer = _managed_pair(report, launch=launch, proof=None if state == "unchecked" else PROOF)
+    current = _vote(ledger, peer) if state == "checked" else peer
+    generation = current["record"]["generation"]
+    conflict = _round(number, generation, round_id="later", owner="owner-b")
+    separate = _round(number, review_object="separate", owner="owner-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        conflict_result = pool.submit(_bind, ledger, tree=tree, identity=conflict)
+        separate_result = pool.submit(_bind, ledger, tree=tree, identity=separate)
+        _refused(conflict_result.result(timeout=5), "stale_report")
+        assert separate_result.result(timeout=5)["effect"] == "bound"
+    _refused(_bind(ledger, tree=tree, identity=conflict), "stale_report")
+    assert review.review_record(ledger, OBJECT)["record"] == current["record"]
+    assert first["record"]["votes"][0] in current["record"]["votes"]
+
+
+def test_managed_first_bind_pins_epoch_under_concurrent_submissions():
+    ledger = review.ReviewLedger(owner_keys={"owner-a": secrets.token_bytes(32)})
+    barrier = Barrier(2, timeout=5)
+
+    def bind(tree, number):
+        barrier.wait()
+        return _bind(ledger, tree=tree, identity=_round(number))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(bind, TREE, 1)
+        second = pool.submit(bind, OTHER_TREE, 2)
+        results = (first.result(timeout=5), second.result(timeout=5))
+    winner, = [result for result in results if result["effect"] == "bound"]
+    loser, = [result for result in results if result["refused"]]
+    _refused(loser, "stale_report")
+    other_tree, other_number = (OTHER_TREE, 2) if winner["round"]["tree"] == TREE else (TREE, 1)
+    _refused(_bind(ledger, tree=other_tree, identity=_round(other_number, generation=1)), "stale_report")
+    assert review.review_record(ledger, OBJECT)["record"] == winner["record"]
+
+
+@pytest.mark.parametrize("action", ["notify", "release", "waive", "withhold"])
+def test_no_settle(action):
+    key = secrets.token_bytes(32)
+    ledger = review.ReviewLedger(owner_keys={"owner-a": key})
+    policy = dict(review.DEFAULT_POLICY, require_cross_family=action in ("notify", "waive"))
+    first = _vote(ledger, _bind_checked(ledger, policy=policy))
+    target, signed = _signed_disposition(first, "round-1", action, key)
+    fields = {name: signed[name] for name in ("tree", "evidence_version", "incarnation", "ruling", "signature")}
+
+    def settle():
+        if action == "notify":
+            return review.notify_waiter(ledger, *target, **fields)
+        if action == "release":
+            return review.release_hold(ledger, *target, **fields)
+        if action == "waive":
+            return review.authorize_waiver(ledger, *target[:3], first["round"]["report_sha256"],
+                                           deferred_items=(), known_items=(), covers="cross_family",
+                                           expected_generation=target[3], **fields)
+        return review.settle_review(ledger, *target, **signed)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for result in pool.map(lambda _: settle(), range(2), timeout=5):
+            _refused(result, "unauthorized_disposition")
+            assert "coordinator" in result["next_action"]
+    assert review.review_record(ledger, OBJECT)["record"] == first["record"]
+    assert _hold(first, "round-1")["state"] == "open"
+
+
+@pytest.mark.parametrize("model", [None, "model-b"])
+def test_stop_stays(model):
+    stop = _launch(family="beta", model=model, state="content_filter")
+    damaged = {"ok": False, "tree": TREE, "manifest_sha256": "1" * 64}
+    ledger, _, first, observed = _managed_pair(launch=stop, copy=damaged)
+    record = observed["record"]
+    generation = record["generation"]
+    version = observed["round"]["evidence_version"]
+    identity = _round(generation=generation, round_id="peer", owner="owner-b")
+    result = _bind_checked(ledger, launch=stop, identity=identity, copy_evidence=damaged)
+    assert result["effect"] == "already"
+    assert result["record"]["attempts"] == record["attempts"]
+    assert record["attempts"][0]["model"] == model
+    assert record["attempts"][0]["state"] == "content_filter"
+    assert observed["round"]["gate_reason"] == "policy_stop"
+    assert "coordinator" in observed["next_action"]
+    assert not observed["round"]["eligible_retry"]
+    _refused(_vote(ledger, observed), "incomplete_evidence")
+    _refused(_bind_checked(ledger, launch=_launch(family="beta"), identity=identity,
+                           replaces=version, copy_evidence=damaged), "incomplete_evidence")
+    _refused(_repair(ledger, observed, {**damaged, "ok": True}), "incomplete_evidence")
+    _refused(_bind(ledger, tree=OTHER_TREE, identity=_round(2, generation)), "stale_report")
+    assert review.review_record(ledger, OBJECT)["record"] == record
+    assert record["votes"] == first["record"]["votes"]
+
+
+@pytest.mark.parametrize("action", ["defer", "waive_cap", "waive_both", "refute", "retry", "reverse", "restore"])
+def test_no_recovery(action):
+    report = b"VERDICT: REQUEST CHANGES" if action != "retry" else b"VERDICT: INCOMPLETE"
+    policy = dict(review.DEFAULT_POLICY, review_cap=1, require_cross_family=action == "waive_both")
+    ledger, keys, first, observed = _managed_pair(report, policy=policy, number=2)
+    if action != "retry":
+        observed = _vote(ledger, observed)
+    options = {"basis": "e" * 64} if action == "refute" else {}
+    if action in ("defer", "waive_cap", "waive_both"):
+        options["items"] = SITES
+    target, signed = _signed_disposition(observed, "peer", action, keys["owner-b"], **options)
+    for _ in range(2):
+        if action in ("waive_cap", "waive_both"):
+            fields = {name: signed[name] for name in ("tree", "evidence_version", "incarnation", "ruling", "signature")}
+            result = review.authorize_waiver(ledger, *target[:3], observed["round"]["report_sha256"],
+                                             deferred_items=SITES, known_items=SITES,
+                                             covers=action.removeprefix("waive_"), expected_generation=target[3], **fields)
+        else:
+            result = review.settle_review(ledger, *target, **signed)
+        _refused(result, "unauthorized_disposition")
+    assert review.review_record(ledger, OBJECT)["record"] == observed["record"]
+    assert first["record"]["votes"][0] in observed["record"]["votes"]
+    assert observed["round"]["authorized_waiver"] is None
+    assert not observed["round"]["eligible_retry"]
+    assert observed["round"]["effective_gate"] == ("hold" if action == "retry" else "refuse")
+
+
+def test_deferred_control_keeps_signed_input_bounds():
+    key = secrets.token_bytes(32)
+    ledger = review.ReviewLedger(owner_keys={"owner-a": key})
+    first = _bind(ledger)
+    target, fields = _signed_disposition(first, "round-1", "retry", key)
+    changes = [
+        ({"ruling": MARKER + "\nnext"}, "multiline_signed_value"),
+        ({"ruling": "a" * 201}, "limit_exceeded"),
+        ({"items": ["item"] * 65}, "limit_exceeded"),
+        ({"signature": []}, "invalid_input"),
+    ]
+    for change, reason in changes:
+        _refused(review.settle_review(ledger, *target, **{**fields, **change}), reason)
+    assert review.review_record(ledger, OBJECT)["record"] == first["record"]
+
+
+def test_managed_correction_and_repair_preserve_checked_peer():
+    damaged = {"ok": False, "tree": TREE, "manifest_sha256": "1" * 64}
+    ledger, _, first, peer = _managed_pair(copy=damaged)
+    _refused(_vote(ledger, peer), "incomplete_evidence")
+    details = dict(launch=_launch(family="beta"), identity=_round(generation=3, round_id="peer", owner="owner-b"),
+                   copy_evidence=damaged, replaces=peer["round"]["evidence_version"])
+    corrected = _bind_checked(ledger, REPORT[:-1], **details)
+    assert corrected["effect"] == "corrected"
+    assert _bind_checked(ledger, REPORT[:-1], **details)["effect"] == "already"
+    assert corrected["record"]["votes"] == first["record"]["votes"]
+    repaired = _repair(ledger, corrected, {**damaged, "ok": True})
+    assert repaired["effect"] == "repaired"
+    assert _repair(ledger, corrected, {**damaged, "ok": True})["effect"] == "already"
+    checked = _vote(ledger, repaired)
+    assert checked["round"]["effective_gate"] == "pass"
+    assert first["record"]["votes"][0] in checked["record"]["votes"]

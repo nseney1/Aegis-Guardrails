@@ -42,7 +42,7 @@ def _catalogue_names(rows):
 def _non_teams_host(config_paths):
     """Copy of a catalogue host outside the Teams registry, with injected paths."""
     source = next(row for row in hosts.HOSTS if row.id not in team_host_registry.TEAM_HOSTS)
-    return dataclasses.replace(source, config_paths=tuple(config_paths))
+    return dataclasses.replace(source, config_paths=config_paths)
 
 
 def _observation_names(catalogue):
@@ -1463,6 +1463,49 @@ def test_catalogue_entry_outside_home_is_a_catalogue_defect(config_path):
     with pytest.raises(AssertionError) as recorded:
         round2_facts(homes, catalogue=(host,))
     assert str(recorded.value) == message
+
+
+def test_catalogue_row_shapes_in_observations():
+    """Malformed rows fail before yielding, and valid rows only add normalized roots."""
+    path = "~/other/../.next-host/config"
+    item_error = "catalogue-defect: config_paths members must be strings"
+    cases = [(path, "catalogue-defect: config_paths must be a list or tuple", ())]
+    for sequence in (list, tuple):
+        cases.extend([
+            (sequence([None, path]), item_error, ()),
+            (sequence([path, None]), item_error, ()),
+            (sequence(), None, ()),
+            (sequence(["/outside"]), None, ()),
+            (sequence([path]), None, ((".next-host", "config"),)),
+        ])
+    homes = {"explicit": "/owner", "ambient": "/alternate", "password": "/other"}
+    basic = facts("/owner", catalogue=())
+    complete = round2_facts(homes, catalogue=())
+
+    def check(case):
+        paths, error, expected = case
+        rows = (_non_teams_host(paths),)
+        parts = catalogue_config_parts(rows, "/owner")
+        if error is not None:
+            with pytest.raises(AssertionError) as direct:
+                next(parts)
+            with pytest.raises(AssertionError) as observed:
+                facts("/owner", catalogue=rows)
+            with pytest.raises(AssertionError) as recorded:
+                round2_facts(homes, catalogue=rows)
+            assert str(direct.value) == str(observed.value) == str(recorded.value) == error
+            return
+
+        assert tuple(parts) == expected
+        extra = {"/owner/.next-host": None} if expected else {}
+        assert facts("/owner", catalogue=rows) == basic | extra
+        extra = {home + "/.next-host": None for home in homes.values()} if expected else {}
+        assert round2_facts(homes, catalogue=rows) == complete | extra
+
+    for case in cases:
+        check(case)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check, cases, timeout=10))
 
 
 _DOTTED_NEXT = ("~/./.next-host", "~/a/../.next-host", "~//.next-host", "~///.next-host")
