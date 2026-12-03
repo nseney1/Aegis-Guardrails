@@ -100,8 +100,42 @@ container_name='aegis-team-aaaaaaaaaaaa'
 
 Pass the absolute path to the saved container inspection after a successful capture. For the
 comparison, the check asks Podman for image metadata using the repository digest reference in
-`isolation.image`. A matching snapshot returns `{"status":"ok","mismatches":[]}` and establishes
-agreement of that snapshot with the expected metadata.
-[Podman digest-qualified request](../tests/unit/core/test_team_isolation.py#L191) ·
-[Digest-qualified CLI request](../tests/unit/cli/test_cli_team_isolation.py#L191) ·
-[Matching saved snapshot](../tests/unit/cli/test_cli_team_isolation.py#L207)
+`isolation.image`. A match establishes agreement of that snapshot with the expected metadata.
+[Digest-qualified image inspection](../aegis_cli/team_isolation.py#L300-L302) ·
+[Digest-qualified CLI regression](../tests/unit/cli/test_cli_team_isolation.py#L199) ·
+[Matching saved snapshot](../tests/unit/cli/test_cli_team_isolation.py#L219-L220)
+
+## Interpret the check result
+
+The table covers results from the isolation check handler and usage errors from its nested
+`check` parser.
+
+| Outcome | Exit | JSON with `--json` | Text without `--json` |
+| --- | --- | --- | --- |
+| Plan | `0` | On stdout, `status` is `ok` and `mode` is `host` or `container`. | `Isolation plan (host)` or `Isolation plan (container)` on stdout. The container plan also prints its JSON. |
+| Inspection matches | `0` | On stdout, `status` is `ok` with `mismatches: []`. | `Isolation verified` on stdout. |
+| Inspection differs | `1` | On stdout, `status` is `mismatch` and `mismatches` lists the differences. | `Isolation mismatches:` followed by the differences on stdout. |
+| Operational refusal | `1` | On stdout, `status` is `refused` with `code`, `reason` and `next_action`. Document refusals may include `stage`. | The refusal code and reason on stderr, with the stage when present. |
+| Usage error | `2` | Fixed JSON on stderr with `status` set to `refused` and `code` set to `invalid_arguments`. | The same fixed JSON on stderr. |
+
+For a mismatch, review the named differences, correct the container as needed, and capture a fresh
+inspection before retrying. For an operational refusal, follow the recovery instruction in
+`next_action.command` or the reason in the text output. For a usage error, consult `check --help`.
+
+Workspace resolution can stop the command before the check runs. A workspace hold occurs when
+`AEGIS_WORKSPACE` pins an initialized workspace and the resolved `--workspace` target disagrees
+with it. Without `--workspace`, a conflicting workspace or Git repository found from the current
+directory can also cause a hold. The command exits `1`. With `--json`, read the hold record's
+`message` field (`status` is `hold`) on stdout. In text mode, read the `Hold (...)` line on stderr.
+[Workspace hold regression](../tests/unit/cli/test_cli_team_isolation.py#L1143)
+
+An unusable pin, or a `--workspace` target or current directory that cannot be resolved, causes
+the command to exit `1`. Read the `Error:` line on stderr, even with `--json`.
+[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1173)
+
+Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
+`--workspace --json` before `team` is missing the workspace value. The parser prints argparse
+usage and an error on stderr by default. If the arguments select a command-specific error policy,
+the refusal can arrive as JSON on stdout. Check both streams for the diagnostic.
+[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1189) ·
+[Command-specific parser regression](../tests/unit/cli/test_cli_team_isolation.py#L1208)

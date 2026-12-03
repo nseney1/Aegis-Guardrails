@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -64,6 +65,8 @@ _CORRELATION = "CANONICAL_CORRELATION_MISMATCH"
 _MAX_PROTECTED_BYTES = 64 * MAX_FRAME_BYTES
 _PROC_STAT_MAX_BYTES = 4096
 _ACLS = frozenset({"system.posix_acl_access", "system.posix_acl_default"})
+_JSON_BOUNDARY_MARKER = re.compile(r'[\[\]{}"\\]')
+_JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
 
 
 def decision_tool():
@@ -163,13 +166,16 @@ def json_bytes(raw):
 def _check_json_boundary(text):
     """At legacy value depth 32, a container may be present only if empty."""
     depth = 0
-    quoted = escaped = False
-    for index, char in enumerate(text):
+    quoted = False
+    escaped_index = -1
+    for marker in _JSON_BOUNDARY_MARKER.finditer(text):
+        index, char = marker.start(), marker.group()
         if quoted:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
+            # An escape consumes one source character, which may be between matches.
+            if index == escaped_index:
+                continue
+            if char == "\\":
+                escaped_index = index + 1
             elif char == '"':
                 quoted = False
         elif char == '"':
@@ -178,9 +184,7 @@ def _check_json_boundary(text):
             depth += 1
             if depth == MAX_DEPTH + 1:
                 close = "]" if char == "[" else "}"
-                next_char = index + 1
-                while next_char < len(text) and text[next_char] in " \t\r\n":
-                    next_char += 1
+                next_char = _JSON_WHITESPACE.match(text, index + 1).end()
                 require(next_char < len(text) and text[next_char] == close,
                         "HOST_PROTOCOL_ERROR", _INVALID_FRAME)
         elif char in "]}":
