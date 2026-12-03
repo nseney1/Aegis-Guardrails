@@ -426,6 +426,10 @@ class ReservedEnrollment:
     def witness(self):
         return copy.deepcopy(self._witness)
 
+    def _matches_witness(self, snapshot):
+        """Compare a detached snapshot while the guard holds owner custody."""
+        return same_data(self._witness, snapshot)
+
     def belongs_to(self, owner):
         return self._owner() is owner
 
@@ -702,7 +706,7 @@ class _EnrollmentGuard(_OwnedGuard):
         for member, (original, witness) in zip(members, self._reservations):
             self._require_owned_member(member)
             require(member is original, _CORRELATION, "owned reservation set changed")
-            require(same_data(member.witness, witness), _CORRELATION, "owned reservation changed")
+            require(member._matches_witness(witness), _CORRELATION, "owned reservation changed")
             if fresh_genesis:
                 require(witness["expires_monotonic_ns"] > time.monotonic_ns()
                          and member.stage == "reserved", "STALE_INVOCATION",
@@ -786,7 +790,6 @@ class InitialCreationGuard(_EnrollmentGuard):
         bootstrap = self._canonical_current(reserved_enrollment, policy, state)
         if row_or_None is None:
             return  # Identity/correlation only; never NEW append permission.
-        self._require_reservations_current()
         witness = self._target_witness
         original = bootstrap["creations"].get(reserved_enrollment.actor_cid)
         expected = original if original is not None else witness
@@ -823,7 +826,6 @@ class InitialCreationGuard(_EnrollmentGuard):
 
     def require_initial_creation_new(self, reserved_enrollment, policy, state, actual_genesis_row):
         bootstrap = self._canonical_current(reserved_enrollment, policy, state)
-        self._require_reservations_current()
         witness = self._target_witness
         require(same_data(actual_genesis_row, witness)
                  and reserved_enrollment.actor_cid not in bootstrap["creations"],
