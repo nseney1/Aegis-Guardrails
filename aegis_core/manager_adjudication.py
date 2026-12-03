@@ -235,16 +235,19 @@ class _Projection:
         signed, tail = [], []
         for decision in self.decisions.values():
             (signed if decision["seq"] <= checkpoint else tail).append(decision)
+        signed_rows = list(self.rows(signed))
+        signed_totals = self.totals(signed, signed_rows)
+        tail_rows = list(self.rows(tail))
         return {"schema": "aegis.manager-fitness/v2", "workspace_id": self.service.config["workspace_id"],
                 "anchor": anchor, "audit_head": self.head, "signed_audit_head": self.signed_head,
-                "decisions": list(self.rows(signed)), **self.totals(signed),
+                "decisions": signed_rows, **signed_totals,
                 "unsigned_tail": {"decisions": [_decision_key(decision) for decision in tail],
-                                  "opportunities": list(self.rows(tail)), **self.totals(tail)}}
+                                  "opportunities": tail_rows, **self.totals(tail, tail_rows)}}
 
-    def totals(self, decisions):
+    def totals(self, decisions, rows):
         revisions = {}
         actions = {decision["action"]: {} for decision in decisions}
-        for row in self.rows(decisions):
+        for row in rows:
             rule = row["rule_id"], row["rule_revision"]
             # The disjoint namespaces keep a provisional decision ID from merging with an owner episode.
             identity = (True, row["episode_id"]) if row["episode_id"] is not None else (False, row["decision_ref"])
