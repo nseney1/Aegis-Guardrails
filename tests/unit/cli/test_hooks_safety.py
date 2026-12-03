@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import io
+from itertools import count
 import json
 from pathlib import Path
 import re
 import sys
 from threading import Barrier
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 import aegis_core.redaction_patterns as redaction_patterns
+from aegis_cli.hooks import pretool, runtime
 from aegis_cli.hooks.safety import log_gate_event, run_safety_gate
+from tests.unit.cli.test_hook_run import RecordingHookStdin, STDIN_DECODE_CASES, stdin_reader_variants
 
 
 _KEY_PREFIX = "AK" + "IA"
@@ -398,6 +403,172 @@ def test_safety_gate_logs_an_empty_command_for_non_string_payload(tmp_path: Path
     assert result == (0, {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"})
     (row,) = _rows(tmp_path)
     assert (row["command"], row["decision"], row["reason"]) == ("", "BLOCKED", reason)
+
+
+@STDIN_DECODE_CASES
+def test_stdin_size_guard_precedes_every_decode_spelling(tmp_path, capsys, monkeypatch, decode, suffix):
+    (tmp_path / ".aegis").mkdir()
+    args = SimpleNamespace(hook_action="safety-gate", workspace=str(tmp_path), cmd=None)
+    body = json.dumps({"toolCall": {"args": {"CommandLine": "echo boundary"}}}).encode("utf-8")
+    limit = len(body)
+    data = body + suffix
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    product, early_decode, decoded_stdin = stdin_reader_variants(runtime, decode)
+    reason = "Unable to parse command — requesting confirmation"
+    if suffix:
+        decision = {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}
+        record = {"command": "", "decision": "BLOCKED", "reason": reason}
+    else:
+        decision = {"decision": "allow"}
+        record = {"command": "echo boundary", "decision": "ALLOWED"}
+
+    for calls, reader in enumerate((product, early_decode), start=1):
+        monkeypatch.setattr(pretool, "read_hook_payload", reader)
+        with RecordingHookStdin(data) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
+            monkeypatch.setattr(runtime, "sys", SimpleNamespace(stdin=stdin))
+            assert runtime.run_hook(args) == 0
+            assert stream.read_sizes == [limit + 1]
+        out, err = capsys.readouterr()
+        assert (json.loads(out), err) == (decision, "")
+        rows = _rows(tmp_path)
+        assert len(rows) == calls
+        assert rows[-1] == dict(record, timestamp=rows[-1]["timestamp"])
+        assert decoded_stdin == ([] if calls == 1 else [data.decode("utf-8", "replace")])
+
+
+def test_manual_gate_bounds_stdin_and_preserves_its_decision_and_log(tmp_path, capsys, monkeypatch):
+    (tmp_path / ".aegis").mkdir()
+    args = SimpleNamespace(hook_action="safety-gate", workspace=str(tmp_path), cmd=None)
+    limit = 128
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    reason = "Unable to parse command — requesting confirmation"
+    refusal = {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}
+    expected_row_count = count(1)
+
+    def check(stdin, command, decision):
+        monkeypatch.setattr(runtime, "sys", SimpleNamespace(stdin=stdin))
+        assert runtime.run_hook(args) == 0
+        out, err = capsys.readouterr()
+        assert (json.loads(out), err) == (decision, "")
+        rows = _rows(tmp_path)
+        assert len(rows) == next(expected_row_count), "every invocation must append one audit row"
+        row = rows[-1]
+        expected = {"timestamp": row["timestamp"], "command": command, "decision": "ALLOWED"}
+        if decision == refusal:
+            expected.update(decision="BLOCKED", reason=reason)
+        assert row == expected
+
+    def body(command):
+        return json.dumps({"toolCall": {"args": {"CommandLine": command}}}, ensure_ascii=False).encode("utf-8")
+
+    ascii_json = body("echo ascii")
+    cases = [
+        (ascii_json, "echo ascii"),
+        (body("echo café"), "echo café"),
+        (ascii_json[:-1], ""),
+        (ascii_json.replace(b"ascii", b"\xff"), ""),
+    ]
+    allow = {"decision": "allow"}
+    for size in (limit + 1, limit - 1, limit, limit + 100):
+        for data, command in cases:
+            with RecordingHookStdin(data.ljust(size)) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
+                valid = size <= limit and bool(command)
+                check(stdin, command if valid else "", allow if valid else refusal)
+                assert stdin.buffer.tell() == min(size, limit + 1)
+                if size > limit:
+                    assert stream.read_sizes == [limit + 1], "oversized stdin must use one bounded read"
+
+    unreadable = io.BytesIO()
+    unreadable.close()
+    unavailable = SimpleNamespace(isatty=lambda: False, buffer=unreadable)
+    check(unavailable, "", refusal)
+
+    def failed_read(size):
+        raise RuntimeError("stream read failed")
+
+    failing = SimpleNamespace(isatty=lambda: False, buffer=SimpleNamespace(read=failed_read))
+    check(failing, "", refusal)
+    pending = SimpleNamespace(isatty=lambda: False, buffer=SimpleNamespace(read=lambda size: None))
+    check(pending, "", refusal)
+    check(SimpleNamespace(isatty=lambda: False), "", refusal)
+    with io.TextIOWrapper(io.BytesIO(ascii_json), encoding="utf-8") as stdin:
+        check(stdin, "echo ascii", allow)
+        stdin.seek(0)
+        args.cmd = "echo explicit"
+        check(stdin, args.cmd, allow)
+        assert stdin.buffer.tell() == 0
+
+    def unexpected_stdin_access():
+        pytest.fail("an explicit command must skip stdin")
+
+    check(SimpleNamespace(isatty=unexpected_stdin_access, buffer=unreadable), args.cmd, allow)
+
+
+@pytest.mark.parametrize("kwargs", [
+    pytest.param({"payload": ["echo ignored"]}, id="payload-list"),
+    pytest.param({"payload": "echo ignored"}, id="payload-str"),
+    pytest.param({"payload": 1}, id="payload-int"),
+    pytest.param({"payload": None}, id="payload-none"),
+    pytest.param({}, id="payload-missing"),
+    pytest.param({"payload": {"toolCall": ["echo ignored"]}}, id="tool-call-list"),
+    pytest.param({"payload": {"toolCall": "echo ignored"}}, id="tool-call-str"),
+    pytest.param({"payload": {"toolCall": 1}}, id="tool-call-int"),
+    pytest.param({"payload": {"toolCall": None}}, id="tool-call-none"),
+    pytest.param({"payload": {}}, id="tool-call-missing"),
+    pytest.param({"payload": {"toolCall": {"args": ["echo ignored"]}}}, id="args-list"),
+    pytest.param({"payload": {"toolCall": {"args": "echo ignored"}}}, id="args-str"),
+    pytest.param({"payload": {"toolCall": {"args": 1}}}, id="args-int"),
+    pytest.param({"payload": {"toolCall": {"args": None}}}, id="args-none"),
+    pytest.param({"payload": {"toolCall": {}}}, id="args-missing"),
+])
+def test_safety_gate_refuses_malformed_payload_shapes(tmp_path: Path, capsys, kwargs):
+    (tmp_path / ".aegis").mkdir()
+    reason = "Unable to parse command — requesting confirmation"
+
+    assert run_safety_gate(workspace=tmp_path, **kwargs) == (
+        0, {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"},
+    )
+
+    (row,) = _rows(tmp_path)
+    assert row == {"timestamp": row["timestamp"], "command": "", "decision": "BLOCKED", "reason": reason}
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("mapping", [dict, MappingProxyType], ids=["dict", "read-only-mapping"])
+def test_safety_gate_accepts_mapping_payload(tmp_path: Path, mapping):
+    (tmp_path / ".aegis").mkdir()
+    payload = mapping({"toolCall": mapping({"args": mapping({"CommandLine": "echo payload"})})})
+
+    assert run_safety_gate(payload=payload, workspace=tmp_path) == (0, {"decision": "allow"})
+    assert run_safety_gate(cmd="echo explicit", payload=payload, workspace=tmp_path) == (0, {"decision": "allow"})
+
+    assert [(row["command"], row["decision"]) for row in _rows(tmp_path)] == [
+        ("echo payload", "ALLOWED"), ("echo explicit", "ALLOWED"),
+    ]
+
+
+def test_safety_gate_retries_independently_after_concurrent_malformed_payloads(tmp_path: Path):
+    ready = Barrier(2, timeout=5)
+    reason = "Unable to parse command — requesting confirmation"
+    refusal = (0, {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"})
+
+    def refuse_then_retry(case):
+        label, payload = case
+        workspace = tmp_path / label
+        (workspace / ".aegis").mkdir(parents=True)
+        command = f"echo {label}"
+        ready.wait()
+
+        assert run_safety_gate(payload=payload, workspace=workspace) == refusal
+        valid = {"toolCall": {"args": {"CommandLine": command}}}
+        assert run_safety_gate(payload=valid, workspace=workspace) == (0, {"decision": "allow"})
+
+        assert [(row["command"], row["decision"], row.get("reason")) for row in _rows(workspace)] == [
+            ("", "BLOCKED", reason), (command, "ALLOWED", None),
+        ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(refuse_then_retry, [("first", {"toolCall": []}), ("second", {"toolCall": {"args": []}})]))
 
 
 def test_gate_log_masks_a_split_key_that_extends_past_the_log_limit(tmp_path: Path):
