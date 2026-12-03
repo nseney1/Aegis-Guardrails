@@ -457,6 +457,52 @@ def test_malformed_observations_refuse_and_retry(make_store, reader, kwargs, row
     assert reader(path, CID)["cid"] == CID
 
 
+def test_event_readers_refuse_bad_call_shapes_before_opening_streams(monkeypatch):
+    readers = {"exec": events.exec_events, "catalog": events.multi_agent_state}
+    calls = {path: [] for path in readers}
+    failures = {path: ValueError("stream implementation failed") for path in readers}
+    start = Barrier(len(readers), timeout=5)
+
+    def open_records(path, tolerant):
+        calls[path].append(("open", tolerant))
+
+        def records():
+            try:
+                yield path, 1, b"", META
+                if not tolerant:
+                    raise failures[path]
+            finally:
+                calls[path].append(("close", tolerant))
+
+        return records()
+
+    def observe(path):
+        reader = readers[path]
+        malformed = [((), {}), ((path, CID), {"rollout": path}),
+                     ((path, CID), {"private-marker": True})]
+        if reader is events.exec_events:
+            malformed.append(((path,), {}))
+        start.wait()
+        for args, kwargs in malformed:
+            with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+                reader(*args, **kwargs)
+            assert_refusal(caught, "invalid_record")
+        assert calls[path] == []
+
+        with pytest.raises(ValueError) as caught:
+            reader(path, CID)
+        assert caught.value is failures[path]
+        result = reader(rollout=path, cid=CID, tolerant=True)
+        assert result["cid"] == CID
+        assert calls[path] == [("open", False), ("close", False), ("open", True), ("close", True)]
+
+    monkeypatch.setattr(events, "rollout_records", open_records)
+    with ThreadPoolExecutor(max_workers=len(readers)) as workers:
+        pending = [workers.submit(observe, path) for path in readers]
+        for observation in pending:
+            observation.result(timeout=5)
+
+
 def test_unsupported_platform_refuses_without_descriptor_io(monkeypatch, tmp_path):
     monkeypatch.setattr(rollout, "descriptor_supported", lambda: False)
     for reader in (events.exec_events, events.multi_agent_state):
