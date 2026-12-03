@@ -1,9 +1,11 @@
 """Exercise the native scanner and observer against legacy evidence."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 from threading import Barrier
+from weakref import ref
 
 import pytest
 
@@ -176,6 +178,162 @@ def test_catalogs_match_legacy(make_store):
         response("additional_tools", tools=[]), {"type": "turn_context", "payload": {}},
     )
     assert events.multi_agent_state(path, CID) == legacy.multi_agent_state(path, CID)
+
+
+def test_readers_release_session_metadata_during_the_scan(make_store, monkeypatch):
+    class MetadataMarker:
+        pass
+
+    path = write_rollout(make_store, META, event("task_started", turn_id="one"),
+                         event("task_started", turn_id="two"))
+    original = events.rollout_records
+
+    def observed_records(path, tolerant):
+        with closing(original(path, tolerant)) as records:
+            metadata = next(records)
+            marker = MetadataMarker()
+            marker_ref = ref(marker)
+            metadata[3]["payload"]["extra"] = marker
+            del marker
+            yield metadata
+            del metadata
+            yield next(records)
+            assert marker_ref() is None, "session metadata survived into a later record"
+            yield from records
+
+    monkeypatch.setattr(events, "rollout_records", observed_records)
+    assert events.exec_events(path, CID)["cid"] == CID
+    assert events.multi_agent_state(path)["cid"] == CID
+
+
+@pytest.mark.parametrize("reader", [events.exec_events, events.multi_agent_state], ids=["exec", "catalog"])
+@pytest.mark.parametrize("payloads", [[], [{}], [{"id": None}], [{"id": "private-marker"}, META["payload"]]],
+                         ids=["no-metadata", "missing-id", "null-id", "mismatch-before-match"])
+def test_required_session_ids_refuse_and_retry(make_store, reader, payloads):
+    path = write_rollout(make_store, *({"type": "session_meta", "payload": payload} for payload in payloads))
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        reader(path, CID)
+    assert_refusal(caught, "invalid_record")
+
+    repeated = {"type": "session_meta", "payload": {"id": CID, "extra": "second"}}
+    write_rollout(make_store, META, repeated)
+    assert reader(path, CID) == getattr(legacy, reader.__name__)(path, CID)
+
+
+def test_catalog_returns_the_last_optional_session_id(make_store):
+    path = write_rollout(make_store)
+    assert events.multi_agent_state(path)["cid"] is None
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path, None)
+    assert_refusal(caught, "invalid_record")
+
+    for payload, expected in (({"id": "second"}, "second"), ({}, None),
+                              ({"id": None}, None), ({"id": {"recorded": True}}, {"recorded": True})):
+        last = {"type": "session_meta", "payload": payload}
+        write_rollout(make_store, META, last)
+        assert events.multi_agent_state(path)["cid"] == expected
+        assert events.multi_agent_state(path) == legacy.multi_agent_state(path)
+
+    write_rollout(make_store, {"type": "session_meta", "payload": []}, META)
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.multi_agent_state(path)
+    assert_refusal(caught, "invalid_record")
+    write_rollout(make_store, META)
+    assert events.multi_agent_state(path)["cid"] == CID
+
+
+def test_catalog_preserves_collisions_at_the_exact_utf8_budget(make_store, monkeypatch):
+    def namespace(name, *tools):
+        return {"type": "namespace", "name": name, "tools": [{"name": tool} for tool in tools]}
+
+    first = response("additional_tools", tools=[
+        namespace("workers", "é", "spawn_agent", "é"),
+        namespace("other", "é"),
+        namespace("collaboration.bravo", "é"),
+        namespace("collaboration", "bravo.é"),
+        namespace("a.b", "😀"),
+    ])
+    collisions = response("additional_tools", tools=[
+        namespace("a", "b.😀"), namespace("workers", "é", "spawn_agent"),
+        namespace("functions", "exec"), {"name": "a.b.😀"},
+    ])
+    agent = ["collaboration.bravo.é", "workers.spawn_agent"]
+    unknown = ["a.b.😀", "collaboration.bravo.é", "other.é", "workers.é"]
+    budget = sum(len(name.encode("utf-8")) for name in agent + unknown)
+    monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", budget)
+
+    fitting = write_rollout(make_store, META, first, collisions, name="fitting.jsonl")
+    extra = response("additional_tools", tools=[namespace("a", "x")])
+    oversized = write_rollout(make_store, META, first, collisions, extra, name="oversized.jsonl")
+    barrier = Barrier(2)
+
+    def read(path):
+        barrier.wait(timeout=5)
+        return events.multi_agent_state(path, CID)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accepted = pool.submit(read, fitting)
+        refused = pool.submit(read, oversized)
+        actual = accepted.result(timeout=5)
+        with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+            refused.result(timeout=5)
+    assert_refusal(caught, "too_large")
+    assert actual["agent_tools"] == agent
+    assert actual["unknown_tools"] == unknown
+    assert actual == legacy.multi_agent_state(fitting, CID)
+    write_rollout(make_store, META, first, collisions, name=oversized.name)
+    assert events.multi_agent_state(oversized, CID) == actual
+
+
+def test_catalog_refunds_an_in_budget_qualified_collision(make_store, monkeypatch):
+    qualified = "a.b.c.😀"
+    later = "spawn_agent"
+    budget = len(qualified.encode("utf-8")) + len(later.encode("utf-8"))
+    monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", budget)
+    first = {"type": "namespace", "name": "a.b.c", "tools": [{"name": "😀"}]}
+    collision = {"type": "namespace", "name": "a.b", "tools": [{"name": "c.😀"}]}
+    last = {"name": later}
+    path = write_rollout(make_store, META, response("additional_tools", tools=[first, last]))
+    expected = events.multi_agent_state(path, CID)
+    write_rollout(make_store, META, response("additional_tools", tools=[first, collision, last]))
+    actual = events.multi_agent_state(path, CID)
+    assert actual["agent_tools"] == [later]
+    assert actual["unknown_tools"] == [qualified]
+    assert actual == expected
+
+
+def test_catalog_skips_empty_namespaces_and_repeated_tools(make_store, monkeypatch):
+    monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", len("functions.extra".encode("utf-8")))
+    non_agent = {"name": "exec"}
+    admitted = {"name": "extra"}
+    unique = {"type": "namespace", "name": "functions", "tools": [non_agent, admitted]}
+    path = write_rollout(make_store, META, response("additional_tools", tools=[unique]))
+    expected = events.multi_agent_state(path, CID)
+
+    checked = []
+    measured = []
+    contains = events._Catalog.contains
+    text_bytes = events.evidence_text_bytes
+
+    def observe_contains(names, namespace, name):
+        checked.append((namespace, name))
+        return contains(names, namespace, name)
+
+    def observe_bytes(value):
+        measured.append(value)
+        return text_bytes(value)
+
+    monkeypatch.setattr(events._Catalog, "contains", staticmethod(observe_contains))
+    monkeypatch.setattr(events, "evidence_text_bytes", observe_bytes)
+    empty = {"type": "namespace", "name": "empty", "tools": []}
+    repeated = {**unique, "tools": [non_agent, admitted, non_agent, admitted]}
+    write_rollout(make_store, META, response("additional_tools", tools=[empty, repeated]))
+    actual = events.multi_agent_state(path, CID)
+    assert actual["agent_tools"] == []
+    assert actual["unknown_tools"] == ["functions.extra"]
+    assert actual == expected
+    assert checked == [("functions", "exec"), ("functions", "extra")]
+    assert measured == ["functions", "extra"]
 
 
 @pytest.mark.parametrize("source,reason", [
