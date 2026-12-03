@@ -98,7 +98,7 @@ class QueueRefused(ValueError):
     # Keep the qualified name used by callers of the original queue module.
     __module__ = "aegis_core.merge_queue"
 
-    def __init__(self, code, withdrawal=None):
+    def __init__(self, code, withdrawal=None, *, restore_cycle=False):
         message = REFUSALS[code]
         if code == "archived_completion":
             if not _pending_withdrawal(withdrawal):
@@ -107,7 +107,9 @@ class QueueRefused(ValueError):
             raise QueueRefused("invalid_request")
         super().__init__(message)
         self.code = code
-        action = {"actor": "custodian", "command": message}
+        self.restore_cycle = code == "state_unavailable" and restore_cycle is True
+        command = "reconcile durable queue dependencies before restarting" if self.restore_cycle else message
+        action = {"actor": "custodian", "command": command}
         if code == "archived_completion":
             action["lane"] = withdrawal.lane
             action["expected_head"] = withdrawal.head
@@ -208,39 +210,34 @@ def check_acyclic(item, entries):
     """
     if type(entries) is not dict or len(entries) > MAX_ENTRIES:
         raise QueueRefused("state_unavailable" if item is None else "invalid_request")
-    if item is not None and (type(item) is not QueueEntry or len(item.parents) > MAX_PARENTS):
+    if item is not None and (type(item) is not QueueEntry or type(item.parents) is not tuple
+                             or len(item.parents) > MAX_PARENTS):
         raise QueueRefused("invalid_request")
-    pending = dict(entries)
-    code = "state_unavailable" if item is None else "parent_cycle"
-    if item is None:
-        starts = tuple(pending)
-    else:
-        pending[item.lane] = item
-        starts = (item.lane,)
+    # The candidate is already gray when a parent points back to it. It
+    # need not be inserted into the caller's map to detect a closing edge.
+    starts = entries.values() if item is None else (item,)
     # 0 unseen, 1 on the stack, 2 finished. A gray parent is a cycle.
     color = {}
     for start in starts:
-        if color.get(start) == 2:
+        if color.get(start.lane) == 2:
             continue
-        color[start] = 1
-        frame = [(start, 0)]
-        while frame:
-            lane, index = frame[-1]
-            parents = pending[lane].parents
-            if index >= len(parents):
+        color[start.lane] = 1
+        stack = [(start.lane, iter(start.parents))]
+        while stack:
+            lane, parents = stack[-1]
+            for parent in parents:
+                seen = color.get(parent, 0)
+                if seen == 1:
+                    if item is not None:
+                        raise QueueRefused("parent_cycle")
+                    raise QueueRefused("state_unavailable", restore_cycle=True)
+                if seen == 0 and parent in entries:
+                    color[parent] = 1
+                    stack.append((parent, iter(entries[parent].parents)))
+                    break
+            else:
                 color[lane] = 2
-                frame.pop()
-                continue
-            frame[-1] = (lane, index + 1)
-            parent = parents[index]
-            if parent not in pending:
-                continue
-            seen = color.get(parent, 0)
-            if seen == 1:
-                raise QueueRefused(code)
-            if seen == 0:
-                color[parent] = 1
-                frame.append((parent, 0))
+                stack.pop()
 
 
 def valid_result(value):
@@ -316,7 +313,7 @@ def validate_state(state, target, required, entry_legs, capacity):
     if (type(state) is not QueueState or type(state.target) is not str or state.target != target
             or type(state.required_legs) is not tuple or state.required_legs != required
             or type(state.entry_legs) is not tuple or state.entry_legs != entry_legs
-            or type(state.entries) is not tuple or len(state.entries) > capacity
+            or type(state.entries) is not tuple or len(state.entries) > min(capacity, MAX_ENTRIES)
             or type(state.results) is not tuple
             or type(state.red) is not bool or type(state.reconciliation_required) is not bool):
         raise QueueRefused("state_unavailable")
@@ -331,14 +328,16 @@ def validate_state(state, target, required, entry_legs, capacity):
         raise QueueRefused("state_unavailable")
     if state.red_order > state.green_order and not state.red:
         raise QueueRefused("state_unavailable")
+    pending = {}
     try:
         for item in state.entries:
             validate_entry(item)
+            pending[item.lane] = item
     except ValueError:
         raise QueueRefused("state_unavailable") from None
-    if len({item.lane for item in state.entries}) != len(state.entries):
+    if len(pending) != len(state.entries):
         raise QueueRefused("state_unavailable")
-    check_acyclic(None, {item.lane: item for item in state.entries})
+    check_acyclic(None, pending)
     if (any(not valid_result(item) for item in state.results)
             or len({item.commit for item in state.results}) != len(state.results)):
         raise QueueRefused("state_unavailable")
