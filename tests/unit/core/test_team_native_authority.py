@@ -1084,6 +1084,55 @@ def test_protected_json_refusals_match_legacy(raw):
         authority.json_bytes(raw)
 
 
+def test_protected_json_depth_scan_preserves_refusals_and_skips_plain_text(monkeypatch):
+    opening, closing = b"[" * MAX_DEPTH, b"]" * MAX_DEPTH
+    value = "ordinary café text " * 128 + "[{]}" * (MAX_DEPTH + 2) + '\\"' + "\\"
+    quoted = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    valid = [opening + token + closing for token in (b"0", b"[ \t\r\n]", b"{\n }", quoted)]
+    expected = [legacy._json_bytes(raw) for raw in valid]
+    protocol = ("HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+    unprotected = ("UNPROTECTED_DEPLOYMENT", "unprotected host deployment")
+    invalid = (
+        (opening + b"[0]" + closing, protocol),
+        (opening + b'{"key":0}' + closing, protocol),
+        (opening + b"[ }" + closing, protocol),
+        (opening + b"[\xc2\xa0]" + closing, protocol),
+        (opening + b"[", protocol),
+        (b'{"secret":1,"secret":2}', protocol),
+        (b"[NaN]", protocol),
+        (b"[1e9999]", protocol),
+        (b"[?," + opening + b"0" + closing + b"]", protocol),
+        (b"[?," + opening + closing + b"]", unprotected),
+        (b"[?]", unprotected),
+        (opening + b"[0]" + closing + b"\xff", unprotected),
+    )
+
+    def check_refusals_and_retry():
+        for raw, error in invalid:
+            with refusal(*error):
+                authority.json_bytes(raw)
+            for candidate, parsed in zip(valid, expected):
+                assert authority.json_bytes(candidate) == parsed
+
+    check_refusals_and_retry()
+
+    class NonIterableText(str):
+        def __iter__(self):
+            pytest.fail("protected depth pass visited every decoded character")
+
+    preflight = authority.json_preflight
+
+    def checked_text(raw, **limits):
+        return NonIterableText(preflight(raw, **limits))
+
+    monkeypatch.setattr(authority, "json_preflight", checked_text)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(check_refusals_and_retry)
+        second = executor.submit(check_refusals_and_retry)
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+
 @pytest.mark.parametrize("raw", [
     b'{"n":18446744073709551616}',
     b"[" * (MAX_DEPTH + 1) + b"]" * (MAX_DEPTH + 1),
