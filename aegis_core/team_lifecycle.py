@@ -6,7 +6,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import wraps
 import copy
-import errno
 import hashlib
 import inspect
 import json
@@ -16,6 +15,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 import uuid
 from aegis_core.primitives import json_preflight
+from aegis_core.team_lifecycle_refusal_advice import CONTINUATION_ADVICE, MAX_CONTINUATION_REASON_LENGTH, OS_REFUSAL_CODES
 from aegis_core.team_mailbox_primitives import GIT_ID, SHA256, SLUG, MailboxRefusal, bounded_tree, fields, integer, matching, parse_time, text, render_mailbox_refusal
 
 __all__ = [
@@ -33,23 +33,24 @@ class LifecycleRefusal(ValueError):
     def __init__(self, code='invalid_record', *, field=None):
         if type(code) is not str or field is not None and type(field) is not str:
             raise LifecycleRefusal()
-        self.code, self.field = (code, field)
-        self.reason = 'lifecycle refused: ' + code
+        self.code, self.field, self.reason = code, field, 'lifecycle refused: ' + code
         self.next_action = 'Supply a qualified host-authority port before retrying.' if code == 'unqualified' else 'Reconcile the lifecycle input and canonical history before retrying.'
         super().__init__(self.reason)
 
     def as_dict(self):
-        if not isinstance(self, LifecycleRefusal):
-            raise LifecycleRefusal()
-        return {'state': 'refused', 'code': self.code, 'reason': self.reason, 'next_action': self.next_action, 'field': self.field}
-_CONTINUATION_REASONS = frozenset({'a delegation authorizes the Decider, not work', 'actor cumulative active cap reached', 'bounded authority exhausted', 'bounded authority expired', 'canonical request is denied', 'invalid small-change participant generation', 'no approved bounded authority', 'prerequisite lacks accepted delivery', 'request is outside approved continuation', 'small-change participant generation mismatch', 'small-change participant is no longer current', 'small-change participant role mismatch', 'small-change plan lacks admission', 'small-change plan lacks approval', 'small-change reviewer must be independent'})
+        require(isinstance(self, LifecycleRefusal))
+        cause = getattr(self, 'continuation_reason', None)
+        return dict(state='refused', code=self.code, reason=self.reason, next_action=self.next_action, field=self.field,
+                    **({'continuation_reason': cause} if type(cause) is str and cause in _CONTINUATION_REASONS else {}))
+_CONTINUATION_REASONS = frozenset(CONTINUATION_ADVICE)
 
 def require(condition, message=''):
     if type(message) is not str or type(condition) is not bool and not (type(condition) is list and not condition):
         raise LifecycleRefusal()
     if not condition:
         error = LifecycleRefusal()
-        error.continuation_reason = message if message in _CONTINUATION_REASONS else error.reason
+        error.continuation_reason = message if len(message) <= MAX_CONTINUATION_REASON_LENGTH and message in _CONTINUATION_REASONS else error.reason
+        error.next_action = CONTINUATION_ADVICE.get(error.continuation_reason, error.next_action)
         raise error
 
 _DECORATOR = object()
@@ -74,8 +75,7 @@ def boundary(function=_DECORATOR, *, checks=None):
         except LifecycleRefusal:
             raise
         except OSError as error:
-            refusal = {errno.ENOENT: 'missing', errno.EEXIST: 'exists', errno.ELOOP: 'unsafe_path', errno.ENOTDIR: 'unsafe_path'}.get(error.errno, 'io')
-            raise LifecycleRefusal(refusal) from None
+            raise LifecycleRefusal(OS_REFUSAL_CODES.get(error.errno, 'io')) from None
         except (ValueError, KeyError, AttributeError, RecursionError, OverflowError):
             raise LifecycleRefusal() from None
 
@@ -598,6 +598,12 @@ def _target(state, event):
 
 target = boundary(_target, checks={'state': _mapping, 'event': _mapping})
 
+def _require_prerequisites(state, value):
+    require(type(value['prerequisites']) is list and len(value['prerequisites']) <= 256)
+    priors = (state['requests'].get(identifier) if type(identifier) is str else None for identifier in value['prerequisites'])
+    kinds = {prior['resolution']['kind'] if prior is not None and prior['resolution'] is not None else None for prior in priors}
+    require(kinds <= {'complete'}, 'prerequisite has been superseded' if 'next' in kinds else 'prerequisite lacks accepted delivery')
+
 def _approved_authority(state, row, at):
     value = row['request']
     parent = state['requests'].get(value['authority'])
@@ -610,9 +616,7 @@ def _approved_authority(state, row, at):
         expected = {'id': value['id'], 'sha256': row['raw']['sha256'], 'phase': value['phase'], 'operation': value['operation']}
         require(expected in scope['members'], 'request is outside approved continuation')
     require(state['consumed'].get(value['authority'], 0) < scope['max_starts'], 'bounded authority exhausted')
-    for prerequisite in value['prerequisites']:
-        prior = state['requests'].get(prerequisite)
-        require(prior is not None and prior['resolution'] is not None and (prior['resolution']['kind'] == 'complete'), 'prerequisite lacks accepted delivery')
+    _require_prerequisites(state, value)
     return value['authority']
 
 approved_authority = boundary(_approved_authority, checks={'state': _mapping, 'row': _mapping, 'at': _string})
@@ -669,9 +673,7 @@ def _small_change_execution(policy, state, row, at):
     _small_change_participants(policy, state, row, plan, registration['participants'])
     if row['intent'] is None:
         require(state['consumed'].get(value['authority'], 0) < value['continuation']['max_starts'], 'bounded authority exhausted')
-    for prerequisite in value['prerequisites']:
-        prior = state['requests'].get(prerequisite)
-        require(prior is not None and prior['resolution'] is not None and (prior['resolution']['kind'] == 'complete'), 'prerequisite lacks accepted delivery')
+    _require_prerequisites(state, value)
     return plan
 
 small_change_execution = boundary(_small_change_execution, checks={'policy': _mapping, 'state': _mapping, 'row': _mapping, 'at': _string})
@@ -740,9 +742,7 @@ def _small_change_event(policy, state, row, event, mark, at):
     _small_change_participants(policy, state, row, proposal['plan'], registration['participants'])
     require(mark['actor'] == registration['participants']['writer']['cid'])
     require(parse_time(at) < parse_time(value['continuation']['expires_at']), 'bounded authority expired')
-    for prerequisite in value['prerequisites']:
-        prior = state['requests'].get(prerequisite)
-        require(prior is not None and prior['resolution'] is not None and (prior['resolution']['kind'] == 'complete'), 'prerequisite lacks accepted delivery')
+    _require_prerequisites(state, value)
     checks = event['checks']
     require(isinstance(checks, list) and len(checks) <= 256)
     names = []
