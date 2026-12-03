@@ -44,9 +44,11 @@ def _kind(mapping):
     return kind
 
 
-def _identity(payload, cid):
-    _require(type(payload) is dict and (cid is None or payload.get("id") == cid))
-    return payload
+def _session_id(payload, cid):
+    _require(type(payload) is dict)
+    recorded_id = payload.get("id")
+    _require(cid is None or recorded_id == cid)
+    return recorded_id
 
 
 def _recorded_turn(payload, record):
@@ -242,22 +244,23 @@ def exec_events(rollout, cid, scope="current", tolerant=False, *, qualification_
     _request(cid, tolerant)
     _require(type(scope) is str and scope in ("current", "all"))
     _require(qualification_gate is None or callable(qualification_gate))
-    evidence, metadata = _ExecEvidence(scope), None
+    evidence, saw_session = _ExecEvidence(scope), False
     with closing(rollout_records(rollout, tolerant)) as records:
         for path, number, raw, record in records:
             kind, payload = _kind(record), record.get("payload")
             if kind == "session_meta":
-                metadata = _identity(payload, cid)
+                _session_id(payload, cid)
+                saw_session = True
             else:
                 evidence.record(kind, payload, path, number, raw, record)
-    _require(metadata is not None)
+    _require(saw_session)
     return evidence.finish(cid)
 
 
 class _Catalog:
     def __init__(self):
         self.found, self.unknown = set(), set()
-        self.seen = set()
+        self.seen_by_namespace = {}
         self.budget = _ByteBudget(MAX_ROLLOUT_BYTES)
 
     def read(self, payload):
@@ -276,27 +279,32 @@ class _Catalog:
 
     def namespace(self, namespace, tools):
         _require(type(tools) is list)
+        if not tools:
+            return
+        seen = self.seen_by_namespace.setdefault(namespace, set())
         prefix_bytes = evidence_text_bytes(namespace) + 1
         for tool in tools:
             _require(type(tool) is dict and type(tool.get("name")) is str)
             name = tool["name"]
-            key = namespace, name
-            if key in self.seen:
+            if name in seen:
                 continue
             agent = namespace == AGENT_NAMESPACE or name in AGENT_TOOL_NAMES
             names = self.found if agent else self.unknown
-            size = prefix_bytes + evidence_text_bytes(name)
             if not agent and self.contains(_NON_AGENT, namespace, name):
-                self.seen.add(key)
+                seen.add(name)
                 continue
+            size = prefix_bytes + evidence_text_bytes(name)
             if size <= self.budget.remaining:
-                qualified = namespace + "." + name
-                if qualified not in names:
-                    self.budget.reserve(size)
+                self.budget.reserve(size)
+                qualified = f"{namespace}.{name}"
+                if qualified in names:
+                    del qualified
+                    self.budget.release(size)
+                else:
                     names.add(qualified)
             elif not self.contains(names, namespace, name):
                 raise NativeRolloutRefusal("too_large")
-            self.seen.add(key)
+            seen.add(name)
 
     @staticmethod
     def contains(names, namespace, name):
@@ -309,20 +317,20 @@ class _Catalog:
 def multi_agent_state(rollout, cid=None, tolerant=False):
     """Report catalog evidence and the last version observed in a turn context."""
     _request(cid, tolerant, optional_cid=True)
-    metadata, version, turns, count = None, None, 0, 0
+    recorded_id, version, turns, count = None, None, 0, 0
     catalog = _Catalog()
     with closing(rollout_records(rollout, tolerant)) as records:
         for _path, _number, _raw, record in records:
             kind, payload = _kind(record), record.get("payload")
             if kind == "session_meta":
-                metadata = _identity(payload, cid)
+                recorded_id = _session_id(payload, cid)
             elif kind == "turn_context" and isinstance(payload, dict):
                 turns += 1
                 version = payload.get("multi_agent_version")
             elif kind == "response_item" and isinstance(payload, dict) and _kind(payload) == "additional_tools":
                 count += 1
                 catalog.read(payload)
-    _require(cid is None or metadata is not None)
-    return {"schema": MULTI_AGENT_SCHEMA, "cid": None if metadata is None else metadata.get("id"), "version": version,
+    _require(cid is None or recorded_id is not None)
+    return {"schema": MULTI_AGENT_SCHEMA, "cid": recorded_id, "version": version,
             "agent_tools": sorted(catalog.found), "turns": turns, "tool_records": count,
             **({"unknown_tools": sorted(catalog.unknown)} if catalog.unknown else {})}
