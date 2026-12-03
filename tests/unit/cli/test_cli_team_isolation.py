@@ -1138,3 +1138,83 @@ def test_fixture_tools_are_absolute_under_a_relative_path(tmp_path):
     fake.chmod(0o700)
     found = _absolute_sleep(os.path.relpath(tools))
     assert os.path.isabs(found) and os.path.samefile(found, fake)
+
+
+def test_pre_check_initialized_pin_conflict(tmp_path):
+    from aegis_core import __version__
+
+    target = tmp_path.resolve() / "workspace"
+    pin = target.with_name("pinned")
+    for workspace in (target, pin):
+        (workspace / ".aegis").mkdir(parents=True)
+    argv = ["--workspace", str(target), "team", "isolation", "check", "--config", "team-run.json"]
+    message = (f"--workspace {target} resolves to {target}, but AEGIS_WORKSPACE pins {pin}; "
+               "unset the pin or drop --workspace")
+
+    result = _run_isolation_with_pin(pin, *argv, "--json")
+    assert (result.returncode, result.stderr) == (1, "")
+    checked_at = json.loads(result.stdout)["checked_at"]
+    stamp_format = "%Y-%m-%dT%H:%M:%SZ"
+    assert time.strftime(stamp_format, time.strptime(checked_at, stamp_format)) == checked_at
+    expected = {
+        "status": "hold", "root": None, "source": "aegis team", "confidence": None,
+        "reason": "pin_conflicts_with_target", "message": message,
+        "details": {"pin": str(pin), "target": str(target)},
+        "aegis_version": __version__, "checked_at": checked_at,
+        "scope": {"command": "team", "workspace": None},
+    }
+    assert result.stdout == json.dumps(expected, indent=2) + "\n"
+
+    result = _run_isolation_with_pin(pin, *argv)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, "", f"Hold (pin_conflicts_with_target): {message}\n")
+
+
+def test_pre_check_uninitialized_pin(tmp_path):
+    target = tmp_path.resolve() / "workspace"
+    (target / ".aegis").mkdir(parents=True)
+    pin = target.with_name("plain")
+    pin.mkdir()
+
+    result = _run_isolation_with_pin(pin, "--workspace", str(target), "team", "isolation", "check",
+                                     "--config", "team-run.json", "--json")
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, "", f"Error: AEGIS_WORKSPACE is set to {pin}, which has no .aegis/ (run aegis init there)\n")
+
+
+@pytest.mark.parametrize(("parent", "check"), [
+    ((), ("team", "isolation", "check")),
+    (("team",), ("isolation", "check")),
+], ids=["root", "team"])
+def test_pre_isolation_missing_workspace_value(parent, check, capsys):
+    # An explicit program name exposes argparse's usage in the public help at both levels.
+    program = "aegis-test"
+    with pytest.raises(SystemExit) as help_exit:
+        main([*parent, "--help"], prog=program)
+    help_output = capsys.readouterr()
+    assert (help_exit.value.code, help_output.err) == (0, "")
+    usage = help_output.out.split("\n\n", 1)[0]
+    scope = " ".join((program, *parent))
+    assert usage.startswith(f"usage: {scope} ")
+
+    with pytest.raises(SystemExit) as error:
+        main([*parent, "--workspace", "--json", *check, "--config", "team-run.json"], prog=program)
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert (captured.out, captured.err) == (
+        "", f"{usage}\n{scope}: error: argument --workspace: expected one argument\n")
+
+
+def test_pre_isolation_policy_usage_on_stdout(capsys):
+    assert main(["--json=true", "team", "isolation", "check", "--workspace", "model",
+                 "--config", "team-run.json"]) == 2
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+
+
+def _run_isolation_with_pin(pin, *argv):
+    import sys
+    from conftest import run
+
+    return run([sys.executable, "-B", "-m", "aegis_cli", *argv], timeout=15,
+               env={"AEGIS_WORKSPACE": str(pin), "PYTHONIOENCODING": "utf-8"})

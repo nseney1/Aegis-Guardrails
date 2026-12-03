@@ -184,11 +184,15 @@ def _explicit_directories_have_descendants(state):
     return True
 
 
+def _refuse_orphan_directory(archive_kind):
+    fail(f"unexpected {archive_kind} member: directory has no admitted file descendant. "
+         "Remove the directory entry or include an allowed file beneath it.")
+
+
 def _refuse_orphan_directories(archive_kind, state):
     """A directory entry with no admitted descendant is refused."""
-    if _explicit_directories_have_descendants(state):
-        return
-    fail("unexpected " + archive_kind + " member: directory")
+    if not _explicit_directories_have_descendants(state):
+        _refuse_orphan_directory(archive_kind)
 
 
 def _bounded_digest(value):
@@ -261,25 +265,16 @@ def _admission_state():
             "templates": set(), "info_roots": set()}
 
 
-def admit_member(archive_kind, name, effective_name, member_type, size, state,
-                 compressed_size=0, extra=b"", mode=0):
-    """The only member admission: (a) names, (b) shape, (c) refusals, (d) allowlists.
-
-    Adapters visit files before directories. Each folded component is indexed
-    under its parent with one spelling, one kind and an explicit-directory flag.
-    A directory entry is admitted only when a file already recorded that
-    component. No archive member is ignored; the only success result is 'admitted'.
-    """
+def _preflight_member_name(archive_kind, name, effective_name, extra):
+    """Validate the archive spelling and return its key and normalized components."""
     forbidden = "forbidden " + archive_kind + " member: "
-    unexpected = "unexpected " + archive_kind + " member: "
-    # (a) One name, on every supported Python version: some zipfile versions
-    # apply Unicode Path records, while others ignore them. Neither is allowed.
-    if not isinstance(effective_name, str) or name != effective_name:
-        fail(forbidden + public_text(name))
-    # (a) Bound before splitting, normalization or path parsing; validate the
-    # archive spelling, removing exactly one structural directory slash.
+    # Bound before comparison, splitting, normalization or path parsing.
     if (not isinstance(name, str) or not name or len(name) > NAME_LIMIT or
             any(char in name for char in LINE_BREAKS)):
+        fail(forbidden + public_text(name))
+    # Some zipfile versions apply Unicode Path records and others ignore them.
+    # Require one name in every version and reject the alternate-name field.
+    if not isinstance(effective_name, str) or name != effective_name:
         fail(forbidden + public_text(name))
     if not isinstance(extra, bytes) or len(extra) > ZIP_EXTRA_LIMIT:
         fail(forbidden + public_text(name))
@@ -307,6 +302,20 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     if (any(not _portable_component(part, folded) for part, folded in zip(parts, folded_parts)) or
             any(not _canonical_component(part, folded) for part, folded in zip(parts, folded_parts))):
         fail(forbidden + public_text(name))
+    return key, parts, folded_parts
+
+
+def admit_member(archive_kind, name, effective_name, member_type, size, state,
+                 compressed_size=0, extra=b"", mode=0):
+    """The only member admission: (a) names, (b) shape, (c) refusals, (d) allowlists.
+
+    Adapters visit files before directories. Each folded component is indexed
+    under its parent with one spelling, one kind and an explicit-directory flag.
+    A directory entry is admitted only when a file already recorded that
+    component. No archive member is ignored; the only success result is 'admitted'.
+    """
+    key, parts, folded_parts = _preflight_member_name(archive_kind, name, effective_name, extra)
+    unexpected = "unexpected " + archive_kind + " member: "
     logical = key
     root = state["root"]
     if archive_kind == "sdist":
@@ -365,9 +374,9 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     claim, conflict, changes = _stage_components(parts, folded_parts, leaf_kind, state["components"])
     if claim == "duplicate":
         _refuse_duplicate(archive_kind, name, parts, conflict)
-    if directory:
-        allowed = claim == "ok"
-    elif archive_kind == "sdist":
+    if claim == "absent":
+        _refuse_orphan_directory(archive_kind)
+    if directory or archive_kind == "sdist":
         allowed = True
     elif location == _TEMPLATE_LOCATION:
         allowed = logical in TEMPLATES

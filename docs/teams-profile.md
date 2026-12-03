@@ -170,7 +170,7 @@ generic object merge: the repository layer may only narrow them. See
 | --- | --- | --- |
 | `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
-| `policy` | `landing` | target_branch, strategy (combined-full/batch/direct), batch_max, signature_required_for array; publish object with remote and app |
+| `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
 | `model_settings` | `roles` | writer, reviewer.correctness, reviewer.security, lens.extra, research; each has hosts (an ordered declared chain), optional model and effort strings, optional and pinned_family booleans |
 | `model_settings` | `capacity` | Per declared host: usage_source (subscription-window/credits/none), thresholds (hold_pct/route_pct/flex_route_pct), window_thresholds (repository overrides by usage window), fallback (per-kind arrays of declared hosts or hold/skip terminals) |
@@ -224,6 +224,71 @@ cannot override repository policy. Auth modes, credentials, runner pools and
 runner budgets remain user-layer-only. Token budgets use `run_config.token_budgets`
 outside the governed concurrency limits; the obsolete `limits.token_budgets` key
 is refused. For example, the user layer can set `{"run_config":{"token_budgets":{"writer":1000}}}`.
+
+### Landing policy
+
+This repository profile declares one registry and one job and inherits the
+rest of the landing policy from the shipped defaults and the `solo` preset.
+
+```json
+{
+  "version": 1,
+  "policy": {
+    "landing": {
+      "registries": [
+        {
+          "path": "tables/catalog.txt",
+          "encoding": "line_table",
+          "key": "name",
+          "separator": "|"
+        }
+      ],
+      "jobs": {
+        "verify": {
+          "marker_dir": "markers/verify",
+          "slot": "standard",
+          "encoding": "json_line"
+        }
+      }
+    }
+  }
+}
+```
+
+`registries` defaults to `[]` and accepts up to 32 entries. Each entry requires
+a repository-relative `path`, `encoding` (`line_table` or `whole_file`), a
+nonempty `key` without carriage returns, line feeds or NULs, and a `separator`
+of `|` or a tab (`"\t"` in JSON). A registry path is limited to 4,096 bytes in
+both UTF-8 and the native filesystem encoding.
+
+`jobs` defaults to `{}` and accepts up to 64 named entries. Job names and
+`slot` use the identifier grammar above. Each job also requires a `marker_dir`
+relative to the state directory and the encoding `json_line`. A marker
+directory may have up to 127 slash-separated components, each at most 255
+bytes in both UTF-8 and the native filesystem encoding. Use canonical relative
+paths without empty or `.` components or `..` sequences. Registry paths also
+exclude `.git` components.
+
+| Setting | Accepted values | Default |
+| --- | --- | --- |
+| `flake_rerun_count` | Integer 0–1 | `0` |
+| `requalify_repeats` | Integer 1–8 | `1` |
+| `speculative_wait_s` | Integer 0–3,600 seconds | `0` |
+| `speculative_enabled` | Boolean | `false` |
+| `reliable_slot` | Identifier | Absent, leaving the slot unchanged |
+| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent, leaving leg selection to the caller |
+
+Omitted `reliable_slot` and `required_legs` stay absent from the resolved
+profile. An explicit `required_legs: []` resolves as an empty list.
+
+The shipped resolver accepts these settings in `.aegis/team/profile.json`.
+User settings and flags that supply `policy.landing` are refused. Changes to
+the repository profile require approval before merge through the governance
+flow above.
+
+The owner CLI verbs `land plan`, `land run`, `land status` and `land recover`
+are planned under **BL-16-L13**. Today `aegis team config show --json` displays
+the resolved settings on platforms that support profile loading.
 
 ## Presets
 

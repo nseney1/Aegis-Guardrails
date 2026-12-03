@@ -1287,6 +1287,10 @@ _ADMISSION_TABLE = {
 _ADMISSION_SHAPES = ("file", "directory", "directory_bytes_no_slash",
                      "regular_with_slash", "directory_bytes", "symlink", "device", "fifo")
 _ADMISSION_FORMS = ("plain", "parent", "absolute", "backslash")
+_ORPHAN_DIRECTORY_ADVICE = (
+    "directory has no admitted file descendant. "
+    "Remove the directory entry or include an allowed file beneath it."
+)
 _ADMISSION_MATRIX = tuple(
     (kind, location, shape, form)
     for kind, locations in _ADMISSION_TABLE.items()
@@ -1422,7 +1426,51 @@ def test_archive_admission_refuses_stray_directory(tmp_path, kind):
     name = ("release/" if kind == "sdist" else "") + "aegis_core/team_templates/empty/"
     mode = stat.S_IFDIR if kind == "wheel" else tarfile.DIRTYPE
     d = _admission_dist(tmp_path, kind, [(name, mode, b"")])
-    _assert_both_admission_commands(d, False, name.rstrip("/"))
+    _assert_namespace_message(d, f"unexpected {kind} member: {_ORPHAN_DIRECTORY_ADVICE}")
+
+
+def test_archive_orphan_advice_preserves_checksums_and_allows_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    for kind in ("wheel", "sdist"):
+        good_root, bad_root = tmp_path / (kind + "-good"), tmp_path / (kind + "-bad")
+        good_root.mkdir()
+        bad_root.mkdir()
+        directory = "aegis_core/team_templates/roles"
+        good_entries = _namespace_entries(kind, [
+            (directory, "directory"), (directory + "/sub/builder.md", "file"),
+        ])
+        good = _admission_dist(good_root, kind, good_entries)
+        malformed = directory + "/../empty"
+        refusals = (
+            (malformed, "forbidden " + kind + " member: " + _namespace_shown(kind, malformed, "directory")),
+            (directory, f"unexpected {kind} member: {_ORPHAN_DIRECTORY_ADVICE}"),
+        )
+        pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
+        recorded = _verify("record", str(good))
+        assert recorded.returncode == 0, recorded.stderr
+        for index, (member, message) in enumerate(refusals):
+            root = bad_root / str(index)
+            root.mkdir()
+            entries = _namespace_entries(kind, [(member, "directory")])
+            bad = _admission_dist(root, kind, entries)
+            _write_sums(bad)
+            sums = bad / "SHA256SUMS"
+            preserved = sums.read_bytes()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for command in ("record", "verify"):
+                    accepted, refused = pool.map(
+                        lambda dist: _verify(command, str(dist)), (good, bad))
+                    assert accepted.returncode == 0, accepted.stderr
+                    assert refused.returncode == 1, refused.stderr
+                    assert refused.stderr == "verify_dist: " + message + "\n"
+                    assert sums.read_bytes() == preserved
+            next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+            recorded = _verify("record", str(bad))
+            verified = _verify("verify", str(bad))
+            assert recorded.returncode == 0, recorded.stderr
+            assert verified.returncode == 0, verified.stderr
+            assert sums.read_bytes() == recorded.stdout.encode("ascii") != preserved
 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
@@ -2774,9 +2822,8 @@ def test_per_parent_namespace_requires_directory_descendant(tmp_path, kind, orde
     parent = ("aegis_core/team_templates/roles", "directory")
     child = ("aegis_core/team_templates/roles/sub", "directory")
     rows = (parent, child) if order == "parent-first" else (child, parent)
-    shown = _namespace_shown(kind, rows[0][0], "directory")
     dist = _admission_dist(tmp_path, kind, _namespace_entries(kind, rows))
-    _assert_namespace_message(dist, "unexpected " + kind + " member: " + shown)
+    _assert_namespace_message(dist, f"unexpected {kind} member: {_ORPHAN_DIRECTORY_ADVICE}")
 
 
 def _component_accept_cases():
@@ -2940,7 +2987,8 @@ def test_refused_first_sdist_member_leaves_root_available_for_retry(
     with pytest.raises(SystemExit) as error:
         distribution_verifier.admit_member("sdist", name, name, member_type, 0, state)
     assert error.value.code == 1
-    assert capsys.readouterr() == ("", "verify_dist: unexpected sdist member: " + name + "\n")
+    detail = _ORPHAN_DIRECTORY_ADVICE if member_type == tarfile.DIRTYPE else name
+    assert capsys.readouterr() == ("", "verify_dist: unexpected sdist member: " + detail + "\n")
     assert state == snapshot
     corrected = "release/child.py"
     assert distribution_verifier.admit_member(
@@ -3012,7 +3060,7 @@ def test_explicit_directory_missing_descendant_is_refused(distribution_verifier,
     with pytest.raises(SystemExit) as error:
         distribution_verifier._refuse_orphan_directories("wheel", state)
     assert error.value.code == 1
-    assert capsys.readouterr().err == "verify_dist: unexpected wheel member: directory\n"
+    assert capsys.readouterr().err == f"verify_dist: unexpected wheel member: {_ORPHAN_DIRECTORY_ADVICE}\n"
     distribution_verifier._refuse_orphan_directories("wheel", distribution_verifier._admission_state())
 
 
