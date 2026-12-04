@@ -996,17 +996,91 @@ def test_cli_completed_filter_compact_and_retry(workspace, capsys):
     assert run(capsys, workspace, "compact")[1]["removed_count"] == 0
 
 
-def test_cli_brief_and_foreign_lease_preflight(workspace, capsys):
+@pytest.mark.parametrize("capabilities,branch", [
+    ([], "study/draft"),
+    (["core", "review"], "study/draft';v2"),
+    ([f"cap-{index:03d}-" + "x" * 56 for index in range(128)], None),
+    ([], "-draft"),
+], ids=["no-capability", "quoted-branch", "full-capabilities", "option-like-branch"])
+def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, capabilities, branch):
     value = {"id": "ONE", "title": "Work", "paths": ["src/**"],
-             "capabilities": [], "brief_paths": ["src/a.py"]}
+             "capabilities": capabilities[:1], "brief_paths": ["src/a.py"]}
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
     code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
     assert code == 0
-    lease = team.claim(workspace, "foreign", ["src/**"], owner="owner")
-    code, refused = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
-    assert code == 1 and refused["reason"] == "blocked"
-    assert refused["blockers"][0]["reason"] == "foreign_lease"
+    lease = team.claim(workspace, "foreign", ["src/**"], owner="owner", now=100)
+    revision = added["item"]["revision"]
+    arguments = ["claim", "ONE", "--expect", revision, "--lane", "writer"]
+    for capability in capabilities:
+        arguments.extend(["--capability", capability])
+    if branch is not None:
+        arguments.extend(["--branch=" + branch] if branch.startswith("-") else ["--branch", branch])
+    arguments.extend(["--ttl", "53"])
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    code, refused = run(capsys, workspace, *arguments)
+    assert code == 1 and (refused["status"], refused["reason"]) == ("wait", "lease_overlap_wait")
+    assert refused["wait_until"] == lease.lease.expires_at
+    blocker, = refused["blockers"]
+    assert (blocker["reason"], blocker["lane"], blocker["holder"]) == ("foreign_lease", lease.lane, "owner")
+    assert queue_file.read_bytes() == before
     team.release(workspace, "foreign", lease.oid, caller="owner")
-    assert run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")[0] == 0
+    monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
+    retry = shlex.split(refused["next_action"])
+    assert retry[:3] == ["aegis", "team", "queue"]
+    code, claimed = run(capsys, workspace, *retry[3:])
+    assert code == 0 and claimed["status"] == "done", claimed
+    assert refused["next_action"] == shlex.join(["aegis", "team", "queue", *arguments])
+    assert claimed["item"]["branch"] == branch
+    assert claimed["item"]["expires_at"] == 154
+    assert claimed["warnings"][0]["reason"] == "event_not_recorded"
+    assert run(capsys, workspace, *arguments)[1]["reason"] == "stale_revision"
+
+
+def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
+    root = workspace
+    scope = "tiles/ridge.txt"
+    branch = "art/rework"
+    requesting, competing = "painter", "sculptor"
+    (root / ".aegis/team.json").write_text(json.dumps({
+        "v": 1, "lanes": {requesting: [scope], competing: [scope]},
+    }), encoding="utf-8")
+    profile = root / ".aegis/team/profile.json"
+    profile.parent.mkdir()
+    profile.write_text(json.dumps({"version": 1, "run_config": {"limits": {"writers_max": 3}}}), encoding="utf-8")
+    tracked = root / scope
+    tracked.parent.mkdir()
+    tracked.write_text("reference\n", encoding="utf-8")
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/art/base"], cwd=root, check=True, timeout=10)
+    subprocess.run(["git", "add", "--", scope], cwd=root, check=True, timeout=10)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "Seed art"], cwd=root, check=True, timeout=10)
+    checkout = root.with_name("rework-checkout")
+    subprocess.run(["git", "worktree", "add", "-qb", branch, str(checkout)],
+                   cwd=root, check=True, timeout=10)
+    dirty = checkout / scope
+    dirty.write_text("edit in progress\n", encoding="utf-8")
+    snapshots = tracked.read_bytes(), dirty.read_bytes()
+
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 110))
+    lease = team.claim(root, competing, [scope], branch=branch, owner="Clay keeper", now=100, ttl_s=10)
+    code, added = run(capsys, root, "add", "--item", json.dumps({
+        "id": "RIDGE", "title": "Repair ridge", "paths": [scope], "capabilities": [],
+    }))
+    assert code == 0
+    arguments = ("claim", "RIDGE", "--expect", added["item"]["revision"], "--lane", requesting)
+    queue_file = root / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    code, refused = run(capsys, root, *arguments)
+    assert code == 1 and (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
+    assert "wait_until" not in refused
+    blocker, = refused["blockers"]
+    assert (blocker["lane"], blocker["holder"], blocker["expires_at"]) == (competing, "Clay keeper", 110)
+    assert queue_file.read_bytes() == before
+    assert (tracked.read_bytes(), dirty.read_bytes()) == snapshots
+    assert team.read_leases(root).get(competing).oid == lease.oid
+    team.release(root, competing, lease.oid, caller="Clay keeper")
+    assert run(capsys, root, *arguments)[0] == 0
 
 
 @pytest.mark.parametrize("branch", [None, "lane/writer", "refs/heads/lane/writer"])

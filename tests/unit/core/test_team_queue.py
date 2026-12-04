@@ -1453,7 +1453,7 @@ def test_milestone_and_lease_free_evaluated_at_claim(make_store):
     document = json.loads(state.read_text(encoding="utf-8"))
     document["milestones"] = ["landed"]
     state.write_text(json.dumps(document), encoding="utf-8")
-    assert claim(root, revision)["reason"] == "blocked"
+    assert claim(root, revision)["reason"] == "lease_overlap_hold"
     assert not claim(root, revision, now=110)["refused"]
     assert lease.lease.expired(110)
 
@@ -1472,7 +1472,13 @@ def test_repository_lease_free_uses_lease_path_semantics_and_expiry(make_store, 
     team.claim(root, "beta", [held], owner="owner", now=100, ttl_s=10)
     result = claim(root, revision)
     if blocked:
-        assert result["reason"] == "blocked"
+        if (held, wanted) == ("pyproject.toml", "/nested/pyproject.toml"):
+            assert (result["status"], result["reason"]) == ("hold", "lease_overlap_hold")
+            condition, overlap = result["blockers"]
+            assert condition["reason"] == "lease_free"
+            assert (overlap["reason"], overlap["lane"], overlap["holder"]) == ("foreign_lease", "beta", "owner")
+        else:
+            assert result["reason"] == "blocked"
         assert any(row["reason"] == "lease_free" for row in result["blockers"])
     else:
         # The external lane still occupies the default writer slot, even when
@@ -1499,8 +1505,14 @@ def test_queue_lease_paths_gate_scope_and_holds_with_release_retry(make_store, h
     assert not active["refused"]
     result = claim(root, second, "TWO", lane="beta")
     if blocked:
-        assert result["reason"] == "blocked"
         expected = "scope_overlap" if judgment == "scope" else "lease_free"
+        if (judgment, held, wanted) == ("lease_free", "pyproject.toml", "/nested/pyproject.toml"):
+            assert (result["status"], result["reason"]) == ("hold", "lease_overlap_hold")
+            condition, overlap = result["blockers"]
+            assert condition["reason"] == "lease_free"
+            assert (overlap["reason"], overlap["item_id"], overlap["holder"]) == ("scope_overlap", "ONE", "alpha")
+        else:
+            assert result["reason"] == ("lease_overlap_wait" if judgment == "scope" else "blocked")
         assert any(row["reason"] == expected for row in result["blockers"])
     else:
         assert result["reason"] == "capacity_full"
@@ -1520,9 +1532,85 @@ def test_concurrent_overlapping_lease_scopes_have_one_winner(make_store):
     results = _spawn_race(race_scoped_claim, [(root, first, "ONE", "alpha"),
                                             (root, second, "TWO", "beta")])
     assert sorted(row["refused"] for row in results) == [False, True]
+    winner = next(row["item"] for row in results if not row["refused"])
     loser = next(row for row in results if row["refused"])
-    assert loser["reason"] == "blocked"
-    assert any(row["reason"] == "scope_overlap" for row in loser["blockers"])
+    assert (loser["status"], loser["reason"]) == ("wait", "lease_overlap_wait")
+    assert loser["wait_until"] == winner["expires_at"]
+    blocker, = loser["blockers"]
+    assert blocker["reason"] == "scope_overlap"
+    assert blocker["item_id"] == winner["id"]
+    assert blocker["lane"] == blocker["holder"] == winner["lane"]
+    assert blocker["expires_at"] == winner["expires_at"]
+    identifier, revision, lane = ("TWO", second, "beta") if winner["id"] == "ONE" else ("ONE", first, "alpha")
+    before = storage.state_dir(root).joinpath("team-queue.json").read_bytes()
+    assert claim(root, revision, identifier, lane=lane) == loser
+    assert storage.state_dir(root).joinpath("team-queue.json").read_bytes() == before
+    assert not queue.release(root, winner["id"], expect=winner["revision"], lane=winner["lane"], now=102)["refused"]
+    assert loser["blockers"][0]["holder"] == winner["lane"]
+    assert not claim(root, revision, identifier, lane=lane, now=103)["refused"]
+
+
+def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_store, monkeypatch, capsys):
+    from aegis_core import events, gitsafe
+    from aegis_cli.cli import main
+    import shlex
+
+    root = make_store
+    (root / ".aegis/rules").mkdir()
+    revision = add(root, "RENDER", paths=["art/**"])
+    long = team.claim(root, "paint", ["/art/sky.png"], owner="Sky keeper", now=100, ttl_s=30)
+    short = team.claim(root, "shade", ["/art/pond.png"], owner="Pond keeper", now=100, ttl_s=10)
+    queue_file = storage.state_dir(root) / "team-queue.json"
+    event_file = events.events_path(root)
+    before = queue_file.read_bytes()
+    event_before = event_file.read_bytes() if event_file.exists() else None
+
+    waiting = claim(root, revision, "RENDER")
+    assert (waiting["status"], waiting["reason"], waiting["exit_code"]) == ("wait", "lease_overlap_wait", 1)
+    assert waiting["wait_until"] == 110
+    assert waiting["next_action"] == (
+        f"aegis team queue claim RENDER --expect {revision} --lane alpha --capability core --branch lane/alpha --ttl 10"
+    )
+    assert [(block["lane"], block["holder"], block["expires_at"]) for block in waiting["blockers"]] == [
+        ("paint", "Sky keeper", 130), ("shade", "Pond keeper", 110),
+    ]
+    assert claim(root, "0" * 64, "RENDER")["reason"] == "stale_revision"
+    assert queue_file.read_bytes() == before
+    assert (event_file.read_bytes() if event_file.exists() else None) == event_before
+
+    missing = json.loads(gitsafe.read_object(root, short.oid, team.MAX_LEASE_BYTES))
+    del missing["ttl_s"]
+    broken = gitsafe.write_blob(root, json.dumps(missing).encode("utf-8"))
+    gitsafe.update_ref(root, team.lane_ref("shade"), broken, short.oid)
+    mixed = claim(root, revision, "RENDER")
+    assert (mixed["status"], mixed["reason"]) == ("hold", "lease_overlap_hold")
+    assert "wait_until" not in mixed
+    by_lane = {block["lane"]: block for block in mixed["blockers"]}
+    assert by_lane["paint"] == waiting["blockers"][0]
+    assert by_lane["shade"]["readable"] is False
+    assert "holder" not in by_lane["shade"] and "expires_at" not in by_lane["shade"]
+    assert queue_file.read_bytes() == before
+
+    team.release(root, "shade", broken, caller="owner")
+    team.release(root, "paint", long.oid, caller="owner")
+    assert waiting["wait_until"] == 110 and waiting["blockers"][1]["holder"] == "Pond keeper"
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: 102))
+    retry = shlex.split(waiting["next_action"])
+    code = main(["--workspace", str(root), *retry[1:], "--json"])
+    response = json.loads(capsys.readouterr().out)
+    assert code == 0 and not response["refused"], response
+    assert response["item"]["branch"] == "lane/alpha" and response["item"]["expires_at"] == 112
+
+
+def test_wait_does_not_emit_a_retry_with_a_redacted_branch(make_store):
+    root = make_store
+    revision = add(root)
+    team.claim(root, "beta", ["src/**"], owner="owner", now=100, ttl_s=10)
+    private_branch = "lane/token=" + "private-value"
+    result = claim(root, revision, branch=private_branch)
+    assert (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
+    assert result["next_action"] == "Retry the claim with the current revision after the covering leases clear."
+    assert "private-value" not in json.dumps(result)
 
 
 def test_audit_identifies_satisfied_conditions_and_judgment_hold(make_store):
@@ -2026,7 +2114,8 @@ def test_claim_preflight_rechecks_repository_leases_after_list(make_store, mode)
         gitsafe.update_ref(make_store, team.lane_ref(lane), blob, lease.oid)
     result = claim(make_store, revision)
     if mode in ("foreign", "unreadable"):
-        assert result["reason"] == "blocked"
+        expected = "lease_overlap_wait" if mode == "foreign" else "lease_overlap_hold"
+        assert result["reason"] == expected
         assert result["blockers"][0]["reason"] == "foreign_lease"
         assert queue.list(make_store, now=102)["items"][0]["revision"] == revision
         current = team.read_leases(make_store)
