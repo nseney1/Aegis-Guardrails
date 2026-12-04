@@ -8,6 +8,7 @@ import json
 import os
 import pickle
 from pathlib import Path
+from queue import Empty, Queue
 import select
 import signal
 import socket
@@ -539,7 +540,8 @@ def _file_digest(path):
 def owned_runtime_boundary(api, tmp_path, monkeypatch, fault=None, *,
                            initialize_canonical=True, planned_successor=False,
                            initial_control=False, control_fault=None,
-                           live_control=False, live_fault=None, peer_finished=None):
+                           live_control=False, live_fault=None, peer_finished=None,
+                           peer_idle_timeout=None):
     """Fake the external Rust/OS boundary, never an H authority or N1 loader.
 
     This fixture is authored during FULL-01, but must only execute in a later
@@ -863,6 +865,9 @@ def owned_runtime_boundary(api, tmp_path, monkeypatch, fault=None, *,
                         nonce = "0" * 64 if fault == "wrong-nonce" else request["nonce"]
                         wire.write(frame({"schema": request["schema"], "id": request["id"],
                                           "epoch": 17, "nonce": nonce, "result": result}))
+                        if peer_idle_timeout is not None and len(requests) == 1:
+                            # Publish the actual socket deadline before reading frame 2.
+                            peer_idle_timeout.put_nowait(peer.gettimeout())
                 except Exception as error:
                     errors.append(error)
                 finally:
@@ -979,15 +984,22 @@ def test_owned_runtime_peer_survives_idle_gap_and_preserves_errors(
 
     def exercise():
         peer_finished = threading.Event()
+        peer_idle_timeout = Queue(maxsize=1)
         with owned_runtime_boundary(api, tmp_path, monkeypatch,
-                                    peer_finished=peer_finished) as inputs:
+                                    peer_finished=peer_finished,
+                                    peer_idle_timeout=peer_idle_timeout) as inputs:
             control, _, _, _, plan_ref, requests = inputs
             control.settimeout(15)
             with control.makefile("rb", buffering=0) as reply:
                 describe(control, reply)
-                # Deliberately leave the peer idle beyond its former two-second
-                # deadline. This is an input schedule, not a speed assertion.
-                threading.Event().wait(2.2)
+                # Check whether the actual next read would expire within the
+                # original idle window, including the former two-second deadline.
+                try:
+                    idle_timeout = peer_idle_timeout.get(timeout=5)
+                except Empty:
+                    pytest.fail("peer did not reach the idle read after describe")
+                if idle_timeout is not None and idle_timeout <= 2.2:
+                    pytest.fail("peer idle read would expire within the 2.2-second gap")
                 assert not peer_finished.is_set(), "peer stopped during a test-controlled idle gap"
                 assert [row["method"] for row in requests] == ["describe"]
                 reservations = reserve(control, reply, plan_ref, 2)
