@@ -1,5 +1,6 @@
 """Public workspace contracts, with the legacy implementation as a test oracle."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 import ast
 import errno
@@ -1339,42 +1340,56 @@ def test_append_init_cannot_publish_past_a_missing_first_record(tmp_path, seq):
 
 
 def test_corrupt_sequence_append_does_not_publish_beside_a_valid_init(tmp_path):
-    """A concurrent corrupt init loses; the valid init publishes only the first record."""
-    root = make_store(tmp_path, [])
-    bad = workspace.Ledger()
-    bad.seq = True
-    good = workspace.Ledger()
+    """Either writer can hold the lock first. Only the valid init publishes."""
+    for first in ("valid-first", "corrupt-first"):
+        root = make_store(tmp_path, [], name=first)
+        bad = workspace.Ledger()
+        bad.seq = True
+        good = workspace.Ledger()
+        corrupt_first = first == "corrupt-first"
+        waiting = good if corrupt_first else bad
 
-    def attempt(ledger):
-        with workspace.WorkspaceStore(root) as store:
-            try:
-                return store.append(ledger, "init", LIMITS)
-            except WorkspaceRefusal as error:
-                return error
+        with workspace.WorkspaceStore(root) as owner, workspace.WorkspaceStore(root) as contender:
+            # Keep the lock held until the other writer has received its refusal.
+            with ThreadPoolExecutor(max_workers=1) as pool, owner.lock():
+                attempt = pool.submit(contender.append, waiting, "init", LIMITS)
+                with pytest.raises(WorkspaceRefusal) as error:
+                    attempt.result(timeout=5)
+                assert_refusal(error, "busy")
+                assert bad.limits is None and bad.seq is True
+                assert good.limits is None and good.seq == 0
+                assert _event_bytes(root) == {}
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = [future.result(timeout=5) for future in (
-            pool.submit(attempt, bad), pool.submit(attempt, good))]
-    assert bad.limits is None and bad.seq is True
-    names = sorted(path.name for path in (root / "events").iterdir())
-    assert "00000002.json" not in names
-    published = [item for item in results if not isinstance(item, WorkspaceRefusal)]
-    refusals = [item for item in results if isinstance(item, WorkspaceRefusal)]
-    assert refusals
-    assert all(item.reason in ("invalid_record", "busy") for item in refusals)
-    with workspace.WorkspaceStore(root) as store:
-        if not published:
-            published_event = store.append(good, "init", LIMITS)
-            assert published_event["seq"] == 1
-        else:
-            assert len(published) == 1 and published[0]["seq"] == 1
-            assert good.seq == 1
-        with pytest.raises(WorkspaceRefusal) as error:
-            store.append(bad, "init", LIMITS)
-        assert_refusal(error, "invalid_record")
-        assert bad.limits is None and bad.seq is True
-        assert sorted(path.name for path in (root / "events").iterdir()) == ["00000001.json"]
-        assert store.load().seq == 1
+                if corrupt_first:
+                    with pytest.raises(WorkspaceRefusal) as error:
+                        owner.append(bad, "init", LIMITS)
+                    assert_refusal(error, "invalid_record")
+                    assert bad.limits is None and bad.seq is True
+                    assert _event_bytes(root) == {}
+                else:
+                    published = owner.append(good, "init", LIMITS)
+
+            if corrupt_first:
+                published = contender.append(good, "init", LIMITS)
+            assert published["seq"] == good.seq == 1
+            committed = {"00000001.json": workspace.encoded(published) + b"\n"}
+            assert _event_bytes(root) == committed
+
+            with pytest.raises(WorkspaceRefusal) as error:
+                contender.append(bad, "init", LIMITS)
+            assert_refusal(error, "invalid_record")
+            assert bad.limits is None and bad.seq is True
+            assert _event_bytes(root) == committed
+
+            bad.seq = 0
+            with pytest.raises(WorkspaceRefusal) as error:
+                contender.append(bad, "init", LIMITS)
+            assert_refusal(error, "exists")
+            assert bad.limits is None and bad.seq == 0
+            assert _event_bytes(root) == committed
+
+        with workspace.WorkspaceStore(root) as reader:
+            assert ledger_state(reader.load()) == ledger_state(good)
 
 
 @pytest.mark.parametrize("transition", ["release", "supersede"])
@@ -2101,6 +2116,68 @@ def test_changing_lock_record_is_busy_and_retry_succeeds(tmp_path, monkeypatch, 
         manual_recovery_if_identity_unavailable(root)
         with store.lock():
             assert store.load().seq == 2
+
+
+def test_lock_released_before_record_open_is_busy_and_retry_succeeds(tmp_path, monkeypatch):
+    """A lock released after inspection refuses busy before publishing an event."""
+    root = make_store(tmp_path, [])
+    ledger = workspace.Ledger()
+    owned_os = workspace.os
+    with workspace.WorkspaceStore(root) as owner, workspace.WorkspaceStore(root) as contender:
+        with ExitStack() as held:
+            held.enter_context(owner.lock())
+
+            def open_after_release(name, flags, *args, **kwargs):
+                if name == ".write.lock" and not (flags & os.O_CREAT):
+                    held.close()
+                return owned_os.open(name, flags, *args, **kwargs)
+
+            monkeypatch.setattr(workspace, "os", SimpleNamespace(**{**vars(owned_os), "open": open_after_release}))
+            with pytest.raises(WorkspaceRefusal) as error:
+                contender.append(ledger, "init", LIMITS)
+            monkeypatch.setattr(workspace, "os", owned_os)
+            assert_refusal(error, "busy")
+            assert not (root / ".write.lock").exists()
+            assert ledger.seq == 0 and ledger.limits is None
+            assert _event_bytes(root) == {}
+
+        published = contender.append(ledger, "init", LIMITS)
+        assert _event_bytes(root) == {"00000001.json": workspace.encoded(published) + b"\n"}
+        assert contender.load().seq == ledger.seq == 1
+
+
+def test_stale_lock_removed_before_unlink_is_busy_and_retry_succeeds(tmp_path, monkeypatch):
+    """A stale lock removed after verification refuses busy before publishing an event."""
+    root = make_store(tmp_path, [])
+    ledger = workspace.Ledger()
+    lock = root / ".write.lock"
+    lock.touch(mode=0o600)
+    info = lock.stat()
+    pid = os.getpid()
+    lock.write_bytes(workspace.encoded({
+        "pid": pid, "created_at": NOW, "grant_id": "a" * 32, "dev": info.st_dev, "ino": info.st_ino,
+        "identity": {"pid": pid, "start_ticks": 1}, "released": 1,
+    }))
+    owned_os = workspace.os
+
+    def unlink_after_removal(name, *, dir_fd):
+        if name == ".write.lock":
+            owned_os.unlink(name, dir_fd=dir_fd)
+        return owned_os.unlink(name, dir_fd=dir_fd)
+
+    with workspace.WorkspaceStore(root) as store:
+        monkeypatch.setattr(workspace, "os", SimpleNamespace(**{**vars(owned_os), "unlink": unlink_after_removal}))
+        with pytest.raises(WorkspaceRefusal) as error:
+            store.append(ledger, "init", LIMITS)
+        monkeypatch.setattr(workspace, "os", owned_os)
+        assert_refusal(error, "busy")
+        assert not lock.exists()
+        assert ledger.seq == 0 and ledger.limits is None
+        assert _event_bytes(root) == {}
+
+        published = store.append(ledger, "init", LIMITS)
+        assert _event_bytes(root) == {"00000001.json": workspace.encoded(published) + b"\n"}
+        assert store.load().seq == ledger.seq == 1
 
 
 def test_concurrent_fresh_interpreters_recover_without_duplicate_publication(tmp_path):
