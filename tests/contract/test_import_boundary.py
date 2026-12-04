@@ -39,6 +39,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 # Module (or package prefix) -> layer. The longest matching prefix wins. The package's
 # own __init__ (version only) is L0; it is not a prefix, so a new module has no layer.
 CORE_LAYERS: Dict[str, int] = {
+    "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
     "aegis_core.display_attribution": 0,
@@ -395,6 +396,14 @@ def test_the_graph_sees_lazy_relative_and_string_imports(edges):
 def test_every_core_module_has_a_layer():
     unplaced = sorted(m for m in _module_files() if _top(m) == "aegis_core" and core_layer(m) is None)
     assert unplaced == [], f"give these modules a layer in CORE_LAYERS: {unplaced}"
+
+
+def test_job_source_public_names_survive_witness_config_extraction():
+    from aegis_core import team_jobs_source
+
+    for name in ("JobSource", "JobSourceRefusal", "GitReadError", "descriptor_supported"):
+        assert name in team_jobs_source.__all__
+        assert callable(getattr(team_jobs_source, name))
 
 
 def test_the_layer_table_names_only_existing_modules():
