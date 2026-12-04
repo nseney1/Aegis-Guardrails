@@ -15,7 +15,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 import uuid
 from aegis_core.primitives import json_preflight
-from aegis_core.team_lifecycle_refusal_advice import CONTINUATION_ADVICE, MAX_CONTINUATION_REASON_LENGTH, OS_REFUSAL_CODES
+from aegis_core.team_lifecycle_refusal_advice import CONTINUATION_ADVICE, MAX_CONTINUATION_REASON_LENGTH, OS_REFUSAL_CODES, prerequisite_refusal
 from aegis_core.team_mailbox_primitives import GIT_ID, SHA256, SLUG, MailboxRefusal, bounded_tree, fields, integer, matching, parse_time, text, render_mailbox_refusal
 
 __all__ = [
@@ -600,9 +600,8 @@ target = boundary(_target, checks={'state': _mapping, 'event': _mapping})
 
 def _require_prerequisites(state, value):
     require(type(value['prerequisites']) is list and len(value['prerequisites']) <= 256)
-    priors = (state['requests'].get(identifier) if type(identifier) is str else None for identifier in value['prerequisites'])
-    kinds = {prior['resolution']['kind'] if prior is not None and prior['resolution'] is not None else None for prior in priors}
-    require(kinds <= {'complete'}, 'prerequisite has been superseded' if 'next' in kinds else 'prerequisite lacks accepted delivery')
+    reason = prerequisite_refusal(state['requests'], value['prerequisites'])
+    require(reason is None, reason or '')
 
 def _approved_authority(state, row, at):
     value = row['request']
