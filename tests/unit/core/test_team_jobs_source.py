@@ -171,6 +171,56 @@ def test_path_refusal_and_retry(source, repo, service):
         legacy.refuse_paths_outside_commit(repo.path, repo.commit, paths))
 
 
+def test_recipe_validation_refuses_before_git_and_retries(source, repo, service, monkeypatch):
+    api, reads = service
+    reader_calls = _reader(monkeypatch, source)
+    envelope = {
+        "status": "refused", "code": 1, "reason": "invalid_path",
+        "next_action": "Supply a bounded path in the documented format.",
+    }
+
+    def refusal(checkout, paths):
+        with pytest.raises(source.JobSourceRefusal) as failure:
+            api.refuse_paths_outside_commit(checkout, repo.commit, paths)
+        error = failure.value
+        assert error.path_index is None or type(error.path_index) is int
+        return error.path_index, error.as_dict(), str(error)
+
+    cases = [
+        ("relative", ["."], None),
+        (repo.path, ".", None),
+        (repo.path, ["."] * 513, None),
+        (repo.path, ["a" * 4096] * 256, None),
+        (repo.path, [".", 42], 1),
+        (repo.path, [".", ""], 1),
+        (repo.path, [".", "a" * 4097], 1),
+        (repo.path, [".", "private path"], 1),
+        (repo.path, [".", "dir/../other"], 1),
+        (repo.path, [".", "other::\ud800"], 1),
+    ]
+    observed = [refusal(checkout, paths) for checkout, paths, _ in cases]
+    assert observed == [(index, envelope, "job source refused: invalid_path") for _, _, index in cases]
+
+    start = Barrier(2, timeout=5)
+
+    def concurrent_refusal(paths):
+        start.wait()
+        return refusal(repo.path, paths)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(concurrent_refusal, ["private path", "other"])
+        second = pool.submit(concurrent_refusal, [".", "other::\ud800"])
+        assert first.result(timeout=10) == (0, envelope, "job source refused: invalid_path")
+        assert second.result(timeout=10) == (1, envelope, "job source refused: invalid_path")
+    assert reads.commands == []
+    assert reader_calls == []
+
+    repaired = cases[-1][1]
+    repaired[1] = "other::case"
+    assert api.refuse_paths_outside_commit(repo.path, repo.commit, repaired) is None
+    assert reads.commands and reader_calls
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_membership_uses_injected_program_without_ambient_search(source, repo, service, nested):
     api, reads = service
