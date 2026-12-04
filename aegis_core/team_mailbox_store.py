@@ -82,13 +82,13 @@ def _ctime_key(info):
     ns = getattr(info, "st_ctime_ns", None)
     return (int(info.st_ctime * 1000000000) if ns is None else int(ns)) & ((1 << 64) - 1)
 
-def _census(parent):
+def _census(parent, raw_limit):
     with os.scandir(parent) as scanned:
         names = []
         for entry in scanned:
-            require(len(names) < MAX_RECORDS + 1, reason="too_large")
+            require(len(names) < raw_limit, reason="too_large")
             names.append(entry.name)
-    present, seen = [], set()
+    present, seen = 0, set()
     for name in names:
         info = _optional_stat(parent, name)
         if info is None:
@@ -98,9 +98,9 @@ def _census(parent):
         key = (info.st_dev, info.st_ino)
         require(key not in seen, reason="unsafe_path")
         seen.add(key)
-        require(len(present) < MAX_RECORDS, reason="too_large")
-        present.append(name)
-    return present
+        require(present < MAX_RECORDS, reason="too_large")
+        present += 1
+        yield name
 
 def _sample(parent, name, observed):
     _regular(observed)
@@ -438,11 +438,24 @@ class Store:
             with self.directory(path) if parent is None else nullcontext(parent) as parent:
                 opened = True
                 with refusals():
-                    return [path / name for name in sorted(_census(parent))]
+                    return [path / name for name in sorted(_census(parent, MAX_RECORDS + 1))]
         except MailboxRefusal as error:
             if missing and render_mailbox_refusal(error)["reason"] == "missing" and not opened:
                 return []
             render_mailbox_refusal(error, reraise=True)
+    def append_inventory(self, parent, *, raw_limit, record_pattern):
+        """Count validated entries and identify staging names under the caller's writer lock."""
+        require(type(parent) is int and parent in getattr(self._local, "directories", ()), reason="unsafe_path")
+        require(type(raw_limit) is int and 0 <= raw_limit <= MAX_RECORDS + 1)
+        count, pending, valid_names = 0, [], True
+        with refusals():
+            for name in _census(parent, raw_limit):
+                count += 1
+                if _exact_staging_name(name):
+                    pending.append(name)
+                elif record_pattern.fullmatch(name) is None:
+                    valid_names = False
+        return count, pending, valid_names
     def require_room(self, directory, needed=1):
         require(type(needed) is int and 0 <= needed <= MAX_RECORDS)
         directory = safe_path(directory)
