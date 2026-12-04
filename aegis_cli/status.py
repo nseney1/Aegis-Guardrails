@@ -129,6 +129,7 @@ class _StatusModel(NamedTuple):
     served: List[Any]
     policy_notes: Dict[str, Any]
     policy_error: Optional[str]
+    qualification: Optional[Dict[str, str]]
 
 
 def run_status(args: argparse.Namespace) -> int:
@@ -226,11 +227,15 @@ def _gather_status(root: Path, proj: Path) -> _StatusModel:
 
     # One ledger read for every per-rule number below; what it could not use is shown.
     view = ledger.read(proj)
-    from aegis_core.credit import claimed_summary, project_credits
+    from aegis_core.credit import approval_lookup, claimed_summary, landed_lookup, passing_check, project_credits
+    from aegis_core.witness_status import status_qualification
 
     # aegis_report_outcome calls with no check row for their tree: counted apart, never per rule.
     claimed = claimed_summary(proj, view=view)
-    proj_credits = project_credits(proj, view=view)
+    landed = landed_lookup(proj)
+    proj_credits = project_credits(proj, view=view, landed=landed)
+    qualification = status_qualification(proj, view, proj_credits, landed=landed,
+                                         approval_lookup=approval_lookup, passing_check=passing_check)
     blocked_cmds = blocked_commands_summary(proj)
     loaded = [r for r in ruleset.rules if r.ok]
     fits = for_rules(proj, loaded, view=view)
@@ -241,7 +246,7 @@ def _gather_status(root: Path, proj: Path) -> _StatusModel:
     # The user-scope insights log, read once and offline; nothing when there is none.
     insights = insight_status(proj)
     return _StatusModel(core_files, ruleset, inventory_error, view, claimed, proj_credits, blocked_cmds, loaded,
-                        fits, derived, stale, insights, effective, served, policy_notes, policy_error)
+                        fits, derived, stale, insights, effective, served, policy_notes, policy_error, qualification)
 
 
 def _policy_text(value: object, max_len: int = 1024) -> str:
@@ -382,6 +387,7 @@ def _status_payload(model: _StatusModel, all_rules: List[dict], estimated_tokens
         "adaptive_rules_shown": counts["adaptive_rules_shown"],
         **model.policy_notes,
         **({"status": "FAIL", "error": model.policy_error} if model.policy_error else {}),
+        **({"qualification": model.qualification} if model.qualification else {}),
     }
 
 
@@ -393,6 +399,7 @@ def _print_status(args: argparse.Namespace, proj: Path, model: _StatusModel, all
     from aegis_cli.ui.table import Table
     from aegis_cli.ui.theme import OutputContext
     from aegis_core.insights import insight_status_lines
+    from aegis_core.witness_status import qualification_line
 
     existing_ui = getattr(args, "ui", None)
     ui = existing_ui if isinstance(existing_ui, OutputContext) else OutputContext.from_env_and_args(args)
@@ -424,6 +431,8 @@ def _print_status(args: argparse.Namespace, proj: Path, model: _StatusModel, all
     if claimed["claimed"]:
         print(f"  {claimed['label']}: {claimed['claimed']} report(s) from {claimed['sessions']} session(s), "
               "no rule's evidence\n")
+    if model.qualification:
+        print(f"  {qualification_line(model.qualification)}\n")
     if model.policy_error:
         print(f"  ❌ {model.policy_error}")
     if model.policy_notes:
