@@ -284,7 +284,7 @@ def board_operation(write=False):
 
 @validation
 def initialize(path, *, clock, roles, hosts, caller_role):
-    """Create a complete board or roll back only entries created by this call."""
+    """Claim a new board root exclusively and roll back only this call's entries."""
     require(isinstance(roles, RoleTables) and callable(clock) and type(hosts) is dict and bool(hosts))
     roles.authorize(caller_role, "initialize")
     require(mailbox_storage.descriptor_supported(), reason="unsupported_platform")
@@ -296,7 +296,7 @@ def initialize(path, *, clock, roles, hosts, caller_role):
     event["digest"] = event_digest(event)
     with Store.from_parent(path.parent) as store, store.creation("mailbox"), store.evidence_transaction():
         require(not store.exists(path), reason="exists")
-        with store.directory(path, create=True, undo=[]) as root, ExitStack() as stack:
+        with store.directory(path, create=True, exclusive=True, undo=[]) as root, ExitStack() as stack:
             for name in ("content", "positions", "events"):
                 undo = []
                 fd = stack.enter_context(store.directory(path / name, create=True, undo=undo, parent=root))

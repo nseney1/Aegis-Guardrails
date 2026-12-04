@@ -154,10 +154,10 @@ AUDIT_WRITERS = {
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
-    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a: descriptor-relative private directory creation and rollback of only directories created by this context",
+    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a / MAILBOX-INIT-ONE-WALK: create private directories under held descriptors and roll back only owned entries. The selected-parent board root claim refuses a competing mkdir.",
     ("aegis_core/team_mailbox_store.py", "Store.lock"): "TA-1a: exclusive private lock creation and cleanup under a held directory; typed BusyError",
     ("aegis_core/team_mailbox_store.py", "Store.publish"): "TA-1a: bounded private temporary write, no-replace publication and temporary cleanup under a held parent",
-    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a: exclusive new root and private manifest/folders, with descriptor-relative rollback of owned entries",
+    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a / MAILBOX-INIT-ONE-WALK: claim the mailbox root exclusively under Store.from_parent and publish private manifest and folders with descriptor-relative rollback.",
     ("aegis_core/team_native_bridge.py", "_evidence_child"): "TA-3h round 1d: descriptor-relative 0700 mkdir of missing evidence ancestors and exclusive per-call UUID directories, with descriptor-relative rmdir rollback of directories created by this attempt under held private parents.",
     ("aegis_core/team_native_bridge.py", "_file"): "TA-3h: bounded evidence-only request/stdout/stderr/result leaves beneath the held no-follow per-call directory; exclusive private creation and descriptor closure on every path",
     ("aegis_core/team_queue.py", "_publish"): "Publishes bounded owner-managed team-queue.json through the reviewed atomic storage writer; callers hold the workspace lock.",
@@ -750,7 +750,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_mailbox_store.py", "Store.publish", "os.open"): (1, "TA-1a: exclusive 0600 temporary beneath held parent; bounded write; always closed."),
     ("aegis_core/team_mailbox_store.py", "Store.read", "os.open"): (1, "TA-1a: nonblocking no-follow regular single-link leaf; fstat size before read; always closed."),
     ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): (2, "TA-1a: read-only no-follow root/ancestor walk; all descriptors closed."),
-    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a: no-follow created root, relative child directories and exclusive private manifest; descriptors close on success/failure."),
+    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a / MAILBOX-INIT-ONE-WALK: three no-follow opens for the claimed root under Store.from_parent, its child directories and the exclusive private manifest. All descriptors close on success and failure."),
     ("aegis_core/team_meter.py", "_opened", "os.open"): (3, "TA-4e: O_RDONLY no-follow anchor, parent-component and regular-leaf opens under retained descriptors; no create or mutation; every fd closed in finally or parent turnover."),
     ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): (2, "TA-3c round 1b: fixed root and descriptor-relative directory opens use O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC. The ExitStack closes the held chain."),
     ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): (2, "TA-3c round 1b: O_PATH metadata inspection and O_RDONLY|O_NONBLOCK bounded regular-byte reads, both with O_NOFOLLOW|O_CLOEXEC relative to a held parent. The ExitStack closes the leaf."),
@@ -1817,6 +1817,22 @@ def test_every_descriptor_approval_has_runtime_classification():
     assert not missing, 'descriptor approvals lack runtime classification: ' + repr(missing)
     assert not (set(readers) | set(forwarded)) - set(REVIEWED_DESCRIPTOR_OPERATIONS)
     assert all(readers.values()), 'read-only classifications need explicit reasons'
+
+
+@pytest.mark.parametrize("rel, initializer", [
+    ("aegis_core/team_mailbox_store.py", "initialize_store"),
+    ("aegis_core/team_board.py", "initialize"),
+])
+def test_store_initializers_use_the_reviewed_parent_walk(rel, initializer):
+    tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == initializer)
+    calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+    assert any(isinstance(call.func, ast.Attribute) and call.func.attr == "from_parent"
+               and isinstance(call.func.value, ast.Name) and call.func.value.id == "Store" for call in calls)
+    for call in calls:
+        assert not (isinstance(call.func, ast.Name) and call.func.id == "_open_absolute")
+        if _Writes._descriptor_operation(call.func) == "os.open":
+            assert any(keyword.arg == "dir_fd" for keyword in call.keywords)
 
 
 _PATH_LITERAL = re.compile(r"^[~/\\]*\.aegis(?:[/\\][^\s]*)?$")
