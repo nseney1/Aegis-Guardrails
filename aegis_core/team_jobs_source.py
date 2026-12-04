@@ -7,7 +7,7 @@ output are untrusted. Refusals contain static diagnostics. A path refusal
 identifies the caller's original array position out of band.
 """
 from contextlib import ExitStack, contextmanager
-from functools import wraps
+from functools import partial, wraps
 import errno
 import hashlib
 import os
@@ -25,6 +25,11 @@ from aegis_core.storage_confined import (
     descriptor_supported as storage_descriptor_supported,
     open_directory,
 )
+from aegis_core.team_jobs_witness_config import (
+    MAX_CONFIG as _MAX_CONFIG,
+    TRANSPORT_PINS as _TRANSPORT_PINS,
+    apply_owner_policy,
+)
 
 __all__ = ("JobSource", "JobSourceRefusal", "GitReadError", "descriptor_supported")
 
@@ -38,8 +43,6 @@ _MAX_LINK = 4096
 _MAX_LINK_HOPS = 40
 _MAX_LIST = 64 * 1024 * 1024
 _MAX_LINK_BYTES = 64 * 1024 * 1024
-_MAX_CONFIG = 65536
-_MAX_CONFIG_KEY = 256
 _MAX_GIT_RECORD_BYTES = 256
 _READ_SECONDS = 120
 _EXPORT_SECONDS = 600
@@ -47,11 +50,6 @@ _GIT_CAPTURE_SECONDS = 300
 _CHUNK = 1024 * 1024
 # Retention batch used by the public reader. It is not an export refusal.
 _READ_BATCH_BYTES = 16 * 1024 * 1024
-_OWNER_HOME = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME")
-_OWNER_CONFIG = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
-_TRANSPORT_PINS = (("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"),
-                   ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_PROTOCOL_FROM_USER", "0"),
-                   ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"))
 _OID = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
 _RECIPE_PATH = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./@+-]*(::[^\x00-\x1f]{1,512})?")
 _MODES = {b"100644": 0o444, b"100755": 0o555, b"120000": None}
@@ -141,6 +139,14 @@ def descriptor_supported():
         {os.readlink, os.rmdir, os.symlink} <= os.supports_dir_fd and os.scandir in os.supports_fd
         and hasattr(os, "fchmod") and hasattr(os, "O_NONBLOCK"))
 
+def _witness_descriptor_supported():
+    if not (os.name == "posix" and hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK")):
+        return False
+    relative = {function.__name__ for function in os.supports_dir_fd}
+    no_follow = {function.__name__ for function in os.supports_follow_symlinks}
+    return {"open", "stat", "readlink"} <= relative and "stat" in no_follow
+
 def _absolute(value):
     _require(isinstance(value, (str, Path)), "invalid_path")
     name = str(value)
@@ -221,7 +227,7 @@ def _descend(root, parts, create=False, created=None, deadline=None):
 
 @contextmanager
 def _source_anchor(checkout):
-    _require(descriptor_supported(), "unsupported_platform")
+    _require(_witness_descriptor_supported(), "unsupported_platform")
     with open_directory(_directory, checkout, retain_ancestors=True) as root:
         yield root
         try:
@@ -677,79 +683,6 @@ def _staged_export(parent, name, deadline):
                 os.close(staged)
 
 
-def _owner_config(values, name, limit=_MAX_CONFIG):
-    value = values.get(name)
-    _require(name not in values or (type(value) is str and len(value) <= limit and "\0" not in value), "invalid_input")
-    return value
-
-def _numbered_config(values):
-    raw = _owner_config(values, "GIT_CONFIG_COUNT")
-    if raw is None:
-        return
-    _require(raw.isascii() and raw.isdecimal(), "invalid_input")
-    count = raw.lstrip("0") or "0"
-    _require(len(count) <= 2 and (size := int(count)) <= 64, "invalid_input")
-    for index in range(size):
-        key = _owner_config(values, "GIT_CONFIG_KEY_%d" % index, _MAX_CONFIG_KEY)
-        value = _owner_config(values, "GIT_CONFIG_VALUE_%d" % index)
-        yield key, value
-
-def _owner_configs(env):
-    pairs = list(_numbered_config(env if "GIT_CONFIG_COUNT" in env else os.environ))
-    name = "GIT_CONFIG_PARAMETERS"
-    parameters = _owner_config(env if name in env else os.environ, name)
-    probe = {key: env[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in env}
-    probe.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    width = (64 - len(probe) - 1 - (parameters is not None)) // 2
-    # Keep Git's numbered-then-parameters order through the replacement scope's key limit.
-    for offset in range(0, len(pairs) or int(parameters is not None), width):
-        batch = pairs[offset:offset + width]
-        mapping = dict(probe, GIT_CONFIG_COUNT=str(len(batch)))
-        for idx, (key, value) in enumerate(batch):
-            if key is not None:
-                mapping["GIT_CONFIG_KEY_%d" % idx] = key
-            if value is not None:
-                mapping["GIT_CONFIG_VALUE_%d" % idx] = value
-        if parameters is not None and offset + width >= len(pairs):
-            mapping[name] = parameters
-        yield mapping
-
-def _owner_excludes(checkout, configs, program, deadline):
-    found = None
-    # Fence at the checkout without reading its local configuration.
-    args = ("--git-dir=" + os.devnull, "config", "--no-includes", "--null", "--show-scope",
-            "--get-regexp", r"^(core\.excludesfile|include\.path|includeif\..*\.path)$")
-    key = b"core.excludesfile"
-    for mapping in configs:
-        reply = _call_reader(gitsafe.run, args, checkout, env=mapping, program=program,
-                             stdout_limit=_MAX_LIST, timeout=_clock(deadline), overflow="git_output_limit")
-        _require(reply.returncode in (0, 1), "git_failed")
-        rows = _rows(reply.stdout, (_MAX_CONFIG + _MAX_CONFIG_KEY) * 4 + 1)
-        for scope in rows:
-            record = next(rows, None)
-            _require(scope == b"command" and record is not None, "git_protocol")
-            name, separator, value = record.partition(b"\n")
-            _require(name == key and separator, "git_failed")
-            found = os.fsdecode(value)
-            _require(len(found) <= _MAX_CONFIG, "invalid_input")
-    return found
-
-def _apply_owner_policy(checkout, env, program, deadline, projection):
-    merged = {key: value for key, value in env.items() if not key.startswith("GIT_CONFIG_")}
-    for name in _OWNER_HOME + _OWNER_CONFIG:
-        value = _owner_config(env if name in env else os.environ, name)
-        if value is not None:
-            merged[name] = value
-    configs = tuple(_owner_configs(env))
-    if configs != projection.get("inputs"):
-        projection.update(inputs=configs, excludes=_owner_excludes(checkout, configs, program, deadline))
-    excludes = projection["excludes"]
-    if excludes is not None:
-        merged.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=excludes)
-    merged.update(_TRANSPORT_PINS)
-    return merged
-
-
 class JobSource:
     """Owner-wired source service requiring a caller-selected absolute Git program.
 
@@ -770,6 +703,12 @@ class JobSource:
         self._env = object_read_env
         self._child_environment = child_environment
 
+    def _witness_config_rows(self, checkout, deadline, arguments, env, record_limit):
+        reply = _call_reader(gitsafe.run, arguments, checkout, env=env, program=self._program,
+                             stdout_limit=_MAX_LIST, timeout=_clock(deadline), overflow="git_output_limit")
+        _require(reply.returncode in (0, 1), "git_failed")
+        return _rows(reply.stdout, record_limit)
+
     def _environment(self, planned, *, checkout=None, deadline=None, projection=None):
         _require(planned is None or type(planned) is bool, "invalid_input")
         try:
@@ -780,7 +719,8 @@ class JobSource:
             raise JobSourceRefusal("invalid_input") from None
         _require(type(env) is dict, "invalid_input")
         if projection is not None:
-            env = _apply_owner_policy(checkout, env, self._program, deadline, projection)
+            env = apply_owner_policy(env, projection, require=_require,
+                                     read_rows=partial(self._witness_config_rows, checkout, deadline))
         _require(all(env.get(key) == value for key, value in _TRANSPORT_PINS[:3]), "invalid_input")
         return env
 
@@ -918,7 +858,7 @@ class JobSource:
         with _source_anchor(checkout) as root:
             status = self._status(checkout, None, planned, time.monotonic() + 60, projection)
             commit = self._identity(checkout, "HEAD", planned, projection)
-            tree = self._identity(checkout, "HEAD^{tree}", planned, projection)
+            tree = self._identity(checkout, commit + "^{tree}", planned, projection)
             digest, _ = self._witness(checkout, root.fd, view, planned, projection)
             return {"worktree": str(checkout), "source_revision": commit, "source_tree": tree,
                     "dirty_state_sha256": hashlib.sha256(status).hexdigest(),
@@ -930,8 +870,9 @@ class JobSource:
         projection = {}
         with _source_anchor(checkout) as root:
             digest, count = self._witness(checkout, root.fd, None, planned, projection)
-            return 0, {"commit": self._identity(checkout, "HEAD", planned, projection),
-                       "tree": self._identity(checkout, "HEAD^{tree}", planned, projection),
+            commit = self._identity(checkout, "HEAD", planned, projection)
+            return 0, {"commit": commit,
+                       "tree": self._identity(checkout, commit + "^{tree}", planned, projection),
                        "dirty_content_sha256": digest, "dirty_entries": count}
 
     @_boundary("checkout_io")
