@@ -13,7 +13,9 @@ from aegis_core.redaction import REDACTION_MASK_RE, clip_atomic_text, redact_com
 
 class _Parser(argparse.ArgumentParser):
     def error(self, _message):
-        print('{"status":"refused","reason":"invalid_arguments"}', file=sys.stderr)
+        print('{"status":"refused","reason":"invalid_arguments",'
+              '"next_action":"Run prepare --help or verify --help to check the required operands."}',
+              file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -21,12 +23,14 @@ def _parser():
     parser = _Parser(prog="aegis_cli.manager_adjudication", allow_abbrev=False)
     verbs = parser.add_subparsers(dest="verb", required=True)
     draft = verbs.add_parser("prepare", allow_abbrev=False)
-    draft.add_argument("--manifest", required=True)
+    draft.add_argument("--manifest", required=True,
+                       help="Full ID of the control commit containing the reviewed adjudication manifest.")
     check = verbs.add_parser("verify", allow_abbrev=False)
-    check.add_argument("--anchor")
+    check.add_argument("--anchor", help="Full commit ID of the accepted signed adjudication.")
     for action in (draft, check):
-        action.add_argument("--config", required=True)
-        action.add_argument("--config-digest", required=True)
+        action.add_argument("--config", required=True, help="Path to the registered manager config.")
+        action.add_argument("--config-digest", required=True,
+                            help="Owner-pinned SHA-256 digest of the exact config bytes.")
     return parser
 
 
@@ -90,7 +94,15 @@ def main(argv=None):
         else:
             result = verify(args.config, args.config_digest, args.anchor)
     except ManagerError as exc:
-        print(json.dumps({"status": "refused", "reason": str(exc)}, sort_keys=True), file=sys.stderr)
+        refusal = {"status": "refused", "reason": str(exc)}
+        if refusal["reason"] == "missing_anchor":
+            if args.verb == "prepare":
+                refusal["next_action"] = ("Check previous_anchor in the reviewed manifest and make the accepted "
+                                          "chain available in the control repository.")
+            else:
+                refusal["next_action"] = ("Pass the full commit ID of the accepted signed adjudication to --anchor "
+                                          "and make its chain available in the control repository.")
+        print(json.dumps(refusal, sort_keys=True), file=sys.stderr)
         return 1
     print(json.dumps(_render(result), sort_keys=True, separators=(",", ":")))
     return 0

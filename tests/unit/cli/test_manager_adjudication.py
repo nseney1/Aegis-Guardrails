@@ -1,13 +1,20 @@
 """The installed owner-side module has a fixed refusal and JSON output surface."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
+from pathlib import Path, PurePosixPath
+import shlex
+import shutil
 import sys
 
+from packaging.version import InvalidVersion, Version
 import pytest
 
 from aegis_cli import manager_adjudication as cli
+from aegis_core.diagnostic_messages import guidance_value
 from aegis_core.manager import ManagerService
-from tests.conftest import run
+from tests.conftest import REPO_ROOT, run
 from tests.helpers_humangate import Home, signing_ok
 from tests.helpers_manager import git, manager_root, prepare
 
@@ -17,14 +24,160 @@ def command(*args, env=None):
 
 
 def test_missing_anchor_and_argument_errors_do_not_reflect_input():
-    refused = command("verify", "--config", "owner-config", "--config-digest", "a" * 64)
-    assert refused.returncode == 1
-    assert refused.stdout == ""
-    assert json.loads(refused.stderr) == {"status": "refused", "reason": "missing_anchor"}
-    malformed = command("invalid-private-input")
-    assert malformed.returncode == 2
-    assert malformed.stdout == ""
-    assert json.loads(malformed.stderr) == {"status": "refused", "reason": "invalid_arguments"}
+    config = ["--config", "private-config", "--config-digest", "private-digest"]
+    for anchor in ([], ["--anchor", "malformed-private-anchor"]):
+        refused = command("verify", *config, *anchor)
+        assert refused.returncode == 1
+        assert refused.stdout == ""
+        assert json.loads(refused.stderr) == {
+            "status": "refused", "reason": "missing_anchor",
+            "next_action": "Pass the full commit ID of the accepted signed adjudication to --anchor "
+                           "and make its chain available in the control repository.",
+        }
+
+    for args in (["invalid-private-input"], ["prepare", *config],
+                 ["verify", *config, "--anchor"], ["verify", *config, "--unexpected-private-option"]):
+        malformed = command(*args)
+        assert malformed.returncode == 2
+        assert malformed.stdout == ""
+        assert json.loads(malformed.stderr) == {
+            "status": "refused", "reason": "invalid_arguments",
+            "next_action": "Run prepare --help or verify --help to check the required operands.",
+        }
+
+    other = command("verify", *config, "--anchor", "a" * 40)
+    assert other.returncode == 1 and other.stdout == ""
+    assert other.stderr == '{"reason": "invalid_config_digest", "status": "refused"}\n'
+
+
+def _require_success(result, operation):
+    if result.returncode != 0:
+        detail = guidance_value(result.stderr or result.stdout, 1000, prose=True)
+        pytest.fail(f"{operation} exited {result.returncode}. {detail}", pytrace=False)
+
+
+def _imports_installed_adjudication(python, checkout, cwd, env):
+    probe = run([str(python), "-I", "-B", "-c",
+                 "import importlib.util, json, sysconfig\n"
+                 "if (importlib.util.find_spec('aegis_cli') is not None and "
+                 "importlib.util.find_spec('aegis_cli.manager_adjudication') is not None):\n"
+                 "    from aegis_cli import manager_adjudication\n"
+                 "    print(json.dumps([manager_adjudication.__file__, sysconfig.get_path('purelib')]))\n"
+                 "else:\n"
+                 "    print('null')"],
+                cwd=cwd, env=env, timeout=30)
+    _require_success(probe, "Isolated import probe")
+    if probe.stdout == "null\n":
+        return False
+    if len(probe.stdout) > 4096:
+        pytest.fail("Isolated import probe returned oversized metadata", pytrace=False)
+    try:
+        paths = json.loads(probe.stdout)
+    except json.JSONDecodeError:
+        pytest.fail("Isolated import probe returned malformed metadata", pytrace=False)
+    if not (type(paths) is list and len(paths) == 2
+            and all(type(path) is str and Path(path).is_absolute() for path in paths)):
+        pytest.fail("Isolated import probe returned invalid paths", pytrace=False)
+    origin, purelib = (Path(path).resolve() for path in paths)
+    return origin.is_relative_to(purelib) and not origin.is_relative_to(checkout)
+
+
+def _build_adjudication_wheel(checkout, scratch, cwd):
+    for builder in dict.fromkeys((sys.executable, getattr(sys, "_base_executable", sys.executable))):
+        probe = run([builder, "-I", "-B", "-c",
+                     "from importlib.util import find_spec\n"
+                     "if any(find_spec(name) is None for name in ('setuptools', 'wheel', 'ensurepip')):\n"
+                     "    print('unavailable')\n"
+                     "else:\n"
+                     "    import setuptools, wheel, ensurepip\n"
+                     "    print(setuptools.__version__)"],
+                    cwd=cwd, timeout=30)
+        _require_success(probe, "Offline wheel backend probe")
+        if probe.stdout == "unavailable\n":
+            continue
+        if len(probe.stdout) > 257 or not probe.stdout.endswith("\n") or probe.stdout.count("\n") != 1:
+            pytest.fail("Offline wheel backend probe returned malformed metadata", pytrace=False)
+        try:
+            supported = Version(probe.stdout[:-1]) >= Version("68")
+        except InvalidVersion:
+            pytest.fail("Offline wheel backend probe returned an invalid setuptools version", pytrace=False)
+        if supported:
+            break
+    else:
+        pytest.skip("documented adjudication help needs an installed aegis_cli or setuptools>=68, wheel and "
+                    "ensurepip for an offline wheel build")
+
+    source = scratch / "source"
+    source.mkdir()
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+    for directory in ("aegis_cli", "aegis_core", "aegis_mcp", "aegis_sdk", "rules", "skills"):
+        shutil.copytree(checkout / directory, source / directory, ignore=ignore)
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile"):
+        shutil.copyfile(checkout / name, source / name)
+
+    built = run([builder, "-I", "-B", "-c", "from setuptools.build_meta import build_wheel; build_wheel('dist')"],
+                cwd=source, timeout=180)
+    _require_success(built, "Offline adjudication wheel build")
+    wheel, = (source / "dist").glob("*.whl")
+    venv = scratch / "reviewed-venv"
+    created = run([builder, "-I", "-B", "-m", "venv", str(venv)], cwd=cwd, timeout=90)
+    _require_success(created, "Adjudication wheel venv creation")
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    installed = run([str(python), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                     "install", "--no-index", "--no-deps", "--no-compile", "--no-cache-dir", str(wheel)],
+                    cwd=cwd, env={"PIP_CONFIG_FILE": os.devnull}, timeout=60)
+    _require_success(installed, "Offline adjudication wheel install")
+    return python
+
+
+def test_documented_adjudication_help_uses_installed_wheel(tmp_path):
+    checkout = Path(REPO_ROOT).resolve()
+    caller = tmp_path.resolve() / "caller"
+    assert not caller.is_relative_to(checkout)
+    caller.mkdir()
+    shadow = caller / "aegis_cli"
+    shadow.mkdir()
+    marker = shadow / "imported"
+    (shadow / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        "Path(__file__).with_name('imported').touch()\n"
+        "raise RuntimeError('adjudication help imported the shadow package')\n",
+        encoding="utf-8",
+    )
+    env = {"PYTHONPATH": str(caller)}
+
+    invoked = Path(sys.executable).absolute()
+    # Resolving a venv symlink can lose its installed packages.
+    for python in dict.fromkeys((invoked.resolve(), invoked)):
+        if _imports_installed_adjudication(python, checkout, caller, env):
+            break
+    else:
+        python = _build_adjudication_wheel(checkout, tmp_path.resolve(), caller)
+        assert _imports_installed_adjudication(python, checkout, caller, env)
+
+    guide = (checkout / "docs" / "manager-adjudication.md").read_text(encoding="utf-8")
+    examples = [shlex.split(line) for line in guide.splitlines()
+                if "aegis_cli.manager_adjudication" in line and line.endswith(" --help")]
+    assert len(examples) == 2 and {example[-2] for example in examples} == {"prepare", "verify"}
+    for verb, option, meaning in (
+        ("prepare", "--manifest", "Full ID of the control commit containing the reviewed adjudication manifest."),
+        ("verify", "--anchor", "Full commit ID of the accepted signed adjudication."),
+    ):
+        example = next(args for args in examples if args[-2] == verb)
+        template, *args = example
+        assert PurePosixPath(template).is_absolute()
+        assert args[-4:] == ["-m", "aegis_cli.manager_adjudication", verb, "--help"]
+        assert args[:-4] in ([], ["-I"])
+        helped = run([str(python), *args], cwd=caller, env=env, timeout=30)
+        _require_success(helped, f"Documented {verb} help")
+        assert args[:-4] == ["-I"]
+        assert helped.returncode == 0 and helped.stderr == ""
+        help_text = " ".join(helped.stdout.split())
+        assert f"aegis_cli.manager_adjudication {verb}" in help_text
+        assert option in help_text and meaning in help_text
+        assert "Path to the registered manager config." in help_text
+        assert "Owner-pinned SHA-256 digest of the exact config bytes." in help_text
+    assert not marker.exists()
 
 
 def sign(env, owner_home, trailer):
@@ -57,13 +210,27 @@ def test_owner_prepares_and_verifies_through_module_command(manager_root):
              "previous_anchor": None, "predecessor": None}
     path = env["control"] / "adjudication" / "label.json"
     path.parent.mkdir()
+    pin = hashlib.sha256(env["config"].read_bytes()).hexdigest()
+    config = ["--config", str(env["config"]), "--config-digest", pin]
+
+    missing_anchor = "f" * len(env["revision"])
+    path.write_text(json.dumps({**label, "previous_anchor": missing_anchor}), encoding="utf-8")
+    git(env["control"], "add", "adjudication/label.json")
+    git(env["control"], "commit", "-qm", "Label with unavailable predecessor")
+    incomplete = git(env["control"], "rev-parse", "HEAD")
+    refused = command("prepare", *config, "--manifest", incomplete, env=owner_home)
+    assert refused.returncode == 1 and refused.stdout == ""
+    assert json.loads(refused.stderr) == {
+        "status": "refused", "reason": "missing_anchor",
+        "next_action": "Check previous_anchor in the reviewed manifest and make the accepted chain "
+                       "available in the control repository.",
+    }
+
     path.write_text(json.dumps(label), encoding="utf-8")
     git(env["control"], "add", "adjudication/label.json")
     git(env["control"], "commit", "-qm", "Reviewed label")
     revision = git(env["control"], "rev-parse", "HEAD")
     tail = service.scan("checkpoint", env["context"])
-    pin = hashlib.sha256(env["config"].read_bytes()).hexdigest()
-    config = ["--config", str(env["config"]), "--config-digest", pin]
     prepared = command("prepare", *config, "--manifest", revision, env=owner_home)
     assert prepared.returncode == 0, prepared.stderr
     assert prepared.stderr == ""
@@ -72,6 +239,13 @@ def test_owner_prepares_and_verifies_through_module_command(manager_root):
     assert payload["statement"]["schema"] == "aegis.manager-adjudication/v2"
     trailer = payload["required_trailer"]
     anchor = sign(env, owner_home, trailer)
+    refused = command("verify", *config, "--anchor", missing_anchor, env=owner_home)
+    assert refused.returncode == 1 and refused.stdout == ""
+    assert json.loads(refused.stderr) == {
+        "status": "refused", "reason": "missing_anchor",
+        "next_action": "Pass the full commit ID of the accepted signed adjudication to --anchor "
+                       "and make its chain available in the control repository.",
+    }
     verified = command("verify", *config, "--anchor", anchor, env=owner_home)
     assert verified.returncode == 0, verified.stderr
     assert verified.stderr == ""
@@ -110,6 +284,15 @@ def test_owner_prepares_and_verifies_through_module_command(manager_root):
     finally:
         audit.write_bytes(intact)
     assert command("verify", *config, "--anchor", anchor, env=owner_home).stdout == verified.stdout
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        preparing = executor.submit(command, "prepare", *config, "--manifest", revision, env=owner_home)
+        verifying = executor.submit(command, "verify", *config, "--anchor", anchor, env=owner_home)
+        for future, initial in ((preparing, prepared), (verifying, verified)):
+            retried = future.result(timeout=30)
+            assert (retried.returncode, retried.stdout, retried.stderr) == (
+                initial.returncode, initial.stdout, initial.stderr,
+            )
 
 
 def test_cli_clips_redacted_fields_at_complete_marker_boundaries(monkeypatch, capsys):
