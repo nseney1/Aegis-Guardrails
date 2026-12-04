@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+from shlex import quote
 import time
 
 from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_paths, team_profile, team_writer_binding
@@ -69,6 +70,8 @@ _NEXT = {
     "capability_mismatch": "Select an item matching the team's declared capability labels.",
     "capacity_full": "Release or complete live work before claiming another writer slot.",
     "blocked": "Resolve the listed blockers, then list and retry the current revision.",
+    "lease_overlap_hold": "Reconcile the listed blockers, then list and retry with the current revision.",
+    "lease_overlap_wait": "Retry the claim with the current revision after the covering leases clear.",
     "unclaim_lease_refused": "Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.",
     "writer_not_stopped": "Stop the lane's writer and queued jobs, verify their liveness in the host layer, then explicitly acknowledge this with --writer-stopped.",
     "writer_live": "Stop the bound writer, then retry unclaim; --writer-stopped cannot override a verified live writer.",
@@ -85,9 +88,10 @@ _NEXT = {
 class QueueRefusal(ValueError):
     """Fixed reason only; no input or OS diagnostic crosses the service boundary."""
 
-    def __init__(self, reason, *, blockers=None):
+    def __init__(self, reason, *, blockers=None, wait_until=None, next_action=None):
         super().__init__(reason)
         self.reason, self.blockers = reason, blockers
+        self.wait_until, self.next_action = wait_until, next_action
 
 
 class _QueueLabel:
@@ -467,9 +471,8 @@ def _claim_constraints(row, state, lanes, found, now, queue_paths, index, blocke
     scope = queue_paths[item["id"]]
     if any(team_paths.first_match(scope, path) is None for path in item.get("brief_paths", [])):
         blockers.append(_block("brief_outside_scope", "Correct brief_paths to name only files admitted by the item's paths before claiming."))
-    overlaps = [_block("scope_overlap", "Release the overlapping queue claim before retrying.", item_id=other["item"]["id"])
-                for other in index["live"] if team_paths.overlap(queue_paths[other["item"]["id"]], scope)]
-    covering = {lease.lane for lease in index["leases"] if team_paths.overlap(scope, lease.path_set)}
+    overlaps = [other for other in index["live"] if team_paths.overlap(queue_paths[other["item"]["id"]], scope)]
+    covering = {lease.lane: lease for lease in index["leases"] if team_paths.overlap(scope, lease.path_set)}
     return {"blockers": blockers, "overlaps": overlaps, "covering": covering}
 
 
@@ -485,7 +488,7 @@ def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=N
     row = state["items"][identifier]
     _require(row["revision"] == expect, "stale_revision")
     if verb == "claim":
-        _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths)
+        _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s)
         row.update(state="claimed", lane=lane, expires_at=now + ttl_s, branch=branch)
     else:
         _require(row["state"] == "claimed", "not_claimed")
@@ -516,19 +519,46 @@ def _claim_index(state, found, now):
     live = tuple(row for row in state["items"].values() if _live(row, now))
     leases = tuple(lease for lease in found.leases if not lease.expired(now))
     busy = {row["lane"] for row in live}
-    return {"live": live, "leases": leases, "busy": busy,
+    # COORD-CLAIM-LEASE-OVERLAP: expiry does not resolve custody of a recorded
+    # branch, which may still have uncommitted work in a competing checkout.
+    covering = tuple(lease for lease in found.leases if lease.branch is not None or not lease.expired(now))
+    return {"live": live, "leases": covering, "busy": busy,
             "occupied": busy | {lease.lane for lease in leases}}
 
 
-def _foreign_lease(covering, lane, found):
-    return bool(found.unreadable) or len(covering) > 1 or (bool(covering) and lane not in covering)
+def _foreign_lease(covering, lane, found, now):
+    blockers = [
+        _block("foreign_lease", "Reconcile the expired lease and its checkout before retrying."
+               if lease.expired(now) else "Wait for the foreign repository lease to expire or be released.",
+               lane=lease.lane, holder=lease.owner, expires_at=lease.expires_at, readable=True)
+        for lease in covering.values() if lease.lane != lane
+    ]
+    blockers.extend(_block("foreign_lease", "Repair or release the unreadable lease before retrying.",
+                           lane=lease.lane, readable=False) for lease in found.unreadable)
+    return blockers
 
 
 def _capacity(index, lane, policy):
     return len(index["occupied"]) + (lane not in index["occupied"]) <= policy["writers_max"]
 
 
-def _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths):
+def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
+    """Render a complete command from bounded, validated claim arguments."""
+    fallback = _NEXT["lease_overlap_wait"]
+    if branch is not None and _shown(branch) != branch:
+        return fallback
+    command = f'aegis team queue claim {row["item"]["id"]} --expect {row["revision"]} --lane {lane}'
+    command += "".join(" --capability " + quote(capability) for capability in capabilities)
+    if branch is not None:
+        flag = " --branch=" if branch.startswith("-") else " --branch "
+        command += flag + quote(branch)
+    command += " --ttl " + quote(str(ttl_s))
+    # A projection that changes any byte could change shell or CLI parsing.
+    clean = primitives.sanitize_display(command, max_len=None)
+    return command if clean == command and redact_command_secrets(clean) == command else fallback
+
+
+def _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s):
     """Claims and fingerprints share item constraints and lane predicates."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
@@ -537,11 +567,20 @@ def _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_
     _require(set(row["item"]["capabilities"]) <= set(capabilities), "capability_mismatch")
     constraints = _claim_constraints(row, state, lanes, found, now, queue_paths, index)
     blockers = constraints["blockers"]
-    if _foreign_lease(constraints["covering"], lane, found):
-        blockers.append(_block("foreign_lease", "Wait for foreign repository leases to expire or be released; repair unreadable leases, then retry the current revision."))
+    overlaps = _foreign_lease(constraints["covering"], lane, found, now)
+    overlaps.extend(
+        _block("scope_overlap", "Release the overlapping queue claim before retrying.",
+               item_id=other["item"]["id"], lane=other["lane"], holder=other["lane"], expires_at=other["expires_at"])
+        for other in constraints["overlaps"]
+    )
     if lanes and lane not in lanes:
         blockers.append(_block("coordinator", "Ask the coordinator to configure the requested lane in .aegis/team.json."))
-    blockers.extend(constraints["overlaps"])
+    if overlaps:
+        if not blockers and all(block.get("expires_at", now) > now for block in overlaps):
+            action = _claim_retry_action(row, lane, capabilities, branch, ttl_s)
+            raise QueueRefusal("lease_overlap_wait", blockers=overlaps, next_action=action,
+                               wait_until=min(block["expires_at"] for block in overlaps))
+        raise QueueRefusal("lease_overlap_hold", blockers=blockers + overlaps)
     if blockers:
         raise QueueRefusal("blocked", blockers=blockers)
     policy = _claim_policy(root)
@@ -566,7 +605,7 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
         covering = constraints["covering"]
-        if eligible and (not covering or (len(covering) == 1 and covering <= eligible)):
+        if eligible and (not covering or (len(covering) == 1 and covering.keys() <= eligible)):
             result.append([identifier, row["revision"]])
     return result
 
@@ -829,6 +868,12 @@ def _project(payload, error=None):
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
         if error.blockers is not None:
             payload["blockers"] = error.blockers
+        if isinstance(error, QueueRefusal) and error.wait_until is not None:
+            payload.update(status="wait", wait_until=error.wait_until)
+            # The bounded retry action has been screened as a whole command.
+            return {**_shown(payload), "next_action": error.next_action}
+        elif error.reason == "lease_overlap_hold":
+            payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:

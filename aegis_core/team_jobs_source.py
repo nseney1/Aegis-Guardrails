@@ -749,11 +749,16 @@ class JobSource:
         checkout, commit = _absolute(checkout), _oid(commit)
         _require(type(paths) in (list, tuple) and len(paths) <= _MAX_RECIPE_PATHS, "invalid_path")
         size = 2
-        for path in paths:
-            _require(type(path) is str and 0 < len(path) <= _MAX_PATH, "invalid_path")
-            size += len(path.encode("utf-8")) + 4
-            _require(size <= _MAX_RECIPE_BYTES and _RECIPE_PATH.fullmatch(path), "invalid_path")
-            _require(".." not in path.partition("::")[0].split("/"), "invalid_path")
+        for idx, path in enumerate(paths):
+            if type(path) is not str or not 0 < len(path) <= _MAX_PATH:
+                raise JobSourceRefusal("invalid_path", path_index=idx)
+            try:
+                size += len(path.encode("utf-8")) + 4
+            except UnicodeEncodeError:
+                raise JobSourceRefusal("invalid_path", path_index=idx) from None
+            _require(size <= _MAX_RECIPE_BYTES, "invalid_path")
+            if not _RECIPE_PATH.fullmatch(path) or ".." in path.partition("::")[0].split("/"):
+                raise JobSourceRefusal("invalid_path", path_index=idx)
         deadline = time.monotonic() + _READ_SECONDS
         self._no_partial_clone(checkout, planned, deadline)
         env = self._environment(planned)
