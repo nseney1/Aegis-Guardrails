@@ -15,7 +15,11 @@ from aegis_core.team_mailbox_index import Index
 from aegis_core.team_mailbox_primitives import MailboxRefusal, render_mailbox_refusal, safe_path
 
 
-__all__ = ['CanonicalGenesisError', 'InitialBootstrapMissing', 'Lifecycle', 'ProtectedCanonicalBootstrapWriter', 'ProtectedCanonicalDecisionWriter', 'ProtectedCanonicalEnrollmentWriter', 'initialize', 'load_json', 'prepare_initial']
+__all__ = [
+    'CanonicalGenesisError', 'InitialBootstrapMissing', 'Lifecycle', 'ProtectedCanonicalBootstrapWriter',
+    'ProtectedCanonicalDecisionWriter', 'ProtectedCanonicalEnrollmentWriter', 'initialize', 'load_json',
+    'prepare_initial',
+]
 
 
 @contextmanager
@@ -194,7 +198,7 @@ class Lifecycle:
         receipts[receipt["event_id"]] = receipt
         if row is not None:
             row["receipt"] = copy.deepcopy(receipt)
-        domain.bounded_tree(candidate, limit=67108864, ascii_strings=True)
+        domain.bounded_tree(candidate, limit=domain.MAX_STATE_BYTES, ascii_strings=True)
         state.clear()
         state.update(candidate)
         return receipt
@@ -259,7 +263,7 @@ class Lifecycle:
         domain.require(fds is not None)
         root_fd, events_fd = fds
         domain.bounded_tree(envelope, limit=domain.MAX_BYTES)
-        domain.bounded_tree(state, limit=67108864)
+        domain.bounded_tree(state, limit=domain.MAX_STATE_BYTES)
         domain.fields(envelope, {"id", "actor", "generation", "custody", "event"})
         domain.matching(envelope["id"], domain.SLUG, "event id")
         previous = state["receipts"].get(envelope["id"])
@@ -272,6 +276,7 @@ class Lifecycle:
                   "policy_sha256": domain.digest(policy), "at": self.clock(), "envelope": envelope,
                   "event_sha256": domain.digest(envelope)}
         candidate, receipt = _advance(policy, state, record)
+        # Check expiry for new approvals. Historical approvals retain their replay semantics.
         event = envelope["event"]
         if event["type"] == "decision" and event["decision"] == "approve":
             request = candidate["requests"][event["request_id"]]["request"]
@@ -300,13 +305,17 @@ class Lifecycle:
                 writer = row["start"] or row["intent"]
                 current = state["current"]["operator"]
                 if (writer["actor"], writer["generation"]) != (current, policy["actors"][current]["generation"]):
-                    holds[identifier] = ("small-change interrupted writer %s generation %s; T1 dispatcher resume required"
-                                         % (writer["actor"], writer["generation"]))
+                    holds[identifier] = (
+                        "small-change interrupted writer %s generation %s; T1 dispatcher resume required"
+                        % (writer["actor"], writer["generation"])
+                    )
             if not resolution and row["intent"] is None:
                 try:
                     operator = state["current"]["operator"]
-                    domain.require(domain.active_seconds(state, operator, at) < policy["actors"][operator]["cap_seconds"],
-                            "actor cumulative active cap reached")
+                    domain.require(
+                        domain.active_seconds(state, operator, at) < policy["actors"][operator]["cap_seconds"],
+                        "actor cumulative active cap reached",
+                    )
                     if "small_change" in row:
                         domain.small_change_execution(policy, state, row, at)
                     else:
@@ -319,7 +328,8 @@ class Lifecycle:
                         holds[identifier] = "small-change requires the T1 dispatcher"
                     else:
                         candidates.append(identifier)
-        result = {"schema": "aegis.lifecycle-status/v1", "state": "pending" if obligations else "complete" if state["requests"] else "untracked",
+        result = {"schema": "aegis.lifecycle-status/v1",
+                "state": "pending" if obligations else "complete" if state["requests"] else "untracked",
                 "work_complete": bool(state["requests"]) and not obligations, "coverage": "registered_requests_only",
                 "execution_enabled": False, "native_enforcement": "unqualified", "policy_sha256": domain.digest(policy),
                 "obligations": obligations, "continuation_candidates": candidates, "continuation_holds": holds, **state}
@@ -354,6 +364,7 @@ class _ProtectedWriter:
         domain.require(clock is None or callable(clock))
         self.root, self.authority, self._authority = domain.safe_path(root), authority, authority
         self.mailbox, self.host, self.clock = mailbox, host_authority, clock
+        # Retained exceptions are for protected diagnostics and confer no authority to retry.
         self._local, self._last_failure = local(), None
 
     @contextmanager
@@ -397,7 +408,8 @@ _GENESIS_REASONS = {
     "PLAN_MISMATCH": "protected bootstrap plan does not match",
     "POLICY_INVALID": "protected bootstrap evidence is invalid",
     "ROOT_ALREADY_EXISTS": "protected canonical root already exists",
-    "GENESIS_PUBLICATION_UNKNOWN": "canonical genesis may have been published; retain the original root and reservations",
+    "GENESIS_PUBLICATION_UNKNOWN":
+        "canonical genesis may have been published; retain the original root and reservations",
 }
 
 
@@ -459,8 +471,13 @@ class ProtectedCanonicalEnrollmentWriter(_ProtectedWriter):
             plan = owned_runtime.accepted_plan
             domain.fields(plan, {"source", "actors", "current", "successors"})
             domain.evidence([approved_plan_ref])
-            policy = domain.validate_policy({"schema": domain.POLICY, "authority": [copy.deepcopy(approved_plan_ref)], **plan})
-            domain.require(len(domain.encoded(policy, limit=domain.MAX_BYTES - 1)) + 1 <= domain.MAX_BYTES, "bootstrap policy exceeds lifecycle byte limit")
+            policy = domain.validate_policy({
+                "schema": domain.POLICY, "authority": [copy.deepcopy(approved_plan_ref)], **plan,
+            })
+            domain.require(
+                len(domain.encoded(policy, limit=domain.MAX_BYTES - 1)) + 1 <= domain.MAX_BYTES,
+                "bootstrap policy exceeds lifecycle byte limit",
+            )
             with self.authority.bootstrap_fence(owned_runtime, approved_plan_ref, reserved_enrollments) as guard:
                 rows = guard.reserved_genesis_rows()
                 envelope = {"schema": domain.INITIAL_ENVELOPE, "id": "initial-genesis",
@@ -530,7 +547,8 @@ def _initial_creation_envelope(policy, snapshot, witness):
     event = {name: witness[name] for name in ("actor_cid", "role", "generation", "profile_sha256",
                                              "cap_seconds", "channel_instance_sha256", "approved_plan_sha256")}
     event.update(type="initial_creation", genesis_event_sha256=snapshot["genesis_receipt"]["event_sha256"],
-                 reservation_set_sha256=domain.digest(snapshot["reservations"]), reservation_witness_sha256=domain.digest(witness))
+                 reservation_set_sha256=domain.digest(snapshot["reservations"]),
+                 reservation_witness_sha256=domain.digest(witness))
     return {"schema": domain.INITIAL_ENVELOPE, "id": domain.initial_key(policy, witness["actor_cid"]), "event": event}
 
 
@@ -624,7 +642,9 @@ _DECISION_ERRORS = {
     "UNKNOWN_REQUEST": "unknown request id",
     "BOUNDED_AUTHORITY_EXPIRED": "bounded authority expired",
     "REPLAY_CONFLICT": "event id conflicts with different decision payload",
-    "DECISION_CONFLICT": "decision requires an authority request and a valid first approve/deny or approve-to-deny transition",
+    "DECISION_CONFLICT": (
+        "decision requires an authority request and a valid first approve/deny or approve-to-deny transition"
+    ),
     "CAP_REACHED": "actor cumulative active cap reached",
     "CANONICAL_WRITER_BUSY": "mailbox writer is busy; inspect an abandoned lock before retrying",
     "PUBLICATION_UNKNOWN": "canonical decision publication is unresolved",
@@ -639,7 +659,9 @@ def _decision_correlations(command):
     result = {}
     for name, pattern in (("event_id", domain.SLUG), ("request_id", domain.SLUG), ("request_sha256", domain.SHA256)):
         value = command.get(name)
-        result[name] = value if type(value) is str and len(value) <= 80 and pattern.fullmatch(value) is not None else None
+        result[name] = (
+            value if type(value) is str and len(value) <= 80 and pattern.fullmatch(value) is not None else None
+        )
     return result
 
 
@@ -702,7 +724,8 @@ class ProtectedCanonicalDecisionWriter(_ProtectedWriter):
                     "CANONICAL_API_UNAVAILABLE": "HOST_AUTHORITY_UNAVAILABLE",
                     "HOST_PROTOCOL_ERROR": "STALE_INVOCATION", "HOST_PROTOCOL_TIMEOUT": "STALE_INVOCATION",
                     "HOST_CALL_CONFLICT": "STALE_INVOCATION", "STALE_INVOCATION": "STALE_INVOCATION",
-                    "ROLE_OPERATION_FORBIDDEN": "UNAUTHORIZED_ROLE", "CANONICAL_CORRELATION_MISMATCH": "SOURCE_MISMATCH",
+                    "ROLE_OPERATION_FORBIDDEN": "UNAUTHORIZED_ROLE",
+                    "CANONICAL_CORRELATION_MISMATCH": "SOURCE_MISMATCH",
                     "PROVIDER_HANDLE_INVALID": "UNAUTHORIZED_ROLE",
                     "HISTORY_CURSOR_INVALID": "UNAUTHORIZED_ROLE"}
                 return refused(mappings.get(exc.code, "HOST_AUTHORITY_UNAVAILABLE"))
