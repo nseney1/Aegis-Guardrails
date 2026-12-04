@@ -14,7 +14,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 from types import SimpleNamespace
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
@@ -367,6 +367,17 @@ def admit_continuation_plan(core, record, state, value, plan):
            decision_sha256=core.digest(decision), **plan)
 
 
+def prepare_prerequisite_dependent(core, p, state, record, value, small_change):
+    record("publish", request=raw(value))
+    if small_change:
+        plan = continuation_plan(record, p, value)
+        record_plan_decision(record, value, plan)
+        decided = state["requests"][value["id"]]["small_change"]["decisions"][-1]
+        return "small_change_admit", {**plan, "decision_sha256": core.digest(decided)}
+    record_authority_decision(record, value)
+    return "admit", {"source": SOURCE, "gates": {gate: p["authority"] for gate in legacy.GATES}}
+
+
 def exercise_superseded_prerequisite_advice(core):
     p = policy()
     evidence = p["authority"]
@@ -386,22 +397,12 @@ def exercise_superseded_prerequisite_advice(core):
                resolution={"kind": "next", "request": raw(successor), "evidence": evidence})
         refuse("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
 
-        def prepare(value):
-            record("publish", request=raw(value))
-            if small_change:
-                plan = continuation_plan(record, p, value)
-                record_plan_decision(record, value, plan)
-                decided = state["requests"][value["id"]]["small_change"]["decisions"][-1]
-                return "small_change_admit", {**plan, "decision_sha256": core.digest(decided)}
-            record_authority_decision(record, value)
-            return "admit", {"source": SOURCE, "gates": {gate: evidence for gate in legacy.GATES}}
-
         dependent = continuation_request("dependent", prerequisites=["prior-work"])
-        kind, arguments = prepare(dependent)
+        kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
         answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
         assert answer["next_action"] == recovery_advice
         replacement = continuation_request("fresh-dependent", prerequisites=["successor-work"])
-        fresh_kind, fresh_arguments = prepare(replacement)
+        fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
         answer = refuse(fresh_kind, "operator-1", value=replacement, cause=missing, **fresh_arguments)
         assert answer["next_action"] == completion_advice
 
@@ -425,7 +426,7 @@ def exercise_superseded_prerequisite_advice(core):
         assert state["requests"]["dependent"]["request"]["prerequisites"] == ["prior-work"]
 
         held = continuation_request("held-dependent", prerequisites=["unrecorded-work", "prior-work"])
-        hold_kind, hold_arguments = prepare(held)
+        hold_kind, hold_arguments = prepare_prerequisite_dependent(core, p, state, record, held, small_change)
         answer = refuse(hold_kind, "operator-1", value=held, cause=superseded, **hold_arguments)
         assert answer["next_action"] == recovery_advice
         resolution = {"kind": "blocked", "owner": held["owner"], "next_decision": held["next_decision"],
@@ -433,6 +434,86 @@ def exercise_superseded_prerequisite_advice(core):
         record("disposition", value=held, status="HOLD", resolution=resolution)
         assert state["requests"]["held-dependent"]["resolution"] == resolution
         refuse("intent", "operator-1", value=held, intent_id="held-attempt")
+
+
+def exercise_uncompletable_prerequisite(core, small_change, failed, both_admissions):
+    p = policy()
+    evidence = p["authority"]
+    state, record, refuse = continuation_reducer(core, p)
+    prior = continuation_request("prior-work")
+    record("publish", request=raw(prior))
+    record_authority_decision(record, prior)
+    result = {"request_sha256": raw(prior)["sha256"], "intent_id": "prior-attempt", "outcome": "failed",
+              "exit_code": 1, "source": SOURCE, "evidence": evidence}
+    block = {"kind": "blocked", "owner": prior["owner"], "next_decision": prior["next_decision"],
+             "condition": "owner decision required", "evidence": evidence}
+    completion = {"kind": "complete", "evidence": evidence}
+    if failed:
+        admit_continuation(record, p, prior)
+        record("intent", "operator-1", value=prior, intent_id="prior-attempt")
+        record("start", "operator-1", value=prior, intent_id="prior-attempt")
+        record("terminal", "operator-1", value=prior, result=raw(result))
+        refuse("terminal", "operator-1", value=prior, result=raw({**result, "outcome": "passed", "exit_code": 0}))
+        record("review", "reviewer-1", value=prior, source=SOURCE, result_sha256=raw(result)["sha256"],
+               verdict="accept", evidence=evidence)
+        record("delivery", value=prior, evidence=evidence)
+        refuse("disposition", value=prior, status="FINAL", resolution=completion)
+    else:
+        record("disposition", value=prior, status="HOLD", resolution=block)
+        refuse("intent", "operator-1", value=prior, intent_id="prior-attempt")
+        refuse("terminal", "operator-1", value=prior, result=raw(result))
+        refuse("resolve", value=prior, blocker_sha256=core.digest(block), resolution=completion)
+
+    dependent = continuation_request("dependent", prerequisites=["missing-work", "prior-work"])
+    kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
+    both_admissions.wait(timeout=10)
+    answer = refuse(kind, "operator-1", value=dependent, cause="prerequisite cannot complete", **arguments)
+    assert answer["next_action"] == (
+        "If canonical succession is available, record a successor for each prerequisite that cannot complete, "
+        "publish a fresh dependent request with corrected prerequisites, register a fresh plan where applicable, "
+        "and obtain approval. Otherwise, record a hold and escalate to the owner."
+    )
+
+    successor = continuation_request("successor-work")
+    resolution = {"kind": "next", "request": raw(successor), "evidence": evidence}
+    if failed:
+        record("disposition", value=prior, status="FINAL", resolution=resolution)
+        assert state["requests"][prior["id"]]["terminal"]["raw"] == raw(result)
+    else:
+        record("resolve", value=prior, blocker_sha256=core.digest(block), resolution=resolution)
+        assert state["requests"][prior["id"]]["dispositions"][0]["resolution"] == block
+    refuse(kind, "operator-1", value=dependent, cause="prerequisite has been superseded", **arguments)
+
+    replacement = continuation_request("fresh-dependent", prerequisites=[successor["id"]])
+    refuse("publish", request=raw({**dependent, "prerequisites": replacement["prerequisites"]}))
+    fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
+    refuse(fresh_kind, "operator-1", value=replacement, cause="prerequisite lacks accepted delivery", **fresh_arguments)
+    record_authority_decision(record, successor)
+    admit_continuation(record, p, successor)
+    record("intent", "operator-1", value=successor, intent_id="attempt")
+    record("start", "operator-1", value=successor, intent_id="attempt")
+    result_sha = record_passed_continuation(record, p, successor)
+    record("disposition", value=successor, status="HOLD", resolution=block)
+    refuse(fresh_kind, "operator-1", value=replacement, cause="prerequisite lacks accepted delivery", **fresh_arguments)
+    record("review", "reviewer-1", value=successor, source=SOURCE, result_sha256=result_sha,
+           verdict="accept", evidence=evidence)
+    record("delivery", value=successor, evidence=evidence)
+    record("resolve", value=successor, blocker_sha256=core.digest(block), resolution=completion)
+    record(fresh_kind, "operator-1", value=replacement, **fresh_arguments)
+    fresh = state["requests"][replacement["id"]]
+    admission = fresh["small_change"]["admission"] if small_change else fresh["admission"]
+    assert admission["actor"] == "operator-1"
+
+
+def test_uncompletable_prerequisite_advice_and_corrected_retry(core):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = []
+        for failed in (True, False):
+            both_admissions = Barrier(2)
+            futures.extend(pool.submit(exercise_uncompletable_prerequisite, core, small_change, failed, both_admissions)
+                           for small_change in (False, True))
+        for future in futures:
+            future.result(timeout=20)
 
 
 def exercise_plan_advice(core):
