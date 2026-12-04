@@ -10,12 +10,13 @@ import stat
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 
 import pytest
 
 from aegis_cli import team_isolation as adapter
 from aegis_cli.cli import main
-from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS
+from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS, plan_response, plan_text
 from aegis_core.team_isolation_verify import container_name
 from conftest import symlink_or_skip
 
@@ -1218,3 +1219,366 @@ def _run_isolation_with_pin(pin, *argv):
 
     return run([sys.executable, "-B", "-m", "aegis_cli", *argv], timeout=15,
                env={"AEGIS_WORKSPACE": str(pin), "PYTHONIOENCODING": "utf-8"})
+
+
+def _display_matrix_case(case):
+    """Build (payload, expected_displayed, expect_display_only) for each display-reuse matrix case."""
+    base_isolation = {"mode": "container", "engine": "docker", "image": _IMAGE,
+                      "cpus": 1, "memory": "1g", "pids": 64, "allow_unqualified": True}
+    if case == "safe-unicode":
+        nfd = "/work/cafe\u0301\uff0crun"
+        nfc = "/work/caf\u00e9"
+        normalized = unicodedata.normalize("NFKC", nfd)
+        payload = {
+            "status": "ok", "mode": "container", "run": nfd, "isolation": base_isolation,
+            "mounts": [
+                {"source": nfd, "destination": nfd, "rw": True},
+                {"source": nfc, "destination": nfc, "rw": False},
+                {"source": normalized, "destination": normalized, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", f"type=bind,src={nfd},dst={nfd}",
+                "--mount", f"type=bind,src={nfc},dst={nfc},readonly",
+                "--env", f"HOME={nfd}", "--env", f"NFC={nfc}",
+            ],
+            "labels": {nfd: nfc, nfc: nfd},
+        }
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "sensitive-original":
+        token = "AK" + "IA" + "A" * 16
+        bad = token + "\u0301"
+        composed = unicodedata.normalize("NFKC", bad)
+        payload = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": bad, "destination": bad, "rw": False},
+                {"source": composed, "destination": composed, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", f"type=bind,src={bad},dst={bad},readonly",
+                "--mount", f"type=bind,src={composed},dst={composed},readonly",
+                "--env", "KEY=" + bad, "--env", "SAFE=" + composed,
+            ],
+            "labels": {bad: composed, composed: bad},
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+                {"source": composed, "destination": composed, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", "[REDACTED]",
+                "--mount", f"type=bind,src={composed},dst={composed},readonly",
+                "--env", "[REDACTED]", "--env", "SAFE=" + composed,
+            ],
+            "labels": {"[REDACTED]": composed, composed: "[REDACTED]"},
+        }
+        return payload, expected, True
+    if case == "sensitive-normalized":
+        fullwidth = "\uff47\uff48\uff50_" + "a" * 36
+        plain = "ghp_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": fullwidth, "destination": fullwidth, "rw": False},
+                {"source": plain, "destination": plain, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--env", "A=" + fullwidth, "--env", "B=" + plain, "--env", "A=" + fullwidth,
+            ],
+            "labels": {fullwidth: "safe"},
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]", "--env", "[REDACTED]",
+            ],
+            "labels": {"[REDACTED]": "safe"},
+        }
+        return payload, expected, True
+    if case == "repeated-keys-and-argv":
+        paths = [f"/work/item-{index}" for index in range(10)]
+        mounts = [{"source": path, "destination": path, "rw": index == 0} for index, path in enumerate(paths)]
+        argv = ["docker", "run", "--tmpfs", "/tmp:rw,nosuid,nodev", "--tmpfs", "/dev/shm:rw,nosuid,nodev"]
+        for row in mounts:
+            argv += ["--mount", f"type=bind,src={row['source']},dst={row['destination']}"]
+        for key in ("HOME", "TMPDIR", "XDG_CACHE_HOME"):
+            argv += ["--env", f"{key}={paths[0]}"]
+        payload = {
+            "status": "ok", "mode": "container", "run": paths[0], "isolation": base_isolation,
+            "mounts": mounts, "create_argv": argv,
+        }
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "overlong-safe":
+        long_path = "/" + "a" * 4199
+        payload = {
+            "status": "ok", "mode": "container", "run": long_path, "isolation": base_isolation,
+            "mounts": [{"source": long_path, "destination": long_path, "rw": False}],
+            "create_argv": ["docker", "run", "--env", long_path, "--env", long_path],
+        }
+        clipped = long_path[:4096]
+        expected = {
+            "status": "ok", "mode": "container", "run": clipped, "isolation": base_isolation,
+            "mounts": [{"source": clipped, "destination": clipped, "rw": False}],
+            "create_argv": ["docker", "run", "--env", clipped, "--env", clipped],
+        }
+        return payload, expected, True
+    if case == "overlong-sensitive-original":
+        tail_secret = "/" + "x" * 4100 + "/ghp_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": tail_secret, "isolation": base_isolation,
+            "mounts": [{"source": tail_secret, "destination": tail_secret, "rw": False}],
+            "create_argv": ["docker", "run", "--env", tail_secret, "--env", tail_secret],
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "[REDACTED]", "isolation": base_isolation,
+            "mounts": [{"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False}],
+            "create_argv": ["docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]"],
+        }
+        return payload, expected, True
+    if case == "overlong-sensitive-normalized":
+        tail_fw = "/" + "x" * 4100 + "/\uff47\uff48\uff50_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": tail_fw, "isolation": base_isolation,
+            "mounts": [{"source": tail_fw, "destination": tail_fw, "rw": False}],
+            "create_argv": ["docker", "run", "--env", tail_fw, "--env", tail_fw],
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "[REDACTED]", "isolation": base_isolation,
+            "mounts": [{"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False}],
+            "create_argv": ["docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]"],
+        }
+        return payload, expected, True
+    if case == "refusal":
+        payload = plan_response(IsolationRefusal("document_invalid", stage="config"))
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "mismatches":
+        payload = {"status": "mismatch", "mismatches": ["env", "env", "mounts"]}
+        return payload, json.loads(json.dumps(payload)), False
+    raise AssertionError(f"unknown matrix case: {case}")
+
+
+def _expected_emit_streams(output, expected_body, expect_display_only):
+    body = json.loads(json.dumps(expected_body))
+    if expect_display_only:
+        body["create_argv_display_only"] = True
+    encoded = json.dumps(body, sort_keys=True, ensure_ascii=True) + "\n"
+    if output == "--json":
+        return encoded, ""
+    if body["status"] == "refused":
+        return "", plan_text(body) + "\n"
+    if "mismatches" in body:
+        line = ("Isolation verified\n" if not body["mismatches"]
+                else "Isolation mismatches: " + ", ".join(body["mismatches"]) + "\n")
+        return line, ""
+    header = "Isolation plan (" + body["mode"] + ")\n"
+    return (header + encoded if body["create_argv"] is not None else header), ""
+
+
+@pytest.mark.parametrize("case", [
+    "safe-unicode",
+    "sensitive-original",
+    "sensitive-normalized",
+    "repeated-keys-and-argv",
+    "overlong-safe",
+    "overlong-sensitive-original",
+    "overlong-sensitive-normalized",
+    "refusal",
+    "mismatches",
+])
+@pytest.mark.parametrize("output", ["--json", "--plain"])
+def test_display_emit_matrix_reuses_per_render_and_matches_baseline(capsys, monkeypatch, case, output):
+    """Invariant: screen each distinct spelling once per render and keep exact receipts and markers."""
+    payload, expected_body, expect_display_only = _display_matrix_case(case)
+    real_receipt_value = adapter.receipt_value
+    runs = []
+
+    def spy(value, limit=120, *, identifier=False, canonicalize=None):
+        runs[-1].append((value, limit, identifier))
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", spy)
+    args = SimpleNamespace(json=(output == "--json"))
+    expected_out, expected_err = _expected_emit_streams(output, expected_body, expect_display_only)
+
+    outputs = []
+    for _ in range(2):
+        runs.append([])
+        adapter._emit(args, payload)
+        captured = capsys.readouterr()
+        outputs.append((captured.out, captured.err))
+
+    assert outputs[0] == (expected_out, expected_err)
+    assert outputs[1] == outputs[0]
+    assert runs[0] == runs[1]
+    assert len(runs[0]) > 0
+    seen_spellings = [entry[0] for entry in runs[0]]
+    assert len(seen_spellings) == len(set(seen_spellings))
+    for spelling, limit, identifier in runs[0]:
+        assert identifier is True
+        assert limit == max(4096, len(spelling))
+    if case == "safe-unicode":
+        assert seen_spellings.count("/work/caf\u00e9") == 1
+        assert seen_spellings.count("/work/cafe\u0301\uff0crun") == 1
+        assert seen_spellings.count("/work/caf\u00e9,run") == 1
+    elif case == "repeated-keys-and-argv":
+        for repeated in ("source", "destination", "rw", "--mount", "--env", "--tmpfs"):
+            assert seen_spellings.count(repeated) == 1
+    elif case == "overlong-safe":
+        assert seen_spellings.count("/" + "a" * 4199) == 1
+
+
+def test_display_memo_does_not_persist_across_failure_retry_or_policy_change(capsys, monkeypatch):
+    """A mid-render failure or policy change never leaks memo state into a subsequent render."""
+    payload, expected_body, expect_display_only = _display_matrix_case("repeated-keys-and-argv")
+    real_receipt_value = adapter.receipt_value
+    state = {"fail": True, "calls": []}
+
+    def flaky_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        state["calls"].append(value)
+        if state["fail"] and len(state["calls"]) == 3:
+            raise RuntimeError("synthetic-screening-failure")
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", flaky_spy)
+    args = SimpleNamespace(json=True)
+    with pytest.raises(RuntimeError, match="^synthetic-screening-failure$"):
+        adapter._emit(args, payload)
+    failed_capture = capsys.readouterr()
+    assert (failed_capture.out, failed_capture.err) == ("", "")
+
+    state["fail"] = False
+    state["calls"] = []
+    adapter._emit(args, payload)
+    retried = capsys.readouterr()
+    assert (retried.out, retried.err) == _expected_emit_streams("--json", expected_body, expect_display_only)
+    assert len(state["calls"]) == len(set(state["calls"]))
+    assert state["calls"].count("source") == 1 and state["calls"].count("--mount") == 1
+
+    # Consecutive renders do not share memo entries when screening policy changes between renders.
+    toggle_payload = {
+        "status": "ok", "mode": "container", "run": "/work/run",
+        "mounts": [{"source": "toggle-field", "destination": "toggle-field", "rw": False}],
+        "create_argv": ["docker", "run", "--env", "toggle-field", "--env", "toggle-field"],
+    }
+    policy = {"block": True, "calls": []}
+
+    def policy_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        policy["calls"].append(value)
+        if policy["block"] and value == "toggle-field":
+            return "[REDACTED]"
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", policy_spy)
+    adapter._emit(args, toggle_payload)
+    first = json.loads(capsys.readouterr().out)
+    assert first["mounts"][0]["source"] == "[REDACTED]"
+    assert first["create_argv_display_only"] is True
+    assert policy["calls"].count("toggle-field") == 1
+
+    policy["block"] = False
+    policy["calls"] = []
+    adapter._emit(args, toggle_payload)
+    second = json.loads(capsys.readouterr().out)
+    assert second["mounts"][0]["source"] == "toggle-field"
+    assert "create_argv_display_only" not in second
+    assert policy["calls"].count("toggle-field") == 1
+
+
+def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
+    """Concurrent renders keep independent per-render memos with zero cross-thread leakage."""
+    cases = [
+        "safe-unicode",
+        "sensitive-original",
+        "sensitive-normalized",
+        "repeated-keys-and-argv",
+        "overlong-safe",
+        "overlong-sensitive-normalized",
+    ]
+    real_receipt_value = adapter.receipt_value
+    local = threading.local()
+
+    def thread_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        local.calls.append(value)
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", thread_spy)
+    barrier = threading.Barrier(len(cases))
+    results = {}
+
+    def worker(case_name):
+        payload, expected_body, _ = _display_matrix_case(case_name)
+        local.calls = []
+        try:
+            barrier.wait(timeout=10)
+            shown = adapter._display(payload)
+            results[case_name] = (shown, expected_body, list(local.calls))
+        except BaseException as exc:
+            results[case_name] = exc
+
+    threads = [threading.Thread(target=worker, args=(name,), name=name) for name in cases]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert [thread.is_alive() for thread in threads] == [False] * len(cases)
+    for name in cases:
+        outcome = results[name]
+        assert not isinstance(outcome, BaseException), outcome
+        shown, expected_body, seen = outcome
+        assert shown == expected_body
+        assert len(seen) > 0 and len(seen) == len(set(seen))
+
+
+@pytest.mark.parametrize("kind", ["safe-unicode", "sensitive-original", "sensitive-normalized"])
+@pytest.mark.parametrize("output", ["--json", "--plain"])
+def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, capsys, monkeypatch, kind, output):
+    """End-to-end CLI container plans screen each distinct spelling once per render across consecutive runs."""
+    store = mount_inputs
+    if kind == "safe-unicode":
+        source_name = "cafe\u0301\uff0csource"
+    elif kind == "sensitive-original":
+        source_name = "AK" + "IA" + "A" * 16 + "\u0301"
+    else:
+        source_name = "\uff47\uff48\uff50_" + "a" * 36
+    config, _ = container_inputs(store, source_name=source_name)
+    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301"]
+    for folder in extras:
+        folder.mkdir()
+    body = json.loads(config.read_text(encoding="utf-8"))
+    body["live_checkouts"] = [str(folder) for folder in extras]
+    config.write_text(json.dumps(body), encoding="utf-8")
+
+    real_receipt_value = adapter.receipt_value
+    runs = []
+
+    def spy(value, limit=120, *, identifier=False, canonicalize=None):
+        runs[-1].append(value)
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", spy)
+    rendered = []
+    for _ in range(2):
+        runs.append([])
+        code = main(["--workspace", str(store), "team", "isolation", "check", "--config", str(config), output])
+        captured = capsys.readouterr()
+        assert code == 0 and captured.err == ""
+        rendered.append(captured.out)
+
+    assert rendered[0] == rendered[1]
+    assert runs[0] == runs[1]
+    assert len(runs[0]) > 0 and len(runs[0]) == len(set(runs[0]))
+    for repeated in ("source", "destination", "rw", "--mount", "--env"):
+        assert runs[0].count(repeated) == 1
+    plan = json.loads(rendered[0]) if output == "--json" else json.loads(rendered[0].splitlines()[1])
+    if kind == "safe-unicode":
+        assert "create_argv_display_only" not in plan
+        assert str(store / source_name) in [row["source"] for row in plan["mounts"]]
+    else:
+        assert plan["create_argv_display_only"] is True
+        assert "[REDACTED]" in plan["create_argv"]
