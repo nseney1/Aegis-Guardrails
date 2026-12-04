@@ -1,6 +1,7 @@
 """Source views preserve pinned answers and refuse bounded transport failures."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import json
 import os
 from pathlib import Path
 import shutil
@@ -405,6 +406,7 @@ GREP_OVERFLOW_ADVICE = (
     "result before the post-capture returned-match limit; a capture that fits can still truncate at "
     "that limit. For a known eligible blob, use paged source_show."
 )
+RAW_OVERFLOW_ADVICE = "Reduce the source query to its documented output limits."
 GREP_BYTE_LIMIT = "🙂" * 256
 GREP_CR_LIMIT = GREP_BYTE_LIMIT[:-1] + "\r"
 GREP_ROWS = {
@@ -772,11 +774,112 @@ def test_structured_grep_snapshots_path_count_before_validation(repository, monk
     assert answer["matches"] == [{"path": "other", "line": 1, "text": "other"}]
 
 
-def test_non_grep_raw_calls_keep_their_return_types(repository):
+def _assert_grep_records(repo, view):
+    entries, cases = [], []
+    for name in ("plain.txt", "with\nlf.txt"):
+        for ending, suffix in (("", "lf"), ("\r", "crlf")):
+            for count in (1, 2):
+                path = f"{suffix}-{count}-{name}"
+                rows = [f"needle {line}{ending}" for line in range(1, count + 1)]
+                blob = git(repo, "hash-object", "-w", "--stdin", data="\n".join(rows).encode()).strip()
+                entries.append(b"100644 blob " + blob + b"\t" + path.encode() + b"\0")
+                cases.append((path, [{"path": path, "line": line, "text": row}
+                                     for line, row in enumerate(rows, 1)]))
+    # Keep LF in Git objects so this fixture also works on Windows filesystems.
+    tree = git(repo, "mktree", "-z", data=b"".join(entries)).decode().strip()
+    oid = git(repo, "commit-tree", tree, "-m", "grep records").decode().strip()
+
+    def read(case):
+        path, matches = case
+        args = {"commit": oid, "pattern": "needle", "paths": [path]}
+        assert view.call("source_grep", args) == {**args, "matches": matches, "truncated": False}
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(read, case) for case in cases]
+        for future in futures:
+            future.result(timeout=20)
+
+
+def _assert_capture_limits(repo, oid, view, monkeypatch):
+    raw_args = ("cat-file", "-t", oid)
+    grep_args = {"commit": oid, "pattern": "other", "paths": ["other"]}
+    raw = b"commit\n"
+    grep_size = len(git(repo, *GREP_ORACLE, oid, "--", "other", data=GREP_INPUT))
+    original_limit = source.MAX_GREP_OUTPUT_BYTES
+
+    for spare in (-1, 0, 1):
+        raw_limit = len(raw) + spare
+        monkeypatch.setattr(source, "MAX_GREP_OUTPUT_BYTES", grep_size + spare)
+
+        def check(read, reason, advice):
+            if spare >= 0:
+                return read()
+            with pytest.raises(source.SourceRefusal) as caught:
+                read()
+            envelope(caught, reason)
+            assert caught.value.next_action == advice
+            assert str(caught.value) == "source refused: " + reason
+            assert not hasattr(caught.value, "stdout")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            git_read = pool.submit(check, lambda: view.git(*raw_args, output_limit=raw_limit),
+                                   "source_git_output_limit", RAW_OVERFLOW_ADVICE)
+            bounded_read = pool.submit(check, lambda: view.bounded(raw_args, b"", raw_limit),
+                                       "source_git_output_limit", RAW_OVERFLOW_ADVICE)
+            grep_read = pool.submit(check, lambda: view.grep(grep_args),
+                                    "source_grep_output_limit", GREP_OVERFLOW_ADVICE)
+            git_result, bounded_result, grep_result = (job.result(timeout=20)
+                                                       for job in (git_read, bounded_read, grep_read))
+        if spare >= 0:
+            assert isinstance(git_result, subprocess.CompletedProcess)
+            assert (git_result.stdout, git_result.returncode) == (raw, 0)
+            assert type(bounded_result) is tuple and bounded_result == (raw, spare == 0, 0)
+            assert grep_result == {**grep_args, "matches": [{"path": "other", "line": 1, "text": "other"}],
+                                   "truncated": spare == 0}
+    monkeypatch.setattr(source, "MAX_GREP_OUTPUT_BYTES", original_limit)
+
+
+def _assert_grep_response_limits(oid, view, monkeypatch):
+    args = {"commit": oid, "pattern": "line", "paths": ["page.txt"]}
+    matches = [{"path": "page.txt", "line": line, "text": "line"} for line in range(1, 151)]
+    for limit in (149, 150, 151):
+        assert view.grep({**args, "limit": limit}) == {
+            **args, "matches": matches[:limit], "truncated": limit < len(matches),
+        }
+
+    # The response budget charges the quoted JSON for the metadata and each match.
+    size = sum(len(json.dumps(json.dumps(record))) for record in (args, *matches))
+    for spare in (-1, 0, 1):
+        monkeypatch.setattr(source, "RESPONSE_BYTES", size + spare)
+        assert view.grep({**args, "limit": 151}) == {
+            **args, "matches": matches[:-1] if spare < 0 else matches, "truncated": spare < 0,
+        }
+
+
+def _assert_grep_malformed_records(oid, view, monkeypatch):
+    args = {"commit": oid, "pattern": "other", "paths": ["other"]}
+    prefix = (oid + ":other\0").encode()
+    real = gitsafe.run
+    for record in (b"untrusted\n", prefix + b"x\0other\n", prefix + b"1" * 21 + b"\0other\n",
+                   prefix + b"1\0other", prefix + b"1\0other\0extra\n"):
+        def run(argv, *rest, **kwargs):
+            if _command_tail(argv)[0] == "grep":
+                return subprocess.CompletedProcess(argv, 0, record, b"")
+            return real(argv, *rest, **kwargs)
+
+        _install_runner(monkeypatch, run)
+        with pytest.raises(source.SourceRefusal) as caught:
+            view.grep(args)
+        envelope(caught, "source_git_failed")
+        assert str(caught.value) == "source refused: source_git_failed"
+        monkeypatch.setattr(source, "gitsafe", gitsafe)
+        assert view.grep(args)["matches"] == [{"path": "other", "line": 1, "text": "other"}]
+
+
+def test_source_read_response_contract(repository, monkeypatch):
     repo, oid = repository
     view = source.SourceViews(repo, planned=False)
-    arguments = ("cat-file", "-t", oid)
-    result = view.git(*arguments)
-    assert isinstance(result, subprocess.CompletedProcess)
-    assert (result.stdout, result.returncode) == (b"commit\n", 0)
-    assert view.bounded(arguments, b"", 65536) == (b"commit\n", False, 0)
+    _assert_grep_records(repo, view)
+    _assert_grep_malformed_records(oid, view, monkeypatch)
+    _assert_capture_limits(repo, oid, view, monkeypatch)
+    _assert_grep_response_limits(oid, view, monkeypatch)

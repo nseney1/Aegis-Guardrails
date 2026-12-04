@@ -443,6 +443,8 @@ def test_unsupported_platform_is_typed_and_has_no_effect(tmp_path, monkeypatch, 
         core.initialize(root, **OPTIONS)
     with refused("unsupported_platform"):
         core.Board(root, **OPTIONS)
+    with refused("unsupported_platform"):
+        storage.initialize_store(root, b"{}\n", [])
     assert not (tmp_path / "board").exists()
 
 
@@ -1297,6 +1299,86 @@ def test_concurrent_initialization_refuses_then_retries(tmp_path, monkeypatch, s
         assert set(core.initialize(contender, **OPTIONS)) == {"board"}
     with core.Board(contender, **OPTIONS) as board:
         assert board.verify()["events"] == 1
+
+
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_parent_matrix(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    parent = tmp_path / "selected"
+    root = parent / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane"), ("alpha", "root")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    for _ in range(2):
+        with refused("missing"):
+            initialize()
+        assert not parent.exists()
+
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    symlink_or_skip(target, parent, target_is_directory=True)
+    for _ in range(2):
+        with refused("unsafe_path"):
+            initialize()
+        assert list(target.iterdir()) == []
+
+    parent.unlink()
+    parent.mkdir(mode=0o700)
+    original = parent.stat()
+    saved = tmp_path / "saved-parent"
+
+    def replace_parent(fd):
+        info = os.fstat(fd)
+        if os.path.samestat(info, original) and not saved.exists():
+            parent.rename(saved)
+            parent.mkdir(mode=0o700)
+        return info
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fstat": replace_parent}))
+    with refused("unsafe_path"):
+        initialize()
+    monkeypatch.setattr(storage, "os", os)
+    assert list(parent.iterdir()) == list(saved.iterdir()) == []
+
+    initialize()
+    before = snapshot(root)
+    assert before
+    with refused("exists"):
+        initialize()
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_does_not_adopt_concurrent_root(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    root = tmp_path / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    def mkdir(name, *args, **kwargs):
+        if name == root.name and not root.exists():
+            os.mkdir(name, *args, **kwargs)
+            (root / "winner").write_bytes(b"preserved")
+        return os.mkdir(name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "mkdir": mkdir}))
+    for _ in range(2):
+        with refused("exists"):
+            initialize()
+        assert sorted(p.name for p in root.iterdir()) == ["winner"]
+        assert snapshot(root) == {"winner": b"preserved"}
+
+    with storage.Store.from_parent(tmp_path) as store, refused("exists"):
+        with store.directory(root, create=True, exclusive=True):
+            pytest.fail("exclusive root claim entered an existing directory")
 
 
 @pytest.mark.parametrize("operation", ["read", "acknowledge", "position"])

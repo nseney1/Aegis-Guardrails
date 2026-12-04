@@ -1,0 +1,1260 @@
+"""Read-only join of stable lane identity, queue item, and observed lease.
+
+Foreign repositories, empty lanes, stale or unreadable evidence, and a changed
+assignment are observed without rewriting the queue or the lease refs.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from aegis_core import gitsafe, team, team_queue, team_status
+from aegis_core import team_lane
+from conftest import symlink_or_skip
+
+
+NEXT = {
+    "invalid_arguments": "Use an absolute workspace, a single-line lane name, and a whole-second clock.",
+    "unsupported_platform": "Use a platform supporting descriptor-relative no-follow file operations.",
+    "queue_io_unavailable": "Check the trusted workspace and queue paths, then list lanes before retrying.",
+    "invalid_queue_state": "Ask the coordinator to repair the queue state from trusted evidence.",
+    "queue_size_limit": "Ask the coordinator to repair the queue from trusted evidence before listing lanes.",
+    "queue_lock_timeout": "Wait for the workspace writer to finish, then list lanes again.",
+    "lease_io_unavailable": "Check that the workspace is a readable git repository, then list lanes again.",
+    "lane_absent": "List lanes and select a configured or observed lane.",
+    "observation_limit": "Reduce configured lanes, leases, or claims below the observation cap, then list again.",
+    "workspace_mismatch": "Select the physical Git worktree root and retry.",
+    "evidence_changed": "Retry after the lane assignment stops changing.",
+    "unclaim_recovery_required": "Run aegis team queue list for unclaim recovery instructions before retrying.",
+}
+ROW_KEYS = {
+    "lane", "configured", "item_id", "title", "item_state",
+    "lease_state", "lease_oid", "lease_expired", "lease_owner", "lease_branch",
+    "correspondence",
+}
+LIST_KEYS = {
+    "schema", "source", "aegis_version", "checked_at", "scope",
+    "refused", "status", "exit_code", "policy_state", "lanes", "withheld_lane_count",
+}
+STATUS_KEYS = {
+    "schema", "source", "aegis_version", "checked_at", "scope",
+    "refused", "status", "exit_code", "policy_state", "lane", "withheld_lane_count",
+}
+REFUSAL_KEYS = {
+    "schema", "source", "aegis_version", "checked_at", "scope",
+    "refused", "status", "exit_code", "reason", "next_action",
+}
+CHECKOUT = Path(__file__).resolve().parents[3]
+
+
+def _require_tools():
+    if not team_queue.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    if shutil.which("git") is None:
+        pytest.skip("requires git")
+
+
+def _init_git(root):
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    return root
+
+
+@pytest.fixture
+def make_repo(tmp_path):
+    def build(lanes=True):
+        _require_tools()
+        root = _init_git(tmp_path / "foreign")
+        assert root.resolve() != CHECKOUT
+        aegis = root / ".aegis"
+        aegis.mkdir()
+        if lanes:
+            (aegis / "team.json").write_text(json.dumps({
+                "v": 1,
+                "lanes": {"north": ["src/**"], "south": ["docs/**"], "east": ["notes/**"]},
+            }), encoding="utf-8")
+        home = tmp_path / "home"
+        home.mkdir()
+        # Restored by the repository's autouse environment-isolation fixture.
+        os.environ.update({"HOME": str(home), "USERPROFILE": str(home)})
+        return root
+    return build
+
+
+def _item(identifier, title, paths):
+    return {"id": identifier, "title": title, "paths": paths, "capabilities": ["edit"]}
+
+
+def _add(root, identifier="WORK-1", title="Write the notes", paths=None):
+    result = team_queue.add(
+        root, _item(identifier, title, ["docs/**"] if paths is None else paths), now=100)
+    assert result["refused"] is False, result
+    return result["item"]["revision"]
+
+
+def _claim(root, identifier, revision, lane, now=100, ttl_s=30):
+    return team_queue.claim(
+        root, identifier, expect=revision, lane=lane, capabilities=["edit"],
+        ttl_s=ttl_s, branch="work-" + lane, now=now)
+
+
+def _queue_bytes(root):
+    path = root / ".aegis" / "state" / "team-queue.json"
+    if not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def _aegis_bytes(root):
+    base = root / ".aegis"
+    found = []
+    if not base.exists():
+        return tuple(found)
+    for path in sorted(base.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_symlink():
+            found.append((relative, "symlink"))
+        elif path.is_file():
+            found.append((relative, path.read_bytes()))
+    return tuple(found)
+
+
+def _refs(root):
+    return tuple(gitsafe.list_refs(root, team.LANES_REF))
+
+
+def _status_text(root, now):
+    return json.dumps(team_status.status(root, now), sort_keys=True, separators=(",", ":"))
+
+
+def _index(report):
+    return {row["lane"]: row for row in report["lanes"]}
+
+
+def _assert_refusal(report, reason, verb):
+    assert set(report) == REFUSAL_KEYS
+    assert report["refused"] is True
+    assert report["status"] == "refused"
+    assert report["reason"] == reason
+    assert report["next_action"] == NEXT[reason]
+    assert report["exit_code"] == (2 if reason == "invalid_arguments" else 1)
+    assert report["schema"] == "aegis.team.lane." + verb + "/v1"
+    assert report["source"] == "aegis team lane " + verb
+    assert report["scope"] == {}
+
+
+def test_display_field_canonicalizes_then_redacts_then_truncates():
+    assert team_lane.display_field("north\nsouth") is None
+    assert team_lane.display_field("north\r\nsouth") is None
+    assert team_lane.display_field("north\u2028south") is None
+    assert team_lane.display_field(None) is None
+    hidden = "tok" + "\x7f" + "en=abcd"
+    shown = team_lane.display_field(hidden)
+    assert shown is not None
+    assert "abcd" not in shown
+    assert "REDACTED" in shown
+    token = "ghp_" + ("a" * 20)
+    # A letter before ghp_ hides the token from the redaction boundary.
+    clipped = team_lane.display_field(("n" * 60) + " " + token + ("z" * 20))
+    assert clipped is not None
+    assert token not in clipped
+    assert "ghp_aaa" not in clipped
+    assert "RED" in clipped
+
+
+def test_display_field_bounds_length_before_canonicalizing(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("canonicalize")
+
+    monkeypatch.setattr(team_lane, "_sanitize", boom)
+    assert team_lane.display_field("x" * 5000) is None
+    assert team_lane.display_field("a\nb") is None
+    refused = team_lane.status("side-repo", "a\nb", now=100)
+    _assert_refusal(refused, "invalid_arguments", "status")
+    oversize = team_lane.status("side-repo", "n" * 65, now=100)
+    _assert_refusal(oversize, "invalid_arguments", "status")
+    assert "side-repo" not in json.dumps(refused)
+
+
+def test_foreign_repository_without_policy_is_empty_and_read_only(make_repo):
+    root = make_repo(lanes=False)
+    before = _aegis_bytes(root)
+    before_status = _status_text(root, 100)
+    report = team_lane.list_lanes(root, now=100)
+    assert set(report) == LIST_KEYS
+    assert report["refused"] is False
+    assert report["status"] == "done"
+    assert report["exit_code"] == 0
+    assert report["policy_state"] == "absent"
+    assert report["lanes"] == []
+    assert report["withheld_lane_count"] == 0
+    assert report["checked_at"] == "1970-01-01T00:01:40Z"
+    assert report["schema"] == "aegis.team.lane.list/v1"
+    assert report["source"] == "aegis team lane list"
+    assert report["scope"] == {}
+    assert "reason" not in report
+    assert team_lane.list_lanes(root, now=100) == report
+    assert _aegis_bytes(root) == before
+    assert _status_text(root, 100) == before_status
+    assert _refs(root) == ()
+
+
+def test_missing_aegis_directory_refuses_without_creating_it(tmp_path):
+    _require_tools()
+    root = _init_git(tmp_path / "foreign")
+    report = team_lane.list_lanes(root, now=100)
+    _assert_refusal(report, "queue_io_unavailable", "list")
+    assert not (root / ".aegis").exists()
+
+
+def test_configured_empty_lane_matches_across_list_and_status(make_repo):
+    root = make_repo()
+    before = _aegis_bytes(root)
+    before_status = _status_text(root, 100)
+    listed = team_lane.list_lanes(root, now=100)
+    assert set(listed) == LIST_KEYS
+    rows = _index(listed)
+    assert list(rows) == ["east", "north", "south"]
+    east = rows["east"]
+    assert set(east) == ROW_KEYS
+    assert east["configured"] is True
+    assert east["item_state"] == "absent"
+    assert east["item_id"] is None and east["title"] is None
+    assert east["lease_state"] == "absent"
+    assert east["correspondence"] == "unknown"
+    assert east["lease_oid"] is None and east["lease_expired"] is None
+    one = team_lane.status(root, "east", now=100)
+    assert set(one) == STATUS_KEYS
+    assert one["lane"] == east
+    assert one["policy_state"] == "present"
+    assert one["withheld_lane_count"] == 0
+    assert "lanes" not in one
+    assert team_lane.list_lanes(root, now=100) == listed
+    assert _aegis_bytes(root) == before
+    assert _status_text(root, 100) == before_status
+    absent = team_lane.status(root, "quiet", now=100)
+    _assert_refusal(absent, "lane_absent", "status")
+    assert "quiet" not in json.dumps(absent)
+
+
+def test_join_live_stale_and_moved_assignment_without_mutation(make_repo):
+    root = make_repo()
+    token = "ghp_" + ("b" * 20)
+    owner = ("n" * 60) + " " + token
+    team.claim(root, "north", ["src/**"], owner=owner, branch="lane-north", ttl_s=10, now=100)
+    revision = _add(root, "WORK-1", "Write the notes", ["docs/**"])
+    claimed = _claim(root, "WORK-1", revision, "north", now=100, ttl_s=30)
+    assert claimed["refused"] is False, claimed
+
+    def observe(moment):
+        before_queue = _queue_bytes(root)
+        before_refs = _refs(root)
+        before_status = _status_text(root, moment)
+        listed = team_lane.list_lanes(root, now=moment)
+        again = team_lane.list_lanes(root, now=moment)
+        one = team_lane.status(root, "north", now=moment)
+        assert listed == again
+        assert _queue_bytes(root) == before_queue
+        assert _refs(root) == before_refs
+        assert _status_text(root, moment) == before_status
+        return listed, one
+
+    listed, one = observe(105)
+    north = _index(listed)["north"]
+    assert north["item_state"] == "live"
+    assert north["item_id"] == "WORK-1"
+    assert north["title"] == "Write the notes"
+    assert north["lease_state"] == "live"
+    assert north["lease_expired"] is False
+    assert north["lease_branch"] == "lane-north"
+    assert north["correspondence"] == "mismatch"
+    assert north["configured"] is True
+    dumped = json.dumps(listed)
+    assert token not in dumped
+    assert "ghp_bbb" not in dumped
+    assert "RED" in north["lease_owner"]
+    assert one["lane"] == north
+    assert _index(listed)["south"]["item_state"] == "absent"
+    assert _index(listed)["east"]["lease_state"] == "absent"
+
+    listed, _one = observe(120)
+    north = _index(listed)["north"]
+    assert north["lease_state"] == "expired"
+    assert north["lease_expired"] is True
+    assert north["item_state"] == "live"
+    assert north["item_id"] == "WORK-1"
+
+    released = team_queue.release(
+        root, "WORK-1", expect=claimed["item"]["revision"], lane="north", now=120)
+    assert released["refused"] is False, released
+    moved = _claim(root, "WORK-1", released["item"]["revision"], "south", now=120, ttl_s=30)
+    assert moved["refused"] is False, moved
+    listed, north_status = observe(120)
+    rows = _index(listed)
+    assert rows["south"]["item_state"] == "live"
+    assert rows["south"]["item_id"] == "WORK-1"
+    assert rows["south"]["title"] == "Write the notes"
+    assert rows["south"]["lease_state"] == "absent"
+    assert rows["north"]["item_state"] == "absent"
+    assert rows["north"]["item_id"] is None
+    assert rows["north"]["lease_state"] == "expired"
+    assert rows["east"]["item_state"] == "absent"
+    assert north_status["lane"] == rows["north"]
+    south_status = team_lane.status(root, "south", now=120)
+    assert south_status["lane"] == rows["south"]
+
+
+def test_unreadable_lease_is_visible_without_its_text(make_repo):
+    root = make_repo()
+    blob = b"not a lease\n"
+    oid = gitsafe.write_blob(root, blob)
+    assert gitsafe.update_ref(root, team.LANES_REF + "/west", oid, None) is None
+    before_queue = _queue_bytes(root)
+    before_refs = _refs(root)
+    before_status = _status_text(root, 100)
+    report = team_lane.list_lanes(root, now=100)
+    west = _index(report)["west"]
+    assert west["configured"] is False
+    assert west["lease_state"] == "unreadable"
+    assert west["lease_oid"] == oid
+    assert west["lease_expired"] is None
+    assert west["lease_owner"] is None
+    assert west["lease_branch"] is None
+    assert west["item_state"] == "absent"
+    dumped = json.dumps(report)
+    assert "not a lease" not in dumped
+    assert "not a JSON lease" not in dumped
+    assert "error" not in west
+    assert team_lane.status(root, "west", now=100)["lane"] == west
+    assert _queue_bytes(root) == before_queue
+    assert _refs(root) == before_refs
+    assert _status_text(root, 100) == before_status
+
+
+def test_secret_shaped_lease_is_withheld(make_repo):
+    root = make_repo(lanes=False)
+    secret = "ghp_" + ("a" * 20)
+    assert team.valid_lane(secret)
+    assert team_queue.valid_lane(secret) is False
+    team.claim(root, secret, ["src/**"], owner="keeper", now=100)
+    report = team_lane.list_lanes(root, now=100)
+    dumped = json.dumps(report)
+    assert report["refused"] is False
+    assert secret not in dumped
+    assert "ghp_" not in dumped
+    assert report["withheld_lane_count"] >= 1
+    assert all(row["lane"] != secret for row in report["lanes"])
+    assert report["policy_state"] == "absent"
+
+
+def test_ambiguous_live_claims_are_not_joined(make_repo):
+    root = make_repo()
+    first = _add(root, "WORK-1", "Write the notes", ["docs/**"])
+    _add(root, "WORK-2", "Write the other notes", ["docs/**"])
+    claimed = _claim(root, "WORK-1", first, "north", now=100, ttl_s=30)
+    assert claimed["refused"] is False, claimed
+    path = root / ".aegis" / "state" / "team-queue.json"
+    state = json.loads(path.read_bytes().decode("ascii"))
+    second = state["items"]["WORK-2"]
+    second["state"] = "claimed"
+    second["lane"] = "north"
+    second["expires_at"] = 200
+    second["branch"] = "work-north"
+    raw = json.dumps(state, separators=(",", ":")).encode("ascii")
+    path.write_bytes(raw)
+    visible = team_queue.list(root, now=100)
+    assert visible["refused"] is False, visible
+    report = team_lane.list_lanes(root, now=100)
+    north = _index(report)["north"]
+    assert north["item_state"] == "ambiguous"
+    assert north["item_id"] is None and north["title"] is None
+    dumped = json.dumps(report)
+    assert "Write the notes" not in dumped
+    assert "WORK-1" not in dumped and "WORK-2" not in dumped
+    assert path.read_bytes() == raw
+
+
+def test_single_expired_claim_stays_visible(make_repo):
+    root = make_repo()
+    revision = _add(root, "WORK-1", "Write the notes", ["docs/**"])
+    claimed = _claim(root, "WORK-1", revision, "north", now=100, ttl_s=10)
+    assert claimed["refused"] is False, claimed
+    before = _queue_bytes(root)
+    report = team_lane.list_lanes(root, now=120)
+    north = _index(report)["north"]
+    assert north["item_state"] == "expired"
+    assert north["item_id"] == "WORK-1"
+    assert north["title"] == "Write the notes"
+    assert north["lease_state"] == "absent"
+    assert _queue_bytes(root) == before
+    assert team_lane.status(root, "north", now=120)["lane"] == north
+
+
+def test_corrupt_policy_still_joins_and_symlink_is_not_followed(make_repo):
+    root = make_repo()
+    revision = _add(root, "WORK-1", "Write the notes", ["docs/**"])
+    claimed = _claim(root, "WORK-1", revision, "north", now=100, ttl_s=30)
+    assert claimed["refused"] is False, claimed
+    policy = root / ".aegis" / "team.json"
+    policy.write_bytes(b"{")
+    before = _queue_bytes(root)
+    report = team_lane.list_lanes(root, now=100)
+    assert report["policy_state"] == "unreadable"
+    assert report["refused"] is False
+    assert _index(report)["north"]["item_id"] == "WORK-1"
+    assert _index(report)["north"]["configured"] is False
+    assert policy.read_bytes() == b"{"
+    assert _queue_bytes(root) == before
+    outside = root / "outside.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    policy.unlink()
+    symlink_or_skip(outside, policy)
+    linked = team_lane.list_lanes(root, now=100)
+    assert linked["policy_state"] == "unreadable"
+    assert _index(linked)["north"]["item_id"] == "WORK-1"
+    assert policy.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "{}\n"
+    assert _queue_bytes(root) == before
+
+
+def test_policy_parent_swap_after_queue_read_stays_confined(make_repo, monkeypatch):
+    root = make_repo()
+    aegis = root / ".aegis"
+    saved = root / "saved-policy"
+    replacement = root / "replacement"
+    replacement.mkdir()
+    (replacement / "team.json").write_text(json.dumps({
+        "v": 1, "lanes": {"decoy": ["docs/**"]},
+    }), encoding="utf-8")
+    before = _aegis_bytes(root)
+    refs = _refs(root)
+    read_assignments = team_queue.read_assignments
+
+    def swap_after_read(path, *, now, lane):
+        assignments = read_assignments(path, now=now, lane=lane)
+        aegis.rename(saved)
+        symlink_or_skip(replacement, aegis, target_is_directory=True)
+        return assignments
+
+    monkeypatch.setattr(team_lane, "_read_assignments", swap_after_read)
+    try:
+        report = team_lane.list_lanes(root, now=100)
+        _assert_refusal(report, "queue_io_unavailable", "list")
+        assert "decoy" not in json.dumps(report)
+    finally:
+        monkeypatch.setattr(team_lane, "_read_assignments", read_assignments)
+        if aegis.is_symlink():
+            aegis.unlink()
+        if saved.exists():
+            saved.rename(aegis)
+
+    retried = team_lane.list_lanes(root, now=100)
+    assert retried["policy_state"] == "present"
+    assert sorted(_index(retried)) == ["east", "north", "south"]
+    assert _aegis_bytes(root) == before
+    assert _refs(root) == refs
+
+
+def test_foreign_git_environment_cannot_redirect_the_lease_join(make_repo):
+    root = make_repo()
+    other = _init_git(root.parent / "other")
+    team.claim(other, "west", ["docs/**"], owner="other-owner", now=100)
+    revision = _add(root)
+    assert _claim(root, "WORK-1", revision, "south")["refused"] is False
+    team.claim(root, "south", ["docs/**"], owner="selected-owner", now=100)
+    before = _aegis_bytes(root), _refs(root), _refs(other)
+    clean = team_lane.list_lanes(root, now=105)
+    assert _index(clean)["south"]["lease_owner"] == "selected-owner"
+
+    foreign_git = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+    previous = {key: os.environ.get(key) for key in foreign_git}
+    os.environ.update(foreign_git)
+    try:
+        assert team_lane.list_lanes(root, now=105) == clean
+        assert team_lane.status(root, "south", now=105)["lane"] == _index(clean)["south"]
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    assert team_lane.list_lanes(root, now=105) == clean
+    assert (_aegis_bytes(root), _refs(root), _refs(other)) == before
+
+
+def test_corrupt_queue_refuses_and_retry_keeps_bytes(make_repo):
+    root = make_repo()
+    _add(root)
+    path = root / ".aegis" / "state" / "team-queue.json"
+    original = path.read_bytes()
+    path.write_bytes(b"{")
+    refused = team_lane.list_lanes(root, now=100)
+    _assert_refusal(refused, "invalid_queue_state", "list")
+    assert path.read_bytes() == b"{"
+    bulky = b" " * (team_queue.MAX_BYTES + 1)
+    path.write_bytes(bulky)
+    limited = team_lane.list_lanes(root, now=100)
+    _assert_refusal(limited, "queue_size_limit", "list")
+    assert path.read_bytes() == bulky
+    path.write_bytes(original)
+    restored = team_lane.list_lanes(root, now=100)
+    assert restored["refused"] is False
+    assert _index(restored)["north"]["configured"] is True
+    assert path.read_bytes() == original
+
+
+def test_lease_read_failure_is_a_refusal_then_retry_succeeds(make_repo, monkeypatch):
+    root = make_repo()
+    real = team_lane._read_leases
+
+    def broken(*_args, **_kwargs):
+        raise gitsafe.GitError("secret-marker")
+
+    monkeypatch.setattr(team_lane, "_read_leases", broken)
+    refused = team_lane.list_lanes(root, now=100)
+    _assert_refusal(refused, "lease_io_unavailable", "list")
+    assert "secret-marker" not in json.dumps(refused)
+    monkeypatch.setattr(team_lane, "_read_leases", real)
+    restored = team_lane.list_lanes(root, now=100)
+    assert restored["refused"] is False
+    assert list(_index(restored)) == ["east", "north", "south"]
+
+
+def test_queue_projection_limits_refuse_without_writing(make_repo, monkeypatch):
+    root = make_repo()
+    before = _aegis_bytes(root)
+
+    def oversized(_path, *, now, lane):
+        return dict.fromkeys(range(team_queue.MAX_ITEMS + 1), {})
+
+    monkeypatch.setattr(team_lane, "_read_assignments", oversized)
+    limited = team_lane.list_lanes(root, now=100)
+    _assert_refusal(limited, "queue_size_limit", "list")
+
+    def broken(_path, *, now, lane):
+        return {"WORK-1": 1}
+
+    monkeypatch.setattr(team_lane, "_read_assignments", broken)
+    invalid = team_lane.list_lanes(root, now=100)
+    _assert_refusal(invalid, "invalid_queue_state", "list")
+
+    def unknown(_path, *, now, lane):
+        raise team_queue.QueueRefusal("profile_unavailable", blockers=["secret-marker"])
+
+    monkeypatch.setattr(team_lane, "_read_assignments", unknown)
+    mapped = team_lane.list_lanes(root, now=100)
+    _assert_refusal(mapped, "queue_io_unavailable", "list")
+    assert "profile_unavailable" not in json.dumps(mapped)
+    assert "secret-marker" not in json.dumps(mapped)
+    assert _aegis_bytes(root) == before
+
+
+def test_malformed_queue_refusal_reason_returns_fixed_code_and_retries(make_repo, monkeypatch):
+    root = make_repo()
+    before = _aegis_bytes(root)
+
+    def malformed(_path, *, now, lane):
+        raise team_queue.QueueRefusal(["secret-marker"])
+
+    monkeypatch.setattr(team_lane, "_read_assignments", malformed)
+    report = team_lane.list_lanes(root, now=100)
+    _assert_refusal(report, "queue_io_unavailable", "list")
+    assert "secret-marker" not in json.dumps(report)
+
+    monkeypatch.setattr(team_lane, "_read_assignments", team_queue.read_assignments)
+    assert team_lane.list_lanes(root, now=100)["refused"] is False
+    assert _aegis_bytes(root) == before
+
+
+def test_default_clock_is_retained_in_a_refusal(tmp_path, monkeypatch):
+    monkeypatch.setattr(team_lane, "descriptor_supported", lambda: False)
+    report = team_lane.status(tmp_path, "north")
+    _assert_refusal(report, "unsupported_platform", "status")
+    assert report["checked_at"] != "1970-01-01T00:00:00Z"
+
+
+def test_display_field_refuses_all_line_separators():
+    for separator in ("\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        assert team_lane.display_field("north" + separator + "south") is None
+
+
+def test_observation_cap_refuses_without_writing(make_repo, monkeypatch):
+    root = make_repo()
+    before = _aegis_bytes(root)
+    monkeypatch.setattr(team_lane, "MAX_LANES", 1)
+    report = team_lane.list_lanes(root, now=100)
+    _assert_refusal(report, "observation_limit", "list")
+    assert "north" not in json.dumps(report)
+    assert _aegis_bytes(root) == before
+
+
+def test_concurrent_reads_agree_and_leave_storage_unchanged(make_repo):
+    root = make_repo()
+    before = _aegis_bytes(root)
+    before_refs = _refs(root)
+
+    def once(_index):
+        listed = team_lane.list_lanes(root, now=105)
+        one = team_lane.status(root, "east", now=105)
+        return listed, one
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(once, range(6)))
+    assert results == [results[0]] * 6
+    assert results[0][0]["refused"] is False
+    assert results[0][1]["lane"]["lane"] == "east"
+    assert _aegis_bytes(root) == before
+    assert _refs(root) == before_refs
+
+
+@pytest.mark.parametrize("root_kind,now,lane,verb", [
+    ("none", 100, None, "list"),
+    ("int", 100, None, "list"),
+    ("bytes", 100, None, "list"),
+    ("relative", 100, None, "list"),
+    ("oversize", 100, None, "list"),
+    ("empty", 100, None, "list"),
+    ("absolute", True, None, "list"),
+    ("absolute", -1, None, "list"),
+    ("absolute", 1.5, None, "list"),
+    ("absolute", 10 ** 18, None, "list"),
+    ("absolute", "1", None, "list"),
+    ("absolute", 100, "North", "status"),
+    ("absolute", 100, "north\nsouth", "status"),
+    ("absolute", 100, "n" * 65, "status"),
+    ("absolute", 100, "", "status"),
+    ("absolute", 100, None, "status"),
+    ("absolute", 100, "north south", "status"),
+    ("absolute", 100, "auth_extra", "status"),
+    ("absolute", 100, "token_extra", "status"),
+    ("absolute", 100, 7, "status"),
+])
+def test_invalid_input_refuses_before_platform_probe(monkeypatch, tmp_path, root_kind, now, lane, verb):
+    def probed():
+        raise AssertionError("platform probed")
+
+    monkeypatch.setattr(team_lane, "descriptor_supported", probed)
+    roots = {
+        "none": None,
+        "int": 1,
+        "bytes": b"/tmp/x",
+        "relative": "workspace",
+        "oversize": "x" * 32769,
+        "empty": "",
+        "absolute": str(tmp_path / "absent"),
+    }
+    root = roots[root_kind]
+    previous = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        if verb == "list":
+            report = team_lane.list_lanes(root, now=now)
+        else:
+            report = team_lane.status(root, lane, now=now)
+    finally:
+        os.chdir(previous)
+    _assert_refusal(report, "invalid_arguments", verb)
+    dumped = json.dumps(report)
+    if type(lane) is str and lane and lane not in report["next_action"]:
+        assert lane not in dumped
+    if type(root) is str and len(root) > 80:
+        assert root not in dumped
+    if type(now) is int and now > 4102444800:
+        assert str(now) not in dumped
+    if now == 100:
+        assert report["checked_at"] == "1970-01-01T00:01:40Z"
+    elif type(now) is not int or now < 0 or now > 4102444800:
+        assert report["checked_at"] == "1970-01-01T00:00:00Z"
+    assert not (tmp_path / "workspace").exists()
+    assert not (tmp_path / "absent").exists()
+
+
+def test_secret_lane_argument_is_refused_before_io(monkeypatch, tmp_path):
+    def probed():
+        raise AssertionError("platform probed")
+
+    monkeypatch.setattr(team_lane, "descriptor_supported", probed)
+    secret = "ghp_" + ("c" * 20)
+    report = team_lane.status(tmp_path, secret, now=100)
+    _assert_refusal(report, "invalid_arguments", "status")
+    dumped = json.dumps(report)
+    assert secret not in dumped
+    assert "ghp_" not in dumped
+
+
+def test_unsupported_platform_does_not_read_the_queue(tmp_path, monkeypatch):
+    monkeypatch.setattr(team_lane, "descriptor_supported", lambda: False)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("queue read")
+
+    monkeypatch.setattr(team_lane, "_read_assignments", boom)
+    root = tmp_path / "absent"
+    report = team_lane.list_lanes(root, now=100)
+    _assert_refusal(report, "unsupported_platform", "list")
+    assert not root.exists()
+    status = team_lane.status(root, "north", now=100)
+    _assert_refusal(status, "unsupported_platform", "status")
+    assert not root.exists()
+
+
+def test_round1b_nested_workspace_refuses_before_reading_state(make_repo):
+    root = make_repo()
+    team.claim(root, "north", ["src/**"], owner="parent-owner", now=100)
+    child = root / "nested"
+    (child / ".aegis" / "state").mkdir(parents=True)
+    queue_file = child / ".aegis" / "state" / "team-queue.json"
+    queue_file.write_bytes(b"{")
+    _assert_refusal(team_lane.list_lanes(child, now=105), "workspace_mismatch", "list")
+    _assert_refusal(team_lane.status(child, "north", now=105), "workspace_mismatch", "status")
+    assert queue_file.read_bytes() == b"{"
+    assert team_lane.status(root, "north", now=105)["lane"]["lease_owner"] == "parent-owner"
+
+
+def test_round1b_swapped_git_directory_refuses_and_retries(make_repo, monkeypatch):
+    root = make_repo()
+    other = _init_git(root.parent / "other")
+    team.claim(root, "north", ["src/**"], owner="selected", now=100)
+    team.claim(other, "north", ["src/**"], owner="decoy", now=100)
+    original = root / ".git"
+    parked = root / "parked-git"
+    foreign = other / ".git"
+    before = _queue_bytes(root), _refs(root), _refs(other)
+
+    def swap(path, *, now, lane):
+        assignments = team_queue.read_assignments(path, now=now, lane=lane)
+        original.rename(parked)
+        foreign.rename(original)
+        return assignments
+
+    monkeypatch.setattr(team_lane, "_read_assignments", swap)
+    try:
+        refused = team_lane.status(root, "north", now=105)
+        _assert_refusal(refused, "evidence_changed", "status")
+        assert "decoy" not in json.dumps(refused)
+    finally:
+        monkeypatch.setattr(team_lane, "_read_assignments", team_queue.read_assignments)
+        if parked.exists():
+            if original.exists():
+                original.rename(foreign)
+            parked.rename(original)
+    report = team_lane.status(root, "north", now=105)
+    assert report["lane"]["lease_owner"] == "selected"
+    assert (_queue_bytes(root), _refs(root), _refs(other)) == before
+
+
+def test_round1b_linked_worktree_uses_its_own_queue_and_shared_lease(make_repo):
+    root = make_repo()
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "fixture", "--allow-empty"], check=True)
+    linked = root.parent / "linked"
+    subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "--detach", str(linked), "HEAD"], check=True)
+    (linked / ".aegis").mkdir()
+    shutil.copyfile(root / ".aegis" / "team.json", linked / ".aegis" / "team.json")
+    assert _claim(linked, "LINKED", _add(linked, "LINKED"), "north")["refused"] is False
+    team.claim(root, "north", ["src/**"], owner="keeper", branch="refs/heads/work-north", now=100)
+    before = _queue_bytes(linked), _refs(root)
+    row = team_lane.status(linked, "north", now=105)["lane"]
+    assert (row["item_id"], row["lease_owner"], row.get("correspondence")) == ("LINKED", "keeper", "consistent")
+    assert team_lane.status(root, "north", now=105)["lane"]["item_state"] == "absent"
+    assert (_queue_bytes(linked), _refs(root)) == before
+
+
+@pytest.mark.parametrize("verb", ["list", "status"])
+def test_round1b_same_id_and_branch_turnover_requires_retry(make_repo, monkeypatch, verb):
+    root = make_repo()
+    initial = _claim(root, "WORK-1", _add(root), "north")
+    assert initial["refused"] is False
+    old = team.claim(root, "north", ["src/**"], owner="outgoing", branch="work-north", now=100)
+    read_leases = team_lane._read_leases
+    changed = []
+
+    def turnover(path, *args, **kwargs):
+        release = team_queue.release(path, "WORK-1", expect=initial["item"]["revision"], lane="north", now=105)
+        assert release["refused"] is False
+        reclaim = _claim(path, "WORK-1", release["item"]["revision"], "north", now=105)
+        assert reclaim["refused"] is False
+        assert reclaim["item"]["revision"] != initial["item"]["revision"]
+        team.transfer(path, "north", old.oid, "incoming", now=105)
+        changed.append((_queue_bytes(root), _refs(root)))
+        return read_leases(path, *args, **kwargs)
+
+    def observe():
+        return team_lane.list_lanes(root, now=106) if verb == "list" else team_lane.status(root, "north", now=106)
+
+    monkeypatch.setattr(team_lane, "_read_leases", turnover)
+    _assert_refusal(observe(), "evidence_changed", verb)
+    monkeypatch.setattr(team_lane, "_read_leases", read_leases)
+    retried = observe()
+    row = _index(retried)["north"] if verb == "list" else retried["lane"]
+    assert (row["item_id"], row["lease_owner"], row["correspondence"]) == ("WORK-1", "incoming", "consistent")
+    assert changed == [(_queue_bytes(root), _refs(root))]
+
+
+@pytest.mark.parametrize("branch,expected", [(None, "unknown"), ("refs/tags/work-north", "unknown"),
+                                             ("other", "mismatch"), ("refs/heads/work-north", "consistent")])
+def test_round1b_correspondence_uses_normalized_branch_evidence(make_repo, branch, expected):
+    root = make_repo()
+    assert _claim(root, "WORK-1", _add(root), "north")["refused"] is False
+    team.claim(root, "north", ["src/**"], owner="keeper", branch=branch, now=100)
+    row = team_lane.status(root, "north", now=105)["lane"]
+    assert (row["item_state"], row["lease_state"], row.get("correspondence")) == ("live", "live", expected)
+
+
+def test_round1b_status_ignores_the_list_union_cap(make_repo, monkeypatch):
+    root = make_repo(lanes=False)
+    lanes = {"lane-{:03d}".format(index): ["docs/**"] for index in range(256)}
+    (root / ".aegis" / "team.json").write_text(json.dumps({"v": 1, "lanes": lanes}), encoding="utf-8")
+    team.claim(root, "retired", ["src/**"], owner="keeper", now=100)
+    seen = []
+    read_leases = team_lane._read_leases
+
+    def record(path, *args, **kwargs):
+        seen.append((args, kwargs))
+        return read_leases(path, *args, **kwargs)
+
+    monkeypatch.setattr(team_lane, "_read_leases", record)
+    _assert_refusal(team_lane.list_lanes(root, now=105), "observation_limit", "list")
+    report = team_lane.status(root, "lane-000", now=105)
+    assert report["refused"] is False
+    assert report["withheld_lane_count"] == 0
+    assert report["lane"]["lease_state"] == "absent"
+    assert seen == [((), {"lane": None}), ((), {"lane": "lane-000"})]
+
+
+@pytest.mark.parametrize("label_kind", ["basic", "provider"])
+def test_round1b_complete_labels_are_screened_and_unsafe_keys_withheld(make_repo, label_kind):
+    root = make_repo(lanes=False)
+    token = "prefixghp_" + "c" * 24
+    basic_payload = base64.b64encode(b"sample-user:sample-value").decode("ascii")
+    basic = "Basic " + basic_payload
+    label = basic if label_kind == "basic" else token
+    policy = {"v": 1, "lanes": {"north": ["docs/**"], token: ["src/**"]}}
+    (root / ".aegis" / "team.json").write_text(json.dumps(policy), encoding="utf-8")
+    assert _claim(root, token, _add(root, token, "x" * 70 + " " + label), "north")["refused"] is False
+    team.claim(root, "north", ["src/**"], owner=label, branch=token, now=100)
+    listed = team_lane.list_lanes(root, now=105)
+    row = team_lane.status(root, "north", now=105)
+    assert row["lane"] == _index(listed)["north"]
+    assert row["lane"]["item_id"] is None
+    assert listed["withheld_lane_count"] == 1
+    assert row["withheld_lane_count"] == 0
+    for field in ("title", "lease_owner", "lease_branch"):
+        assert "REDACTED" in row["lane"][field]
+    assert token not in json.dumps(listed)
+    assert basic_payload not in json.dumps(listed)
+    _assert_refusal(team_lane.status(root, token, now=105), "invalid_arguments", "status")
+    _assert_refusal(team_lane.status(root, basic, now=105), "invalid_arguments", "status")
+    assert "REDACTED" in team_lane.display_field("x" * 79 + basic)
+
+
+@pytest.mark.parametrize("verb", ["list", "status"])
+def test_round1b_observation_reads_assignment_twice_and_lease_once(make_repo, monkeypatch, verb):
+    root = make_repo()
+    profile = root / ".aegis" / "team" / "profile.json"
+    profile.parent.mkdir()
+    profile.write_text(json.dumps({"version": 1, "run_config": {"limits": {"writers_max": 2}}}), encoding="utf-8")
+    north = team.claim(root, "north", ["src/**"], owner="a", branch="work-north", now=100)
+    south = team.claim(root, "south", ["notes/**"], owner="b", branch="work-south", now=100)
+    first = _claim(root, "ONE", _add(root, "ONE"), "north")
+    assert first["refused"] is False, first
+    second = _claim(root, "TWO", _add(root, "TWO", paths=["other/**"]), "south")
+    assert second["refused"] is False, second
+    events = []
+
+    def assignments(path, *, now, lane):
+        result = team_queue.read_assignments(path, now=now, lane=lane)
+        events.append(("queue", lane, now, sorted(result)))
+        return result
+
+    def blob(path, oid, limit):
+        events.append(("lease", oid))
+        assert limit == team.MAX_LEASE_BYTES
+        return gitsafe.read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_read_assignments", assignments)
+    monkeypatch.setattr(team_lane, "_read_lease_object", blob)
+    if verb == "list":
+        report = team_lane.list_lanes(root, now=105)
+        reading = ("queue", None, 105, ["ONE", "TWO"])
+        assert events == [reading, ("lease", north.oid), ("lease", south.oid), reading]
+    else:
+        report = team_lane.status(root, "north", now=105)
+        reading = ("queue", "north", 105, ["ONE"])
+        assert events == [reading, ("lease", north.oid), reading]
+    assert report["refused"] is False
+
+
+def test_round1b_ref_count_is_checked_before_any_lease_blob(make_repo, monkeypatch):
+    root = make_repo()
+    oid = gitsafe.write_blob(root, b"{}")
+    names = ["lane-{:03d}".format(index) for index in range(team_lane.MAX_LANES + 1)]
+    commands = "".join(f"create {team.LANES_REF}/{name} {oid}\n" for name in names)
+    subprocess.run(["git", "-C", str(root), "update-ref", "--stdin"], input=commands.encode("ascii"), check=True)
+    reads = []
+
+    def blob(path, oid, limit):
+        reads.append(oid)
+        return gitsafe.read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", blob)
+    _assert_refusal(team_lane.list_lanes(root, now=105), "observation_limit", "list")
+    assert reads == []
+    assert team_lane.status(root, names[-1], now=105)["lane"]["lease_state"] == "unreadable"
+    assert reads == [oid]
+
+
+def test_round1b_pending_recovery_action_never_returns_private_blockers(make_repo):
+    root = make_repo()
+    claimed = _claim(root, "WORK-1", _add(root), "north")
+    assert claimed["refused"] is False
+    queue_file = root / ".aegis" / "state" / "team-queue.json"
+    original = queue_file.read_bytes()
+    value = json.loads(original)
+    value["unclaim"] = {"id": "WORK-1", "revision": claimed["item"]["revision"], "lane": "north",
+                        "caller": "private-caller", "reason": "private-recovery", "lease_oid": None,
+                        "to_revision": "ab" * 32}
+    pending = json.dumps(value).encode("ascii")
+    queue_file.write_bytes(pending)
+    for verb, report in (("list", team_lane.list_lanes(root, now=105)),
+                         ("status", team_lane.status(root, "north", now=105))):
+        _assert_refusal(report, "unclaim_recovery_required", verb)
+        assert "private-" not in json.dumps(report)
+    assert queue_file.read_bytes() == pending
+    queue_file.write_bytes(original)
+    assert team_lane.status(root, "north", now=105)["lane"]["item_id"] == "WORK-1"
+
+
+@pytest.mark.parametrize("field", ["title", "lease_owner", "lease_branch", "lane", "item_id"])
+@pytest.mark.parametrize("form", ["basic", "bearer", "embedded_github", "clip_boundary", "basic_overlap",
+                                  "bearer_spacing", "keyed_prefix", "url", "partial", "context",
+                                  "auth_underscore", "token_underscore", "control", "ambiguous", "ordinary"])
+@pytest.mark.parametrize("now", [105, 140], ids=["live", "expired"])
+def test_lane_display_boundary(make_repo, field, form, now):
+    root = make_repo()
+    assert _claim(root, "WORK-1", _add(root), "north")["refused"] is False
+    lease = team.claim(root, "north", ["src/**"], owner="keeper", branch="work-north", ttl_s=30, now=100)
+    token = "ghp_" + "c" * 24
+    basic = "Basic " + base64.b64encode(b"sample:user-value").decode("ascii")
+    ordinary = {"title": "Review notes (draft)", "lease_owner": "writer@example.org",
+                "lease_branch": "feature/next-1", "lane": "extra-lane", "item_id": "WORK-2"}
+    label = {
+        "basic": basic,
+        "bearer": "prefix" + "Bearer " + "d" * 24,
+        "embedded_github": "prefix" + token,
+        "clip_boundary": "x" * 74 + token,
+        "basic_overlap": "Fix basic " + basic,
+        "bearer_spacing": "prefixBearer" + " " * 9 + "d" * 24,
+        "keyed_prefix": "a" * 40 + "token=" + "sample-value",
+        "url": "https://sample:" + "p" * 40 + "@example.org",
+        "partial": "prefixghp_" + "short",
+        "context": "prefixbearer",
+        "auth_underscore": "auth_extra",
+        "token_underscore": "token_extra",
+        "control": "north\x7fsouth",
+        "ambiguous": "quote<value>",
+        "ordinary": ordinary[field],
+    }[form]
+    if field == "lane":
+        policy = {"v": 1, "lanes": {"north": ["docs/**"], label: ["extra/**"]}}
+        (root / ".aegis" / "team.json").write_text(json.dumps(policy), encoding="utf-8")
+    elif field in {"title", "item_id"}:
+        path = root / ".aegis" / "state" / "team-queue.json"
+        queue = json.loads(path.read_bytes())
+        row = queue["items"]["WORK-1"]
+        if field == "item_id":
+            row["item"]["id"] = label
+            queue["items"][label] = queue["items"].pop("WORK-1")
+        else:
+            row["item"]["title"] = label
+        path.write_text(json.dumps(queue), encoding="utf-8")
+    else:
+        blob = json.loads(gitsafe.read_object(root, lease.oid, team.MAX_LEASE_BYTES))
+        blob[field.removeprefix("lease_")] = label
+        oid = gitsafe.write_blob(root, json.dumps(blob).encode("ascii"))
+        gitsafe.update_ref(root, team.lane_ref("north"), oid, lease.oid)
+
+    before = _aegis_bytes(root), _refs(root)
+    listed = team_lane.list_lanes(root, now=now)
+    status = team_lane.status(root, "north", now=now)
+    if form != "ordinary":
+        assert label not in json.dumps([listed, status])
+    invalid_title = field == "title" and team_queue.parse_item(json.dumps(_item("WORK-1", label, ["docs/**"])))["refused"]
+    if invalid_title or (field == "item_id" and not team_queue.valid_key(label)):
+        _assert_refusal(listed, "invalid_queue_state", "list")
+        _assert_refusal(status, "invalid_queue_state", "status")
+    else:
+        row = status["lane"]
+        assert row == _index(listed)["north"]
+        if form == "ordinary":
+            if field == "lane":
+                assert team_lane.status(root, label, now=now)["lane"] == _index(listed)[label]
+            else:
+                assert row[field] == label
+        elif field == "lane":
+            unsafe = team_lane.status(root, label, now=now)
+            _assert_refusal(unsafe, "invalid_arguments", "status")
+            assert label not in json.dumps(unsafe)
+            assert listed["withheld_lane_count"] == int(team_queue.valid_lane(label))
+            assert status["withheld_lane_count"] == 0
+        elif field == "item_id":
+            assert row["item_id"] is None
+        elif field.startswith("lease_") and (form == "control" or (field == "lease_branch" and " " in label)):
+            assert row["lease_state"] == "unreadable" and row[field] is None
+        else:
+            assert row[field] == "[REDACTED]"
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
+def test_lane_display_boundary_helper_limits():
+    assert team_lane.display_field("") == ""
+    assert team_lane.display_field("author") == "author"
+    assert team_lane.display_field("authorization") == "[REDACTED]"
+    assert team_lane.display_field("Review notes (draft)", 10) == "Review ..."
+    assert team_lane.display_field("x" * 4097) is None
+    assert team_lane.display_field("north\nsouth") is None
+    assert team_lane.display_field("north\ud800south") is None
+    for label in ("token=" + "s" * 600, "https://sample:" + "s" * 513 + "@example.org",
+                  "prefixghp_" + "ab tail", "prefixBearer" + " " * 20 + "opaque", "review\x7fnotes",
+                  "nonascii\u200bvalue", "review<draft>"):
+        assert team_lane.display_field(label) == "[REDACTED]"
+        assert team_lane.display_field(label, 4) == "[..."
+
+
+def test_ordinary_context_word_stays_visible_in_every_lane_field(make_repo):
+    root = make_repo(lanes=False)
+    name = "tokenizer"
+    title = "Improve tokenizer performance"
+    owner = "qa-tokenizer@example.org"
+    branch = "feature/tokenizer"
+    policy = {"v": 1, "lanes": {name: ["docs/**"]}}
+    (root / ".aegis" / "team.json").write_text(json.dumps(policy), encoding="utf-8")
+    assert _claim(root, name, _add(root, name, title), name)["refused"] is False
+    team.claim(root, name, ["docs/**"], owner=owner, branch=branch, now=100)
+
+    before = _aegis_bytes(root), _refs(root)
+    for now in (105, 140):
+        listed = team_lane.list_lanes(root, now=now)
+        report = team_lane.status(root, name, now=now)
+        assert listed["withheld_lane_count"] == report["withheld_lane_count"] == 0
+        row = report["lane"]
+        assert _index(listed)[name] == row
+        assert (row["lane"], row["item_id"], row["title"]) == (name, name, title)
+        assert (row["lease_owner"], row["lease_branch"]) == (owner, branch)
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
+@pytest.mark.parametrize("word", [
+    "basic", "bearer", "digest", "negotiate", "password", "passwd", "pwd",
+    "secret", "token", "credential", "authorization", "auth",
+    "api-key", "access-key", "private-key", "client-key",
+])
+def test_credential_context_requires_right_boundary(word):
+    assert team_lane.display_field("x" + word) == "[REDACTED]"
+    assert team_lane.display_field("x" + word + " value") == "[REDACTED]"
+    assert team_lane.display_field("x" + word + "_extra") == "[REDACTED]"
+    assert team_lane.display_field("x" + word + "2") == "x" + word + "2"
+    assert team_lane.display_field("x" + word + "izer") == "x" + word + "izer"
+
+
+def test_relaxed_lane_scan_checks_only_fixed_markers():
+    # The relaxed search can restart anywhere in an approved label. It only
+    # needs the fixed marker: the shared tail alternatives permit empty tails.
+    markers = team_lane._PARTIAL_CREDENTIAL.pattern.split("|")
+    assert 0 < len(markers) <= 40
+    assert all(0 < len(marker) <= 12 and all(c.isalnum() or c in "_-" for c in marker)
+               for marker in markers)
+    label = "x" * (4096 - len("ghp_")) + "ghp_"
+    assert team_lane.display_field(label) == "[REDACTED]"
+    assert team_lane.display_field("x" * 4096) == "x" * 77 + "..."
+
+
+def test_lane_display_boundary_withholds_one_key_across_sources(make_repo):
+    root = make_repo()
+    name = "prefixbearer"
+    policy = {"v": 1, "lanes": {"north": ["docs/**"], name: ["extra/**"]}}
+    (root / ".aegis" / "team.json").write_text(json.dumps(policy), encoding="utf-8")
+    assert _claim(root, "WORK-1", _add(root), name)["refused"] is False
+    team.claim(root, name, ["src/**"], owner="keeper", branch="work-north", now=100)
+    before = _aegis_bytes(root), _refs(root)
+    listed = team_lane.list_lanes(root, now=105)
+    assert listed["withheld_lane_count"] == 1
+    assert name not in json.dumps(listed)
+    _assert_refusal(team_lane.status(root / "missing", name, now=105), "invalid_arguments", "status")
+    assert team_lane.status(root, "north", now=105)["withheld_lane_count"] == 0
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
+def test_symbolic_lease_refusal(make_repo, monkeypatch):
+    root = make_repo()
+    oid = gitsafe.write_blob(root, b"{}")
+    direct, symbolic = team.lane_ref("east"), team.lane_ref("north")
+    gitsafe.update_ref(root, direct, oid, None)
+    subprocess.run(["git", "-C", str(root), "symbolic-ref", symbolic, direct], check=True)
+    reads = []
+    read_object = team_lane._read_lease_object
+
+    def read(path, lease_oid, limit):
+        reads.append(lease_oid)
+        return read_object(path, lease_oid, limit)
+
+    def observed_refs():
+        return gitsafe.run_checked(["for-each-ref", "--format=%(refname) %(symref) %(objectname)",
+                                    team.LANES_REF], root).stdout
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+    before = _aegis_bytes(root), observed_refs()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        listed = pool.submit(team_lane.list_lanes, root, now=105)
+        status = pool.submit(team_lane.status, root, "north", now=105)
+        _assert_refusal(listed.result(timeout=20), "queue_io_unavailable", "list")
+        _assert_refusal(status.result(timeout=20), "queue_io_unavailable", "status")
+    assert reads == []
+    assert team_lane.status(root, "east", now=105)["lane"]["lease_state"] == "unreadable"
+    assert reads == [oid]
+    assert (_aegis_bytes(root), observed_refs()) == before
+    subprocess.run(["git", "-C", str(root), "update-ref", "--no-deref", "-d", direct], check=True)
+    dangling = root.joinpath(".git", *symbolic.split("/"))
+    before = _aegis_bytes(root), observed_refs(), dangling.read_bytes()
+    reads.clear()
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.status(root, "north", now=105), "queue_io_unavailable", "status")
+    assert team_lane.status(root, "east", now=105)["lane"]["lease_state"] == "absent"
+    assert reads == []
+    assert (_aegis_bytes(root), observed_refs(), dangling.read_bytes()) == before
+    subprocess.run(["git", "-C", str(root), "symbolic-ref", "--delete", symbolic], check=True)
+    gitsafe.update_ref(root, symbolic, oid, None)
+    repaired = _aegis_bytes(root), observed_refs()
+    assert _index(team_lane.list_lanes(root, now=105))["north"]["lease_state"] == "unreadable"
+    assert team_lane.status(root, "north", now=105)["lane"]["lease_state"] == "unreadable"
+    assert (_aegis_bytes(root), observed_refs()) == repaired
+
+
+def test_dangling_symbolic_lease_in_linked_worktree(make_repo, monkeypatch):
+    root = make_repo()
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "fixture", "--allow-empty"], check=True)
+    linked = root.parent / "linked"
+    subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "--detach", str(linked), "HEAD"], check=True)
+    (linked / ".aegis").mkdir()
+    oid = gitsafe.write_blob(root, b"{}")
+    gitsafe.update_ref(root, team.lane_ref("east"), oid, None)
+    symbolic, target = team.lane_ref("unconfigured"), "refs/other/missing"
+    subprocess.run(["git", "-C", str(root), "symbolic-ref", symbolic, target], check=True)
+
+    def unexpected_blob(*_args):
+        pytest.fail("refusal must precede blob reads")
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", unexpected_blob)
+    before = _aegis_bytes(linked), root.joinpath(".git", *symbolic.split("/")).read_bytes()
+    _assert_refusal(team_lane.list_lanes(linked, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.status(linked, "unconfigured", now=105), "queue_io_unavailable", "status")
+    _assert_refusal(team_lane.status(linked, "north", now=105), "lane_absent", "status")
+    assert (_aegis_bytes(linked), root.joinpath(".git", *symbolic.split("/")).read_bytes()) == before
+
+
+@pytest.mark.parametrize("verb", ["list", "status"])
+def test_symbolic_lease_installed_after_git_census_refuses_before_blob(make_repo, monkeypatch, verb):
+    root = make_repo()
+    oid = gitsafe.write_blob(root, b"{}")
+    symbolic = team.lane_ref("north")
+    gitsafe.update_ref(root, symbolic, oid, None)
+    bounded_git = team_lane._bounded_git
+    read_object = team_lane._read_lease_object
+    installed = []
+
+    def replace_after_census(path, arguments, limit):
+        raw = bounded_git(path, arguments, limit)
+        if arguments[0] == "for-each-ref" and not installed:
+            subprocess.run(["git", "-C", str(root), "symbolic-ref", symbolic, "refs/other/missing"], check=True)
+            installed.append(True)
+        return raw
+
+    def unexpected_blob(*_args):
+        pytest.fail("refusal must precede blob reads")
+
+    before = _aegis_bytes(root)
+    monkeypatch.setattr(team_lane, "_bounded_git", replace_after_census)
+    monkeypatch.setattr(team_lane, "_read_lease_object", unexpected_blob)
+    report = (team_lane.list_lanes(root, now=105) if verb == "list" else
+              team_lane.status(root, "north", now=105))
+    _assert_refusal(report, "queue_io_unavailable", verb)
+    assert installed == [True]
+    assert _aegis_bytes(root) == before
+    subprocess.run(["git", "-C", str(root), "symbolic-ref", "--delete", symbolic], check=True)
+    gitsafe.update_ref(root, symbolic, oid, None)
+    monkeypatch.setattr(team_lane, "_bounded_git", bounded_git)
+    monkeypatch.setattr(team_lane, "_read_lease_object", read_object)
+    assert team_lane.status(root, "north", now=105)["lane"]["lease_state"] == "unreadable"
+
+
+@pytest.mark.parametrize("replacement", ["directory", "symlink"])
+def test_loose_ref_scan_refuses_renamed_ancestor(make_repo, monkeypatch, replacement):
+    root = make_repo()
+    oid = gitsafe.write_blob(root, b"{}")
+    gitsafe.update_ref(root, team.lane_ref("east"), oid, None)
+    namespace = root / ".git" / "refs" / "aegis"
+    parked = root / ".git" / "parked"
+    foreign = root.parent / "foreign-refs"
+    (foreign / "lanes").mkdir(parents=True)
+    prepared = root / ".git" / "prepared"
+    if replacement == "symlink":
+        symlink_or_skip(foreign, prepared, target_is_directory=True)
+    else:
+        (prepared / "lanes").mkdir(parents=True)
+    confined_file = team_lane.ConfinedFile
+    read_object = team_lane._read_lease_object
+    moved = []
+
+    def swap_ancestor(directory, name):
+        namespace.rename(parked)
+        prepared.rename(namespace)
+        moved.append(True)
+        return confined_file(directory, name)
+
+    def unexpected_blob(*_args):
+        pytest.fail("refusal must precede blob reads")
+
+    before = _aegis_bytes(root), _refs(root)
+    try:
+        monkeypatch.setattr(team_lane, "ConfinedFile", swap_ancestor)
+        monkeypatch.setattr(team_lane, "_read_lease_object", unexpected_blob)
+        _assert_refusal(team_lane.list_lanes(root, now=105), "evidence_changed", "list")
+        assert moved == [True]
+    finally:
+        if parked.exists():
+            namespace.rename(prepared)
+            parked.rename(namespace)
+    monkeypatch.setattr(team_lane, "ConfinedFile", confined_file)
+    monkeypatch.setattr(team_lane, "_read_lease_object", read_object)
+    assert _index(team_lane.list_lanes(root, now=105))["east"]["lease_state"] == "unreadable"
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
+def test_loose_ref_scan_bounds_skipped_entries_before_blob_reads(make_repo, monkeypatch):
+    root = make_repo()
+    oid = gitsafe.write_blob(root, b"{}")
+    direct = team.lane_ref("east")
+    gitsafe.update_ref(root, direct, oid, None)
+    lock = root.joinpath(".git", *direct.split("/")).with_suffix(".lock")
+    lock.write_bytes(b"")
+    read_object = team_lane._read_lease_object
+
+    def unexpected_blob(*_args):
+        pytest.fail("refusal must precede blob reads")
+
+    before = _aegis_bytes(root), _refs(root), lock.read_bytes()
+    monkeypatch.setattr(team_lane, "_MAX_LOOSE_REF_ENTRIES", 1)
+    monkeypatch.setattr(team_lane, "_read_lease_object", unexpected_blob)
+    _assert_refusal(team_lane.list_lanes(root, now=105), "observation_limit", "list")
+    monkeypatch.setattr(team_lane, "_read_lease_object", read_object)
+    assert team_lane.status(root, "east", now=105)["lane"]["lease_state"] == "unreadable"
+    assert (_aegis_bytes(root), _refs(root), lock.read_bytes()) == before

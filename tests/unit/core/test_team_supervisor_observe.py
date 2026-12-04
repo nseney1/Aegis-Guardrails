@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -256,6 +257,49 @@ def test_plural_window_observation_preserves_partial_evidence_and_known_blockers
         before_reset = observe_window(94, now=99)
         assert before_reset["usage"]["state"] == "known"
         assert before_reset["capacity"]["state"] == "available"
+
+
+@pytest.mark.parametrize("policy,baseline", [
+    ("default", ("available", "available", "available")),
+    ("override", ("at_limit", "unknown", "unknown")),
+    ("legacy", ("at_limit", "at_limit", "at_limit")),
+    ("multiple", ("at_limit", "at_limit", "at_limit")),
+])
+def test_supervisor_keeps_direct_capacity_parity_across_reset(tmp_path, services, policy, baseline):
+    reset = "1970-01-01T00:01:40Z"
+    later_reset = "1970-01-08T00:00:00Z"
+    short = {"used_pct": 95, "resets_at": reset}
+    long = {"used_pct": 80, "resets_at": later_reset}
+    config = {"usage_source": "subscription-window"}
+    snapshot = {"windows": {"5h": short, "7d": long}}
+    if policy == "override":
+        config["window_thresholds"] = {"5h": {"hold_pct": 95}}
+    elif policy == "legacy":
+        config["thresholds"] = {"hold_pct": 95}
+        snapshot = {"window": short}
+    elif policy == "multiple":
+        config["window_thresholds"] = {"5h": {}}
+        short["used_pct"] = long["used_pct"] = 100
+    body = team_profile.resolve(repo={"model_settings": {"capacity": {"primary": config}}})
+    reader = team_hosts.FakeUsageAdapter({"primary": snapshot})
+    for now, expected in zip((99, 100, 101), baseline):
+        service = team_hosts.HostCapacity(body, adapter=reader, now=datetime.fromtimestamp(now, timezone.utc))
+        decision = service.check("primary", "writer")
+        direct_row, direct_state = service.writer_capacity()[0]
+        rows = observations(run(tmp_path, body, reader, now=now))
+        assert rows["capacity"]["state"] == direct_state == expected
+        usage_status = "unknown" if policy in ("override", "multiple") and now >= 100 else "known"
+        assert rows["usage"]["state"] == direct_row["usage_status"] == usage_status
+        assert rows["usage"]["hosts"][0]["usage"] == direct_row["usage"] == snapshot
+        assert decision["decision"] == ("hold" if expected == "at_limit" else "go")
+        if expected == "at_limit":
+            blocking_reset = later_reset if policy == "multiple" else reset
+            assert decision["next_action"] == f"Wait for the window reset at {blocking_reset}; rerun this check."
+        rows["usage"]["hosts"][0]["usage"].clear()
+        retried = observations(run(tmp_path, body, reader, now=now))
+        assert retried["usage"]["hosts"][0]["usage"] == snapshot
+        assert retried["capacity"] == rows["capacity"]
+    assert reader.calls == [("primary", "subscription-window")] * 9
 
 
 @pytest.mark.parametrize("source", ["none", "missing", "bad", "raises"])
