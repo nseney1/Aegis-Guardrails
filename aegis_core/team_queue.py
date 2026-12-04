@@ -21,6 +21,7 @@ from aegis_core import events, gitsafe, primitives, storage, team, team_claims, 
 from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
+from aegis_core.team_queue_next import NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -44,45 +45,6 @@ MAX_JSON_STRING = 12 * MAX_TEXT + 1
 MAX_JSON_ATOM = 64
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
 _REVISION = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_NEXT = {
-    "invalid_item": "Supply a bounded queue item with the documented fields and single-line values.",
-    "credential_like_text": "Rephrase the field without credential-assignment syntax (for example, use 'Update login flow'); never include credentials.",
-    "invalid_arguments": "Use the documented queue arguments and the revision returned by list.",
-    "invalid_queue_state": "Ask the coordinator to repair the queue state from trusted evidence.",
-    "unsupported_platform": "Use a platform supporting descriptor-relative no-follow file operations.",
-    "queue_size_limit": "Run aegis team queue compact to reduce readable retained state; if the queue already exceeds the 1 MiB file or reader limits, ask the coordinator to repair it from trusted evidence.",
-    "queue_history_limit": "Ask the coordinator to archive and reconcile completed-ID history before further compaction; completed IDs must remain reserved.",
-    "brief_outside_scope": "Correct brief_paths to name only files admitted by the item's paths, then add the item again.",
-    "queue_live_limit": "Complete unfinished work before adding more than 256 unfinished items.",
-    "queue_lock_timeout": "Wait for the workspace writer to finish, then list and retry with its current revision.",
-    "queue_io_unavailable": "Check the trusted workspace and queue paths, then list before retrying a mutation.",
-    "profile_unavailable": "Correct the layered team profile before claiming work.",
-    "item_exists": "Run aegis team queue list --include-done to inspect existing items and completed_ids; use a new stable id for different work.",
-    "item_missing": "List the queue and select an existing item id.",
-    "stale_revision": "List the item again and decide whether to retry with its current revision.",
-    "already_claimed": "Wait for release or lease expiry; then list and claim the current revision.",
-    "lane_busy": "Release or complete the lane's current queue claim before claiming another item.",
-    "lane_required": "Pass --lane with the current claim's lane from list before releasing or completing live work.",
-    "lane_mismatch": "Use the current claim's lane from list, or ask its holder to release the work.",
-    "not_claimed": "Claim the queued item before releasing or completing it.",
-    "lease_expired": "List and claim the item again before completing it.",
-    "item_done": "Select unfinished work; completed IDs remain reserved, including compacted history.",
-    "capability_mismatch": "Select an item matching the team's declared capability labels.",
-    "capacity_full": "Release or complete live work before claiming another writer slot.",
-    "blocked": "Resolve the listed blockers, then list and retry the current revision.",
-    "lease_overlap_hold": "Reconcile the listed blockers, then list and retry with the current revision.",
-    "lease_overlap_wait": "Retry the claim with the current revision after the covering leases clear.",
-    "unclaim_lease_refused": "Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.",
-    "writer_not_stopped": "Stop the lane's writer and queued jobs, verify their liveness in the host layer, then explicitly acknowledge this with --writer-stopped.",
-    "writer_live": "Stop the bound writer, then retry unclaim; --writer-stopped cannot override a verified live writer.",
-    "identity_unavailable": "Verify the bound writer has stopped, then retry unclaim with --writer-stopped; process identity could not be verified.",
-    "binding_scope_mismatch": "Reconcile the writer binding's boot and PID namespace, verify the writer has stopped, then retry unclaim with --writer-stopped.",
-    "bindings_unavailable": "Repair the owner-managed writer binding or verify the writer has stopped, then retry unclaim with --writer-stopped.",
-    "writer_absent": "Verify the writer and queued jobs have stopped, then explicitly acknowledge this with --writer-stopped.",
-    "writer_replaced": "Verify the original writer and queued jobs have stopped, then explicitly acknowledge this with --writer-stopped.",
-    "unclaim_event_unavailable": "Ask the coordinator to reconcile unreadable or inconsistent private unclaim receipts in .aegis/state/unclaim-receipts from trusted evidence, then retry the queue operation.",
-    "unclaim_recovery_required": "Use the concrete unclaim retry command and recorded caller in blockers after reconciling changed leases or private receipts in .aegis/state/unclaim-receipts; any pending intent remains reserved.",
-}
 
 
 class QueueRefusal(ValueError):
@@ -304,11 +266,15 @@ def _read(root, parts, limit=MAX_BYTES):
         raise QueueRefusal("queue_size_limit" if error.reason == "too_large" else "queue_io_unavailable") from None
 
 
-def _state(root):
-    raw = _read(root, (AEGIS_DIRNAME, "state", "team-queue.json"))
-    if raw is None:
-        return {"version": 1, "items": {}, "milestones": [], "completed": {}}
-    return _decode_state(raw)
+def _queue_bytes(root):
+    return _read(root, (AEGIS_DIRNAME, "state", "team-queue.json"))
+
+
+def _state(root, *, with_bytes=False):
+    raw = _queue_bytes(root)
+    state = ({"version": 1, "items": {}, "milestones": [], "completed": {}}
+             if raw is None else _decode_state(raw))
+    return (state, raw) if with_bytes else state
 
 
 def _decode_state(raw):
@@ -386,6 +352,7 @@ def _publish(root, state, *, raw=None, before_publish=None):
     if before_publish is not None:
         before_publish()
     atomic_write_bytes(storage.state_dir(root) / "team-queue.json", raw, mode=0o600, follow_links=False)
+    return raw
 
 
 def _live(row, now):
@@ -469,14 +436,12 @@ def _claim_constraints(row, state, lanes, found, now, queue_paths, index, blocke
     blockers = (_blockers(item, state, lanes, found, now, queue_paths)
                 if blockers is None else array(blockers))
     scope = queue_paths[item["id"]]
-    if any(team_paths.first_match(scope, path) is None for path in item.get("brief_paths", [])):
-        blockers.append(_block("brief_outside_scope", "Correct brief_paths to name only files admitted by the item's paths before claiming."))
     overlaps = [other for other in index["live"] if team_paths.overlap(queue_paths[other["item"]["id"]], scope)]
     covering = {lease.lane: lease for lease in index["leases"] if team_paths.overlap(scope, lease.path_set)}
     return {"blockers": blockers, "overlaps": overlaps, "covering": covering}
 
 
-def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, root=None, queue_paths=None):
+def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, policy=None, queue_paths=None):
     if verb == "add":
         _require(item["id"] not in state["items"] and item["id"] not in state["completed"], "item_exists")
         _require(sum(row["state"] != "done" for row in state["items"].values()) < MAX_ITEMS, "queue_live_limit")
@@ -488,7 +453,7 @@ def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=N
     row = state["items"][identifier]
     _require(row["revision"] == expect, "stale_revision")
     if verb == "claim":
-        _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s)
+        _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy)
         row.update(state="claimed", lane=lane, expires_at=now + ttl_s, branch=branch)
     else:
         _require(row["state"] == "claimed", "not_claimed")
@@ -509,10 +474,18 @@ def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=N
 
 def _claim_policy(root):
     try:
-        limit = team_profile.load(root)["profile"]["run_config"]["limits"]["writers_max"]
-        return {"valid": True, "writers_max": limit}
+        profile = team_profile.load(root)["profile"]
     except team_profile.ProfileError:
         return {"valid": False}
+    policy = {"valid": True, "writers_max": profile["run_config"]["limits"]["writers_max"]}
+    registries = profile["policy"]["landing"]["registries"]
+    if registries:
+        policy["registries"] = registries
+    return policy
+
+
+def _registry_conflict(paths, policy):
+    return any(team_paths.first_match(paths, row["path"]) is not None for row in policy.get("registries", ()))
 
 
 def _claim_index(state, found, now):
@@ -558,7 +531,7 @@ def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
     return command if clean == command and redact_command_secrets(clean) == command else fallback
 
 
-def _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s):
+def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy):
     """Claims and fingerprints share item constraints and lane predicates."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
@@ -583,8 +556,8 @@ def _check_claim(root, state, row, lane, capabilities, lanes, found, now, queue_
         raise QueueRefusal("lease_overlap_hold", blockers=blockers + overlaps)
     if blockers:
         raise QueueRefusal("blocked", blockers=blockers)
-    policy = _claim_policy(root)
     _require(policy["valid"], "profile_unavailable")
+    _require(not _registry_conflict(queue_paths[row["item"]["id"]], policy), "registry_conflict")
     _require(not found.unreadable and _capacity(index, lane, policy), "capacity_full")
 
 
@@ -600,7 +573,7 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
             continue
         constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index,
                                          item_blockers[identifier])
-        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable or _registry_conflict(queue_paths[identifier], policy):
             continue
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
@@ -642,12 +615,58 @@ def _compact(root, state, caller):
     return result
 
 
-def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments):
-    """Publish once and append the correlated transition receipt under the caller's lock."""
+def _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip):
+    """Check through publication. Keep the preceding revision's receipt on rollback."""
+    receipt = (AEGIS_DIRNAME, "state", "unclaim-receipts", previous["revision"] + ".json")
+    leases = {(team.lane_ref(lease.lane), lease.oid) for lease in found.leases}
+    saved_receipt = None
+    write_started = False
+
+    def verify(expected):
+        _require(_queue_bytes(root) == expected and _lanes(root) == lanes and _claim_policy(root) == policy,
+                 "claim_inputs_changed")
+        with gitsafe.custody(scratch=Path(root.anchor), stdout_limit=MAX_BYTES):
+            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed")
+        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed")
+
+    def before_publish():
+        nonlocal saved_receipt, write_started
+        verify(original)
+        try:
+            saved_receipt = _read(root, receipt, team_claims.MAX_RECEIPT_BYTES)
+        except QueueRefusal:
+            raise QueueRefusal("unclaim_event_unavailable") from None
+        team_claims.reconcile_completed(root, previous, _json)
+        verify(original)
+        write_started = True
+
+    try:
+        published = _publish(root, state, before_publish=before_publish)
+        verify(published)
+    except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+        try:
+            if saved_receipt is not None and _read(root, receipt, team_claims.MAX_RECEIPT_BYTES) is None:
+                with storage.confined_file(root, receipt) as handle:
+                    handle.publish_bytes(saved_receipt, replace=False, mode=0o600)
+        finally:
+            if write_started:
+                _publish(root, state, raw=original)
+        raise
+
+
+def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original):
+    """Publish the validated transition and append its receipt under the caller's lock."""
     previous = state["items"].get(arguments.get("identifier"))
     previous = dict(previous) if previous is not None else None
-    row = _change(state, verb, moment, lanes=lanes, found=found, root=root, queue_paths=queue_paths, **arguments)
-    _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
+    branch = arguments.get("branch")
+    tip = team.branch_tip(root, branch) if verb == "claim" else None
+    policy = _claim_policy(root) if verb == "claim" else None
+    row = _change(state, verb, moment, lanes=lanes, found=found, policy=policy, queue_paths=queue_paths, **arguments)
+
+    if verb == "claim":
+        _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip)
+    else:
+        _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
     holder = row["lane"] or (previous["lane"] if previous else None)
     detail = {"queue": True, "action": verb, "caller": caller,
               "item_id": row["item"]["id"], "lane": holder,
@@ -758,7 +777,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
 
 
 def _unclaim(root, state, moment, caller, arguments, covering):
-    original = _read(root, (AEGIS_DIRNAME, "state", "team-queue.json"))
+    original = _queue_bytes(root)
     def restore():
         _publish(root, state, raw=original)
     try:
@@ -806,10 +825,6 @@ def _run_unclaim(root, moment, caller, arguments):
                                                 arguments["lane"], arguments["writer_stopped"])
         except team_claims.ClaimRefusal:
             raise
-        except team_writer_binding.BindingLockRefused as error:
-            if input_error is not None:
-                raise input_error from None
-            raise QueueRefusal("queue_lock_timeout" if error.code == "state_locked" else "queue_io_unavailable") from None
         except (QueueRefusal, storage.LockTimeoutError, OSError, ValueError, RuntimeError, gitsafe.GitError):
             if input_error is not None:
                 raise input_error from None
@@ -846,12 +861,9 @@ def _arguments(verb, valid_clock, caller, arguments):
     if verb == "unclaim":
         _require(type(arguments.get("writer_stopped")) is bool, "invalid_arguments")
     if verb == "claim":
-        lane, ttl = arguments.get("lane"), arguments.get("ttl_s")
+        ttl = arguments.get("ttl_s")
         _require(type(ttl) is int and 1 <= ttl <= team.MAX_TTL_S, "invalid_arguments")
-        try:
-            arguments["branch"] = normalize_branch(arguments.get("branch"))
-        except QueueRefusal:
-            raise QueueRefusal("invalid_arguments") from None
+        arguments["branch"] = normalize_branch(arguments.get("branch"))
     write = verb not in ("list", "audit")
     if write and verb != "unclaim":
         try:
@@ -874,7 +886,8 @@ def _project(payload, error=None):
             return {**_shown(payload), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
-    elif isinstance(error, storage.LockTimeoutError):
+    elif isinstance(error, storage.LockTimeoutError) or (
+            isinstance(error, team_writer_binding.BindingLockRefused) and error.code == "state_locked"):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:
         payload.update(refused=True, status="refused", reason="queue_io_unavailable", next_action=_NEXT["queue_io_unavailable"], exit_code=1)
@@ -894,8 +907,9 @@ def _run(root, verb, now=None, caller=None, **arguments):
             payload.update(_run_unclaim(root, moment, caller, arguments))
             return _project(payload)
         root = _root(root)
-        with locked(root, timeout=5.0) if write else nullcontext():
-            state = _state(root)
+        with locked(root, timeout=5.0) if write else nullcontext(), (
+                team_writer_binding.claim_exclusion(root, validated_workspace=True) if verb == "claim" else nullcontext()):
+            state, original = _state(root, with_bytes=True)
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
             if verb == "compact":
@@ -911,7 +925,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments))
+                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original))
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
