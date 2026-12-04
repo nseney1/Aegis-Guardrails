@@ -100,8 +100,87 @@ container_name='aegis-team-aaaaaaaaaaaa'
 
 Pass the absolute path to the saved container inspection after a successful capture. For the
 comparison, the check asks Podman for image metadata using the repository digest reference in
-`isolation.image`. A matching snapshot returns `{"status":"ok","mismatches":[]}` and establishes
-agreement of that snapshot with the expected metadata.
-[Podman digest-qualified request](../tests/unit/core/test_team_isolation.py#L191) ·
-[Digest-qualified CLI request](../tests/unit/cli/test_cli_team_isolation.py#L191) ·
-[Matching saved snapshot](../tests/unit/cli/test_cli_team_isolation.py#L207)
+`isolation.image`. A match establishes agreement of that snapshot with the expected metadata.
+[Digest-qualified image inspection](../aegis_cli/team_isolation.py#L300-L302) ·
+[Digest-qualified CLI regression](../tests/unit/cli/test_cli_team_isolation.py#L199) ·
+[Matching saved snapshot](../tests/unit/cli/test_cli_team_isolation.py#L219-L220)
+
+## Interpret the check result
+
+The table covers results from the isolation check handler and usage errors from its nested
+`check` parser.
+
+| Outcome | Exit | JSON with `--json` | Text without `--json` |
+| --- | --- | --- | --- |
+| Plan | `0` | On stdout, `status` is `ok` and `mode` is `host` or `container`. | `Isolation plan (host)` or `Isolation plan (container)` on stdout. The container plan also prints its JSON. |
+| Inspection matches | `0` | On stdout, `status` is `ok` with `mismatches: []`. | `Isolation verified` on stdout. |
+| Inspection differs | `1` | On stdout, `status` is `mismatch` and `mismatches` lists the differences. | `Isolation mismatches:` followed by the differences on stdout. |
+| Operational refusal | `1` | On stdout, `status` is `refused` with `code`, `reason` and `next_action`. Document refusals may include `stage`. | The refusal code and reason on stderr, with the stage when present. |
+| Usage error | `2` | Fixed JSON on stderr with `status` set to `refused` and `code` set to `invalid_arguments`. | The same fixed JSON on stderr. |
+
+For a mismatch, review the named differences, correct the container as needed, and capture a fresh
+inspection before retrying. For an operational refusal, follow the recovery instruction in
+`next_action.command` or the reason in the text output. For a usage error, consult `check --help`.
+
+Workspace resolution can stop the command before the check runs. A workspace hold occurs when
+`AEGIS_WORKSPACE` pins an initialized workspace and the resolved `--workspace` target disagrees
+with it. Without `--workspace`, a conflicting workspace or Git repository found from the current
+directory can also cause a hold. The command exits `1`. With `--json`, read the hold record's
+`message` field (`status` is `hold`) on stdout. In text mode, read the `Hold (...)` line on stderr.
+[Workspace hold regression](../tests/unit/cli/test_cli_team_isolation.py#L1143)
+
+An unusable pin, or a `--workspace` target or current directory that cannot be resolved, causes
+the command to exit `1`. Read the `Error:` line on stderr, even with `--json`.
+[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1173)
+
+Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
+`--workspace --json` before `team` is missing the workspace value. The parser prints argparse
+usage and an error on stderr by default. If the arguments select a command-specific error policy,
+the refusal can arrive as JSON on stdout. Check both streams for the diagnostic.
+[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1189) ·
+[Command-specific parser regression](../tests/unit/cli/test_cli_team_isolation.py#L1208)
+
+## Owner declarations for capability reports
+
+The core reader for the planned Teams MCP isolation report uses
+`~/.config/aegis/team-isolation.json` in the server account's home. Keep the file
+outside model-role write roots. Use a regular file, symlink-free directory
+components, and owner-controlled permissions on the home, `.config`, `aegis`
+and the file. Remove group and other write permissions from all four. The
+server's canonical workspace pin selects the record by exact spelling.
+
+Create an object with integer `version` set to `1` and a `workspaces` object
+keyed by canonical workspace root. Each workspace record has two fields.
+
+- `hosts` maps canonical installed Teams host IDs such as `codex-cli` to their
+  configured capability facts. For each host, set `file_tools` to the complete
+  map `{"Read":"read","Glob":"read","Grep":"read","Edit":"write-scope","Write":"write-scope"}`.
+  Set `reader_shell`, `writer_shell` and `session_helpers` to explicit Booleans
+  reflecting the host configuration you administer.
+- `profiles` maps installed session role IDs such as `reviewer` and
+  `implementer` to objects keyed by their qualified host IDs. For each
+  role-host pair, set `mcp_tools` to the configured public MCP tool IDs,
+  `prohibited_call_tools` to the capability map covering every call the role
+  denies, and `file_tools` to the approved ordered list of file tools. Use
+  `null` for the role's default ordered list, or `[]` for an explicitly empty
+  inventory. Set `mcp_tools` to `[]` if the pair has no MCP tools.
+
+Use normalized public MCP labels such as `mcp:board/status`. They have the
+`mcp:` prefix and a nonempty suffix of ASCII letters, digits, underscores, dots,
+slashes, colons or hyphens. Each prohibited call maps to a nonempty list of
+public capability labels from `read`, `write-scope`, `shell`, `subagent` or
+normalized MCP labels. Keep credentials, command arguments and private
+diagnostics out of the declaration. The file limit is 128 KiB. Duplicate
+keys, undeclared pairs, denied-call coverage gaps, and declarations that would
+grant capabilities associated with a denied call are refused.
+
+The core reader returns fixed refusal codes and operator actions. Common
+codes include `missing_config`, `unsafe_config`, `unsupported_platform`,
+`invalid_document`, `ambiguous`, `oversized`, `workspace_not_configured`,
+`pair_not_configured` and `uncovered_prohibited_calls`.
+
+Confirm the real reader and writer records against their actual host settings
+and served tool inventories before enabling the MCP report. A capability
+report describes what the installed policy and owner declaration imply for
+one role-host pair. The container check above compares captured Podman metadata
+with a container plan for a particular inspection.
