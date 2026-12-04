@@ -59,6 +59,7 @@ DIST_SAMPLE_LIMIT = 5
 _WIN_FILE_NOT_FOUND = 2
 _WIN_PATH_NOT_FOUND = 3
 LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00"
+_DIST_NAME_FORBIDDEN = re.compile("[" + re.escape(LINE_BREAKS + "/\\") + "]")
 _SECRET_RE = re.compile(
     "(?i)(?<![A-Za-z0-9])"
     "(?:api[_-]?key|secret|token|password|passwd|authorization)"
@@ -459,8 +460,7 @@ def fail(msg):
 def _dist_member_name(name):
     """A digest names one file in the dist directory. Refuse a path component."""
     if (not isinstance(name, str) or not name or name in (".", "..") or
-            "/" in name or "\\" in name or len(name) > NAME_LIMIT or
-            any(char in name for char in LINE_BREAKS)):
+            len(name) > NAME_LIMIT or _DIST_NAME_FORBIDDEN.search(name)):
         fail("refused dist name: " + public_text(name))
     return name
 
