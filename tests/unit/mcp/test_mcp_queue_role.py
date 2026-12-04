@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -1575,6 +1576,73 @@ def test_queue_lock_io_allows_retry_on_the_same_grant(owner_factory, monkeypatch
     assert retry["reason"] == "queue_io_unavailable"
     assert retry["next_action"] == "Check the trusted workspace and queue paths, then list before retrying a mutation."
     assert grant.stale is False and server._queue_grant is grant and queue_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("missing_expiry", [False, True], ids=["wait", "hold"])
+def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypatch, capsys, missing_expiry):
+    from aegis_core import gitsafe, team
+
+    if shutil.which("git") is None:
+        pytest.skip("requires git")
+    lane, blocker_lane, scope = "stitcher", "weaver", "cloth/**"
+    lanes = {lane: {"capabilities": ["fabric"], "branch": "refs/heads/study/stitches"}}
+    _, _, _, workspace, _ = owner_factory(lanes=lanes)
+    gitsafe.run_checked(["init", "-q"], workspace, timeout=10)
+    (workspace / ".aegis/team.json").write_text(json.dumps({
+        "v": 1, "lanes": {lane: [scope], blocker_lane: [scope]},
+    }), encoding="utf-8")
+    profile = workspace / ".aegis/team/profile.json"
+    profile.parent.mkdir()
+    profile.write_text(json.dumps({"version": 1, "run_config": {"limits": {"writers_max": 4}}}), encoding="utf-8")
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    added = team_queue.add(workspace, {
+        "id": "CLOTH", "title": "Repair cloth", "paths": [scope], "capabilities": ["fabric"],
+    }, caller="owner")
+    assert not added["refused"], added
+    lease = team.claim(workspace, blocker_lane, [scope], owner="Thread keeper", now=100, ttl_s=10)
+    oid = lease.oid
+    if missing_expiry:
+        raw = json.loads(gitsafe.read_object(workspace, oid, team.MAX_LEASE_BYTES))
+        del raw["ttl_s"]
+        oid = gitsafe.write_blob(workspace, json.dumps(raw).encode("utf-8"))
+        gitsafe.update_ref(workspace, team.lane_ref(blocker_lane), oid, lease.oid)
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    start_owner()
+    arguments = {"id": "CLOTH", "expect": added["item"]["revision"], "lane": lane}
+    refused = claim(arguments)
+    assert refused["refused"] is True and refused["exit_code"] == 1
+    blocker, = refused["blockers"]
+    assert blocker["lane"] == blocker_lane
+    if missing_expiry:
+        assert (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
+        assert blocker["readable"] is False
+        assert "holder" not in blocker and "expires_at" not in blocker and "wait_until" not in refused
+    else:
+        assert (refused["status"], refused["reason"]) == ("wait", "lease_overlap_wait")
+        assert blocker["holder"] == "Thread keeper"
+        assert refused["wait_until"] == blocker["expires_at"] == lease.lease.expires_at
+        assert refused["next_action"] == (
+            f'aegis team queue claim CLOTH --expect {arguments["expect"]} --lane {lane}'
+            " --capability fabric --branch study/stitches --ttl 600"
+        )
+    assert queue_file.read_bytes() == before
+    team.release(workspace, blocker_lane, oid, caller="owner")
+    monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
+    if missing_expiry:
+        retry = claim(arguments)
+    else:
+        from aegis_cli.cli import main
+
+        command = shlex.split(refused["next_action"])
+        code = main(["--workspace", str(workspace), *command[1:], "--json"])
+        retry = json.loads(capsys.readouterr().out)
+        assert code == 0, retry
+        assert retry["item"]["expires_at"] == 701
+    assert retry["refused"] is False and retry["item"]["state"] == "claimed"
+    assert retry["item"]["branch"] == "study/stitches"
+    assert retry["warnings"][0]["reason"] == "event_not_recorded"
+    assert claim(arguments)["reason"] == "stale_revision"
 
 
 def test_claim_preserves_process_refusal_cleanup_behavior(owner_factory, monkeypatch):
