@@ -161,6 +161,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_native_bridge.py", "_evidence_child"): "TA-3h round 1d: descriptor-relative 0700 mkdir of missing evidence ancestors and exclusive per-call UUID directories, with descriptor-relative rmdir rollback of directories created by this attempt under held private parents.",
     ("aegis_core/team_native_bridge.py", "_file"): "TA-3h: bounded evidence-only request/stdout/stderr/result leaves beneath the held no-follow per-call directory; exclusive private creation and descriptor closure on every path",
     ("aegis_core/team_queue.py", "_publish"): "Publishes bounded owner-managed team-queue.json through the reviewed atomic storage writer; callers hold the workspace lock.",
+    ("aegis_core/team_queue.py", "_publish_claim"): "Restores the bounded private unclaim receipt by exclusive descriptor-confined publication during claim rollback.",
     ("aegis_core/team_review_copy.py", "_create_file"): "TA-5g exclusive no-follow file creation inside a held review staging directory",
     ("aegis_core/team_review_copy.py", "_discard"): "TA-5g bounded-name cleanup of the private review staging directory relative to the held output parent",
     ("aegis_core/team_review_copy.py", "_export_side"): "TA-5g create a fixed side directory under the held review staging descriptor",

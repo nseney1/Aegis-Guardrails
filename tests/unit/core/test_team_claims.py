@@ -307,6 +307,8 @@ def test_binding_common_lock_symlink_refuses_without_redirect_and_retries(make_s
     lock = common / "aegis-writer.lock"
     outside = tmp_path / "outside-common-lock"
     outside.write_bytes(b"KEEP")
+    assert not lock.is_symlink() and lock.is_file()
+    lock.unlink()
     symlink_or_skip(outside, lock)
     refused = binding.bind(binding_home, make_store, "alpha", os.getpid())
     assert (refused["status"], refused.get("code")) == ("refused", "lease_unavailable"), refused
