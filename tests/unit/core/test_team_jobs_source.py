@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, local
 from types import SimpleNamespace
 import zlib
 
@@ -954,6 +954,144 @@ def test_merge_preflight_and_detached_head_parity(source, repo, service):
     assert api.head_ref(repo.path) is legacy.head_ref(repo.path) is None
     if _check_attr_source_supported(repo):
         assert api.merge_refusals(repo.path, repo.commit, side) is None
+
+
+def _merge_graph(repo):
+    def commit(label, parents):
+        _, tree = _build_commit(repo.path, [(label.encode(), "100644", b"fixture\n")])
+        options = [option for parent in parents for option in ("-p", parent)]
+        return git(repo.path, "commit-tree", tree, "-m", label, *options).decode().strip()
+
+    a = commit("base-a", (repo.commit,))
+    b = commit("base-b", (repo.commit,))
+    return commit("left", (a, b)), commit("right", (b, a)), commit("unrelated", ()), {a, b}
+
+
+def _check_merge_base_refusals(source, preflight, calls, repo, right, unrelated, bases):
+    for commit, merge, reason in ((repo.commit, repo.commit, "merge_contained"),
+                                  (right, repo.commit, "merge_contained"),
+                                  (right, unrelated, "merge_unrelated")):
+        with refused(source, reason):
+            preflight(commit, merge)
+        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
+
+    candidate = right.encode("ascii") + b"\n"
+    other = min(bases).encode("ascii") + b"\n"
+    wrong_width = b"0" * (64 if len(right) == 40 else 40) + b"\n"
+    for code, raw in ((0, candidate + b"invalid\n"), (0, other + candidate[:-1]),
+                      (0, candidate + b"\n"), (0, other + wrong_width),
+                      (0, other.rstrip() + b"\r\n"), (1, candidate)):
+        with refused(source, "git_protocol"):
+            preflight(right, right, overrides={"merge-base": (code, raw)})
+        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
+    with refused(source, "merge_contained"):
+        preflight(right, right, overrides={"merge-base": (0, other + candidate)})
+    with refused(source, "merge_unrelated"):
+        preflight(right, right, overrides={"merge-base": (0, b"")})
+    with refused(source, "merge_config"):
+        preflight(right, "0" * len(right), overrides={"config": (0, b"configured\n")})
+    with refused(source, "merge_commit"):
+        preflight(right, "0" * len(right))
+    with refused(source, "git_failed"):
+        preflight(right, right, overrides={"merge-base": (2, candidate)})
+
+
+def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, monkeypatch):
+    left, right, unrelated, bases = _merge_graph(repo)
+    has_check_attr_source = _check_attr_source_supported(repo)
+    state = local()
+    both_entered = Barrier(2, timeout=10)
+
+    def monotonic():
+        if state.reduction:
+            prefix, sample = state.reduction
+            if state.completed[:len(prefix)] == prefix:
+                state.samples += 1
+                if state.samples == sample:
+                    state.elapsed += 120
+        return state.elapsed
+
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+
+    def run(checkout, argv, env, *, timeout, limit, stdin):
+        args = tuple(argv[len(team_git.object_read_argv()):])
+        command = args[0]
+        state.calls.append(args)
+        state.timeouts.append(timeout)
+        if state.concurrent and command == "config":
+            both_entered.wait()
+        state.elapsed += 120 if command == state.expire else state.cost
+        state.completed, state.samples = args, 0
+        if command in state.overrides:
+            return state.overrides[command]
+        if command == "check-attr" and not has_check_attr_source:
+            # Emulate only the transport feature absent on Git older than 2.40.
+            attrs = (path + b"\0filter\0unspecified\0" + path + b"\0merge\0text\0"
+                     for path in stdin[:-1].split(b"\0"))
+            return 0, b"".join(attrs)
+        result = gitsafe.run(argv, checkout, timeout=timeout, stdin=stdin)
+        return result.returncode, result.stdout
+
+    api = source.JobSource(run=run, object_read_argv=team_git.object_read_argv,
+                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           program=shutil.which("git"))
+
+    def preflight(commit, merge, *, expire=None, cost=0, overrides=None, concurrent=False, reduction=None):
+        state.elapsed, state.expire, state.cost = 0, expire, cost
+        state.overrides, state.concurrent, state.reduction = overrides or {}, concurrent, reduction
+        state.completed, state.samples = (), 0
+        state.calls, state.timeouts = [], []
+        return api.merge_refusals(repo.path, commit, merge)
+
+    with refused(source, "git_timeout"):
+        preflight(left, right, expire="config")
+    assert [args[0] for args in state.calls] == ["config"]
+    assert preflight(left, right, cost=9) is None
+    commands = [args[0] for args in state.calls]
+    assert commands == ["config", "rev-parse", "merge-base", "ls-files", "ls-tree", "ls-tree",
+                        "diff-tree", "diff-tree", "diff-tree", "diff-tree", "check-attr", "check-attr"]
+    assert state.timeouts == [120 - 9 * index for index in range(len(commands))]
+    assert state.calls[2] == ("merge-base", "--all", left, right)
+    assert [args[-2:] for args in state.calls if args[0] == "diff-tree"] in (
+        [(a, left), (a, right), (b, left), (b, right)] for a, b in (sorted(bases), sorted(bases, reverse=True))
+    )
+
+    _check_merge_base_refusals(source, preflight, lambda: state.calls, repo, right, unrelated, bases)
+    for command in dict.fromkeys(commands):
+        with refused(source, "git_timeout"):
+            preflight(left, right, expire=command)
+        assert [args[0] for args in state.calls] == commands[:commands.index(command) + 1]
+        assert preflight(left, right) is None
+
+    # Expire after the successful read and the check for its first record.
+    for phase, raw, reason in (
+        ("merge-base", min(bases).encode() + b"\ninvalid\n", "git_protocol"),
+        ("ls-tree", b"100644 normal\0" + b"160000 blocked\0", "submodule"),
+        ("diff-tree", b"valid\0.git\0", "invalid_path"),
+        ("check-attr", b"base-a\0filter\0unspecified\0base-a\0merge\0text\0", "git_protocol"),
+    ):
+        overrides = {phase: (0, raw)}
+        with refused(source, reason):
+            preflight(left, right, overrides=overrides)
+        with refused(source, "git_timeout"):
+            preflight(left, right, reduction=((phase,), 3), overrides=overrides)
+        assert preflight(left, right) is None
+    # One post-read check and four path checks precede the final name screen.
+    with refused(source, "git_timeout"):
+        preflight(left, right, reduction=(("check-attr", "-z", "--stdin", "--source", right), 6))
+    assert state.calls[-2:] == [("check-attr", "-z", "--stdin", "--source", side, "filter", "merge")
+                               for side in (left, right)]
+
+    def concurrent_attempt(expire):
+        if expire:
+            with refused(source, "git_timeout"):
+                preflight(left, right, expire=expire, concurrent=True)
+        else:
+            assert preflight(left, right, cost=9, concurrent=True) is None
+        return state.timeouts[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(concurrent_attempt, ("diff-tree", None))) == [120, 120]
 
 
 def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service):
