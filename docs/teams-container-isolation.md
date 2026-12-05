@@ -107,8 +107,9 @@ comparison, the check asks Podman for image metadata using the repository digest
 
 ## Interpret the check result
 
-The table covers results from the isolation check handler and usage errors from its nested
-`check` parser.
+The table covers results from the isolation check handler and errors raised by the `isolation`
+or `check` parser under ordinary argument handling. Command-specific policies can also emit a
+refusal before the handler runs.
 
 | Outcome | Exit | JSON with `--json` | Text without `--json` |
 | --- | --- | --- | --- |
@@ -129,13 +130,80 @@ directory can also cause a hold. The command exits `1`. With `--json`, read the 
 `message` field (`status` is `hold`) on stdout. In text mode, read the `Hold (...)` line on stderr.
 [Workspace hold regression](../tests/unit/cli/test_cli_team_isolation.py#L1143)
 
-An unusable pin, or a `--workspace` target or current directory that cannot be resolved, causes
-the command to exit `1`. Read the `Error:` line on stderr, even with `--json`.
-[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1173)
+An unusable pin or a target that cannot be resolved exits `1`. Without a pin, targeting the
+home directory or a filesystem root, either with `--workspace` or as the current directory,
+also exits `1`. These workspace errors write an `Error:` line to stderr and leave stdout empty,
+even with `--json`.
+[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1174) ·
+[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1657)
 
 Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
 `--workspace --json` before `team` is missing the workspace value. The parser prints argparse
-usage and an error on stderr by default. If the arguments select a command-specific error policy,
-the refusal can arrive as JSON on stdout. Check both streams for the diagnostic.
-[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1189) ·
-[Command-specific parser regression](../tests/unit/cli/test_cli_team_isolation.py#L1208)
+usage and an error on stderr by default.
+[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1190)
+
+The CLI selects command-specific policies from raw argument tokens before parsing. A standalone
+`model` token after `team` and before `--` can select the model policy, even as an option value.
+A standalone `queue` token after `team` can select the queue policy, whose scan also looks past
+`--`. The following outcomes apply when the invocation selects only the named policy, with or
+without `--json`.
+
+- With the model policy, a syntactically valid check such as one with `--workspace model`
+  exits `2` before workspace resolution. Stdout contains `{"error":"invalid_model_arguments"}`
+  as JSON and stderr is empty. If the `isolation` or `check` parser raises a usage error,
+  stdout contains the same model refusal and stderr contains the fixed isolation usage JSON from
+  the table.
+  [Model policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1612) ·
+  [Valid syntax regression](../tests/unit/cli/test_cli_team_isolation.py#L1619)
+- With the queue policy, a syntactically valid check can exit `2` before workspace resolution if
+  its `--workspace` spelling fails queue validation. For example, `--config queue` selects
+  the policy and `--workspace ..` fails validation. Stdout contains queue usage JSON with
+  schema `aegis.team.queue.usage/v1` and reason `invalid_arguments`, and stderr is empty. If the
+  `isolation` or `check` parser raises a usage error, stdout contains the queue refusal and
+  stderr contains the fixed isolation usage JSON from the table.
+  [Queue policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1630)
+
+## Owner declarations for capability reports
+
+The core reader for the planned Teams MCP isolation report uses
+`~/.config/aegis/team-isolation.json` in the server account's home. Keep the file
+outside model-role write roots. Use a regular file, symlink-free directory
+components, and owner-controlled permissions on the home, `.config`, `aegis`
+and the file. Remove group and other write permissions from all four. The
+server's canonical workspace pin selects the record by exact spelling.
+
+Create an object with integer `version` set to `1` and a `workspaces` object
+keyed by canonical workspace root. Each workspace record has two fields.
+
+- `hosts` maps canonical installed Teams host IDs such as `codex-cli` to their
+  configured capability facts. For each host, set `file_tools` to the complete
+  map `{"Read":"read","Glob":"read","Grep":"read","Edit":"write-scope","Write":"write-scope"}`.
+  Set `reader_shell`, `writer_shell` and `session_helpers` to explicit Booleans
+  reflecting the host configuration you administer.
+- `profiles` maps installed session role IDs such as `reviewer` and
+  `implementer` to objects keyed by their qualified host IDs. For each
+  role-host pair, set `mcp_tools` to the configured public MCP tool IDs,
+  `prohibited_call_tools` to the capability map covering every call the role
+  denies, and `file_tools` to the approved ordered list of file tools. Use
+  `null` for the role's default ordered list, or `[]` for an explicitly empty
+  inventory. Set `mcp_tools` to `[]` if the pair has no MCP tools.
+
+Use normalized public MCP labels such as `mcp:board/status`. They have the
+`mcp:` prefix and a nonempty suffix of ASCII letters, digits, underscores, dots,
+slashes, colons or hyphens. Each prohibited call maps to a nonempty list of
+public capability labels from `read`, `write-scope`, `shell`, `subagent` or
+normalized MCP labels. Keep credentials, command arguments and private
+diagnostics out of the declaration. The file limit is 128 KiB. Duplicate
+keys, undeclared pairs, denied-call coverage gaps, and declarations that would
+grant capabilities associated with a denied call are refused.
+
+The core reader returns fixed refusal codes and operator actions. Common
+codes include `missing_config`, `unsafe_config`, `unsupported_platform`,
+`invalid_document`, `ambiguous`, `oversized`, `workspace_not_configured`,
+`pair_not_configured` and `uncovered_prohibited_calls`.
+
+Confirm the real reader and writer records against their actual host settings
+and served tool inventories before enabling the MCP report. A capability
+report describes what the installed policy and owner declaration imply for
+one role-host pair. The container check above compares captured Podman metadata
+with a container plan for a particular inspection.

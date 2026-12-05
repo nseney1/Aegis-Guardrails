@@ -182,6 +182,21 @@ def _clock(deadline):
     return remaining
 
 
+def _merge_bases(code, raw, width, deadline):
+    _require(code in (0, 1), "git_failed")
+    _require(code == 0 or not raw, "git_protocol")
+    _require(raw, "merge_unrelated")
+    bases = []
+    for start in range(0, len(raw), width + 1):
+        _clock(deadline)
+        end = start + width
+        _require(raw[end:end + 1] == b"\n", "git_protocol")
+        base = raw[start:end]
+        _require(_OID.fullmatch(base), "git_protocol")
+        bases.append(base.decode("ascii"))
+    return bases
+
+
 def _directory(name, _anchor_flags=None, *, dir_fd):
     """Narrow the shared anchor's opener to read-only directory descriptors."""
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
@@ -379,10 +394,13 @@ def _check_capture(limit, env, overflow):
     except gitsafe.GitError as error:
         raise JobSourceRefusal(overflow if error.code == "invalid_custody" else _reader_reason(error, overflow)) from None
 
-def _call_reader(function, *args, env, program, stdout_limit, timeout, overflow="git_protocol", **options):
+def _call_reader(function, *args, env, program, stdout_limit, timeout, overflow="git_protocol",
+                 deadline=None, **options):
     try:
         with gitsafe.custody(scratch=Path(tempfile.gettempdir()), env=env, stdout_limit=stdout_limit,
                             replace_env=True, program=program):
+            if deadline is not None:
+                timeout = _clock(deadline)
             return function(*args, timeout=min(timeout, _GIT_CAPTURE_SECONDS), **options)
     except gitsafe.GitError as error:
         raise JobSourceRefusal(_reader_reason(error, overflow)) from None
@@ -724,12 +742,16 @@ class JobSource:
         _require(all(env.get(key) == value for key, value in _TRANSPORT_PINS[:3]), "invalid_input")
         return env
 
-    def _read(self, checkout, *arguments, planned=None, env=None, timeout=_READ_SECONDS,
+    def _read(self, checkout, *arguments, planned=None, env=None, timeout=_READ_SECONDS, deadline=None,
               limit=_MAX_LIST, stdin=None):
+        if deadline is not None:
+            _clock(deadline)
         env = self._environment(planned) if env is None else env
         result = _call_reader(self._run_port, checkout, self._argv(*arguments), env, env=env,
                               program=self._program, stdout_limit=limit, overflow="git_output_limit",
-                              timeout=timeout, limit=limit, stdin=stdin)
+                              timeout=timeout, deadline=deadline, limit=limit, stdin=stdin)
+        if deadline is not None:
+            _clock(deadline)
         _require(type(result) is tuple and len(result) == 2, "git_protocol")
         code, raw = result
         _require(type(code) is int and type(raw) is bytes, "git_protocol")
@@ -749,11 +771,16 @@ class JobSource:
         checkout, commit = _absolute(checkout), _oid(commit)
         _require(type(paths) in (list, tuple) and len(paths) <= _MAX_RECIPE_PATHS, "invalid_path")
         size = 2
-        for path in paths:
-            _require(type(path) is str and 0 < len(path) <= _MAX_PATH, "invalid_path")
-            size += len(path.encode("utf-8")) + 4
-            _require(size <= _MAX_RECIPE_BYTES and _RECIPE_PATH.fullmatch(path), "invalid_path")
-            _require(".." not in path.partition("::")[0].split("/"), "invalid_path")
+        for idx, path in enumerate(paths):
+            if type(path) is not str or not 0 < len(path) <= _MAX_PATH:
+                raise JobSourceRefusal("invalid_path", path_index=idx)
+            try:
+                size += len(path.encode("utf-8")) + 4
+            except UnicodeEncodeError:
+                raise JobSourceRefusal("invalid_path", path_index=idx) from None
+            _require(size <= _MAX_RECIPE_BYTES, "invalid_path")
+            if not _RECIPE_PATH.fullmatch(path) or ".." in path.partition("::")[0].split("/"):
+                raise JobSourceRefusal("invalid_path", path_index=idx)
         deadline = time.monotonic() + _READ_SECONDS
         self._no_partial_clone(checkout, planned, deadline)
         env = self._environment(planned)
@@ -801,13 +828,18 @@ class JobSource:
             record["git_stub"] = True
         return record
 
-    def _submodules(self, checkout, revisions, planned, deadline):
+    def _submodules(self, checkout, revisions, planned, deadline, *, preflight=False):
         reads = [("ls-files", "--stage", "-z")]
         reads.extend(("ls-tree", "-r", "-z", "--full-tree", revision) for revision in revisions)
         for args in reads:
-            code, raw = self._read(checkout, *args, planned=planned, timeout=_clock(deadline))
+            if preflight:
+                code, raw = self._read(checkout, *args, planned=planned, deadline=deadline)
+            else:
+                code, raw = self._read(checkout, *args, planned=planned, timeout=_clock(deadline))
             _require(code == 0, "git_failed")
             for row in _rows(raw):
+                if preflight:
+                    _clock(deadline)
                 _require(not row.startswith(b"160000 "), "submodule")
 
     def _status(self, checkout, view, planned, deadline, projection):
@@ -889,18 +921,23 @@ class JobSource:
                  "git_protocol")
         return os.fsdecode(value)
 
-    def _attributes(self, checkout, paths, revisions, planned):
+    def _attributes(self, checkout, paths, revisions, planned, deadline):
         if not paths:
             return
-        _require(sum(len(path) + 1 for path in paths) <= _MAX_LIST, "git_output_limit")
+        size = 0
+        for path in paths:
+            _clock(deadline)
+            size += len(path) + 1
+            _require(size <= _MAX_LIST, "git_output_limit")
         stdin = b"\0".join(paths) + b"\0"
         builtin = (b"unspecified", b"set", b"unset", b"text", b"binary")
         for revision in revisions:
             code, raw = self._read(checkout, "check-attr", "-z", "--stdin", "--source", revision, "filter", "merge",
-                                   stdin=stdin, planned=planned)
+                                   stdin=stdin, planned=planned, deadline=deadline)
             _require(code == 0, "git_failed")
             rows = _rows(raw)
             for path in paths:
+                _clock(deadline)
                 for name, allowed in ((b"filter", (b"unspecified", b"unset")), (b"merge", builtin)):
                     _require(next(rows, None) == path and next(rows, None) == name, "git_protocol")
                     _require(next(rows, None) in allowed, "merge_attributes")
@@ -908,32 +945,36 @@ class JobSource:
 
     @_boundary("checkout_io")
     def merge_refusals(self, checkout, commit, merge, *, planned=None):
+        """Screen a merge with one 120-second budget for Git and local reduction."""
+        deadline = time.monotonic() + _READ_SECONDS
         checkout, commit, merge = _absolute(checkout), _oid(commit), _oid(merge)
         code, raw = self._read(checkout, "config", "--get-regexp", r"^merge\.(default|.+\.driver)$",
-                               planned=planned, limit=_MAX_CONFIG)
+                               planned=planned, limit=_MAX_CONFIG, deadline=deadline)
         _require(code in (0, 1), "git_failed")
         _require(not raw, "merge_config")
         code, raw = self._read(checkout, "rev-parse", "--verify", "--quiet", "--end-of-options", merge + "^{commit}",
-                               planned=planned, limit=_MAX_GIT_RECORD_BYTES)
+                               planned=planned, limit=_MAX_GIT_RECORD_BYTES, deadline=deadline)
         _require(code == 0 and raw == merge.encode("ascii") + b"\n", "merge_commit")
-        code, _ = self._read(checkout, "merge-base", "--is-ancestor", merge, commit, planned=planned, limit=128)
-        _require(code in (0, 1), "git_failed")
-        _require(code == 1, "merge_contained")
-        code, raw = self._read(checkout, "merge-base", "--all", commit, merge, planned=planned, limit=_MAX_CONFIG)
-        _require(code in (0, 1), "git_failed")
-        bases = raw.splitlines()
-        _require(bases, "merge_unrelated")
-        _require(all(_OID.fullmatch(base) for base in bases), "git_protocol")
-        self._submodules(checkout, (commit, merge), planned, time.monotonic() + _READ_SECONDS)
+        code, raw = self._read(checkout, "merge-base", "--all", commit, merge,
+                               planned=planned, limit=_MAX_CONFIG, deadline=deadline)
+        bases = _merge_bases(code, raw, len(merge), deadline)
+        _clock(deadline)
+        _require(merge not in bases, "merge_contained")
+        self._submodules(checkout, (commit, merge), planned, deadline, preflight=True)
         changed = set()
         for base in bases:
             for side in (commit, merge):
                 code, raw = self._read(checkout, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
-                                       base.decode("ascii"), side, planned=planned)
+                                       base, side, planned=planned, deadline=deadline)
                 _require(code == 0, "git_failed")
                 for name in _rows(raw, _MAX_PATH):
+                    _clock(deadline)
                     _require(len(changed) < _MAX_ENTRIES or name in changed, "git_output_limit")
                     _parts(name, "invalid_path")
                     changed.add(name)
-        self._attributes(checkout, sorted(changed), (commit, merge), planned)
-        _require(not any(name.rsplit(b"/", 1)[-1] == b".gitattributes" for name in changed), "merge_attributes")
+        _clock(deadline)
+        self._attributes(checkout, sorted(changed), (commit, merge), planned, deadline)
+        for name in changed:
+            _clock(deadline)
+            _require(name.rsplit(b"/", 1)[-1] != b".gitattributes", "merge_attributes")
+        _clock(deadline)

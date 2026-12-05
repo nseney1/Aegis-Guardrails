@@ -5,27 +5,9 @@
     {"v":1,"lane":"docs","role":"implementer","owner":"nick@host","claim_id":"9f2c...",
      "gen":1,"branch":"lane/docs","paths":["docs/**"],"ts":1760000000,"ttl_s":3600}
 
-A lease is cooperative conflict input for parallel lanes. It is not a lock (the overlap
-check and the write are separate git calls, so two claims of different lanes can race
-past each other), not an identity (``owner`` and ``role`` are display labels the
-dispatcher sets; nothing compares them) and not proof that an agent is alive. The
-backstops are the post-lane gate (``aegis check --lane``) and ``merge_metrics``.
-
-- ``claim`` validates the lane name and globs, refuses when a live lease of another lane
-  may overlap (``team_paths.overlap``; an unreadable lease counts as overlapping
-  everything), then writes create-only. A live lease of the same lane is ``taken``; an
-  expired one is taken over by compare-and-swap with ``gen`` + 1 and a new
-  ``claim_id`` (16 random hex characters, so no blob ever repeats). A lease that
-  vanishes between the read and the swap is claimed afresh.
-- ``renew`` is a CAS against ``--expect``: a live lease keeps its claim (gen + 1, a new
-  ``ts``); an expired one goes through the claim path, overlap check included.
-- ``transfer`` changes the owner (and role) of a live lease by CAS; ``release`` deletes
-  by CAS; ``gc`` deletes expired leases by CAS. Neither needs owner proof.
-- Every write learns its blob's object id before the ref is touched, so when git fails
-  and the ref then holds that id (a lost acknowledgement), the write succeeded.
-- ``ts`` is the writer's UTC epoch seconds and ``ttl_s`` at most a day. A lease expires
-  at ``ts + ttl_s``; ``clock_skew`` flags a ``ts`` more than 300 s ahead of the reader,
-  and such a lease still counts as live.
+A lease records cooperative scope and display labels. Independent Git ref claims
+can race across lanes. Transfers share the workspace lock with queue claims
+and preserve the lease's branch, scope and expiry.
 
 **Events.** The events log's kinds are fixed: every lease change writes a
 ``lease_claimed`` row whose ``result`` names it (claimed, taken_over, renewed,
@@ -58,11 +40,13 @@ import time
 import types
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from aegis_core import events, gitsafe, team_paths
+from aegis_core import events, gitsafe, storage, team_paths
 from aegis_core.config import MAX_CONFIG_BYTES, ConfigError, read_capped
-from aegis_core.errors import AegisError, AegisValidationError
+from aegis_core.diagnostic_messages import receipt_value
+from aegis_core.errors import AegisError, AegisValidationError, PathTraversalError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
+from aegis_core.team_lease_cas import compare_and_swap as _cas
 from aegis_core.team_metrics import TeamUsageError, event_counts, merge_metrics, repository_root
 from aegis_core.team_paths import glob_problem
 from aegis_core.workspace.layout import AEGIS_DIRNAME
@@ -89,7 +73,7 @@ __all__ = [
     "TeamPolicy",
     "TeamUsageError",
     "Unreadable",
-    "claim",
+    "branch_tip", "claim",
     "default_owner",
     "describe",
     "event_counts",
@@ -139,6 +123,7 @@ _LEASE_KEYS = ("v", "lane", "role", "owner", "claim_id", "gen", "branch", "paths
 # The last second datetime can print (9999-12-31T23:59:59Z), less the longest lease.
 _MAX_TS = 253402300799 - MAX_TTL_S
 _CLAIM_ATTEMPTS = 3
+_TRANSFER_LOCK_TIMEOUT_S = 5.0
 
 
 # ── Errors ───────────────────────────────────────────────────────────────────
@@ -162,13 +147,9 @@ class LeaseFormatError(AegisValidationError):
 class LeaseRefused(AegisError):
     """A lease operation that was refused; nothing was written.
 
-    ``reason``: ``overlap`` (``lanes`` names the live lanes in the way), ``taken`` (the
-    lane holds a live or unreadable lease), ``stale`` (it holds something other than
-    ``--expect``), ``absent`` (no lease), ``expired`` (a transfer of an expired lease) or
-    ``unreadable`` or ``legacy_paths`` (renew/transfer require release and a new claim).
-    ``current`` is the object id the lane's ref holds (None when
-    absent), ``lease`` the lease it names when readable. ``warnings`` says when the
-    refusal's event could not be recorded.
+    Reasons include ``overlap``, ``taken``, ``stale``, ``absent``, ``expired``, ``unreadable``,
+    ``legacy_paths``, ``branch_changed`` and ``lease_unavailable``. Evidence can include
+    the current ref OID, its readable lease, overlapping lanes and audit warnings.
     """
 
     def __init__(self, message: str, reason: str, lane: str, current: Optional[str] = None,
@@ -651,23 +632,6 @@ def _record(root: Path, kind: str, result: str, detail: Dict[str, Any]) -> Tuple
     return ()
 
 
-def _cas(root: Path, ref: str, new: Optional[str], old: Optional[str]) -> Tuple[bool, Optional[str]]:
-    """Swap ``ref`` from ``old`` to ``new`` (None: absent). (True, new) when the ref holds
-    ``new`` afterwards, whether or not git acknowledged it; (False, current) when it holds
-    something else. Raises GitError when git failed and the ref does not hold ``new``."""
-    try:
-        gitsafe.update_ref(root, ref, new, old)
-    except gitsafe.RefConflict as exc:
-        return exc.current == new, exc.current
-    except gitsafe.RefNameError:
-        raise
-    except gitsafe.GitError:
-        if gitsafe.read_ref(root, ref) == new:  # the write landed; its acknowledgement was lost
-            return True, new
-        raise
-    return True, new
-
-
 def _write(root: Path, lane: str, role: str, owner: str, claim_id: str, gen: int, branch: Optional[str],
            paths: team_paths.PathSet, ts: int, ttl_s: int, old: Optional[str]) -> Tuple[bool, Optional[str], Lease]:
     """Store the lease blob (its object id is known before the ref is touched), then CAS
@@ -789,27 +753,46 @@ def renew(root: Any, lane: str, expect: str, ttl_s: Optional[int] = None, now: O
 
 def transfer(root: Any, lane: str, expect: str, owner: str, role: Optional[str] = None,
              now: Optional[int] = None) -> LeaseChange:
-    """Give ``lane``'s live lease (which must be ``expect``) to ``owner`` (and ``role``),
-    keeping its claim, paths and expiry; gen + 1. Raises TeamUsageError, LeaseRefused
-    (``absent``, ``stale``, ``unreadable``, ``legacy_paths``, ``expired``) or GitError."""
-    lane_ref(lane)
+    """CAS-transfer ownership of a live lease, preserving claim, branch, paths and expiry."""
+    ref = lane_ref(lane)
+    display_lane = receipt_value(lane, limit=63, identifier=True)
     expect = _expect(expect)
     owner = _check_label(owner, "owner")
-    if role is not None:
-        _check_label(role, "role")
+    role = _check_label(role, "role") if role is not None else None
     repo = repository_root(root)
-    moment = _now(now)
-    current = _expected(repo, read_leases(repo), lane, expect)
-    if current.expired(moment):
-        raise LeaseRefused(
-            f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead",
-            "expired", lane, current=current.oid, lease=current,
-        )
-    landed, holder, lease = _write(repo, lane, current.role if role is None else role, owner, current.claim_id,
-                                   current.gen + 1, current.branch, current.path_set, current.ts, current.ttl_s,
-                                   expect)
-    if not landed:
-        raise _stale(repo, lane, holder, expect)
+    try:
+        with storage.locked(repo, timeout=_TRANSFER_LOCK_TIMEOUT_S):
+            current = _expected(repo, read_leases(repo), lane, expect)
+            tip = branch_tip(repo, current.branch)
+            if current.expired(_now(now)):
+                raise LeaseRefused(
+                    f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead",
+                    "expired", lane, current=current.oid, lease=current)
+            branch_changed = LeaseRefused("branch_changed", "branch_changed", display_lane,
+                                          next_action="Reconcile the recorded branch before retrying the transfer.")
+            if branch_tip(repo, current.branch) != tip:
+                raise branch_changed
+            landed, holder, lease = _write(repo, lane, role or current.role, owner, current.claim_id,
+                                           current.gen + 1, current.branch, current.path_set, current.ts,
+                                           current.ttl_s, expect)
+            if not landed:
+                raise _stale(repo, lane, holder, expect)
+            verified = False
+            try:
+                verified = branch_tip(repo, current.branch) == tip
+            finally:
+                if not verified:
+                    try:
+                        restored, observed = _cas(repo, ref, expect, lease.oid)
+                    except gitsafe.GitError:
+                        raise gitsafe.GitError("lease rollback unavailable", code="git_failed") from None
+                    if not restored:
+                        raise _stale(repo, lane, observed, expect)
+            if not verified:
+                raise branch_changed
+    except (storage.LockOrderError, OSError, PathTraversalError):
+        raise LeaseRefused("lease_unavailable", "lease_unavailable", display_lane,
+                           next_action="Check workspace and claim lock availability, then list leases.") from None
     warnings = _record(repo, "lease_claimed", "transferred", _detail(lease, expect, from_owner=current.owner))
     return LeaseChange("transferred", lane, lease.oid, expect, lease, warnings=warnings)
 
@@ -911,6 +894,20 @@ def _worktree_branches(root: Path) -> Set[bytes]:
 def _lease_branch_ref(branch: str) -> Optional[str]:
     ref = branch if branch.startswith("refs/") else "refs/heads/" + branch
     return ref if ref.startswith(("refs/heads/", "refs/remotes/")) else None
+
+
+def branch_tip(root: Any, branch: Optional[str]) -> Optional[str]:
+    """Read the bounded exact ref of a recorded branch. Legacy labels have no tip."""
+    ref = _lease_branch_ref(branch) if _check_branch(branch) is not None else None
+    if ref is None:
+        return None
+    try:
+        with gitsafe.custody(scratch=Path(root).absolute().anchor, stdout_limit=MAX_LEASE_BYTES):
+            return gitsafe.read_ref(root, ref)
+    except gitsafe.RefNameError:
+        return None
+    except gitsafe.GitError:
+        raise gitsafe.GitError("branch evidence unavailable", code="git_failed") from None
 
 
 def _liveness_lease(root: Path, lane: str, oid: str) -> Lease:
