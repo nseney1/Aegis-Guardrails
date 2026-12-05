@@ -10,8 +10,8 @@ from aegis_core.team_native_codemode import (
 )
 from aegis_core.team_native_rollout import (
     AGENT_NAMESPACE, AGENT_TOOL_NAMES, EXEC_SCHEMA, MAX_RECORD_BYTES, MAX_ROLLOUT_BYTES, MULTI_AGENT_SCHEMA, NATIVE_GAP,
-    PATCH_CALLS, NativeRolloutRefusal, command_execution, event_type, patch_apply, response_patch,
-    rollout_call_boundary, rollout_records, turn_start, witness_of,
+    PATCH_CALLS, NativeRolloutRefusal, command_execution, event_type, patch_apply, recorded_response_patch,
+    rollout_call_boundary, rollout_records, rollout_session_id, turn_start, witness_of,
 )
 
 __all__ = ["CODE_MODE", "CODE_MODE_SAFE_OPTIONS", "MAX_OBSERVATION_BYTES", "exec_events", "multi_agent_state"]
@@ -42,13 +42,6 @@ def _kind(mapping):
     kind = mapping.get("type")
     _require(kind is None or type(kind) is str)
     return kind
-
-
-def _session_id(payload, cid):
-    _require(type(payload) is dict)
-    recorded_id = payload.get("id")
-    _require(cid is None or recorded_id == cid)
-    return recorded_id
 
 
 def _recorded_turn(payload, record):
@@ -211,7 +204,7 @@ class _ExecEvidence:
         self.retain_derived(entry, self.executions if shell else self.patches)
 
     def _emit_pending_patch(self, found, payload, turn, witness):
-        self.retain_derived(response_patch(found, payload, turn, witness), self.patches)
+        self.retain_derived(recorded_response_patch(found, payload, turn, witness), self.patches)
 
     def finish(self, cid):
         for call_id in list(self.pending):
@@ -248,13 +241,17 @@ def exec_events(rollout, cid, scope="current", tolerant=False, *, qualification_
     evidence, saw_session = _ExecEvidence(scope), False
     with closing(rollout_records(rollout, tolerant)) as records:
         for path, number, raw, record in records:
-            kind, payload = _kind(record), record.get("payload")
-            if kind == "session_meta":
-                _session_id(payload, cid)
-                saw_session = True
-            else:
-                evidence.record(kind, payload, path, number, raw, record)
-    _require(saw_session)
+            try:
+                kind, payload = _kind(record), record.get("payload")
+                if kind == "session_meta":
+                    rollout_session_id(payload, cid, number)
+                    saw_session = True
+                else:
+                    evidence.record(kind, payload, path, number, raw, record)
+            except NativeRolloutRefusal as error:
+                raise error.with_record_line(number) from None
+    if not saw_session:
+        raise NativeRolloutRefusal("invalid_record", cause="missing_metadata")
     return evidence.finish(cid)
 
 
@@ -322,17 +319,21 @@ def multi_agent_state(rollout, cid=None, tolerant=False):
     recorded_id, version, turns, count = None, None, 0, 0
     catalog = _Catalog()
     with closing(rollout_records(rollout, tolerant)) as records:
-        for _path, _number, _raw, record in records:
-            kind, payload = _kind(record), record.get("payload")
-            if kind == "session_meta":
-                recorded_id = _session_id(payload, cid)
-            elif kind == "turn_context" and isinstance(payload, dict):
-                turns += 1
-                version = payload.get("multi_agent_version")
-            elif kind == "response_item" and isinstance(payload, dict) and _kind(payload) == "additional_tools":
-                count += 1
-                catalog.read(payload)
-    _require(cid is None or recorded_id is not None)
+        for _path, number, _raw, record in records:
+            try:
+                kind, payload = _kind(record), record.get("payload")
+                if kind == "session_meta":
+                    recorded_id = rollout_session_id(payload, cid, number)
+                elif kind == "turn_context" and isinstance(payload, dict):
+                    turns += 1
+                    version = payload.get("multi_agent_version")
+                elif kind == "response_item" and isinstance(payload, dict) and _kind(payload) == "additional_tools":
+                    count += 1
+                    catalog.read(payload)
+            except NativeRolloutRefusal as error:
+                raise error.with_record_line(number) from None
+    if cid is not None and recorded_id is None:
+        raise NativeRolloutRefusal("invalid_record", cause="missing_metadata")
     return {"schema": MULTI_AGENT_SCHEMA, "cid": recorded_id, "version": version,
             "agent_tools": sorted(catalog.found), "turns": turns, "tool_records": count,
             **({"unknown_tools": sorted(catalog.unknown)} if catalog.unknown else {})}

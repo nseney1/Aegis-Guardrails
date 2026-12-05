@@ -250,13 +250,18 @@ def _lease_set(path, lane):
         raise LaneRefusal("lease_io_unavailable") from None
 
 
-def _bounded_git(path, arguments, limit):
+def _bounded_git(path, arguments, limit, *, require_quiet=False):
     # Discovery and ref queries have no stdin, so custody never opens scratch.
     with gitsafe.custody(scratch=Path(path.anchor), stdout_limit=limit, stderr_limit=4096):
-        return gitsafe.run_checked(arguments, path).stdout
+        result = gitsafe.run_checked(arguments, path)
+    if require_quiet and result.stderr:
+        raise gitsafe.GitError("git observation emitted diagnostics", code="git_failed")
+    return result.stdout
 
 
 def _read_leases(path, *, lane):
+    if lane is None:
+        _require_files_ref_storage(path)
     prefix = team.LANES_REF if lane is None else team.lane_ref(lane)
     count = MAX_LANES + 1 if lane is None else 1
     # Refname ordering puts an exact match before any descendant of the ref.
@@ -281,6 +286,7 @@ def _read_leases(path, *, lane):
         refs.append((ref, oid))
     if lane is None:
         _reject_loose_symbolic_refs(path)
+        _require_files_ref_storage(path)
     else:
         _reject_exact_symbolic_ref(path, prefix)
     leases, unreadable = [], []
@@ -292,6 +298,20 @@ def _read_leases(path, *, lane):
         else:
             leases.append(lease)
     return team.LeaseSet(tuple(leases), tuple(unreadable))
+
+
+def _require_files_ref_storage(path):
+    # Repository format comes from the common Git config without includes.
+    # Check on both sides of the census and scan in case the backend changes.
+    # Git can print the default alongside a config read warning.
+    try:
+        raw = _bounded_git(
+            path, ["config", "--local", "--no-includes", "--null", "--default", "files",
+                   "--get", "extensions.refStorage"], 64, require_quiet=True)
+    except (gitsafe.GitError, OSError, ValueError, RuntimeError):
+        raise LaneRefusal("queue_io_unavailable") from None
+    if raw != b"files\x00":
+        raise LaneRefusal("queue_io_unavailable")
 
 
 def _reject_exact_symbolic_ref(path, ref):

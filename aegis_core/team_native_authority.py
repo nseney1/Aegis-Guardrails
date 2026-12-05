@@ -32,7 +32,7 @@ from aegis_core.team_native_wire import (
 
 __all__ = [
     "BoundInitialEnrollment", "ControlIO", "DecisionGuard", "HostAuthority", "HostAuthorityError",
-    "InitialCreationGuard", "ReservedEnrollment", "ReservedGenesisGuard",
+    "InitialCreationGuard", "InitialReservationStale", "ReservedEnrollment", "ReservedGenesisGuard",
     "CONTROL_ERRORS", "CONTROL_SCHEMA", "LIVE_ERRORS", "LIVE_METHODS", "LIVE_SCHEMA", "ROLES",
     "decision_tool", "descriptor_supported", "digest", "fields", "json_bytes", "process_identity",
     "protected_bytes", "protected_path", "require", "same_data", "sha", "uint",
@@ -742,6 +742,13 @@ class ReservedGenesisGuard(_EnrollmentGuard):
         return False
 
 
+class InitialReservationStale(HostAuthorityError):
+    """The checked reservation cannot authorize a new INITIAL intent."""
+
+    def __init__(self):
+        super().__init__("STALE_INVOCATION", "NEW INITIAL reservation is expired or already issued")
+
+
 class InitialCreationGuard(_EnrollmentGuard):
     """Current owner identity, original receipt recovery, then NEW-only checks."""
 
@@ -833,9 +840,8 @@ class InitialCreationGuard(_EnrollmentGuard):
         cid, role = witness["actor_cid"], witness["role"]
         require(cid in policy["current"].values() and _mapping(state, "current").get(role) == cid,
                  "ROLE_OPERATION_FORBIDDEN", "INITIAL requires its original current actor")
-        require(witness["expires_monotonic_ns"] > time.monotonic_ns()
-                 and reserved_enrollment.stage == "reserved", "STALE_INVOCATION",
-                 "NEW INITIAL reservation is expired or already issued")
+        if witness["expires_monotonic_ns"] <= time.monotonic_ns() or reserved_enrollment.stage != "reserved":
+            raise InitialReservationStale()
 
 
 class DecisionGuard(_OwnedGuard):
