@@ -979,6 +979,7 @@ AST_DIGEST_PREFIX = "ast-sha256:"
 # Namespace rows store canonical AST fingerprints, not copies of another file's
 # source syntax. Other ban rows retain the existing source-syntax representation.
 BAN_REGISTRATIONS = {
+    ('tests/support/hierarchy_foundation_acceptance.py', 'load_producers', 'namespace_sys_modules', 'ast-sha256:1818be3cc4f0e07825ac610c09d3b77e2c5f46c3c5866110aa52aadef8d84cb4', 0): 'Read-only producer cache lookup distinguishes an absent entry from a negative entry before consulting finders. Replay executes the pinned bytes in a private witness.',
     ('tests/helpers_pathlookup.py', '_ModuleSnapshot.__init__', 'namespace_vars', 'ast-sha256:2d9e05cb700ccabc6070835ca14fa0ec7233b76ff26e9e9961fc8af32ce492f5', 0):
         'Read only namespace copy retains every original binding of pathlookup, gitsafe and primitives before a test; values are held by reference for identity comparison and no module dictionary is changed.',
     ('tests/helpers_pathlookup.py', '_assert_module_state', 'namespace_vars', 'ast-sha256:58c50a673338f35b3d5d600b77b0ec6a718fbd4a4eb23813126ab4a95b007b58', 0):
@@ -1848,7 +1849,7 @@ BAN_REGISTRATIONS = {
     ('tests/conftest.py', '_PatchGuard._callback_site', 'namespace___getattribute__', 'ast-sha256:88cfe19d49e4b5c80d7ce18b41d52eb09c6758213ee10ab1fd03a213dd503020', 0):
         'RF-11c round 35: authenticate bootstrap displacement and nested patch attribution.',
 }
-BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 3, 'namespace___delattr__': 2, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 13, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 13, 'namespace_sys_modules': 59, 'namespace_vars': 67}
+BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 3, 'namespace___delattr__': 2, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 13, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 13, 'namespace_sys_modules': 60, 'namespace_vars': 67}
 
 # Formal 0715 example disposition (dynamic examples intentionally unasserted):
 # security 1 / correctness 2: global/nonlocal import/from-import rebindings,
