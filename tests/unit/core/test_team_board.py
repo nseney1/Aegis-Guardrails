@@ -382,6 +382,96 @@ def test_stale_staging_unlink_failure_is_typed(tmp_path):
     assert pending.is_file()
 
 
+@pytest.mark.parametrize("scenario,reason,scans", [
+    ("clean", None, 2),
+    ("orphan", None, 3),
+    ("at-cap", "too_large", 2),
+    ("above-cap", "too_large", 2),
+    ("above-cap-orphan", "too_large", 2),
+    ("after-cleanup", "too_large", 3),
+    ("malformed", "invalid_record", 2),
+    ("malformed-at-cap", "too_large", 2),
+    ("non-ascii-event", "invalid_record", 2),
+    ("symlink", "unsafe_path", 2),
+    ("staging-symlink", "unsafe_path", 2),
+    ("unlink-fails", "io", 2),
+])
+def test_append_capacity_uses_locked_staging_scan(tmp_path, monkeypatch, scenario, reason, scans):
+    root = make_store(tmp_path)
+    events = root / "events"
+    event_dir = events.stat()
+    pending = events / (".pending-" + "ab" * 16)
+    late_name = {"malformed": ".pending-" + "A" * 32, "malformed-at-cap": ".pending-" + "A" * 32,
+                 "non-ascii-event": "０００００００５.json", "staging-symlink": ".pending-" + "cd" * 16}
+    late = events / late_name.get(scenario, "00000005.json")
+    spare = events / "00000006.json"
+    if scenario in ("orphan", "above-cap-orphan", "after-cleanup", "unlink-fails"):
+        pending.write_bytes(b"interrupted publication")
+    before = snapshot(root)
+    target = tmp_path / "untouched"
+    target.write_bytes(b"outside events")
+    limit = 5 if scenario in ("malformed", "non-ascii-event") else 4
+    monkeypatch.setattr(core, "MAX_RECORDS", limit)
+    monkeypatch.setattr(storage, "MAX_RECORDS", limit)
+    visits = []
+
+    def scan(parent):
+        if type(parent) is int and os.path.samestat(os.fstat(parent), event_dir):
+            visits.append(parent)
+            assert (root / ".write.lock").is_file()
+            assert not (root / "content" / "post-00000004.json").exists()
+            if len(visits) == 2 and scenario not in ("clean", "orphan", "after-cleanup", "unlink-fails"):
+                if scenario in ("above-cap", "symlink", "staging-symlink"):
+                    symlink_or_skip(target, late)
+                else:
+                    late.write_bytes(b"late entry")
+                if scenario == "above-cap":
+                    spare.write_bytes(b"excess entry")
+            if len(visits) == 3 and scenario == "after-cleanup":
+                assert not pending.exists()
+                late.write_bytes(b"after cleanup")
+        return os.scandir(parent)
+
+    def unlink(name, *args, **kwargs):
+        if scenario == "unlink-fails" and name == pending.name:
+            raise PermissionError(errno.EACCES, "refuse staging cleanup")
+        return os.unlink(name, *args, **kwargs)
+
+    with core.Board(root, **OPTIONS) as board:
+        boundary = SimpleNamespace(**{**vars(os), "scandir": scan, "unlink": unlink})
+        monkeypatch.setattr(core, "os", boundary)
+        monkeypatch.setattr(storage, "os", boundary)
+        try:
+            if reason is None:
+                assert board.publish("a/lane/one", post())["seq"] == 4
+            else:
+                with refused(reason):
+                    board.publish("a/lane/one", post())
+            assert len(visits) == scans
+        finally:
+            monkeypatch.setattr(core, "os", os)
+            monkeypatch.setattr(storage, "os", os)
+
+        assert target.read_bytes() == b"outside events"
+        if reason is not None:
+            if scenario in ("above-cap", "symlink", "staging-symlink"):
+                assert late.is_symlink()
+            late.unlink(missing_ok=True)
+            spare.unlink(missing_ok=True)
+            if scenario == "after-cleanup":
+                del before[pending.relative_to(root).as_posix()]
+            assert snapshot(root) == before
+            assert board.publish("a/lane/one", post())["seq"] == 4
+        assert not pending.exists()
+        monkeypatch.setattr(core, "MAX_RECORDS", 4)
+        monkeypatch.setattr(storage, "MAX_RECORDS", 4)
+        full = snapshot(root)
+        assert board.publish("a/lane/one", post())["replayed"] is True
+        with refused("too_large"):
+            board.publish("a/lane/one", post("overflow"))
+        assert snapshot(root) == full
+
+
 def test_disposition_cursor_tombstone_and_authority(tmp_path):
     root = make_store(tmp_path)
     with core.Board(root, **OPTIONS) as board:
@@ -443,6 +533,8 @@ def test_unsupported_platform_is_typed_and_has_no_effect(tmp_path, monkeypatch, 
         core.initialize(root, **OPTIONS)
     with refused("unsupported_platform"):
         core.Board(root, **OPTIONS)
+    with refused("unsupported_platform"):
+        storage.initialize_store(root, b"{}\n", [])
     assert not (tmp_path / "board").exists()
 
 
@@ -1297,6 +1389,86 @@ def test_concurrent_initialization_refuses_then_retries(tmp_path, monkeypatch, s
         assert set(core.initialize(contender, **OPTIONS)) == {"board"}
     with core.Board(contender, **OPTIONS) as board:
         assert board.verify()["events"] == 1
+
+
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_parent_matrix(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    parent = tmp_path / "selected"
+    root = parent / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane"), ("alpha", "root")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    for _ in range(2):
+        with refused("missing"):
+            initialize()
+        assert not parent.exists()
+
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    symlink_or_skip(target, parent, target_is_directory=True)
+    for _ in range(2):
+        with refused("unsafe_path"):
+            initialize()
+        assert list(target.iterdir()) == []
+
+    parent.unlink()
+    parent.mkdir(mode=0o700)
+    original = parent.stat()
+    saved = tmp_path / "saved-parent"
+
+    def replace_parent(fd):
+        info = os.fstat(fd)
+        if os.path.samestat(info, original) and not saved.exists():
+            parent.rename(saved)
+            parent.mkdir(mode=0o700)
+        return info
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fstat": replace_parent}))
+    with refused("unsafe_path"):
+        initialize()
+    monkeypatch.setattr(storage, "os", os)
+    assert list(parent.iterdir()) == list(saved.iterdir()) == []
+
+    initialize()
+    before = snapshot(root)
+    assert before
+    with refused("exists"):
+        initialize()
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_does_not_adopt_concurrent_root(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    root = tmp_path / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    def mkdir(name, *args, **kwargs):
+        if name == root.name and not root.exists():
+            os.mkdir(name, *args, **kwargs)
+            (root / "winner").write_bytes(b"preserved")
+        return os.mkdir(name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "mkdir": mkdir}))
+    for _ in range(2):
+        with refused("exists"):
+            initialize()
+        assert sorted(p.name for p in root.iterdir()) == ["winner"]
+        assert snapshot(root) == {"winner": b"preserved"}
+
+    with storage.Store.from_parent(tmp_path) as store, refused("exists"):
+        with store.directory(root, create=True, exclusive=True):
+            pytest.fail("exclusive root claim entered an existing directory")
 
 
 @pytest.mark.parametrize("operation", ["read", "acknowledge", "position"])
