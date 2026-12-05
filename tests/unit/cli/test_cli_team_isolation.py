@@ -1582,3 +1582,97 @@ def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, 
     else:
         assert plan["create_argv_display_only"] is True
         assert "[REDACTED]" in plan["create_argv"]
+
+
+def _assert_isolation_usage_refusal(stderr):
+    reason = "Use aegis team isolation check --help for the required options."
+    assert stderr == json.dumps({
+        "status": "refused",
+        "code": "invalid_arguments",
+        "reason": reason,
+        "next_action": {"actor": "operator", "command": reason},
+    }, sort_keys=True) + "\n"
+
+
+def test_isolation_parent_usage_stays_on_stderr(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["team", "isolation", "--workspace", "--json", "check", "--config", "team-run.json"])
+    captured = capsys.readouterr()
+    assert (error.value.code, captured.out) == (2, "")
+    _assert_isolation_usage_refusal(captured.err)
+
+
+@pytest.mark.parametrize("output", ["--plain", "--json"], ids=["text", "json"])
+@pytest.mark.parametrize("arguments", [
+    ("check", "--workspace", "model", "--config", "team-run.json", "--unknown", "untrusted-argument"),
+    ("check", "--workspace", "model"),
+    ("check", "--workspace", "model", "--config"),
+    ("--workspace", "model", "--unknown", "untrusted-argument", "check", "--config", "team-run.json"),
+], ids=["unknown-option", "missing-config", "missing-value", "parent"])
+def test_isolation_model_policy_usage_streams(capsys, arguments, output):
+    code = main(["team", "isolation", output, *arguments])
+    captured = capsys.readouterr()
+    assert (code, captured.out) == (2, '{\n  "error": "invalid_model_arguments"\n}\n')
+    _assert_isolation_usage_refusal(captured.err)
+
+
+def test_isolation_model_token_refuses_valid_syntax(capsys):
+    code = main(["team", "isolation", "check", "--workspace", "model", "--config", "team-run.json", "--json"])
+    captured = capsys.readouterr()
+    assert (code, captured.out, captured.err) == (2, '{\n  "error": "invalid_model_arguments"\n}\n', "")
+
+
+@pytest.mark.parametrize(("arguments", "parser_error"), [
+    (("check", "--workspace", "..", "--config", "queue"), False),
+    (("check", "--config", "queue", "--unknown", "untrusted-argument"), True),
+    (("--workspace", "queue", "--unknown", "untrusted-argument", "check", "--config", "team-run.json"), True),
+], ids=["workspace-spelling", "check-usage", "parent-usage"])
+def test_isolation_queue_token_refusal_streams(capsys, arguments, parser_error):
+    from aegis_core import __version__
+
+    code = main(["team", "isolation", "--json", *arguments])
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.out)
+    time.strptime(payload.pop("checked_at"), "%Y-%m-%dT%H:%M:%SZ")
+    assert payload == {
+        "schema": "aegis.team.queue.usage/v1",
+        "source": "aegis team queue usage",
+        "aegis_version": __version__,
+        "scope": {},
+        "refused": True,
+        "status": "refused",
+        "reason": "invalid_arguments",
+        "next_action": "Use the documented queue arguments and the revision returned by list.",
+        "exit_code": 2,
+    }
+    if parser_error:
+        _assert_isolation_usage_refusal(captured.err)
+    else:
+        assert captured.err == ""
+
+
+@pytest.mark.parametrize("root", ["home", "filesystem"])
+@pytest.mark.parametrize("source", ["explicit", "cwd"])
+def test_isolation_denied_workspace_root_with_json(fake_home, root, source):
+    import sys
+
+    from conftest import REPO_ROOT, run
+
+    home = fake_home.resolve()
+    if root == "home":
+        target, spelling = home, "~"
+        detail = f"{target} is the home directory; ~/.aegis is the user rule layer"
+    else:
+        target = Path(home.anchor)
+        spelling = str(target)
+        detail = f"{target} is the filesystem root"
+
+    argv = ["team", "isolation", "check", "--config", "team-run.json", "--json"]
+    if source == "explicit":
+        argv.extend(("--workspace", spelling))
+    result = run([sys.executable, "-B", "-m", "aegis_cli", *argv], timeout=15,
+                 cwd=target if source == "cwd" else REPO_ROOT,
+                 env={"HOME": str(home), "PYTHONPATH": REPO_ROOT, "PYTHONIOENCODING": "utf-8"})
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, "", f"Error: not an Aegis workspace ({detail}); run aegis init in a project\n")
