@@ -77,6 +77,7 @@ def boundary(function=_DECORATOR, *, checks=None):
     def decorate(target, /):
         require(inspect.isfunction(target))
         code = target.__code__
+        require(not (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)))
         names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
         require(bindings.keys() <= set(names))
         keywords = frozenset(names[code.co_posonlyargcount:])

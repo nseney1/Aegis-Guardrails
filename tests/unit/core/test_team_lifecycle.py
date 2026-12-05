@@ -630,6 +630,44 @@ def test_boundary_checks_call_shape_without_inference_from_parameter_names(core)
         assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
 
 
+def test_boundary_refuses_variadic_registration_and_allows_fixed_retry(core):
+    def variadic_positional(first, *extra):
+        pytest.fail("variadic target ran")
+
+    def variadic_keyword(first, **extra):
+        pytest.fail("variadic target ran")
+
+    def fixed(first, /, second=2, *, third, fourth=4):
+        return first, second, third, fourth
+
+    checked = []
+    checks = {name: checked.append for name in ("first", "second", "third", "fourth")}
+    decorate = core.boundary(checks={"first": checks["first"]})
+    concurrent = Barrier(2)
+
+    def refuse(target):
+        concurrent.wait(timeout=10)
+        for register in (core.boundary, decorate):
+            with pytest.raises(core.LifecycleRefusal) as caught:
+                register(target)
+            assert caught.value.as_dict() == core.LifecycleRefusal("invalid_record").as_dict()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(refuse, target) for target in (variadic_positional, variadic_keyword)]
+        for attempt in attempts:
+            attempt.result(timeout=10)
+
+    assert checked == []
+    assert decorate(fixed)(1, third=3) == (1, 2, 3, 4)
+    assert checked == [1]
+
+    checked.clear()
+    wrapped = core.boundary(fixed, checks=checks)
+    assert inspect.signature(wrapped) == inspect.signature(fixed)
+    assert wrapped(1, fourth=4, third=3, second=2) == (1, 2, 3, 4)
+    assert checked == [1, 4, 3, 2]
+
+
 @pytest.mark.parametrize("use_factory", [False, True], ids=["direct", "factory"])
 def test_boundary_refuses_unknown_checker_at_registration_and_allows_retry(core, use_factory):
     def accept(value):
@@ -928,6 +966,7 @@ def test_protected_decision_parity_and_recovery(decision, monkeypatch):
     reader, writer, invocation, command, hooks = decision
     first = writer.commit_decision(invocation, command)
     assert first["state"] == "recorded"
+    assert (first["code"], first["reason"]) == (None, "canonical decision recorded")
     recovered = writer.commit_decision(invocation, command)
     assert recovered["state"] == "recovered"
     assert recovered == legacy._decision_result(command, "recovered", receipt=first["receipt"])
@@ -957,6 +996,7 @@ def test_protected_target_changed_preserves_records_and_retry(decision, core, mo
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert {p.name: p.read_bytes() for p in original.iterdir()} == before
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original_publish)
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
@@ -972,6 +1012,7 @@ def test_policy_change_during_guard_refuses_publication(decision, monkeypatch):
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert len(list((reader.root / "events").iterdir())) == 1
     original.write_bytes(saved)
     hooks.clear()
@@ -1143,6 +1184,28 @@ def bootstrap(journal, core):
     return runtime, reservations, Guard(), port, enrollment, box
 
 
+@pytest.mark.parametrize(("code", "reason"), [
+    pytest.param("HOST_AUTHORITY_REFUSED", "current protected host authority is required", id="host-authority"),
+    pytest.param("PLAN_MISMATCH", "protected bootstrap plan does not match", id="plan-mismatch"),
+])
+def test_enrollment_refuses_mismatched_authority_or_plan(bootstrap, code, reason):
+    runtime, reservations, _, _, enrollment, box = bootstrap
+    supplied_runtime, supplied_plan = runtime, runtime.approved_plan_ref
+    if code == "HOST_AUTHORITY_REFUSED":
+        supplied_runtime = copy.copy(runtime)
+    else:
+        supplied_plan = {**supplied_plan, "sha256": "e" * 64}
+
+    with pytest.raises(writers_module.CanonicalGenesisError) as caught:
+        enrollment.initialize_reserved_genesis(supplied_runtime, reservations, supplied_plan)
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (code, reason)
+    assert not runtime.canonical_root.exists()
+
+    enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+    assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 1
+
+
 def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypatch):
     runtime, reservations, guard, port, enrollment, box = bootstrap
     writers = importlib.import_module("aegis_core.team_lifecycle_writers")
@@ -1157,6 +1220,10 @@ def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypa
         enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
     assert caught.value.code == "ROOT_ALREADY_EXISTS"
     assert caught.value.as_dict()["effect"] == "none"
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "ROOT_ALREADY_EXISTS", "protected canonical root already exists",
+    )
     writer = writers.ProtectedCanonicalBootstrapWriter(original_root, mailbox=box, host_authority=port, clock=lambda: NOW)
     first = writer.commit_initial_creation(guard, reservations[0])
     assert first["state"] == "recorded"
@@ -1281,6 +1348,8 @@ def test_protected_generator_body_refusals(protected_refusal_case, monkeypatch, 
         case.unknown if case.kind == "decision" else "CANONICAL_INVALID")
     assert answer["code"] == expected
     assert answer["state"] == ("unknown" if expected == case.unknown else "refused")
+    if expected == "too_large":
+        assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert "untrusted" not in json.dumps(answer)
     assert lifecycle_bytes(case.reader.root) == before
     assert case.call()["state"] == "recorded"
@@ -1515,6 +1584,11 @@ def test_enrollment_transaction_failure_preserves_unknown_root(bootstrap, monkey
     monkeypatch.setattr(store_module.Store, "read", original)
     assert (caught.value.code, caught.value.state, caught.value.effect) == (
         "GENESIS_PUBLICATION_UNKNOWN", "unknown", "possible")
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "GENESIS_PUBLICATION_UNKNOWN",
+        "canonical genesis may have been published; retain the original root and reservations",
+    )
     assert "untrusted" not in json.dumps(caught.value.as_dict())
     before = lifecycle_bytes(runtime.canonical_root)
     assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 0
@@ -1645,6 +1719,7 @@ def test_decision_preflight_size_refusal_has_no_effect(decision, monkeypatch):
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original)
     assert entered == [2]
     assert (answer["state"], answer["code"], answer["effect"]) == ("refused", "too_large", "none")
+    assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert lifecycle_bytes(reader.root) == before
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
 
@@ -2059,6 +2134,10 @@ def test_generated_state_sequences(decision, core, monkeypatch, budget, pytest_r
         with pytest.raises(writers_module.CanonicalGenesisError) as caught:
             enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
         assert caught.value.code == "POLICY_INVALID" and not runtime.canonical_root.exists()
+        refusal = caught.value.as_dict()
+        assert (refusal["code"], refusal["reason"]) == (
+            "POLICY_INVALID", "protected bootstrap evidence is invalid",
+        )
         runtime.accepted_plan = original
         for reservation, witness in zip(reservations, witnesses):
             reservation.witness = witness
