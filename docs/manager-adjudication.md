@@ -100,6 +100,12 @@ one provisional unresolved opportunity per served revision until the owner
 links it to a reviewed episode. Actions with no served rules have zero eligible
 opportunities.
 
+In the JSON from `verify`, private episode IDs appear as ordinals such as
+`[redacted-episode-1]`. Use the same ordinal to correlate rows for a private
+episode within one rendering. Ordinals follow the order in which private IDs
+first appear in the report and can change when row order changes. To compare
+reports or prepare a correction, use the reviewed label and its `decision_refs`.
+
 `by_revision` counts distinct reviewed episodes and provisional opportunities.
 `by_action` counts these within each action and served revision. In both,
 `eligible` is the sum of `tp`, `fp` and `unresolved`. The action's `covered`
