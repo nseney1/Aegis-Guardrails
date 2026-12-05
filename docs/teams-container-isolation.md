@@ -107,8 +107,9 @@ comparison, the check asks Podman for image metadata using the repository digest
 
 ## Interpret the check result
 
-The table covers results from the isolation check handler and usage errors from its nested
-`check` parser.
+The table covers results from the isolation check handler and errors raised by the `isolation`
+or `check` parser under ordinary argument handling. Command-specific policies can also emit a
+refusal before the handler runs.
 
 | Outcome | Exit | JSON with `--json` | Text without `--json` |
 | --- | --- | --- | --- |
@@ -129,16 +130,38 @@ directory can also cause a hold. The command exits `1`. With `--json`, read the 
 `message` field (`status` is `hold`) on stdout. In text mode, read the `Hold (...)` line on stderr.
 [Workspace hold regression](../tests/unit/cli/test_cli_team_isolation.py#L1143)
 
-An unusable pin, or a `--workspace` target or current directory that cannot be resolved, causes
-the command to exit `1`. Read the `Error:` line on stderr, even with `--json`.
-[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1173)
+An unusable pin or a target that cannot be resolved exits `1`. Without a pin, targeting the
+home directory or a filesystem root, either with `--workspace` or as the current directory,
+also exits `1`. These workspace errors write an `Error:` line to stderr and leave stdout empty,
+even with `--json`.
+[Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1174) ·
+[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1657)
 
 Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
 `--workspace --json` before `team` is missing the workspace value. The parser prints argparse
-usage and an error on stderr by default. If the arguments select a command-specific error policy,
-the refusal can arrive as JSON on stdout. Check both streams for the diagnostic.
-[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1189) ·
-[Command-specific parser regression](../tests/unit/cli/test_cli_team_isolation.py#L1208)
+usage and an error on stderr by default.
+[Top-level and team parser regressions](../tests/unit/cli/test_cli_team_isolation.py#L1190)
+
+The CLI selects command-specific policies from raw argument tokens before parsing. A standalone
+`model` token after `team` and before `--` can select the model policy, even as an option value.
+A standalone `queue` token after `team` can select the queue policy, whose scan also looks past
+`--`. The following outcomes apply when the invocation selects only the named policy, with or
+without `--json`.
+
+- With the model policy, a syntactically valid check such as one with `--workspace model`
+  exits `2` before workspace resolution. Stdout contains `{"error":"invalid_model_arguments"}`
+  as JSON and stderr is empty. If the `isolation` or `check` parser raises a usage error,
+  stdout contains the same model refusal and stderr contains the fixed isolation usage JSON from
+  the table.
+  [Model policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1612) ·
+  [Valid syntax regression](../tests/unit/cli/test_cli_team_isolation.py#L1619)
+- With the queue policy, a syntactically valid check can exit `2` before workspace resolution if
+  its `--workspace` spelling fails queue validation. For example, `--config queue` selects
+  the policy and `--workspace ..` fails validation. Stdout contains queue usage JSON with
+  schema `aegis.team.queue.usage/v1` and reason `invalid_arguments`, and stderr is empty. If the
+  `isolation` or `check` parser raises a usage error, stdout contains the queue refusal and
+  stderr contains the fixed isolation usage JSON from the table.
+  [Queue policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1630)
 
 ## Owner declarations for capability reports
 

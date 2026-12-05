@@ -99,6 +99,91 @@ def assert_refusal(caught, reason):
     assert "private-marker" not in str(error)
 
 
+def test_rollout_recovery_keeps_observed_locations_and_witnesses(make_store):
+    readers = (rollout.inspect_codex, events.exec_events, events.multi_agent_state)
+    start = event("task_started", turn_id="current")
+    context = {"type": "turn_context", "payload": {"turn_id": "current"}}
+    command = event("exec_command_end", command="echo sample", exit_code=0)
+    patch_event = event("patch_apply_end", success=True, changes={"sample.txt": {}})
+    catalog = response("additional_tools", tools=[{"name": "spawn_agent"}])
+    patch_call = response("function_call", name="apply_patch", call_id="patch",
+                          arguments="*** Add File: sample.txt")
+    patch_result = response("function_call_output", call_id="patch", output="Success")
+    nested = "[" * 300 + '"private-marker"' + "]" * 300
+    bad_call = response("function_call", name="apply_patch", call_id="patch", arguments=nested)
+    bad_output = response("function_call_output", call_id="patch", output=nested)
+    cases = [
+        ("start", readers[:2], (META, {}, event("task_started", turn_id=["private-marker"])), 3),
+        ("command", (events.exec_events,), (META, event("exec_command_end", command=[])), 2),
+        ("patch", (events.exec_events,), (META, {}, {}, event("patch_apply_end", success="private-marker")), 4),
+        ("typed-item", (events.exec_events,), (META, event("item_completed", item={"type": "CommandExecution"})), 2),
+        ("stream-item", (events.exec_events,), (META, {"type": "item.completed", "item": {"type": "file_change"}}), 2),
+        ("metadata-shape", readers, (META, {}, {"type": "session_meta", "payload": ["private-marker"]}), 3),
+        ("catalog", (events.multi_agent_state,),
+         (META, response("additional_tools", tools=[{"name": "private-marker", "type": "namespace", "tools": [0]}])), 2),
+        ("patch-unpaired", (events.exec_events,), (META, bad_call, {}), 2),
+        ("patch-paired-input", (events.exec_events,), (META, bad_call, {}, patch_result), 2),
+        ("patch-paired-output", (events.exec_events,), (META, patch_call, {}, bad_output), 4),
+    ]
+
+    def assert_recovery(reader, path, line, action, cause=None):
+        with pytest.raises(rollout.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+            reader(path, CID)
+        error = caught.value
+        assert error.as_dict() == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                                   "reason": "invalid_record", "next_action": action}
+        assert error.line == line and error.cause == cause
+        assert "private-marker" not in json.dumps(error.as_dict())
+
+    def observe(case):
+        name, affected, rows, line = case
+        path = write_rollout(make_store, *rows, name=f"private-marker-{name}.jsonl")
+        before = path.read_bytes()
+        action = f"Restore a valid native rollout record at line {line} from trusted evidence, then retry."
+        for reader in affected:
+            assert_recovery(reader, path, line, action)
+        assert path.read_bytes() == before
+        write_rollout(make_store, META, start, context, command, patch_event, patch_call, patch_result, catalog,
+                      name=path.name)
+        for reader in affected:
+            actual = reader(path, CID)
+            expected = getattr(legacy, reader.__name__)(path, CID)
+            assert json.dumps(actual, sort_keys=True).encode() == json.dumps(expected, sort_keys=True).encode()
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        list(workers.map(observe, cases, timeout=15))
+
+    for metadata, cause, line, action in (
+        ((), "missing_metadata", None, "Restore session metadata from trusted rollout evidence, then retry."),
+        (({"type": "session_meta", "payload": {"id": ["private-marker"]}},), "missing_metadata", 2,
+         "Restore session metadata from trusted rollout evidence, then retry."),
+        (({"type": "session_meta", "payload": {"id": "private-marker"}}, META), "session_mismatch", 2,
+         "Select the rollout for the requested session, then retry."),
+    ):
+        path = write_rollout(make_store, {}, *metadata, start, event("task_complete"))
+        for reader in readers:
+            assert_recovery(reader, path, line, action, cause)
+        assert events.multi_agent_state(path) == legacy.multi_agent_state(path)
+
+    def observe_turn(case):
+        terminal, cause, action = case
+        tail = (event(terminal),) if terminal else ()
+        stale = {"type": "turn_context", "payload": {"turn_id": "private-marker-stale"}}
+        path = write_rollout(make_store, META, start, stale, *tail, name=f"{cause}.jsonl")
+        assert_recovery(rollout.inspect_codex, path, 3, action, cause)
+        write_rollout(make_store, META, start, context, *tail, name=path.name)
+        assert rollout.inspect_codex(path, CID) == legacy.inspect_codex(path, CID)
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        list(workers.map(observe_turn, (
+            (None, "pending_context", "Wait for the current turn context to be recorded, then retry."),
+            ("task_complete", "completed_context",
+             "The turn completed. Restore its matching context from trusted rollout evidence, then retry."),
+            ("turn_aborted", "aborted_context",
+             "The turn was aborted. Restore its matching context from trusted rollout evidence, then retry."),
+        ), timeout=15))
+
+
 def script_diagnostic(reason):
     return {
         "tool": "exec", "reason": reason, "code": 2,
