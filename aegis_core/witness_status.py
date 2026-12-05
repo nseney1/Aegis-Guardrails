@@ -116,11 +116,11 @@ def assess_test_run(tests: object, *, suite: bool = False) -> _TestAssessment:
     expected_evidence = exit_code == 0 and passed > 0 and failed == 0
     evidence = tests.get("evidence", None if suite else expected_evidence)
     consistent = consistent and evidence is expected_evidence
-    if failed and exit_code != 5:
+    if failed:
         return _TestAssessment("failed_tests", not consistent)
     if not consistent:
         return _TestAssessment("incomplete_report", True)
-    if not passed or exit_code == 5:
+    if not passed:
         return _TestAssessment("no_tests_passed", True)
     return _TestAssessment("nonzero_exit" if exit_code else "")
 

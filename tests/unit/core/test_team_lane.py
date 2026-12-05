@@ -61,17 +61,23 @@ def _require_tools():
         pytest.skip("requires git")
 
 
-def _init_git(root):
+def _init_git(root, *, reftable=False):
     root.mkdir()
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    command = ["git", "init", "-q"]
+    if reftable:
+        command.append("--ref-format=reftable")
+    result = subprocess.run([*command, str(root)], capture_output=True, timeout=20)
+    if reftable and b"unknown option" in result.stderr and b"ref-format" in result.stderr:
+        pytest.skip("requires Git with reftable support")
+    result.check_returncode()
     return root
 
 
 @pytest.fixture
 def make_repo(tmp_path):
-    def build(lanes=True):
+    def build(lanes=True, *, reftable=False):
         _require_tools()
-        root = _init_git(tmp_path / "foreign")
+        root = _init_git(tmp_path / "foreign", reftable=reftable)
         assert root.resolve() != CHECKOUT
         aegis = root / ".aegis"
         aegis.mkdir()
@@ -1171,8 +1177,8 @@ def test_symbolic_lease_installed_after_git_census_refuses_before_blob(make_repo
     read_object = team_lane._read_lease_object
     installed = []
 
-    def replace_after_census(path, arguments, limit):
-        raw = bounded_git(path, arguments, limit)
+    def replace_after_census(path, arguments, limit, **options):
+        raw = bounded_git(path, arguments, limit, **options)
         if arguments[0] == "for-each-ref" and not installed:
             subprocess.run(["git", "-C", str(root), "symbolic-ref", symbolic, "refs/other/missing"], check=True)
             installed.append(True)
@@ -1258,3 +1264,99 @@ def test_loose_ref_scan_bounds_skipped_entries_before_blob_reads(make_repo, monk
     monkeypatch.setattr(team_lane, "_read_lease_object", read_object)
     assert team_lane.status(root, "east", now=105)["lane"]["lease_state"] == "unreadable"
     assert (_aegis_bytes(root), _refs(root), lock.read_bytes()) == before
+
+
+def test_lane_list_requires_files_ref_storage_before_blob_reads(make_repo, monkeypatch):
+    root = make_repo()
+    lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
+    bounded_git = team_lane._bounded_git
+    read_object = team_lane._read_lease_object
+    reads = []
+    censuses = []
+    outcome = None
+
+    def observe_git(path, arguments, limit, **options):
+        if censuses and arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
+            if outcome == "unreadable":
+                config = root / ".git" / "config"
+                saved = config.with_name("config.saved")
+                config.rename(saved)
+                config.mkdir()
+                try:
+                    return bounded_git(path, arguments, limit, **options)
+                finally:
+                    config.rmdir()
+                    saved.rename(config)
+            if isinstance(outcome, gitsafe.GitError):
+                raise outcome
+            if outcome is not None:
+                return outcome
+        result = bounded_git(path, arguments, limit, **options)
+        if arguments[0] == "for-each-ref":
+            censuses.append(True)
+        return result
+
+    def read(path, oid, limit):
+        reads.append(oid)
+        return read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_bounded_git", observe_git)
+    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+    before = _aegis_bytes(root), _refs(root)
+    for outcome in (b"reftable\0", b"", b"files\nreftable\0",
+                    gitsafe.GitError("private diagnostic", code="git_output_limit"),
+                    gitsafe.GitError("private diagnostic", code="git_timeout")):
+        censuses.clear()
+        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+        assert censuses == [True]
+        assert reads == []
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+    outcome = "unreadable"
+    censuses.clear()
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    assert reads == []
+    outcome = None
+    listed = _index(team_lane.list_lanes(root, now=105))["east"]
+    exact = team_lane.status(root, "east", now=105)["lane"]
+    assert listed == exact
+    assert exact["lease_state"] == "live"
+    assert reads == [lease.oid, lease.oid]
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
+def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
+    root = make_repo(reftable=True)
+    lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
+    read_object = team_lane._read_lease_object
+    reads = []
+
+    def read(path, oid, limit):
+        reads.append(oid)
+        return read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+    before = _aegis_bytes(root), _refs(root)
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    assert reads == []
+    assert team_lane.status(root, "east", now=105)["lane"]["lease_oid"] == lease.oid
+    assert reads == [lease.oid]
+    reads.clear()
+
+    target = "refs/other/missing"
+    for lane in ("north", "unconfigured"):
+        ref = team.lane_ref(lane)
+        command = ["git", "-C", str(root), "symbolic-ref"]
+        subprocess.run([*command, ref, target], check=True, timeout=20)
+        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+        _assert_refusal(team_lane.status(root, lane, now=105), "queue_io_unavailable", "status")
+        assert reads == []
+        assert subprocess.check_output([*command, "--no-recurse", ref], timeout=20).strip() == target.encode()
+        subprocess.run([*command, "--delete", ref], check=True, timeout=20)
+
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    assert reads == []
+    assert team_lane.status(root, "north", now=105)["lane"]["lease_state"] == "absent"
+    _assert_refusal(team_lane.status(root, "unconfigured", now=105), "lane_absent", "status")
+    assert reads == []
+    assert (_aegis_bytes(root), _refs(root)) == before

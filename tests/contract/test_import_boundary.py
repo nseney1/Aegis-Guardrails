@@ -133,6 +133,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_jobs_recipes": 0,
     "aegis_core.team_jobs_source": 0,
     "aegis_core.team_land_plan": 0,
+    "aegis_core.team_landing": 2,
     "aegis_core.team_lane": 3,
     "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,

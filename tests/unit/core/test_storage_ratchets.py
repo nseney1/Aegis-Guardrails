@@ -151,6 +151,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_jobs_source.py", "_seal_export"): "TA-5b descriptor chmod to seal the owned staged export directories.",
     ("aegis_core/team_jobs_source.py", "_staged_export"): "TA-5b exclusive stage and target reservation, descriptor-relative publish and own-name rollback in the held owner export parent.",
     ("aegis_core/team_jobs_source.py", "_write_file"): "TA-5b exclusive staged file open and bounded descriptor writes for committed bytes or fixed Git stub.",
+    ("aegis_core/team_landing.py", "_publish"): "BL-16-L5 publishes the private 0o600 landing document by descriptor-relative no-follow replacement under team_queue.locked and appends immutable checkpoints from the held state directory.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
