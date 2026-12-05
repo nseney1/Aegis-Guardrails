@@ -828,6 +828,7 @@ def test_initial_writer_rechecks_identity_and_preserves_original_receipt(genesis
     with runtime.authority.initial_creation_fence(runtime, runtime.plan_data, root) as guard:
         outcome = writer.commit_initial_creation(guard, root)
     assert outcome["receipt"] is None and runtime.active_guard is None
+    assert outcome["next_action"] == "Reconcile original canonical evidence before retrying."
     published = site != "transaction-entry"
     _, state = reader.load()
     if published:
@@ -941,6 +942,10 @@ def test_new_initial_writer_rechecks_target_after_prepare(genesis_journal, monke
         guard.require_initial_identity_current(root)
     assert (result["state"], result["effect"], result["code"], result["receipt"]) == (
         "refused", "none", "HOST_AUTHORITY_REFUSED", None)
+    assert result["reason"] == "current protected INITIAL authority is required"
+    assert result["next_action"] == (
+        "Check with the owner for an original INITIAL receipt, then confirm a current "
+        "reservation before creating a new INITIAL intent.")
     assert reader.load()[1] == before
     assert runtime.active_guard is None
 
@@ -950,11 +955,13 @@ def test_new_initial_writer_rechecks_target_after_prepare(genesis_journal, monke
     with runtime.authority.initial_creation_fence(runtime, runtime.plan_data, root) as guard:
         retry = writer.commit_initial_creation(guard, root)
     assert (retry["state"], retry["receipt"]["sequence"]) == ("recorded", before["sequence"] + 1)
+    assert "next_action" not in retry
 
 
 def test_initial_writer_is_uncertain_from_publication_attempt(genesis_journal):
     class FailingWriter(writers.ProtectedCanonicalBootstrapWriter):
         def publish_record(self, record):
+            root.stage = "issued"
             raise OSError("publication interrupted")
 
     runtime, root, reader, options = genesis_journal
@@ -964,8 +971,10 @@ def test_initial_writer_is_uncertain_from_publication_attempt(genesis_journal):
         result = writer.commit_initial_creation(guard, root)
     assert (result["state"], result["effect"], result["code"], result["receipt"]) == (
         "unknown", "possible", "INITIAL_CREATION_PUBLICATION_UNKNOWN", None)
+    assert result["next_action"] == "Reconcile original canonical evidence before retrying."
     assert reader.load()[1] == before
     assert runtime.active_guard is None
+    root.stage = "reserved"
     retry = writers.ProtectedCanonicalBootstrapWriter(reader.root, **options)
     with runtime.authority.initial_creation_fence(runtime, runtime.plan_data, root) as guard:
         created = retry.commit_initial_creation(guard, root)
@@ -982,6 +991,8 @@ def test_initial_writer_allows_issued_sibling_and_recovers_original(genesis_jour
     with runtime.authority.initial_creation_fence(runtime, runtime.plan_data, root) as guard:
         created = writer.commit_initial_creation(guard, root)
     assert (created["state"], created["receipt"]["sequence"]) == ("recorded", 2)
+    assert (created["effect"], created["code"]) == ("canonical_initial_creation", None)
+    assert "next_action" not in created
     before = reader.load()[1]
     if target_status == "issued":
         root.stage = "issued"
@@ -991,6 +1002,8 @@ def test_initial_writer_allows_issued_sibling_and_recovers_original(genesis_jour
     with runtime.authority.initial_creation_fence(runtime, runtime.plan_data, root) as guard:
         retry = writer.commit_initial_creation(guard, root)
     assert (retry["state"], retry["receipt"]) == ("recovered", created["receipt"])
+    assert (retry["effect"], retry["code"]) == ("none", None)
+    assert "next_action" not in retry
     assert reader.load()[1] == before
     assert runtime.active_guard is None
 

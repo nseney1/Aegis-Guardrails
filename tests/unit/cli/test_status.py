@@ -460,6 +460,35 @@ def test_status_distinguishes_runner_error_from_case_failure(witness_receipt, ca
     assert "runner" in result["next_action"]
 
 
+@pytest.mark.parametrize("shape", ["aggregate", "per-language"])
+@pytest.mark.parametrize("updates,expected", [
+    pytest.param({"passed": 1, "failed": 5}, "tests_failed", id="failed-cases"),
+    pytest.param({"passed": 2}, "tests_runner_error", id="runner-error"),
+    pytest.param({"passed": 0, "collected": 0}, "tests_incomplete", id="zero-collection"),
+    pytest.param({"timed_out": True}, "tests_incomplete", id="timeout"),
+    pytest.param({"complete": False}, "tests_incomplete", id="incomplete"),
+    pytest.param({"evidence": True}, "tests_incomplete", id="nonzero-with-evidence"),
+    pytest.param({"exit": 0, "evidence": True}, "report_unknown", id="clean-with-evidence"),
+])
+def test_status_classifies_exit_five_from_observed_cases(witness_receipt, capsys, shape, updates, expected):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = dict(check["tests"], exit=5, timed_out=False, evidence=False)
+    tests.update(updates)
+    if shape == "per-language":
+        tests["languages"] = [dict(tests, language="ts")]
+    check.update(passed=tests["exit"] == 0, tests=tests)
+    ledger.append_rows(repo.root, [check])
+    before = hv.ledger_path(repo.root).read_bytes()
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == expected
+    assert result["check"] == check["id"] and result["tree"] == check["tree"]
+    assert f"Rule witness [{expected}]" in _witness_status(repo, capsys)
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
 @pytest.mark.parametrize("field", ["env_class", "head"])
 def test_status_refuses_malformed_projection_history(witness_receipt, capsys, field):
     from aegis_core.telemetry_engine import ledger
