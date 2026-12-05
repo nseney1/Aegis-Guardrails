@@ -168,7 +168,7 @@ generic object merge: the repository layer may only narrow them. See
 
 | Section | Area | Fields |
 | --- | --- | --- |
-| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family |
+| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
@@ -206,6 +206,24 @@ Every role accepting `pinned_family` requires a single-family host chain; pinned
 review lenses also refuse transitive review fallbacks that change family.
 Per-host usage is never summed; the host commands read configured usage through
 the adapter interface described below.
+
+The core review scheduler uses two optional repository settings:
+
+- `policy.review.vote_deadline_s` is the elapsed-time limit of one vote attempt.
+  It accepts integers from 1 to 86,400 seconds and defaults to 3,600. An
+  attempt still unfinished at its deadline is incomplete. A matching terminal
+  record releases the reservation and preserves any completed writer handoff.
+- `policy.review.recurrence_threshold` accepts integers from 1 to 100 and
+  defaults to 2. It counts distinct recorded passes of the same finding class
+  on one lineage before the scheduler records a measured comparison for a
+  coordinator decision to retain, replace, or retire the approach.
+
+The scheduler applies these defaults when a key is absent from the resolved
+profile. It uses the configured lens order, live capacity and actual reviewer
+family, retaining one slot for independent correctness when capacity is
+contested. Among eligible waiters it serves the oldest first and records the
+wait, skipped routes and actual reviewer. The caller supplies trusted terminal
+records and owns the scheduling state between calls.
 
 The signature floor always includes `main`, and rulings stay with the owner.
 All shipped presets retain `combined-full` and a full gate; the repository
