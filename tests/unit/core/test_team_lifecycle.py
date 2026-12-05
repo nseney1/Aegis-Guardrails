@@ -630,6 +630,44 @@ def test_boundary_checks_call_shape_without_inference_from_parameter_names(core)
         assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
 
 
+def test_boundary_refuses_variadic_registration_and_allows_fixed_retry(core):
+    def variadic_positional(first, *extra):
+        pytest.fail("variadic target ran")
+
+    def variadic_keyword(first, **extra):
+        pytest.fail("variadic target ran")
+
+    def fixed(first, /, second=2, *, third, fourth=4):
+        return first, second, third, fourth
+
+    checked = []
+    checks = {name: checked.append for name in ("first", "second", "third", "fourth")}
+    decorate = core.boundary(checks={"first": checks["first"]})
+    concurrent = Barrier(2)
+
+    def refuse(target):
+        concurrent.wait(timeout=10)
+        for register in (core.boundary, decorate):
+            with pytest.raises(core.LifecycleRefusal) as caught:
+                register(target)
+            assert caught.value.as_dict() == core.LifecycleRefusal("invalid_record").as_dict()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(refuse, target) for target in (variadic_positional, variadic_keyword)]
+        for attempt in attempts:
+            attempt.result(timeout=10)
+
+    assert checked == []
+    assert decorate(fixed)(1, third=3) == (1, 2, 3, 4)
+    assert checked == [1]
+
+    checked.clear()
+    wrapped = core.boundary(fixed, checks=checks)
+    assert inspect.signature(wrapped) == inspect.signature(fixed)
+    assert wrapped(1, fourth=4, third=3, second=2) == (1, 2, 3, 4)
+    assert checked == [1, 4, 3, 2]
+
+
 @pytest.mark.parametrize("use_factory", [False, True], ids=["direct", "factory"])
 def test_boundary_refuses_unknown_checker_at_registration_and_allows_retry(core, use_factory):
     def accept(value):
