@@ -533,14 +533,18 @@ _INITIAL_REASONS = {
 }
 
 
-def _initial_result(state, *, code=None, cid=None, event_id=None, receipt=None):
+def _initial_result(state, *, code=None, cid=None, event_id=None, receipt=None, stale_reservation=False):
+    next_action = "Reconcile original canonical evidence before retrying."
+    if stale_reservation:
+        next_action = ("Check with the owner for an original INITIAL receipt, then confirm a current "
+                       "reservation before creating a new INITIAL intent.")
     return {"schema": "aegis.initial-creation-result/v1", "state": state,
             "effect": {"recorded": "canonical_initial_creation", "recovered": "none",
                        "refused": "none", "unknown": "possible"}[state],
             "code": code, "reason": _INITIAL_REASONS[code] if code else None,
             "actor_cid": cid, "event_id": event_id, "receipt": copy.deepcopy(receipt),
             "native_qualified": False,
-            **({"next_action": "Reconcile original canonical evidence before retrying."} if code else {})}
+            **({"next_action": next_action} if code else {})}
 
 
 def _initial_creation_envelope(policy, snapshot, witness):
@@ -563,8 +567,9 @@ class ProtectedCanonicalBootstrapWriter(_ProtectedWriter):
             return domain.LifecycleRefusal("unqualified").as_dict()
         possible, cid, identifier = False, None, None
 
-        def refused(code):
-            return _initial_result("refused", code=code, cid=cid, event_id=identifier)
+        def refused(code, *, stale_reservation=False):
+            return _initial_result("refused", code=code, cid=cid, event_id=identifier,
+                                   stale_reservation=stale_reservation)
 
         try:
             if (type(bootstrap_guard) is not host.InitialCreationGuard
@@ -611,9 +616,10 @@ class ProtectedCanonicalBootstrapWriter(_ProtectedWriter):
                     answer = _initial_result("recorded", cid=cid, event_id=identifier, receipt=receipt)
             bootstrap_guard.require_initial_identity_current(reserved_enrollment)
             return answer
-        except host.HostAuthorityError:
+        except host.HostAuthorityError as exc:
             if not possible:
-                return refused("HOST_AUTHORITY_REFUSED")
+                stale = type(exc) is getattr(host, "InitialReservationStale", None)
+                return refused("HOST_AUTHORITY_REFUSED", stale_reservation=stale)
         except InitialBootstrapMissing:
             if not possible:
                 return refused("INITIAL_GENESIS_REQUIRED")
