@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from textwrap import indent
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -370,3 +371,69 @@ def test_record_distinguishes_runner_exit_after_passing_cases(tmp_path, capsys):
     assert rc == 1 and doc["check"]["tests"]["passed"] > 0
     assert doc["check"]["tests"]["failed"] == 0 and doc["check"]["tests"]["exit"] == 2
     assert doc["qualification"]["code"] == "tests_runner_error"
+
+
+@needs_git
+@pytest.mark.parametrize("language", ["aggregate", "ts"])
+@pytest.mark.parametrize("passed,failed,reason,code", [
+    pytest.param(1, 5, "failed_tests", "tests_failed", id="failed-cases"),
+    pytest.param(2, 0, "nonzero_exit", "tests_runner_error", id="runner-error"),
+])
+def test_record_classifies_exit_five_from_observed_cases(tmp_path, capsys, language, passed, failed, reason, code):
+    if language == "ts" and not hv.hermetic_pytest_ok():
+        pytest.skip("needs pytest in the hermetic interpreter")
+    repo = hv.make_project(tmp_path, runner=None, real_tests=language == "ts")
+    test_file = "tests/app.test.ts"
+    suite = ET.Element("testsuite", name="fixture", file=test_file, tests=str(passed + failed), failures=str(failed))
+    for index in range(passed + failed):
+        case = ET.SubElement(suite, "testcase", name=f"test_{index}")
+        if index >= passed:
+            ET.SubElement(case, "failure")
+    report = ET.tostring(suite, encoding="unicode")
+    repo.write("run_checks.py", "from pathlib import Path\nimport sys\n"
+               f"Path(sys.argv[1]).write_text({report!r}, encoding='utf-8')\nraise SystemExit(5)\n")
+    if language == "ts":
+        repo.write(test_file, "// Native fixture\n")
+        (repo.root / "node_modules").mkdir()
+        hv.write_user_config(repo.home.path, tests={
+            "languages": {"ts": {"command": [sys.executable, "run_checks.py", "{junit}"]}},
+        })
+    else:
+        hv.use_stub_runner(repo.home.path)
+
+    rc, out = _run(repo, capsys, "--tests", "--json")
+    document = json.loads(out.out)
+    assert rc == 1 and document["status"] == "recorded" and document["check"]["passed"] is False
+    assert all(document[key] for key in ENVELOPE)
+    tests = document["check"]["tests"]
+    label = "tests"
+    if language == "ts":
+        runs = {run["language"]: run for run in tests["languages"]}
+        assert runs["python"]["evidence"] is True and runs["ts"]["evidence"] is False
+        tests = runs["ts"]
+        label = "tests[ts]"
+    assert (tests["exit"], tests["passed"], tests["failed"], tests["complete"]) == (5, passed, failed, True)
+    assert document["qualification"]["code"] == code
+    assert document["qualification"]["check"] == document["check"]["id"]
+
+    rc, out = _run(repo, capsys, "--tests")
+    assert rc == 1 and f"  {label}: {reason}\n" in out.out
+    assert f"Rule witness [{code}]" in out.out
+
+
+@needs_git
+def test_record_keeps_pytest_zero_collection_as_no_tests_passed(tmp_path, capsys):
+    if not hv.hermetic_pytest_ok():
+        pytest.skip("needs pytest in the hermetic interpreter")
+    repo = hv.make_project(tmp_path, runner=None)
+
+    rc, out = _run(repo, capsys, "--tests", "--json")
+    document = json.loads(out.out)
+    tests = document["check"]["tests"]
+    assert rc == 1 and document["status"] == "recorded"
+    assert (tests["exit"], tests["collected"], tests["passed"], tests["failed"]) == (5, 0, 0, 0)
+    assert tests["complete"] is True and document["qualification"]["code"] == "tests_incomplete"
+
+    rc, out = _run(repo, capsys, "--tests")
+    assert rc == 1 and "  tests: no_tests_passed\n" in out.out
+    assert "Rule witness [tests_incomplete]" in out.out
