@@ -307,6 +307,8 @@ def test_binding_common_lock_symlink_refuses_without_redirect_and_retries(make_s
     lock = common / "aegis-writer.lock"
     outside = tmp_path / "outside-common-lock"
     outside.write_bytes(b"KEEP")
+    assert not lock.is_symlink() and lock.is_file()
+    lock.unlink()
     symlink_or_skip(outside, lock)
     refused = binding.bind(binding_home, make_store, "alpha", os.getpid())
     assert (refused["status"], refused.get("code")) == ("refused", "lease_unavailable"), refused
@@ -1002,8 +1004,8 @@ def test_crash_and_lease_state_matrix(make_store, monkeypatch, record_property, 
             raise OSError("injected after release")
         return result
 
-    def writing(root, intent):
-        original_write(root, intent)
+    def writing(state_root, intent):
+        original_write(state_root, intent)
         if armed[0] and phase == "after-receipt":
             raise OSError("injected after receipt")
 
@@ -3131,16 +3133,72 @@ def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, mo
     assert not receipt_path(make_store, state["items"]["ONE"]["revision"]).exists()
 
 
+@pytest.mark.parametrize("metric", ["released", "queue_unclaim"])
+@pytest.mark.parametrize("phase", ["publication", "transaction", "cleanup"])
+def test_unclaim_refusal_keeps_observed_metrics_failure(make_store, monkeypatch, metric, phase):
+    revision, oid = held(make_store)
+    attempts = []
+    fail = [True]
+    write, read_ref = queue.atomic_write_bytes, gitsafe.read_ref
+
+    def append(root, kind, result, detail):
+        attempts.append(result)
+        if result == metric:
+            return OSError("token=private-value\nmetrics failed")
+        return events.try_append(root, kind, result, detail)
+
+    def publish(path, raw, **kwargs):
+        if fail[0] and metric in attempts and "unclaim" not in json.loads(raw):
+            raise OSError("token=private-value\npublication failed")
+        return write(path, raw, **kwargs)
+
+    def observe_ref(root, name, **kwargs):
+        if fail[0] and metric in attempts and name == team.lane_ref("alpha"):
+            return oid
+        return read_ref(root, name, **kwargs)
+
+    def unlink(name, **kwargs):
+        if fail[0] and metric in attempts and name.endswith(".json"):
+            raise OSError("token=private-value\ncleanup failed")
+        return os.unlink(name, **kwargs)
+
+    monkeypatch.setattr(team_claims, "events", SimpleNamespace(try_append=append))
+    if phase == "publication":
+        monkeypatch.setattr(queue, "atomic_write_bytes", publish)
+    elif phase == "transaction":
+        monkeypatch.setattr(team_claims, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "read_ref": observe_ref}))
+    else:
+        monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+
+    result = unclaim(make_store, revision)
+    assert metric in attempts and result["refused"] and result["status"] == "refused", result
+    if phase == "cleanup":
+        assert (result["reason"], result["exit_code"]) == ("queue_io_unavailable", 1), result
+    elif phase == "publication":
+        _assert_recovery_cause(result, "queue_io_unavailable")
+    else:
+        _assert_recovery_cause(result, "unclaim_lease_refused", lane="alpha", lease_oid=oid)
+    assert "private-value" not in json.dumps(result)
+    assert result.get("warnings") == [{
+        "refused": True, "reason": "event_not_recorded",
+        "next_action": "Ask the coordinator to check the events log; list before retrying this completed mutation."}]
+
+    fail[0] = False
+    retry = unclaim(make_store, revision)
+    assert retry["exit_code"] == 0 and retry["item"]["state"] == "queued", retry
+    assert "warnings" not in retry and attempts.count(metric) == 1
+
+
 def test_racing_exclusive_receipt_create_never_overwrites(make_store, monkeypatch):
     revision, oid = held(make_store)
     write = team_claims._write_receipt
     retained = []
 
-    def another_creator(root, intent):
-        write(root, intent)
-        target = receipt_path(root, intent["to_revision"])
+    def another_creator(state_root, intent):
+        write(state_root, intent)
+        target = receipt_path(make_store, intent["to_revision"])
         retained.append((target, target.read_bytes()))
-        write(root, intent)
+        write(state_root, intent)
 
     monkeypatch.setattr(team_claims, "_write_receipt", another_creator)
     result = unclaim(make_store, revision)
@@ -3184,6 +3242,41 @@ def test_repeated_final_interruptions_and_claims_leave_no_orphan_receipts(make_s
         assert claimed["exit_code"] == 0, claimed
         assert sorted(target.parent.iterdir()) == []
         revision = claimed["item"]["revision"]
+
+
+def test_release_of_claimed_row_ignores_unreadable_receipt_store(make_store):
+    revision, _ = held(make_store)
+    store = receipt_path(make_store, revision).parent
+    store.write_bytes(b"unreadable as a directory")
+    released = queue.release(make_store, "ONE", expect=revision, lane="alpha", now=103, caller="owner")
+    assert released["exit_code"] == 0 and released["item"]["state"] == "queued", released
+    assert store.read_bytes() == b"unreadable as a directory"
+
+
+def test_claim_flushes_receipt_directory_even_when_queued_receipt_is_missing(make_store, monkeypatch):
+    revision, _ = held(make_store)
+    completed = unclaim(make_store, revision)
+    assert completed["exit_code"] == 0, completed
+    token = completed["item"]["revision"]
+    target = receipt_path(make_store, token)
+    assert not target.exists()
+    directory = target.parent.stat()
+    path = make_store / ".aegis/state/team-queue.json"
+    before = path.read_bytes()
+
+    def fail_receipt_flush(fd):
+        candidate = os.fstat(fd)
+        if (candidate.st_dev, candidate.st_ino) == (directory.st_dev, directory.st_ino):
+            raise OSError("token=private-value")
+        return os.fsync(fd)
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "fsync": fail_receipt_flush}))
+    refused = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert refused["exit_code"] == 1 and refused["reason"] == "queue_io_unavailable", refused
+    assert path.read_bytes() == before and "private-value" not in json.dumps(refused)
+    monkeypatch.setattr("aegis_core.storage_confined.os", os)
+    assert queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")["exit_code"] == 0
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("fault", ["unlink", "fsync"])

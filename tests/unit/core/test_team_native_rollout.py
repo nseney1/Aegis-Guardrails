@@ -205,6 +205,58 @@ def test_malformed_rollout_line_is_safe_and_local_to_each_read(make_store):
         list(pool.map(check, cases, timeout=10))
 
 
+@pytest.mark.parametrize("mismatch", [False, True], ids=["missing", "mismatched"])
+@pytest.mark.parametrize("terminal,action", [
+    (None, "Wait for the current turn context to be recorded, then retry."),
+    ("task_complete", "The turn completed. Restore its matching context from trusted rollout evidence, then retry."),
+    ("turn_aborted", "The turn was aborted. Restore its matching context from trusted rollout evidence, then retry."),
+])
+def test_missing_context_recovers_according_to_the_current_turn(make_store, mismatch, terminal, action):
+    metadata = {"type": "session_meta", "payload": {"id": CID}}
+    turn = "private-marker-current"
+    # A previously completed turn and its context must not supply the current advice.
+    rows = [metadata, event("task_started", turn_id="prior"), context(turn_id="prior"),
+            event("task_complete", turn_id="prior"), event("task_started", turn_id=turn),
+            event("turn_aborted", turn_id="prior")]
+    if mismatch:
+        rows.append(context(turn_id="private-marker-stale"))
+    line = len(rows) if mismatch else None
+    if terminal:
+        rows.append(event(terminal, turn_id=turn))
+    path = write_rollout(make_store, rows)
+    original = path.read_bytes()
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        core.inspect_codex(path, CID)
+    assert caught.value.line == line
+    assert caught.value.as_dict() == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                                     "reason": "invalid_record", "next_action": action}
+    assert "private-marker" not in json.dumps(caught.value.as_dict())
+    assert path.read_bytes() == original
+    path = write_rollout(make_store, [*rows, context(turn_id=turn)])
+    assert json.dumps(core.inspect_codex(path, CID)).encode() == json.dumps(legacy.inspect_codex(path, CID)).encode()
+
+
+def test_standalone_helpers_do_not_treat_caller_witnesses_as_observed_lines():
+    for read, args in (
+        (core.turn_start, ({"turn_id": " "},)),
+        (core.command_execution, ({"command": []}, None, "exec_command_end", {"line": 19})),
+        (core.patch_apply, ({}, None, "patch_apply_end", {"line": 19})),
+        (core.response_patch, ({"type": "function_call", "arguments": _exhausting_value("array")},
+                               None, None, {"line": 19})),
+        (core.recorded_response_patch, ({}, None, None, [])),
+        (core.rollout_session_id, ({"id": CID},)),
+    ):
+        with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+            read(*args)
+        assert caught.value.line is None
+        assert caught.value.next_action == "Restore complete native records with recognized bounded shapes, then retry."
+
+    for line in (True, "private-marker", 0, -1, core.MAX_ROLLOUT_BYTES + 1):
+        error = core.NativeRolloutRefusal("invalid_record", line=line)
+        assert error.line is None
+        assert error.as_dict() == caught.value.as_dict()
+
+
 @pytest.mark.parametrize("malformed", [
     {"type": ["private-marker"]},
     {"type": "turn_context", "payload": ["private-marker"]},

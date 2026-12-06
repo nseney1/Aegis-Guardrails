@@ -14,12 +14,13 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import sys
 from types import SimpleNamespace
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
 from conftest import symlink_or_skip
 from aegis_core import team_lifecycle as core_module
+from aegis_core import team_lifecycle_schema as schema_module
 from aegis_core import team_lifecycle_writers as writers_module
 from aegis_core import team_mailbox_store as store_module
 from aegis_core.team_mailbox_primitives import BusyError, MailboxRefusal
@@ -367,6 +368,17 @@ def admit_continuation_plan(core, record, state, value, plan):
            decision_sha256=core.digest(decision), **plan)
 
 
+def prepare_prerequisite_dependent(core, p, state, record, value, small_change):
+    record("publish", request=raw(value))
+    if small_change:
+        plan = continuation_plan(record, p, value)
+        record_plan_decision(record, value, plan)
+        decided = state["requests"][value["id"]]["small_change"]["decisions"][-1]
+        return "small_change_admit", {**plan, "decision_sha256": core.digest(decided)}
+    record_authority_decision(record, value)
+    return "admit", {"source": SOURCE, "gates": {gate: p["authority"] for gate in legacy.GATES}}
+
+
 def exercise_superseded_prerequisite_advice(core):
     p = policy()
     evidence = p["authority"]
@@ -386,22 +398,12 @@ def exercise_superseded_prerequisite_advice(core):
                resolution={"kind": "next", "request": raw(successor), "evidence": evidence})
         refuse("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
 
-        def prepare(value):
-            record("publish", request=raw(value))
-            if small_change:
-                plan = continuation_plan(record, p, value)
-                record_plan_decision(record, value, plan)
-                decided = state["requests"][value["id"]]["small_change"]["decisions"][-1]
-                return "small_change_admit", {**plan, "decision_sha256": core.digest(decided)}
-            record_authority_decision(record, value)
-            return "admit", {"source": SOURCE, "gates": {gate: evidence for gate in legacy.GATES}}
-
         dependent = continuation_request("dependent", prerequisites=["prior-work"])
-        kind, arguments = prepare(dependent)
+        kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
         answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
         assert answer["next_action"] == recovery_advice
         replacement = continuation_request("fresh-dependent", prerequisites=["successor-work"])
-        fresh_kind, fresh_arguments = prepare(replacement)
+        fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
         answer = refuse(fresh_kind, "operator-1", value=replacement, cause=missing, **fresh_arguments)
         assert answer["next_action"] == completion_advice
 
@@ -425,7 +427,7 @@ def exercise_superseded_prerequisite_advice(core):
         assert state["requests"]["dependent"]["request"]["prerequisites"] == ["prior-work"]
 
         held = continuation_request("held-dependent", prerequisites=["unrecorded-work", "prior-work"])
-        hold_kind, hold_arguments = prepare(held)
+        hold_kind, hold_arguments = prepare_prerequisite_dependent(core, p, state, record, held, small_change)
         answer = refuse(hold_kind, "operator-1", value=held, cause=superseded, **hold_arguments)
         assert answer["next_action"] == recovery_advice
         resolution = {"kind": "blocked", "owner": held["owner"], "next_decision": held["next_decision"],
@@ -433,6 +435,86 @@ def exercise_superseded_prerequisite_advice(core):
         record("disposition", value=held, status="HOLD", resolution=resolution)
         assert state["requests"]["held-dependent"]["resolution"] == resolution
         refuse("intent", "operator-1", value=held, intent_id="held-attempt")
+
+
+def exercise_uncompletable_prerequisite(core, small_change, failed, both_admissions):
+    p = policy()
+    evidence = p["authority"]
+    state, record, refuse = continuation_reducer(core, p)
+    prior = continuation_request("prior-work")
+    record("publish", request=raw(prior))
+    record_authority_decision(record, prior)
+    result = {"request_sha256": raw(prior)["sha256"], "intent_id": "prior-attempt", "outcome": "failed",
+              "exit_code": 1, "source": SOURCE, "evidence": evidence}
+    block = {"kind": "blocked", "owner": prior["owner"], "next_decision": prior["next_decision"],
+             "condition": "owner decision required", "evidence": evidence}
+    completion = {"kind": "complete", "evidence": evidence}
+    if failed:
+        admit_continuation(record, p, prior)
+        record("intent", "operator-1", value=prior, intent_id="prior-attempt")
+        record("start", "operator-1", value=prior, intent_id="prior-attempt")
+        record("terminal", "operator-1", value=prior, result=raw(result))
+        refuse("terminal", "operator-1", value=prior, result=raw({**result, "outcome": "passed", "exit_code": 0}))
+        record("review", "reviewer-1", value=prior, source=SOURCE, result_sha256=raw(result)["sha256"],
+               verdict="accept", evidence=evidence)
+        record("delivery", value=prior, evidence=evidence)
+        refuse("disposition", value=prior, status="FINAL", resolution=completion)
+    else:
+        record("disposition", value=prior, status="HOLD", resolution=block)
+        refuse("intent", "operator-1", value=prior, intent_id="prior-attempt")
+        refuse("terminal", "operator-1", value=prior, result=raw(result))
+        refuse("resolve", value=prior, blocker_sha256=core.digest(block), resolution=completion)
+
+    dependent = continuation_request("dependent", prerequisites=["missing-work", "prior-work"])
+    kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
+    both_admissions.wait(timeout=10)
+    answer = refuse(kind, "operator-1", value=dependent, cause="prerequisite cannot complete", **arguments)
+    assert answer["next_action"] == (
+        "If canonical succession is available, record a successor for each prerequisite that cannot complete, "
+        "publish a fresh dependent request with corrected prerequisites, register a fresh plan where applicable, "
+        "and obtain approval. Otherwise, record a hold and escalate to the owner."
+    )
+
+    successor = continuation_request("successor-work")
+    resolution = {"kind": "next", "request": raw(successor), "evidence": evidence}
+    if failed:
+        record("disposition", value=prior, status="FINAL", resolution=resolution)
+        assert state["requests"][prior["id"]]["terminal"]["raw"] == raw(result)
+    else:
+        record("resolve", value=prior, blocker_sha256=core.digest(block), resolution=resolution)
+        assert state["requests"][prior["id"]]["dispositions"][0]["resolution"] == block
+    refuse(kind, "operator-1", value=dependent, cause="prerequisite has been superseded", **arguments)
+
+    replacement = continuation_request("fresh-dependent", prerequisites=[successor["id"]])
+    refuse("publish", request=raw({**dependent, "prerequisites": replacement["prerequisites"]}))
+    fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
+    refuse(fresh_kind, "operator-1", value=replacement, cause="prerequisite lacks accepted delivery", **fresh_arguments)
+    record_authority_decision(record, successor)
+    admit_continuation(record, p, successor)
+    record("intent", "operator-1", value=successor, intent_id="attempt")
+    record("start", "operator-1", value=successor, intent_id="attempt")
+    result_sha = record_passed_continuation(record, p, successor)
+    record("disposition", value=successor, status="HOLD", resolution=block)
+    refuse(fresh_kind, "operator-1", value=replacement, cause="prerequisite lacks accepted delivery", **fresh_arguments)
+    record("review", "reviewer-1", value=successor, source=SOURCE, result_sha256=result_sha,
+           verdict="accept", evidence=evidence)
+    record("delivery", value=successor, evidence=evidence)
+    record("resolve", value=successor, blocker_sha256=core.digest(block), resolution=completion)
+    record(fresh_kind, "operator-1", value=replacement, **fresh_arguments)
+    fresh = state["requests"][replacement["id"]]
+    admission = fresh["small_change"]["admission"] if small_change else fresh["admission"]
+    assert admission["actor"] == "operator-1"
+
+
+def test_uncompletable_prerequisite_advice_and_corrected_retry(core):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = []
+        for failed in (True, False):
+            both_admissions = Barrier(2)
+            futures.extend(pool.submit(exercise_uncompletable_prerequisite, core, small_change, failed, both_admissions)
+                           for small_change in (False, True))
+        for future in futures:
+            future.result(timeout=20)
 
 
 def exercise_plan_advice(core):
@@ -546,6 +628,44 @@ def test_boundary_checks_call_shape_without_inference_from_parameter_names(core)
         with pytest.raises(core.LifecycleRefusal) as caught:
             accept(*args, **kwargs)
         assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+
+
+def test_boundary_refuses_variadic_registration_and_allows_fixed_retry(core):
+    def variadic_positional(first, *extra):
+        pytest.fail("variadic target ran")
+
+    def variadic_keyword(first, **extra):
+        pytest.fail("variadic target ran")
+
+    def fixed(first, /, second=2, *, third, fourth=4):
+        return first, second, third, fourth
+
+    checked = []
+    checks = {name: checked.append for name in ("first", "second", "third", "fourth")}
+    decorate = core.boundary(checks={"first": checks["first"]})
+    concurrent = Barrier(2)
+
+    def refuse(target):
+        concurrent.wait(timeout=10)
+        for register in (core.boundary, decorate):
+            with pytest.raises(core.LifecycleRefusal) as caught:
+                register(target)
+            assert caught.value.as_dict() == core.LifecycleRefusal("invalid_record").as_dict()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(refuse, target) for target in (variadic_positional, variadic_keyword)]
+        for attempt in attempts:
+            attempt.result(timeout=10)
+
+    assert checked == []
+    assert decorate(fixed)(1, third=3) == (1, 2, 3, 4)
+    assert checked == [1]
+
+    checked.clear()
+    wrapped = core.boundary(fixed, checks=checks)
+    assert inspect.signature(wrapped) == inspect.signature(fixed)
+    assert wrapped(1, fourth=4, third=3, second=2) == (1, 2, 3, 4)
+    assert checked == [1, 4, 3, 2]
 
 
 @pytest.mark.parametrize("use_factory", [False, True], ids=["direct", "factory"])
@@ -690,7 +810,7 @@ def test_public_reduction_shapes_each_input_once_on_publish_and_retry(core):
     publish = event("publish", request=raw(request()))
 
     def count_shapes(frame, action, arg):
-        if action == "call" and frame.f_code.co_filename == core.__file__ and frame.f_code.co_name == "_shape":
+        if action == "call" and frame.f_code is schema_module.shape.__code__:
             shapes.append(id(frame.f_locals["value"]))
 
     for _ in range(2):
@@ -846,6 +966,7 @@ def test_protected_decision_parity_and_recovery(decision, monkeypatch):
     reader, writer, invocation, command, hooks = decision
     first = writer.commit_decision(invocation, command)
     assert first["state"] == "recorded"
+    assert (first["code"], first["reason"]) == (None, "canonical decision recorded")
     recovered = writer.commit_decision(invocation, command)
     assert recovered["state"] == "recovered"
     assert recovered == legacy._decision_result(command, "recovered", receipt=first["receipt"])
@@ -875,6 +996,7 @@ def test_protected_target_changed_preserves_records_and_retry(decision, core, mo
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert {p.name: p.read_bytes() for p in original.iterdir()} == before
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original_publish)
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
@@ -890,6 +1012,7 @@ def test_policy_change_during_guard_refuses_publication(decision, monkeypatch):
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert len(list((reader.root / "events").iterdir())) == 1
     original.write_bytes(saved)
     hooks.clear()
@@ -928,6 +1051,17 @@ def test_malformed_json_never_escapes_raw_exception(core, body):
         core.strict_json(body)
     assert caught.value.code == "invalid_record"
     assert caught.value.as_dict() == core.LifecycleRefusal().as_dict()
+
+
+def test_state_encoding_has_named_64_mib_ceiling(core):
+    assert core.MAX_STATE_BYTES == 64 * 1024 * 1024
+    assert inspect.signature(core.encoded).parameters["limit"].default == core.MAX_STATE_BYTES
+    expected = legacy.encoded({"state": "ready"})
+    assert core.encoded({"state": "ready"}, limit=core.MAX_STATE_BYTES) == expected
+    with pytest.raises(core.LifecycleRefusal) as caught:
+        core.encoded({"state": "ready"}, limit=core.MAX_STATE_BYTES + 1)
+    assert caught.value.code == "invalid_record"
+    assert core.encoded({"state": "ready"}) == expected
 
 
 def test_unknown_request_effect_refuses_and_retries(core):
@@ -1050,6 +1184,28 @@ def bootstrap(journal, core):
     return runtime, reservations, Guard(), port, enrollment, box
 
 
+@pytest.mark.parametrize(("code", "reason"), [
+    pytest.param("HOST_AUTHORITY_REFUSED", "current protected host authority is required", id="host-authority"),
+    pytest.param("PLAN_MISMATCH", "protected bootstrap plan does not match", id="plan-mismatch"),
+])
+def test_enrollment_refuses_mismatched_authority_or_plan(bootstrap, code, reason):
+    runtime, reservations, _, _, enrollment, box = bootstrap
+    supplied_runtime, supplied_plan = runtime, runtime.approved_plan_ref
+    if code == "HOST_AUTHORITY_REFUSED":
+        supplied_runtime = copy.copy(runtime)
+    else:
+        supplied_plan = {**supplied_plan, "sha256": "e" * 64}
+
+    with pytest.raises(writers_module.CanonicalGenesisError) as caught:
+        enrollment.initialize_reserved_genesis(supplied_runtime, reservations, supplied_plan)
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (code, reason)
+    assert not runtime.canonical_root.exists()
+
+    enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+    assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 1
+
+
 def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypatch):
     runtime, reservations, guard, port, enrollment, box = bootstrap
     writers = importlib.import_module("aegis_core.team_lifecycle_writers")
@@ -1064,6 +1220,10 @@ def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypa
         enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
     assert caught.value.code == "ROOT_ALREADY_EXISTS"
     assert caught.value.as_dict()["effect"] == "none"
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "ROOT_ALREADY_EXISTS", "protected canonical root already exists",
+    )
     writer = writers.ProtectedCanonicalBootstrapWriter(original_root, mailbox=box, host_authority=port, clock=lambda: NOW)
     first = writer.commit_initial_creation(guard, reservations[0])
     assert first["state"] == "recorded"
@@ -1154,6 +1314,7 @@ def test_protected_busy_refusal_has_no_effect_and_retries(protected_refusal_case
                 for _ in range(2):
                     answer = case.call()
                     assert (answer["state"], answer["code"], answer["effect"]) == ("refused", case.busy, "none")
+                    assert answer["reason"] == legacy_refusal_reason(case.kind, case.busy)
                 assert canonical_attempts == [case.reader.root, case.reader.root]
             finally:
                 release.set()
@@ -1187,6 +1348,8 @@ def test_protected_generator_body_refusals(protected_refusal_case, monkeypatch, 
         case.unknown if case.kind == "decision" else "CANONICAL_INVALID")
     assert answer["code"] == expected
     assert answer["state"] == ("unknown" if expected == case.unknown else "refused")
+    if expected == "too_large":
+        assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert "untrusted" not in json.dumps(answer)
     assert lifecycle_bytes(case.reader.root) == before
     assert case.call()["state"] == "recorded"
@@ -1230,6 +1393,130 @@ def test_initial_failure_after_publication_is_unknown(bootstrap, monkeypatch, fa
 def test_genesis_policy_reason_matches_legacy():
     assert writers_module.CanonicalGenesisError("POLICY_INVALID").reason == legacy.CanonicalGenesisError("POLICY_INVALID").reason
     assert writers_module.CanonicalGenesisError("POLICY_INVALID").reason == "protected bootstrap evidence is invalid"
+
+
+@pytest.mark.parametrize("table", ["_GENESIS_REASONS", "_INITIAL_REASONS", "_DECISION_ERRORS"])
+def test_protected_writer_reason_tables_keep_every_legacy_message(table):
+    old, current = getattr(legacy, table), getattr(writers_module, table)
+    assert {code: current[code] for code in old} == old
+    if table == "_GENESIS_REASONS":
+        for code, reason in old.items():
+            assert writers_module.CanonicalGenesisError(
+                code, possible=(code == "GENESIS_PUBLICATION_UNKNOWN")
+            ).as_dict()["reason"] == reason
+
+
+def legacy_refusal_reason(kind, code):
+    table = "_INITIAL_REASONS" if kind == "initial" else "_DECISION_ERRORS"
+    return getattr(legacy, table)[code]
+
+
+@pytest.mark.parametrize("code", [
+    "HOST_AUTHORITY_REFUSED", "INITIAL_GENESIS_REQUIRED", "INITIAL_CREATION_FORBIDDEN",
+    "INITIAL_CORRELATION_MISMATCH", "INITIAL_EVENT_CONFLICT", "CANONICAL_INVALID",
+])
+def test_initial_creation_returns_exact_legacy_refusal(bootstrap, code):
+    runtime, reservations, guard, port, enrollment, box = bootstrap
+    original = reservations[0]
+    reservation = original
+    writer = writers_module.ProtectedCanonicalBootstrapWriter(
+        runtime.canonical_root, mailbox=box, host_authority=port, clock=lambda: NOW,
+    )
+    if code == "INITIAL_CREATION_FORBIDDEN":
+        successor = original.actor_cid + "-successor"
+        actor = runtime.accepted_plan["actors"][original.actor_cid]
+        runtime.accepted_plan["actors"][successor] = {**actor, "generation": actor["generation"] + 1}
+        runtime.accepted_plan["successors"][original.actor_cid] = successor
+        reservation = port.ReservedEnrollment(successor, len(reservations) + 1)
+        reservations = tuple(sorted((*reservations, reservation), key=lambda row: row.actor_cid))
+    if code != "INITIAL_GENESIS_REQUIRED":
+        enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+
+    policy_path = runtime.canonical_root / "policy.json"
+    saved_policy = None
+    if code == "INITIAL_EVENT_CONFLICT":
+        assert writer.commit_initial_creation(guard, original)["state"] == "recorded"
+        original.witness["reservation_sequence"] += 1
+    elif code == "CANONICAL_INVALID":
+        saved_policy = policy_path.read_bytes()
+        policy_path.write_bytes(b"{")
+
+    supplied_guard = object() if code == "HOST_AUTHORITY_REFUSED" else guard
+    supplied_writer = writer
+    if code == "INITIAL_CORRELATION_MISMATCH":
+        supplied_writer = writers_module.ProtectedCanonicalBootstrapWriter(
+            runtime.canonical_root.with_name("other-root"), mailbox=box, host_authority=port,
+        )
+    before = lifecycle_bytes(runtime.canonical_root)
+    answer = supplied_writer.commit_initial_creation(supplied_guard, reservation)
+    assert (answer["state"], answer["code"], answer["reason"]) == (
+        "refused", code, legacy_refusal_reason("initial", code),
+    )
+    assert lifecycle_bytes(runtime.canonical_root) == before
+
+    if code == "INITIAL_EVENT_CONFLICT":
+        original.witness["reservation_sequence"] -= 1
+    if saved_policy is not None:
+        policy_path.write_bytes(saved_policy)
+    if code == "INITIAL_GENESIS_REQUIRED":
+        enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+    expected = "recovered" if code == "INITIAL_EVENT_CONFLICT" else "recorded"
+    assert writer.commit_initial_creation(guard, original)["state"] == expected
+
+
+@pytest.mark.parametrize("code", [
+    "INVALID_DECISION_INPUT", "HOST_AUTHORITY_UNAVAILABLE", "UNAUTHORIZED_ROLE", "STALE_INVOCATION",
+    "SOURCE_MISMATCH", "REQUEST_HASH_MISMATCH", "UNKNOWN_REQUEST", "BOUNDED_AUTHORITY_EXPIRED",
+    "REPLAY_CONFLICT", "DECISION_CONFLICT", "CAP_REACHED",
+])
+def test_decision_returns_exact_legacy_refusal(decision, code):
+    reader, writer, invocation, command, _ = decision
+    supplied_writer, supplied_invocation, supplied_command = writer, invocation, command
+    if code == "INVALID_DECISION_INPUT":
+        supplied_command = {}
+    elif code == "HOST_AUTHORITY_UNAVAILABLE":
+        supplied_writer = writers_module.ProtectedCanonicalDecisionWriter(
+            reader.root, mailbox=writer.mailbox, host_authority=writer.host,
+        )
+    elif code == "UNAUTHORIZED_ROLE":
+        supplied_invocation = object()
+    elif code == "STALE_INVOCATION":
+        supplied_command = {**command, "event_id": "other-event"}
+    elif code == "SOURCE_MISMATCH":
+        supplied_writer = writers_module.ProtectedCanonicalDecisionWriter(
+            reader.root.with_name("other-root"), writer.authority, mailbox=writer.mailbox, host_authority=writer.host,
+        )
+    elif code == "REQUEST_HASH_MISMATCH":
+        supplied_command = {**command, "request_sha256": "0" * 64}
+    elif code == "UNKNOWN_REQUEST":
+        supplied_command = {**command, "request_id": "absent"}
+    elif code == "BOUNDED_AUTHORITY_EXPIRED":
+        supplied_writer = writers_module.ProtectedCanonicalDecisionWriter(
+            reader.root, writer.authority, mailbox=writer.mailbox, host_authority=writer.host,
+            clock=lambda: "2099-01-01T00:00:00.000000Z",
+        )
+    elif code == "CAP_REACHED":
+        cap = reader.load()[0]["actors"][invocation.actor_cid]["cap_seconds"]
+        reader.record(event("meter", "operator-1", subject=invocation.actor_cid, active_seconds=cap, open_since=None))
+    elif code in {"REPLAY_CONFLICT", "DECISION_CONFLICT"}:
+        assert writer.commit_decision(invocation, command)["state"] == "recorded"
+        if code == "REPLAY_CONFLICT":
+            supplied_command = {**command, "reason": "changed"}
+        else:
+            supplied_invocation = type(invocation)()
+            supplied_invocation.event_id = "second-approval"
+            supplied_command = {**command, "event_id": supplied_invocation.event_id}
+
+    before = lifecycle_bytes(reader.root)
+    answer = supplied_writer.commit_decision(supplied_invocation, supplied_command)
+    assert (answer["state"], answer["code"], answer["reason"]) == (
+        "refused", code, legacy_refusal_reason("decision", code),
+    )
+    assert lifecycle_bytes(reader.root) == before
+    if code in {"REPLAY_CONFLICT", "DECISION_CONFLICT"}:
+        assert writer.commit_decision(invocation, command)["state"] == "recovered"
+    elif code != "CAP_REACHED":
+        assert writer.commit_decision(invocation, command)["state"] == "recorded"
 
 
 @pytest.mark.parametrize("entry", ["load", "initial_bootstrap", "record", "view", "transaction"])
@@ -1297,6 +1584,11 @@ def test_enrollment_transaction_failure_preserves_unknown_root(bootstrap, monkey
     monkeypatch.setattr(store_module.Store, "read", original)
     assert (caught.value.code, caught.value.state, caught.value.effect) == (
         "GENESIS_PUBLICATION_UNKNOWN", "unknown", "possible")
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "GENESIS_PUBLICATION_UNKNOWN",
+        "canonical genesis may have been published; retain the original root and reservations",
+    )
     assert "untrusted" not in json.dumps(caught.value.as_dict())
     before = lifecycle_bytes(runtime.canonical_root)
     assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 0
@@ -1387,6 +1679,7 @@ def test_protected_exit_failure_after_retained_publication(protected_refusal_cas
     answer = case.call()
     monkeypatch.setattr(store_module.Store, "lock", original)
     assert (answer["state"], answer["code"], answer["effect"]) == ("unknown", case.unknown, "possible")
+    assert answer["reason"] == legacy_refusal_reason(case.kind, case.unknown)
     assert case.reader.load()[1]["sequence"] == before + 1
     assert case.call()["state"] == "recovered"
 
@@ -1426,6 +1719,7 @@ def test_decision_preflight_size_refusal_has_no_effect(decision, monkeypatch):
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original)
     assert entered == [2]
     assert (answer["state"], answer["code"], answer["effect"]) == ("refused", "too_large", "none")
+    assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert lifecycle_bytes(reader.root) == before
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
 
@@ -1546,15 +1840,18 @@ def test_loaded_transaction_requires_exclusion_and_preserves_state_on_failure(jo
 def public_entries():
     """Discover definitions and inherited product methods, never a named example list."""
     for module in (core_module, writers_module):
+        origins = {module.__name__}
+        if module is core_module:
+            origins.add(schema_module.__name__)
         for name, value in inspect.getmembers(module):
-            if name.startswith("_") or getattr(value, "__module__", None) != module.__name__:
+            if name.startswith("_") or getattr(value, "__module__", None) not in origins:
                 continue
             if inspect.isfunction(value):
                 yield module, None, name, value
             elif inspect.isclass(value):
                 yield module, value, name, value
                 for method, function in inspect.getmembers(value, inspect.isfunction):
-                    if not method.startswith("_") and function.__module__ == module.__name__:
+                    if not method.startswith("_") and function.__module__ in origins:
                         yield module, value, method, function
 
 
@@ -1566,6 +1863,39 @@ def test_public_exports_resolve_and_cover_definitions():
         definitions = {name for owner, cls, name, function in public_entries()
                        if owner is module and (cls is None or function is cls)}
         assert definitions <= set(exported)
+
+
+def test_moved_lifecycle_schema_names_keep_original_objects(core):
+    assert core.LifecycleRefusal is schema_module.LifecycleRefusal
+    assert core.require is schema_module.require
+    assert core.policy_field is schema_module.policy_field
+    assert core._CONTINUATION_REASONS is schema_module.CONTINUATION_REASONS
+    assert core._actor_for is schema_module.actor_for
+    assert core._initial_channel is schema_module.initial_channel
+    assert core._initial_process is schema_module.initial_process
+    assert core._shape is schema_module.shape
+    assert core._ID_MAPS is schema_module.ID_MAPS
+    assert core._LIST_FIELDS is schema_module.LIST_FIELDS
+    assert core._MAP_FIELDS is schema_module.MAP_FIELDS
+    assert core._NULL_MAPS is schema_module.NULL_MAPS
+    assert core._STRING_FIELDS is schema_module.STRING_FIELDS
+    assert core.GATES is schema_module.GATES
+    assert core.INITIAL_ENVELOPE is schema_module.INITIAL_ENVELOPE
+    assert core.JOURNAL is schema_module.JOURNAL
+    assert core.MAX_BYTES is schema_module.MAX_BYTES
+    assert core.MAX_EVENTS is schema_module.MAX_EVENTS
+    assert core.MAX_REQUESTS is schema_module.MAX_REQUESTS
+    assert core.MAX_STATE_BYTES is schema_module.MAX_STATE_BYTES
+    assert core.OPTIONAL_ROLES is schema_module.OPTIONAL_ROLES
+    assert core.PERMISSIONS is schema_module.PERMISSIONS
+    assert core.POLICY is schema_module.POLICY
+    assert core.PROVIDER_STATES is schema_module.PROVIDER_STATES
+    assert core.REQUEST is schema_module.REQUEST
+    assert core.REQUEST_INSPECTION is schema_module.REQUEST_INSPECTION
+    assert core.ROLES is schema_module.ROLES
+    assert core.SMALL_CHANGE_PLAN is schema_module.SMALL_CHANGE_PLAN
+    assert core.UINT64 is schema_module.UINT64
+    assert core.ZERO is schema_module.ZERO
 
 
 def test_schema_labels_remain_valid_actor_and_request_identifiers(core):
@@ -1804,6 +2134,10 @@ def test_generated_state_sequences(decision, core, monkeypatch, budget, pytest_r
         with pytest.raises(writers_module.CanonicalGenesisError) as caught:
             enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
         assert caught.value.code == "POLICY_INVALID" and not runtime.canonical_root.exists()
+        refusal = caught.value.as_dict()
+        assert (refusal["code"], refusal["reason"]) == (
+            "POLICY_INVALID", "protected bootstrap evidence is invalid",
+        )
         runtime.accepted_plan = original
         for reservation, witness in zip(reservations, witnesses):
             reservation.witness = witness
@@ -1884,7 +2218,7 @@ def test_inert_path_references_keep_legacy_characters_with_bounds(core, tmp_path
         "migration": False, "governance_change": False, "budget_expansion": False, "scope_certain": True}}
     expected = legacy.inspect_request(proposal)
     if suffix.startswith("part/"):
-        # ROUND-1g retains resource bounds while restoring inert characters.
+        # Inert spellings still have a fixed component budget.
         for function, argument, code in ((core_module.validate_policy, p, "invalid_policy"),
                                          (core_module.validate_request, raw(value), "unsafe_path"),
                                          (core_module.inspect_request, proposal, "unsafe_path")):
@@ -1961,7 +2295,7 @@ def test_long_bounded_history_replays_and_publishes_like_legacy(journal, core, m
     else:
         pytest.fail("bounded history did not reach the former cumulative limit")
     assert len(state["requests"]) == 1
-    core.bounded_tree(state, limit=67108864, ascii_strings=True)
+    core.bounded_tree(state, limit=core.MAX_STATE_BYTES, ascii_strings=True)
     with reader.view(write=True) as fds:
         loaded_policy, loaded_state, _ = reader.replay(*fds)
         assert (loaded_policy, loaded_state) == old.load() == (p, state)
@@ -2208,7 +2542,7 @@ def test_generated_pathlike_conversions_are_isolated_across_threads(journal, cor
     assert reader.load()[1]["sequence"] == 0
 
 
-def round1g_input(kind, reference):
+def path_limit_input(kind, reference):
     base = reference.as_posix()
 
     class Misleading(str):
@@ -2242,7 +2576,7 @@ def round1g_input(kind, reference):
     return PurePosixPath(value) if kind.startswith("pure_") else value.as_posix()
 
 
-def round1g_call(entry, value, reader, box, *, old=False):
+def call_path_consumer(entry, value, reader, box, *, old=False):
     wire = str.__str__(os.fspath(value))
     if entry in {"evidence", "validate_policy", "validate_request", "plan_paths", "replay"}:
         p, requested = policy(), request()
@@ -2284,22 +2618,22 @@ def round1g_call(entry, value, reader, box, *, old=False):
     return cls(value, **options).root
 
 
-def round1g_over(value, *, posix=False):
+def exceeds_path_limits(value, *, posix=False):
     parsed = PurePosixPath(value) if posix else Path(value)
     return len(str(parsed).encode("utf-8", "surrogatepass")) > 32768 or len(parsed.parts) > 128
 
 
-def round1g_observer(reader, observed):
+def observe_path_checks(reader, observed):
     class ObservedPath(type(reader.root)):
         @property
         def parents(self):
-            if round1g_over(self):
+            if exceeds_path_limits(self):
                 observed["bad_walk"] += 1
                 raise AssertionError("unbounded ancestor walk")
             return super().parents
 
         def is_symlink(self):
-            if round1g_over(self):
+            if exceeds_path_limits(self):
                 observed["bad_io"] += 1
                 raise AssertionError("unbounded filesystem observation")
             observed["io"] += 1
@@ -2307,28 +2641,28 @@ def round1g_observer(reader, observed):
     return ObservedPath
 
 
-ROUND1G_ENTRIES = ("safe_path", "evidence", "validate_policy", "validate_request", "plan_paths",
+PATH_LIMIT_CONSUMERS = ("safe_path", "evidence", "validate_policy", "validate_request", "plan_paths",
                    "covered_target", "covered_scope", "load_json", "initialize", "replay", *(
     name for module, cls, name, function in public_entries()
     if module is writers_module and function is cls and "root" in inspect.signature(function).parameters))
 
 
-@pytest.mark.parametrize("entry,kind", itertools.product(ROUND1G_ENTRIES, (
+@pytest.mark.parametrize("entry,kind", itertools.product(PATH_LIMIT_CONSUMERS, (
     "backslash", "misleading_deep", "pure_deep", "windows_deep", "windows_bounded",
     "ascii_bytes_at", "ascii_bytes_over", "unicode_bytes_at", "unicode_bytes_over",
     "components_at", "components_over", "pure_components_at", "pure_components_over",
     "str", "Path", "PurePosixPath", "pathlike-str", "static-str", "class-str",
     "surrogate", "surrogate_path", "surrogate_windows", "absolute_reset", "windows_absolute_reset")))
-def test_generated_round1g_consumers_and_representations(journal, core, monkeypatch, entry, kind):
+def test_generated_path_consumers_enforce_limits_across_representations(journal, core, monkeypatch, entry, kind):
     reader, box = journal
-    reference = reader.root / "policy.json" if entry == "load_json" else reader.root.parent / "round1g-target"
-    value = round1g_input(kind, reference)
+    reference = reader.root / "policy.json" if entry == "load_json" else reader.root.parent / "path-limit-target"
+    value = path_limit_input(kind, reference)
     observed = {"bad_walk": 0, "bad_io": 0, "io": 0}
-    probe = round1g_observer(reader, observed)
+    probe = observe_path_checks(reader, observed)
     monkeypatch.setattr(core_module, "Path", probe)
     is_wire = entry in {"evidence", "validate_policy", "validate_request", "plan_paths", "replay"}
     candidate = str.__str__(os.fspath(value)) if is_wire else value
-    parsed = None if round1g_over(candidate, posix=entry.startswith("covered_")) else (
+    parsed = None if exceeds_path_limits(candidate, posix=entry.startswith("covered_")) else (
         PurePosixPath(candidate) if entry.startswith("covered_") else Path(candidate))
     code = "unsafe_path" if parsed is None else None
     if is_wire and (len(candidate) > 4096 or any(0xD800 <= ord(c) <= 0xDFFF for c in candidate)):
@@ -2344,21 +2678,21 @@ def test_generated_round1g_consumers_and_representations(journal, core, monkeypa
             code = "unsafe_path" if entry == "load_json" else "missing"
     if code:
         with pytest.raises(core.LifecycleRefusal) as caught:
-            round1g_call(entry, value, reader, box)
+            call_path_consumer(entry, value, reader, box)
         assert caught.value.code == code
         assert not any(observed[key] for key in ("bad_walk", "bad_io"))
         assert "a/" * 50000 not in json.dumps(caught.value.as_dict())
         if entry not in {"initialize", "replay"}:
             def refuse_again(_):
                 with pytest.raises(core.LifecycleRefusal) as error:
-                    round1g_call(entry, value, reader, box)
+                    call_path_consumer(entry, value, reader, box)
                 return error.value.code
             with box.store.evidence_transaction():
                 with ThreadPoolExecutor(max_workers=3) as pool:
                     assert list(pool.map(refuse_again, range(3))) == [code] * 3
             assert not any(observed[key] for key in ("bad_walk", "bad_io"))
     else:
-        answer = round1g_call(entry, value, reader, box)
+        answer = call_path_consumer(entry, value, reader, box)
         if "bytes_at" in kind and entry not in {"covered_target", "covered_scope"}:
             # These lexical boundary values exceed kernel filename limits.
             # The module-owned observation seam isolates the converter gate.
@@ -2366,7 +2700,7 @@ def test_generated_round1g_consumers_and_representations(journal, core, monkeypa
         elif entry == "initialize":
             expected = {"policy_sha256": legacy.digest(policy()), "execution_enabled": False, "native_enforcement": "unqualified"}
         else:
-            expected = round1g_call(entry, value, reader, box, old=True)
+            expected = call_path_consumer(entry, value, reader, box, old=True)
         assert answer == expected
     if entry == "replay":
         saved = (reader.root / "events" / "000001.json").read_bytes()
@@ -2374,10 +2708,10 @@ def test_generated_round1g_consumers_and_representations(journal, core, monkeypa
             with pytest.raises(core.LifecycleRefusal):
                 reader.load()
         assert (reader.root / "events" / "000001.json").read_bytes() == saved
-        assert round1g_call(entry, reference.as_posix(), reader, box)[1]["sequence"] == 1
+        assert call_path_consumer(entry, reference.as_posix(), reader, box)[1]["sequence"] == 1
     elif code:
-        retry = reader.root / "policy.json" if entry == "load_json" else reader.root.parent / "round1g-retry"
-        round1g_call(entry, retry.as_posix(), reader, box)
+        retry = reader.root / "policy.json" if entry == "load_json" else reader.root.parent / "path-limit-retry"
+        call_path_consumer(entry, retry.as_posix(), reader, box)
 
 
 def test_generated_cross_flavour_coverage_keeps_legacy_results(core):

@@ -178,6 +178,8 @@ JSON_SCHEMA = {
         "preset": {"type": "string", "enum": list(PRESET_DATA["presets"])},
         "policy": _object({
             "review": _object({"require_cross_family": _BOOL, "cap": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000},
+                               "vote_deadline_s": {"type": "integer", "minimum": 1, "maximum": 86400},
+                               "recurrence_threshold": {"type": "integer", "minimum": 1, "maximum": 100},
                                "mode": {"type": "string", "enum": ["full", "delta"]},
                                "extra_lens_blocks_on": {"type": "string", "enum": ["confirmed"]},
                                "lenses": _array(_object({"name": _IDENTIFIER, "host_pref": _array(_IDENTIFIER, MAX_HOSTS),

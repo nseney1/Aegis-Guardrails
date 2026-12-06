@@ -3,7 +3,7 @@
 import errno
 from types import MappingProxyType
 
-__all__ = ["CONTINUATION_ADVICE", "MAX_CONTINUATION_REASON_LENGTH", "OS_REFUSAL_CODES"]
+__all__ = ["CONTINUATION_ADVICE", "MAX_CONTINUATION_REASON_LENGTH", "OS_REFUSAL_CODES", "prerequisite_refusal"]
 
 CONTINUATION_ADVICE = MappingProxyType({
     "a delegation authorizes the Decider, not work": "Publish a fresh, correctly scoped work request for approval.",
@@ -15,6 +15,11 @@ CONTINUATION_ADVICE = MappingProxyType({
     "no approved bounded authority": (
         "Obtain approval if the eligible authority request awaits its first decision. "
         "If authority is missing or denied, publish a fresh, correctly scoped request for approval."
+    ),
+    "prerequisite cannot complete": (
+        "If canonical succession is available, record a successor for each prerequisite that cannot complete, "
+        "publish a fresh dependent request with corrected prerequisites, register a fresh plan where applicable, "
+        "and obtain approval. Otherwise, record a hold and escalate to the owner."
     ),
     "prerequisite lacks accepted delivery": "After acceptance and delivery, record each prerequisite's canonical completion.",
     "prerequisite has been superseded": (
@@ -43,3 +48,32 @@ OS_REFUSAL_CODES = MappingProxyType({
     errno.ELOOP: "unsafe_path",
     errno.ENOTDIR: "unsafe_path",
 })
+
+
+def prerequisite_refusal(requests, identifiers):
+    """Select fixed advice from bounded, canonical prerequisite rows."""
+    superseded = cannot_complete = incomplete = False
+    for identifier in identifiers:
+        prior = requests.get(identifier) if type(identifier) is str else None
+        if prior is None:
+            incomplete = True
+            continue
+        resolution = prior["resolution"]
+        kind = resolution["kind"] if resolution is not None else None
+        if kind == "complete":
+            continue
+        if kind == "next":
+            superseded = True
+            continue
+        terminal = prior["terminal"]
+        if (terminal is not None and terminal["value"]["outcome"] == "failed"
+                or kind == "blocked" and prior["intent"] is None):
+            cannot_complete = True
+        incomplete = True
+    if superseded:
+        return "prerequisite has been superseded"
+    if cannot_complete:
+        return "prerequisite cannot complete"
+    if incomplete:
+        return "prerequisite lacks accepted delivery"
+    return None
