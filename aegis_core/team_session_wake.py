@@ -26,11 +26,12 @@ from aegis_core.team_mailbox_primitives import (
     safe_path, strict_json, text,
 )
 from aegis_core.primitives import sanitize_display
-from aegis_core.redaction import guidance_value
+from aegis_core.redaction import MAX_GUIDANCE_CHARS, guidance_value
 
 __all__ = ["WakeRefusal", "load_profile", "claim_wake", "stop_group", "start_turn", "wake"]
 
 PROFILE_SCHEMA = "aegis.hierarchy-wake-profile/v1"
+LAUNCH_ACK_PROTOCOL = "aegis.detached-launch/v1"
 MAX_TIMEOUT_SECONDS = 86400
 STOP_GRACE_SECONDS = 5.0
 CONTROL_TIMEOUT_SECONDS = 30
@@ -63,6 +64,7 @@ _NEXT = {
     "unsafe_path": "Restore regular files and directories under the trusted root.",
     "too_large": "Reduce the input to the documented storage limits.",
     "io": "Inspect storage and process availability before retrying.",
+    "launch_ack_unavailable": "Configure the detached launcher acknowledgement reader before retrying.",
     "launch_failed": "Inspect the fixed launch evidence before retrying.",
     "launch_unknown": "Inspect and settle any late background session before retrying.",
     "stop_unconfirmed": "Inspect the process group; retain the wake lock until stopped.",
@@ -96,8 +98,8 @@ class WakeRefusal(ValueError):
         return value
 
 
-def _shown(value):
-    return guidance_value(value, limit=MAX_SAVED_OUTPUT, canonicalize=sanitize_display)
+def _shown(value, *, limit=MAX_SAVED_OUTPUT, prose=False):
+    return guidance_value(value, limit=limit, prose=prose, canonicalize=sanitize_display)
 
 
 def require(condition, message="", *, reason="invalid_record"):
@@ -149,7 +151,7 @@ def load_profile(path, endpoint, binding):
         with _file(path) as handle:
             profile = strict_json(handle.read_bytes(MAX_BYTES))
         fields(profile, {"schema", "endpoint", "host", "session", "generation", "argv", "cwd",
-                         "timeout_seconds", "prompt_via"}, {"mode", "control"})
+                         "timeout_seconds", "prompt_via"}, {"mode", "control", "launch_ack"})
         require(profile["schema"] == PROFILE_SCHEMA)
         text(endpoint, "endpoint", 256)
         if profile["endpoint"] != endpoint or type(binding) is not dict or any(
@@ -163,10 +165,12 @@ def load_profile(path, endpoint, binding):
         require(type(profile["prompt_via"]) is str and profile["prompt_via"] in ("argv", "stdin"))
         require(type(profile.get("mode", "print")) is str and profile.get("mode", "print") in MODES)
         if profile.get("mode") != "background":
-            require("control" not in profile)
+            require("control" not in profile and "launch_ack" not in profile)
         else:
             require(profile["host"] == "claude-code" and profile["prompt_via"] == "argv")
             _argv(profile.get("control"))
+            if "launch_ack" in profile:
+                require(type(profile["launch_ack"]) is str and profile["launch_ack"] == LAUNCH_ACK_PROTOCOL)
         return profile
 
 
@@ -371,17 +375,22 @@ def start_turn(profile, log_directory, wake_id, prompt):
         return process, paths
 
 
+def _completed_launcher(profile, log_directory, wake_id, prompt):
+    process, paths = start_turn(profile, log_directory, wake_id, prompt)
+    try:
+        process.communicate(timeout=LAUNCH_TIMEOUT_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        _stop_launch(process)
+        raise WakeRefusal("launch_unknown") from None
+    except BaseException:
+        _stop_launch(process)
+        raise
+    return process, paths
+
+
 def start_background(profile, log_directory, wake_id, prompt):
     with _refusals():
-        process, paths = start_turn(profile, log_directory, wake_id, prompt)
-        try:
-            process.communicate(timeout=LAUNCH_TIMEOUT_SECONDS)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            _stop_launch(process)
-            raise WakeRefusal("launch_unknown") from None
-        except BaseException:
-            _stop_launch(process)
-            raise
+        process, paths = _completed_launcher(profile, log_directory, wake_id, prompt)
         if process.returncode != 0:
             _stop_launch(process)
         return process.returncode, paths
@@ -598,21 +607,59 @@ def abandon_turn(process):
 
 
 
-def launch_background(mailbox, directory, profile, base, wake_id, marker, log_directory, answer, failed_start, prompt):
+def _launch_ack_result(reader, wake_id, log, code):
+    unknown = ("launch_unknown", None)
+    if not callable(reader):
+        return unknown
+    try:
+        receipt = reader(wake_id, log.copy())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return unknown
+    if type(receipt) is not tuple or len(receipt) not in (2, 4):
+        return unknown
+    identity, status = receipt[:2]
+    if type(identity) is not str or identity != wake_id or type(status) is not str:
+        return unknown
+    if code == 0 and len(receipt) == 2 and status == "acknowledged":
+        return None, None
+    if code == 0 or len(receipt) != 4 or status != "refused":
+        return unknown
+    reason, repair = receipt[2:]
+    if any(type(field) is not str or not 0 < len(field) <= MAX_GUIDANCE_CHARS for field in (reason, repair)):
+        return unknown
+    reason = _shown(reason, limit=400, prose=True)
+    repair = _shown(repair, limit=400, prose=True)
+    if not reason or not repair:
+        return unknown
+    return "launch_failed", {"exit_code": code, "reason": reason, "next_action": repair}
+
+
+def launch_background(mailbox, directory, profile, base, wake_id, marker, log_directory, answer, failed_start, prompt,
+                      *, read_launch_ack=None):
     """Start the turn as a background session. Returns (failure, log); a failure is the wake's answer."""
     with _refusals():
         recorded, may_exist = True, True
+        refusal = None
         try:
-            code, log = start_background(profile, log_directory, wake_id, prompt)
+            if profile.get("launch_ack") == LAUNCH_ACK_PROTOCOL:
+                process, log = _completed_launcher(profile, log_directory, wake_id, prompt)
+                code = process.returncode
+                try:
+                    reason, refusal = _launch_ack_result(read_launch_ack, wake_id, log, code)
+                finally:
+                    if code != 0:
+                        _stop_launch(process)
+                may_exist = reason != "launch_failed"
+            else:
+                code, log = start_background(profile, log_directory, wake_id, prompt)
+                reason = None if code == 0 else "launch_failed"
+                may_exist = code == 0
         except subprocess.SubprocessError as exc:
             # A launcher that timed out may already have created the session: its outcome is unknown.
             reason, log = "launch_failed", None
         except (WakeRefusal, OSError) as exc:
             reason, log = "launch_failed", None
             may_exist = isinstance(exc, WakeRefusal) and exc.reason in ("launch_unknown", "stop_unconfirmed")
-        else:
-            reason = None if code == 0 else "launch_failed"
-            may_exist = code == 0
         if reason is None:
             try:
                 # Recorded only once the launcher reports a session, because launch intent is not launch evidence.
@@ -625,9 +672,13 @@ def launch_background(mailbox, directory, profile, base, wake_id, marker, log_di
             leftover, stop_confirmed = settle_failed_launch(
                 profile, may_exist, host_entry=mailbox.hosts.get(profile.get("host")))
         except (WakeRefusal, OSError):
-            failed_start(reason, record=recorded)
-            raise
+            if refusal is None:
+                failed_start(reason, record=recorded)
+                raise
+            leftover, stop_confirmed = None, False
         failed_code, result = failed_start(reason, record=recorded)
+        if refusal is not None:
+            result = {**result, "launch_refusal": refusal}
         background = {"id": leftover, "ended": "launch_failed", "stop_confirmed": stop_confirmed, "exit_status": "unknown"}
         if not stop_confirmed:
             return (3, {**answer, **result, "state": "stop_unconfirmed", "error": "stop_unconfirmed", "reason": "stop_unconfirmed",
@@ -694,7 +745,7 @@ def finish_background(mailbox, directory, endpoint, profile, base, wake_id, mark
 
 
 
-def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript):
+def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack):
     store = mailbox.store
     provision = mailbox.root.parent / "provision.json"
     if store.exists(provision) or store.exists(mailbox.root.parent / "runtime-source.py"):
@@ -721,6 +772,8 @@ def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify
     background = profile.get("mode") == "background"
     if background:
         require(callable(find_transcript), reason="transcript_unavailable")
+        if profile.get("launch_ack") == LAUNCH_ACK_PROTOCOL:
+            require(callable(read_launch_ack), reason="launch_ack_unavailable")
     require(profile["host"] in mailbox.hosts, reason="unknown_host")
     host_entry = mailbox.hosts[profile["host"]]
     claude = profile["host"] == "claude-code"
@@ -754,7 +807,7 @@ def _failed_start(mailbox, directory, base, wake_id, answer, reason, record=True
             # The returned failure is authoritative even if its receipt could not be written.
             pass
     return 3, {**answer, "state": "failed_to_start", "error": reason, "reason": reason, "code": 3,
-               "next_action": _NEXT["launch_failed"], "exit_code": None, "timed_out": False,
+               "next_action": _NEXT[reason], "exit_code": None, "timed_out": False,
                "read": [], "still_unread": answer["message_ids"]}
 
 
@@ -778,8 +831,9 @@ def _finish_print(mailbox, directory, endpoint, process, profile, prompt, base, 
                                      "state": state, "read": read, "still_unread": unread}
 
 
-def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript):
-    immediate, prepared = _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript)
+def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack):
+    immediate, prepared = _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify,
+                                   find_transcript, read_launch_ack)
     if immediate is not None:
         return immediate
     profile, base, answer, wake_id, prompt, delivery_root, marker, stopped_idle = prepared
@@ -795,7 +849,7 @@ def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, f
             marker.unlink()
             raise
         failure, log = launch_background(mailbox, directory, profile, base, wake_id, marker,
-                                         logs, answer, failed_start, prompt)
+                                         logs, answer, failed_start, prompt, read_launch_ack=read_launch_ack)
         if failure is not None:
             return failure
         return finish_background(mailbox, directory, endpoint, profile, base, wake_id, marker, log, before,
@@ -815,13 +869,16 @@ def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, f
 
 
 def wake(root, directory, endpoint, profile_path, dry_run=False, *, mailbox_options=None,
-         find_transcript=None, runtime_verify=None):
+         find_transcript=None, runtime_verify=None, read_launch_ack=None):
     """Return (exit status, wire result); refusals precede claims and host effects.
 
     Options inject the mailbox clock, role and host tables. Host entries used
     for session-table census include the registry's home.owner_folder metadata.
     Transcript discovery is required only for a background wake. A provisioned runtime additionally
     requires the source verification port until its package-integrity migration.
+    A background profile declaring launch_ack=aegis.detached-launch/v1 requires an owner-injected
+    read_launch_ack(wake_id, log_paths) port. After launcher exit it reports a bounded receipt for
+    that attempt: (wake_id, "acknowledged"), (wake_id, "refused", reason, repair), or None.
     """
     try:
         with _refusals():
@@ -834,6 +891,6 @@ def wake(root, directory, endpoint, profile_path, dry_run=False, *, mailbox_opti
                          host=mailbox_options.get("host"),
                          delivery_roots=mailbox_options.get("delivery_roots", ())) as mailbox:
                 return _wake(mailbox, directory, endpoint, profile_path, dry_run,
-                             runtime_verify, find_transcript)
+                             runtime_verify, find_transcript, read_launch_ack)
     except WakeRefusal as error:
         return error.code, error.as_dict()
