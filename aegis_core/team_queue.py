@@ -21,6 +21,7 @@ from aegis_core import events, gitsafe, primitives, storage, team, team_claims, 
 from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
+from aegis_core.team_claims import valid_revision
 from aegis_core.team_queue_next import NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
@@ -44,7 +45,7 @@ MAX_JSON_ITEMS = 65536
 MAX_JSON_STRING = 12 * MAX_TEXT + 1
 MAX_JSON_ATOM = 64
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
-_REVISION = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_EVENT_WARNING = "Ask the coordinator to check the events log; list before retrying this completed mutation."
 
 
 class QueueRefusal(ValueError):
@@ -102,11 +103,6 @@ def valid_key(value):
 def valid_lane(value):
     """Whether value is a queue lane the team grammar also accepts. Performs no I/O."""
     return valid_key(value) and team.valid_lane(value)
-
-
-def valid_revision(value):
-    """Whether value is 64 lowercase hex characters. Performs no I/O."""
-    return type(value) is str and len(value) == 64 and _REVISION.fullmatch(value) is not None
 
 
 _key = valid_key
@@ -632,11 +628,12 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
     def before_publish():
         nonlocal saved_receipt, write_started
         verify(original)
-        try:
-            saved_receipt = _read(root, receipt, team_claims.MAX_RECEIPT_BYTES)
-        except QueueRefusal:
-            raise QueueRefusal("unclaim_event_unavailable") from None
-        team_claims.reconcile_completed(root, previous, _json)
+        if previous["state"] == "queued":
+            try:
+                saved_receipt = _read(root, receipt, team_claims.MAX_RECEIPT_BYTES)
+            except QueueRefusal:
+                raise QueueRefusal("unclaim_event_unavailable") from None
+            team_claims.reconcile_completed(root, previous, _json)
         verify(original)
         write_started = True
 
@@ -665,8 +662,10 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, argume
 
     if verb == "claim":
         _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip)
-    else:
+    elif previous is not None and previous["state"] == "queued":
         _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
+    else:
+        _publish(root, state)
     holder = row["lane"] or (previous["lane"] if previous else None)
     detail = {"queue": True, "action": verb, "caller": caller,
               "item_id": row["item"]["id"], "lane": holder,
@@ -683,7 +682,7 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, argume
     result = {"item": _view(row, moment, blockers)}
     # Reuse the existing kind; queue/action distinguish these from lane receipts.
     if events.try_append(root, "lease_claimed", "queue_" + verb, _shown(detail)) is not None:
-        result["warnings"] = [_block("event_not_recorded", "Ask the coordinator to check the events log; list before retrying this completed mutation.")]
+        result["warnings"] = [_block("event_not_recorded", _EVENT_WARNING)]
     return result
 
 
@@ -776,14 +775,14 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     return result
 
 
-def _unclaim(root, state, moment, caller, arguments, covering):
+def _unclaim(root, state, moment, caller, arguments, covering, warn_metrics):
     original = _queue_bytes(root)
     def restore():
         _publish(root, state, raw=original)
     try:
         result = team_claims.transition(root, state, now=moment, caller=caller,
                                        publish=_publish, restore=restore, shown=_shown, decode=_json,
-                                       covering=covering, **arguments)
+                                       covering=covering, warn_metrics=warn_metrics, **arguments)
     except team_claims.ClaimRefusal as error:
         raise QueueRefusal(error.reason, blockers=error.blockers) from None
     row = result.pop("row")
@@ -804,12 +803,15 @@ def _unclaim_inputs(caller, arguments):
         raise QueueRefusal("invalid_arguments") from None
 
 
-def _run_unclaim(root, moment, caller, arguments):
+def _run_unclaim(root, moment, caller, arguments, payload):
     """Defer a bounded input refusal until a serialized live-writer check.
 
     Without binding evidence the original input refusal wins, including when
     workspace discovery, lock acquisition, or state observation also fails.
     """
+    def warn_metrics():
+        payload["warnings"] = [_block("event_not_recorded", _EVENT_WARNING)]
+
     input_error = None
     try:
         caller = _unclaim_inputs(caller, arguments)
@@ -831,7 +833,7 @@ def _run_unclaim(root, moment, caller, arguments):
             raise
         if input_error is not None:
             raise input_error
-        return _unclaim(root, state, moment, caller, arguments, covering)
+        return _unclaim(root, state, moment, caller, arguments, covering, warn_metrics)
 
 
 def _arguments(verb, valid_clock, caller, arguments):
@@ -904,7 +906,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
     try:
         include_done, capabilities, write, caller, view = _arguments(verb, valid_clock, caller, arguments)
         if verb == "unclaim":
-            payload.update(_run_unclaim(root, moment, caller, arguments))
+            payload.update(_run_unclaim(root, moment, caller, arguments, payload))
             return _project(payload)
         root = _root(root)
         with locked(root, timeout=5.0) if write else nullcontext(), (
