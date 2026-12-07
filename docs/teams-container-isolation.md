@@ -135,7 +135,7 @@ home directory or a filesystem root, either with `--workspace` or as the current
 also exits `1`. These workspace errors write an `Error:` line to stderr and leave stdout empty,
 even with `--json`.
 [Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1174) ·
-[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1657)
+[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1701)
 
 Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
 `--workspace --json` before `team` is missing the workspace value. The parser prints argparse
@@ -162,6 +162,21 @@ without `--json`.
   `isolation` or `check` parser raises a usage error, stdout contains the queue refusal and
   stderr contains the fixed isolation usage JSON from the table.
   [Queue policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1630)
+
+### Retry with absolute paths
+
+Run the same `team isolation check` with the absolute path of the intended workspace directory
+and the absolute path of the config file. For a workspace named `model` and a config file named
+`queue`, use their full paths as shown here. Quote each path if it contains spaces.
+
+```sh
+/opt/aegis-cli/bin/aegis team isolation check --workspace /srv/aegis-workspaces/model --config /srv/aegis-operator/demo/queue
+```
+
+Keep `--inspect` and its absolute path if you were checking a saved inspection. Add `--json` for
+the JSON outcome in the table above. The absolute operands avoid the standalone policy tokens,
+so the check uses the normal workspace resolution and isolation output rules.
+[Absolute-path retry regression](../tests/unit/cli/test_cli_team_isolation.py#L1655)
 
 ## Owner declarations for capability reports
 
