@@ -39,6 +39,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 # Module (or package prefix) -> layer. The longest matching prefix wins. The package's
 # own __init__ (version only) is L0; it is not a prefix, so a new module has no layer.
 CORE_LAYERS: Dict[str, int] = {
+    "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
     "aegis_core.display_attribution": 0,
@@ -127,12 +128,18 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_isolation_capability": 0,
     "aegis_core.team_isolation_mounts": 0,
     "aegis_core.team_isolation_refusal": 0,
+    "aegis_core.team_isolation_report_config": 0,
     "aegis_core.team_isolation_verify": 0,
     "aegis_core.team_jobs_recipes": 0,
     "aegis_core.team_jobs_source": 0,
     "aegis_core.team_land_plan": 0,
+    "aegis_core.team_landing": 2,
+    "aegis_core.team_lane": 3,
+    "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
     "aegis_core.team_lifecycle": 1,
+    "aegis_core.team_lifecycle_refusal_advice": 0,
+    "aegis_core.team_lifecycle_schema": 0,
     "aegis_core.team_lifecycle_writers": 1,
     "aegis_core.team_mailbox": 1,
     "aegis_core.team_mailbox_delivery": 1,
@@ -196,6 +203,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.human_gate": 1,
     "aegis_core.approval_policy": 1,
     "aegis_core.approval_shape": 0,
+    "aegis_core.witness_status": 1,
     # Literal workflow parsing (text in, verdicts out; stdlib only).
     "aegis_core.workflow_jobs": 0,
     # v4.3 verified checks: the tree identity (gitsafe, pathlookup), the credit state machine over the ledger
@@ -237,9 +245,12 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_publish": 2,
     "aegis_core.team_qualify": 0,
     "aegis_core.team_queue": 2,
+    "aegis_core.team_queue_next": 0,
     "aegis_core.team_review": 0,
+    "aegis_core.team_review_control": 0,
     "aegis_core.team_review_copy": 0,
     "aegis_core.team_review_files": 0,
+    "aegis_core.team_review_schedule": 2,
     "aegis_core.team_review_verify": 0,
     "aegis_core.team_roles": 0,
     "aegis_core.team_session_census": 1,
@@ -391,6 +402,14 @@ def test_the_graph_sees_lazy_relative_and_string_imports(edges):
 def test_every_core_module_has_a_layer():
     unplaced = sorted(m for m in _module_files() if _top(m) == "aegis_core" and core_layer(m) is None)
     assert unplaced == [], f"give these modules a layer in CORE_LAYERS: {unplaced}"
+
+
+def test_job_source_public_names_survive_witness_config_extraction():
+    from aegis_core import team_jobs_source
+
+    for name in ("JobSource", "JobSourceRefusal", "GitReadError", "descriptor_supported"):
+        assert name in team_jobs_source.__all__
+        assert callable(getattr(team_jobs_source, name))
 
 
 def test_the_layer_table_names_only_existing_modules():

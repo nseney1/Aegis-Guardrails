@@ -34,13 +34,18 @@ def _run_safety_gate(args: Any) -> int:
     workspace = Path(args.workspace) if getattr(args, "workspace", None) else Path.cwd()
     cmd = getattr(args, "cmd", None)
     payload = None
-    if cmd is None and not sys.stdin.isatty():
+    if cmd is None:
+        from aegis_cli.hooks.pretool import read_hook_payload
+
         try:
-            raw = sys.stdin.read().strip()
-            if raw:
-                payload = json.loads(raw)
+            stdin = sys.stdin
+            stream = getattr(stdin, "buffer", None)
+            if stream is not None and not stdin.isatty():
+                raw = read_hook_payload(stream)
+                if raw:
+                    payload = json.loads(raw.decode("utf-8").strip())
         except Exception:
-            pass
+            pass  # Unreadable or invalid stdin takes the safety gate's force_ask path.
     rc, res = run_safety_gate(cmd=cmd, payload=payload, workspace=workspace)
     print(json.dumps(res))
     return rc

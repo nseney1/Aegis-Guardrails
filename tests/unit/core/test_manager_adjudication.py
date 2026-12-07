@@ -151,6 +151,99 @@ def test_correction_uses_current_predecessor_and_preserves_historical_anchor(rev
         draft(review, stolen)
 
 
+def test_full_projection_preserves_both_partitions_and_builds_each_once(monkeypatch):
+    workspace = "test-manager"
+    pin, activation, head = "a" * 64, "b" * 64, "c" * 64
+    context = {"member_id": "member", "worktree_id": "worktree"}
+    rule = {"rule_id": "manager-handoff", "rule_revision": "d" * 64}
+    decisions = {}
+    for seq, action in enumerate(("handoff", "checkpoint", "handoff", "handoff", "handoff", "checkpoint", "handoff"), 1):
+        ref = format(seq, "064x")
+        rules = [{"id": rule["rule_id"], "revision": rule["rule_revision"]}] if action == "handoff" else []
+        decisions[ref] = {"seq": seq, "workspace_id": workspace, "activation_ref": activation, "decision_ref": ref,
+                          "action": action, "context": context, "result": {"rules": rules}, "hash": digest(ref)}
+    first, signed_empty, duplicate, third, tail_first, tail_empty, tail_last = decisions.values()
+
+    def approval(commit, audit_head, selected, assessment, previous=None):
+        previous_anchor, predecessor = previous[:2] if previous else (None, None)
+        label = {"workspace_id": workspace, "audit_head": audit_head, "episode_id": "artifact-review",
+                 "decision_refs": [decision["decision_ref"] for decision in selected], **rule, "assessment": assessment,
+                 "evidence_digest": "e" * 64, "previous_anchor": previous_anchor, "predecessor": predecessor}
+        manifest_digest = digest(label)
+        statement = {"schema": "aegis.manager-adjudication/v2", "config_digest": pin, "audit_head": audit_head,
+                     "manifest_digest": manifest_digest, "decision_snapshot_digests": [d["hash"] for d in selected],
+                     "evidence_digest": label["evidence_digest"], "previous_anchor": previous_anchor,
+                     "predecessor": predecessor}
+        return commit, digest(statement), label, manifest_digest
+
+    original = approval("1" * 40, "f" * 64, [first, duplicate], "helpful")
+    correction = approval("2" * 40, "0" * 64, [third], "misleading", original)
+    corrupt = ("3" * 40, "0" * 64, *original[2:])
+    chains = {original[0]: [original], correction[0]: [original, correction], corrupt[0]: [corrupt]}
+    service = SimpleNamespace(config={"workspace_id": workspace, "control_root": "unused"}, config_digest=pin,
+                              verify_adjudication_binding=lambda *_: None)
+    history = (head, {original[2]["audit_head"]: 3, correction[2]["audit_head"]: 4, head: 7},
+               {activation: {}}, decisions)
+    monkeypatch.setattr(adjudication, "_registration", lambda *_: (service, history))
+    monkeypatch.setattr(adjudication, "_anchors", lambda _root, anchor, _limit: iter(chains[anchor]))
+    monkeypatch.setattr(adjudication, "verify_owner", lambda *_: None)
+
+    events = []
+
+    class ObservedProjection(adjudication._Projection):
+        def rows(self, decisions):
+            events.append(("rows", [decision["decision_ref"] for decision in decisions]))
+            yield from super().rows(decisions)
+
+        def totals(self, decisions, rows):
+            summaries = super().totals(decisions, rows)
+            events.append(("totals returned", [decision["decision_ref"] for decision in decisions]))
+            return summaries
+
+    monkeypatch.setattr(adjudication, "_Projection", ObservedProjection)
+    empty_action = {"action": "checkpoint", "tp": 0, "fp": 0, "unresolved": 0, "eligible": 0, "covered": 0}
+
+    def decision_key(decision):
+        return {"workspace_id": workspace, "activation_ref": activation, "decision_ref": decision["decision_ref"],
+                "action": decision["action"], **context}
+
+    def opportunity(decision, verdict, approval=None):
+        return {**decision_key(decision), **rule, "verdict": verdict,
+                "episode_id": "artifact-review" if approval else None, "adjudication_ref": approval}
+
+    with pytest.raises(ManagerError, match="^invalid_owner_signature$"):
+        adjudication.verify("unused", pin, corrupt[0])
+
+    cases = [
+        (original, "tp", [first, signed_empty, duplicate], [third, tail_first, tail_empty, tail_last]),
+        (correction, "fp", [first, signed_empty, duplicate, third], [tail_first, tail_empty, tail_last]),
+        (original, "tp", [first, signed_empty, duplicate], [third, tail_first, tail_empty, tail_last]),
+    ]
+    expected_events = []
+    for (commit, approval_ref, label, _), verdict, signed, tail in cases:
+        signed_with_rules = [decision for decision in signed if decision is not signed_empty]
+        tail_with_rules = [decision for decision in tail if decision is not tail_empty]
+        signed_counts = {"tp": int(verdict == "tp"), "fp": int(verdict == "fp"), "unresolved": 0, "eligible": 1}
+        tail_counts = {"tp": 0, "fp": 0, "unresolved": len(tail_with_rules), "eligible": len(tail_with_rules)}
+        assert adjudication.verify("unused", pin, commit) == {
+            "schema": "aegis.manager-fitness/v2", "workspace_id": workspace, "anchor": commit,
+            "audit_head": head, "signed_audit_head": label["audit_head"],
+            "decisions": [opportunity(decision, verdict, approval_ref) for decision in signed_with_rules],
+            "by_revision": [{**rule, **signed_counts}],
+            "by_action": [empty_action, {"action": "handoff", **signed_counts, "covered": 1}],
+            "unsigned_tail": {
+                "decisions": [decision_key(decision) for decision in tail],
+                "opportunities": [opportunity(decision, "unresolved") for decision in tail_with_rules],
+                "by_revision": [{**rule, **tail_counts}],
+                "by_action": [empty_action, {"action": "handoff", **tail_counts, "covered": 0}],
+            },
+        }
+        for partition in (signed, tail):
+            refs = [decision["decision_ref"] for decision in partition]
+            expected_events.extend([("rows", refs), ("totals returned", refs)])
+    assert events == expected_events
+
+
 def test_signed_checkpoint_refuses_prefix_loss_and_allows_restoration(review):
     decision = scan(review)
     audit = review["store"] / "audit.jsonl"

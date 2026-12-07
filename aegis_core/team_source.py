@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from array import array
 from functools import wraps
-from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -246,7 +245,7 @@ class SourceViews:
         except team_git.GitRefusal:
             raise SourceRefusal("invalid_environment") from None
 
-    def _run(self, request, *, limit, overflow="source_git_output_limit"):
+    def _run(self, request, *, limit, overflow):
         _require(type(limit) is int and 0 <= limit <= max(65536, MAX_BLOB_BYTES, MAX_GREP_OUTPUT_BYTES))
         try:
             with gitsafe.custody(scratch=Path(tempfile.gettempdir()), stdout_limit=limit, stderr_limit=65536):
@@ -261,16 +260,16 @@ class SourceViews:
     @_guarded
     def git(self, *arguments, check=True, output_limit=65536, data=None):
         """Run an allowed non-grep read."""
-        result = self._run(_read_command(arguments, data), limit=output_limit)
+        result = self._run(_read_command(arguments, data), limit=output_limit, overflow="source_git_output_limit")
         _require(not check or result.returncode == 0, "source_git_failed")
         return result
 
     @_guarded
     def bounded(self, arguments, data, limit):
-        return self._bounded(_read_command(arguments, data), limit)
+        return self._bounded(_read_command(arguments, data), limit, overflow="source_git_output_limit")
 
-    def _bounded(self, request, limit):
-        result = self._run(request, limit=limit, overflow="source_grep_output_limit")
+    def _bounded(self, request, limit, *, overflow):
+        result = self._run(request, limit=limit, overflow=overflow)
         _require(not any(line.startswith((b"error:", b"fatal:")) for line in result.stderr.splitlines()),
                  "source_git_failed")
         return result.stdout, len(result.stdout) == limit, result.returncode
@@ -352,27 +351,38 @@ class SourceViews:
         limit = arguments.get("limit", DEFAULT_GREP_MATCHES)
         _require(type(limit) is int and 1 <= limit <= MAX_GREP_MATCHES)
         commit = self.commit(arguments.get("commit"))
-        output, truncated, code = self._bounded(_committed_search(commit, paths, pattern), MAX_GREP_OUTPUT_BYTES)
+        output, truncated, code = self._bounded(_committed_search(commit, paths, pattern), MAX_GREP_OUTPUT_BYTES,
+                                                overflow="source_grep_output_limit")
         _require(code in (0, 1), "source_git_failed")
         prefix = (commit + ":").encode("ascii")
         matches, used = [], _rendered_size({"commit": commit, "pattern": pattern, "paths": paths})
-        for row in BytesIO(output):
-            if not row.endswith(b"\n"):
-                break
-            raw = row[:-1]
+        position = 0
+        while position < len(output):
             if len(matches) == limit:
                 truncated = True
                 break
-            parts = raw.split(b"\0", 3)
-            _require(len(parts) == 3 and parts[0].startswith(prefix) and 0 < len(parts[1]) <= 20
-                     and parts[1].isdigit(), "source_git_failed")
-            match = {"path": parts[0][len(prefix):].decode("utf-8", errors="replace")[:MAX_PATH_CHARS],
-                     "line": int(parts[1]), "text": parts[2].decode("utf-8", errors="replace")[:MAX_MATCH_CHARS]}
+            # Git terminates the path and number with NUL. Only match text ends at LF.
+            path_end = output.find(b"\0", position)
+            _require(path_end >= 0 and output.startswith(prefix, position, path_end), "source_git_failed")
+            number_start = path_end + 1
+            number_end = output.find(b"\0", number_start, number_start + 21)
+            _require(number_end > number_start, "source_git_failed")
+            number = output[number_start:number_end]
+            _require(number.isdigit(), "source_git_failed")
+            text_start = number_end + 1
+            text_end = output.find(b"\n", text_start)
+            _require(text_end >= 0 and output.find(b"\0", text_start, text_end) < 0, "source_git_failed")
+            # A UTF-8 character takes at most four bytes. Bound each slice before decoding.
+            path_start = position + len(prefix)
+            path = output[path_start:min(path_end, path_start + MAX_PATH_CHARS * 4)].decode("utf-8", errors="replace")
+            text = output[text_start:min(text_end, text_start + MAX_MATCH_CHARS * 4)].decode("utf-8", errors="replace")
+            match = {"path": path[:MAX_PATH_CHARS], "line": int(number), "text": text[:MAX_MATCH_CHARS]}
             used += _rendered_size(match)
             if used > RESPONSE_BYTES:
                 truncated = True
                 break
             matches.append(match)
+            position = text_end + 1
         return {"commit": commit, "pattern": pattern, "paths": list(paths), "matches": matches, "truncated": truncated}
 
     def call(self, name, arguments):

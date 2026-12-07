@@ -14,9 +14,512 @@ import pytest
 from pathlib import Path
 
 from aegis_cli.status import run_status
+from tests import helpers_verified as hv
 
 REPO_ROOT = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file())
 _STATUS_TODAY = date(2026, 11, 10)
+
+
+@pytest.fixture
+def witness_receipt(status_policy_repo):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, _ = status_policy_repo
+    repo.write(".gitignore", ".aegis/state/\n")
+    base = repo.commit("ignore generated evidence")
+    repo.branch("witness")
+    repo.write("src/app.py", "def app():\n    return 2\n")
+    check = {
+        "v": ledger.LEDGER_VERSION, "event": "check", "witness": "aegis",
+        "id": "a" * 16, "tree": hv.tree_now(repo.root), "head": base, "base": base,
+        "passed": True, "tests": {"exit": 0, "passed": 2, "failed": 0, "complete": True},
+    }
+    return repo, check
+
+
+def _witness_status(repo, capsys, *flags):
+    from aegis_cli.cli import main
+
+    assert main(["status", "--workspace", str(repo.root), *flags]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("diagnostic,code", [
+    ("absent", "report_unknown"),
+    ("exact", "empty_join"),
+    ("different_tree", "report_unknown"),
+    ("different_check", "report_unknown"),
+    ("invalid_check", "report_unknown"),
+    ("has_outcome", "evidence_unavailable"),
+])
+def test_status_requires_diagnostic_for_the_exact_receipt(witness_receipt, capsys, diagnostic, code):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    rows = [check]
+    if diagnostic != "absent":
+        row = {"v": ledger.LEDGER_VERSION, "kind": "empty_join", "check": check["id"], "tree": check["tree"]}
+        row.update({
+            "different_tree": {"tree": "b" * 40}, "different_check": {"check": "b" * 16},
+            "invalid_check": {"check": ["unsafe\ntext"]}, "has_outcome": {"outcome": "tp"},
+        }.get(diagnostic, {}))
+        rows.append(row)
+    ledger.append_rows(repo.root, rows)
+    before = hv.ledger_path(repo.root).read_bytes()
+
+    output = _witness_status(repo, capsys, "--json")
+    payload = json.loads(output)
+    qualification = payload["qualification"]
+    assert qualification["code"] == code
+    if code != "evidence_unavailable":
+        assert qualification["check"] == check["id"] and qualification["tree"] == check["tree"]
+        assert "aegis_scan" in qualification["next_action"]
+    assert f"Rule witness [{code}]" in _witness_status(repo, capsys)
+    assert _witness_status(repo, capsys, "--json") == output
+    assert [rule["triggers"] for rule in payload["rules"]] == [0]
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, capsys):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    ledger.append_rows(repo.root, [check])
+    repo.write("src/app.py", "def app():\n    return 3\n")
+    status = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert status["code"] == "wrong_tree" and status["tree"] == hv.tree_now(repo.root)
+    assert "check" not in status and "aegis check --record --tests" in status["next_action"]
+    repo.write("src/app.py", "def app():\n    return 2\n")
+    assert json.loads(_witness_status(repo, capsys, "--json"))["qualification"]["code"] == "report_unknown"
+
+
+def test_status_uses_one_ledger_read_during_a_concurrent_report(witness_receipt, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aegis_core import credit, witness_status
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    ledger.append_rows(repo.root, [check])
+    snapshot = ledger.read(repo.root)
+
+    def append_diagnostic():
+        ledger.append_rows(repo.root, [{"v": ledger.LEDGER_VERSION, "kind": "empty_join",
+                                       "check": check["id"], "tree": check["tree"]}])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(append_diagnostic).result(timeout=10)
+    landed = credit.landed_lookup(repo.root)
+    projection = credit.project_credits(repo.root, view=snapshot, landed=landed)
+    first = witness_status.status_qualification(repo.root, snapshot, projection, landed=landed,
+                                                approval_lookup=credit.approval_lookup,
+                                                passing_check=credit.passing_check)
+    assert first["code"] == "report_unknown" and projection.outcome_rows == ()
+    second = json.loads(_witness_status(repo, capsys, "--json"))
+    assert second["qualification"]["code"] == "empty_join"
+    assert [rule["triggers"] for rule in second["rules"]] == [0]
+    assert len(hv.ledger_rows(repo.root)) == 2
+
+
+@pytest.mark.parametrize("disposition,expected", [
+    ("omitted", "tests_omitted"), ("incomplete", "tests_incomplete"), ("failed", "tests_failed"),
+    ("void", "voided"), ("flake", "flaky"), ("unsigned", "approval_required"),
+    ("unsigned_without_ci", "approval_required"), ("unverified_ci", "awaiting_ci"),
+    ("forged_join", "report_unknown"),
+])
+def test_status_names_the_observed_blocker(witness_receipt, capsys, disposition, expected):
+    from aegis_core import credit
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    rows = [check]
+    if disposition == "omitted":
+        check["tests"] = None
+    elif disposition in ("incomplete", "failed"):
+        check["passed"] = False
+        check["tests"].update({"complete": False} if disposition == "incomplete" else {"failed": 1, "exit": 1})
+    else:
+        report = {"v": ledger.LEDGER_VERSION, "event": "report", "check": check["id"], "tree": check["tree"],
+                  "rule": "reviewed", "result": "tp"}
+        rows.append(report)
+        if disposition == "void":
+            rows.append({"v": ledger.LEDGER_VERSION, "event": "void", "check": check["id"],
+                         "reason": "synthetic\nunsafe detail"})
+        elif disposition == "flake":
+            rows.append(dict(check, id="b" * 16, passed=False))
+        elif disposition in ("unsigned", "unsigned_without_ci"):
+            repo.write(".aegis/config.json", "{}\n")
+            check.update(tree=hv.tree_now(repo.root), protected_changed=True, protected=["config"])
+            report["tree"] = check["tree"]
+        elif disposition == "forged_join":
+            report["tree"] = "b" * 40
+    ledger.append_rows(repo.root, rows)
+    if disposition in ("unsigned", "unsigned_without_ci", "unverified_ci"):
+        commit = repo.commit("landed change")
+        repo.git("branch", "-f", "main", commit)
+        if disposition == "unsigned":
+            credit.confirm(repo.root, client=hv.FakeCI([hv.ci_run(commit)]))
+        elif disposition == "unverified_ci":
+            ledger.append_rows(repo.root, [{"v": ledger.LEDGER_VERSION, "event": "ci", "commit": commit,
+                                           "ci_conclusion": "success", "run_id": 1, "ci_run_attempt": 1}])
+
+    before = hv.ledger_path(repo.root).read_bytes()
+    output = _witness_status(repo, capsys, "--json")
+    assert "unsafe detail" not in output
+    payload = json.loads(output)
+    assert payload["qualification"]["code"] == expected
+    assert payload["qualification"]["next_action"]
+    if disposition == "unverified_ci":
+        assert payload["qualification"]["next_action"].startswith("Run `aegis sync` to verify")
+    assert f"Rule witness [{expected}]" in _witness_status(repo, capsys)
+    assert [rule["triggers"] for rule in payload["rules"]] == [0]
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+def _reviewed_report(check):
+    return {"v": check["v"], "event": "report", "check": check["id"], "tree": check["tree"],
+            "rule": "reviewed", "result": "tp"}
+
+
+def _empty_join_observation(check):
+    return {"v": check["v"], "kind": "empty_join", "check": check["id"], "tree": check["tree"]}
+
+
+@pytest.mark.parametrize("passing_first", [True, False], ids=["pass-first", "fail-first"])
+@pytest.mark.parametrize("evidence", ["absent", "report", "diagnostic", "void"])
+def test_status_checks_consistency_before_report_guidance(witness_receipt, capsys, passing_first, evidence):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    check.update(cmd_digest="recipe", env_class="local")
+    failure = dict(check, id="b" * 16, passed=False, tests={"exit": 1, "passed": 0, "failed": 1})
+    rows = [check, failure] if passing_first else [failure, check]
+    if evidence == "report":
+        rows.append(_reviewed_report(check))
+    elif evidence == "diagnostic":
+        rows.append(_empty_join_observation(check))
+    elif evidence == "void":
+        rows.append({"v": check["v"], "event": "void", "check": check["id"], "reason": "reverted"})
+    ledger.append_rows(repo.root, rows)
+
+    expected = "voided" if evidence == "void" else "flaky"
+    document = json.loads(_witness_status(repo, capsys, "--json"))
+    assert document["qualification"]["code"] == expected
+    assert document["qualification"]["check"] == check["id"]
+    assert "aegis_report_outcome" not in document["qualification"]["next_action"]
+    assert f"Rule witness [{expected}]" in _witness_status(repo, capsys)
+    assert [rule["triggers"] for rule in document["rules"]] == [0]
+
+
+@pytest.mark.parametrize("field,different", [
+    ("tree", "b" * 40), ("cmd_digest", "other-recipe"), ("env_class", "other-runtime"),
+])
+def test_status_consistency_uses_tree_command_and_environment(witness_receipt, capsys, field, different):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    check.update(cmd_digest="recipe", env_class="local")
+    failure = dict(check, id="b" * 16, passed=False)
+    failure[field] = different
+    retry = dict(check, id="c" * 16)
+    ledger.append_rows(repo.root, [failure, check, retry])
+    qualification = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert qualification["code"] == "report_unknown"
+    assert qualification["check"] == retry["id"]
+
+
+def test_status_with_torn_retry_history_suppresses_reporting(witness_receipt, capsys):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    ledger.append_rows(repo.root, [check, _reviewed_report(check), dict(check, id="b" * 16)])
+    path = hv.ledger_path(repo.root)
+    with path.open("ab") as stream:
+        stream.write(b'{"v":2,')
+    before = path.read_bytes()
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))
+    assert result["ledger"]["torn_tail"] is True
+    assert result["qualification"]["code"] == "evidence_unavailable"
+    assert "aegis_report_outcome" not in result["qualification"]["next_action"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("stage,expected,use_older", [
+    ("landing", "awaiting_landing", True), ("ci", "awaiting_ci", True),
+    ("approval", "approval_required", True), ("verified", "confirmed", True),
+    ("void", "report_unknown", False), ("ci_void", "report_unknown", False),
+    ("absent", "report_unknown", False), ("diagnostic", "empty_join", False),
+    ("new_report", "awaiting_landing", False), ("different_tree", "report_unknown", False),
+])
+def test_status_retry_selects_the_newest_usable_exact_link(witness_receipt, capsys, stage, expected, use_older):
+    from aegis_core import credit
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    if stage == "approval":
+        repo.write(".aegis/config.json", "{}\n")
+        check.update(tree=hv.tree_now(repo.root), protected_changed=True, protected=["config"])
+    older = dict(check, id="d" * 16)
+    retry = dict(check, id="b" * 16)
+    report = _reviewed_report(check)
+    rows = [older, check, retry]
+    if stage != "absent":
+        if stage == "different_tree":
+            report["tree"] = "c" * 40
+        rows.append(report)
+    if stage == "landing":
+        rows.append(_reviewed_report(older))
+    if stage == "void":
+        rows.append({"v": check["v"], "event": "void", "check": check["id"], "reason": "reverted"})
+    elif stage == "diagnostic":
+        rows.append(_empty_join_observation(retry))
+    elif stage == "new_report":
+        rows.append(_reviewed_report(retry))
+    ledger.append_rows(repo.root, rows)
+    if stage in ("ci", "approval", "verified", "ci_void"):
+        commit = repo.commit("landed selected tree")
+        repo.git("branch", "-f", "main", commit)
+        if stage in ("verified", "ci_void"):
+            conclusion = "success" if stage == "verified" else "failure"
+            credit.confirm(repo.root, client=hv.FakeCI([hv.ci_run(commit, conclusion)]))
+
+    before = hv.ledger_path(repo.root).read_bytes()
+    document = json.loads(_witness_status(repo, capsys, "--json"))
+    receipt = check if use_older else retry
+    assert document["qualification"]["code"] == expected
+    assert document["qualification"]["check"] == receipt["id"]
+    assert receipt["id"] in _witness_status(repo, capsys)
+    assert [rule["triggers"] for rule in document["rules"]] == [int(stage == "verified")]
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+def _passing_suite(language):
+    return {"language": language, "exit": 0, "passed": 1, "failed": 0, "complete": True,
+            "timed_out": False, "evidence": True}
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("zero_passed", "tests_incomplete"), ("skipped_native", "tests_incomplete"),
+    ("native_failure", "tests_failed"), ("negative", "tests_incomplete"),
+    ("non_integer", "tests_incomplete"), ("boolean_count", "tests_incomplete"),
+    ("empty_list", "tests_incomplete"), ("bad_suite", "tests_incomplete"),
+    ("false_evidence", "tests_incomplete"), ("missing_complete", "tests_incomplete"),
+    ("timeout", "tests_incomplete"), ("missing_timeout", "tests_incomplete"),
+    ("inconsistent_counts", "tests_incomplete"), ("legacy", "report_unknown"), ("valid_suites", "report_unknown"),
+])
+def test_status_requires_supported_suite_evidence(witness_receipt, capsys, case, expected):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = check["tests"]
+    native = _passing_suite("go")
+    if case not in ("legacy", "zero_passed"):
+        tests["languages"] = [_passing_suite("python"), native]
+    updates = {
+        "zero_passed": {"exit": 1, "passed": 0}, "negative": {"failed": -1},
+        "non_integer": {"passed": "2"}, "boolean_count": {"passed": True},
+        "empty_list": {"languages": []}, "bad_suite": {"languages": [native, "invalid"]},
+        "inconsistent_counts": {"passed": 3},
+    }
+    tests.update(updates.get(case, {}))
+    native.update({
+        "skipped_native": {"passed": 0, "evidence": False, "skipped": 1},
+        "native_failure": {"exit": 1, "failed": 1, "passed": 0, "evidence": False},
+        "false_evidence": {"evidence": False}, "timeout": {"timed_out": True},
+    }.get(case, {}))
+    if case == "skipped_native":
+        tests.update(exit=1, passed=1)
+    elif case == "native_failure":
+        tests.update(exit=1, passed=1, failed=1)
+    elif case == "missing_complete":
+        del native["complete"]
+    elif case == "missing_timeout":
+        del native["timed_out"]
+    check["passed"] = case not in ("skipped_native", "native_failure", "zero_passed")
+    ledger.append_rows(repo.root, [check])
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == expected
+    assert ("aegis_report_outcome" in result["next_action"]) is (expected == "report_unknown")
+    assert f"Rule witness [{expected}]" in _witness_status(repo, capsys)
+
+
+def test_status_rejects_contradictory_receipt_with_verified_ci(witness_receipt, capsys):
+    from aegis_core import credit
+    from aegis_core.sync import sync
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    check["tests"]["languages"] = [_passing_suite("python"), dict(_passing_suite("go"), evidence=False)]
+    ledger.append_rows(repo.root, [check])
+    submitted = credit.submit_report(repo.root, tree=check["tree"], session="writer", host="fixture",
+                                     key="historic-join", outcome="success", rules_for=lambda _: ["reviewed"])
+    assert submitted["check"] == check["id"] and submitted["credited"] == ["reviewed"]
+    commit = repo.commit("landed contradictory ledger fixture")
+    repo.git("branch", "-f", "main", commit)
+    forge = hv.FakeCI([hv.ci_run(commit)])
+
+    for _ in range(2):
+        credit.confirm(repo.root, client=forge)
+        status = json.loads(_witness_status(repo, capsys, "--json"))
+        qualification = status["qualification"]
+        assert qualification["code"] == "tests_incomplete"
+        assert "aegis_report_outcome" not in qualification["next_action"]
+        assert [rule["triggers"] for rule in status["rules"]] == [0]
+        assert sync(repo.root, ci_client=forge).derived["rules"]["reviewed"]["triggers"] == 0
+    assert len(hv.rows_of(repo.root, "report")) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "short_aggregate", "short_suite", "totals", "huge", "wrong_type", "alias", "inferred_skips", "inferred_collection",
+])
+def test_status_refuses_contradictory_producer_counts(witness_receipt, capsys, case):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = check["tests"]
+    if case == "short_aggregate":
+        tests["collected"] = 0
+    else:
+        suites = [dict(_passing_suite("python"), collected=1, deselected=2, skipped=0),
+                  dict(_passing_suite("go"), collected=1, deselected=0, skipped=0)]
+        tests.update(languages=suites, collected=2, deselected=2, skipped=0)
+        if case == "short_suite":
+            suites[1]["collected"] = 0
+        elif case == "totals":
+            tests["deselected"] = 1
+        elif case == "huge":
+            suites[1]["deselected"] = 2 ** 64
+        elif case == "wrong_type":
+            suites[1]["skipped"] = False
+        elif case == "alias":
+            suites[1]["exit_code"] = 1
+        elif case == "inferred_skips":
+            del tests["collected"]
+            del suites[1]["skipped"]
+            suites[1]["collected"] = 2
+        elif case == "inferred_collection":
+            del tests["skipped"]
+            del suites[1]["collected"]
+            suites[1]["skipped"] = 2
+            tests["collected"] = 3
+    ledger.append_rows(repo.root, [check])
+    output = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert output["code"] == "tests_incomplete"
+    assert "aegis_report_outcome" not in output["next_action"]
+
+
+@pytest.mark.parametrize("language", ["python", "global", "go", "rust", "ts"])
+def test_status_accepts_compatible_producer_counts(witness_receipt, capsys, language):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = check["tests"]
+    tests.update(passed=1, collected=2, skipped=1, deselected=2)
+    if language != "global":
+        suite = dict(_passing_suite(language), collected=2, skipped=1, deselected=2)
+        if language != "python":
+            suite["exit_code"] = 0
+        tests["languages"] = [suite]
+    ledger.append_rows(repo.root, [check])
+    assert json.loads(_witness_status(repo, capsys, "--json"))["qualification"]["code"] == "report_unknown"
+
+
+@pytest.mark.parametrize("other", ["skipped", "timeout"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["failure-first", "failure-last"])
+def test_status_keeps_observed_case_failure_with_incomplete_suites(witness_receipt, capsys, other, reverse):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    failed = dict(_passing_suite("python"), exit=1, failed=1, passed=0, evidence=False)
+    skipped = dict(_passing_suite("go"), passed=0, skipped=1, evidence=False)
+    if other == "timeout":
+        skipped.update(timed_out=True, complete=False, exit=124, skipped=0)
+    suites = [skipped, failed] if reverse else [failed, skipped]
+    check.update(passed=False, tests={"exit": (suites[0]["exit"] or suites[1]["exit"]), "passed": 0,
+                                    "failed": 1, "timed_out": other == "timeout",
+                                    "complete": other != "timeout", "languages": suites})
+    ledger.append_rows(repo.root, [check])
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == "tests_failed"
+    assert "incomplete" in result["next_action"]
+    assert "incomplete" in _witness_status(repo, capsys)
+
+
+def test_status_distinguishes_runner_error_from_case_failure(witness_receipt, capsys):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    suite = dict(_passing_suite("rust"), passed=2, exit=2, evidence=False)
+    check["tests"].update(exit=2, languages=[suite])
+    check["passed"] = False
+    ledger.append_rows(repo.root, [check])
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == "tests_runner_error"
+    assert "runner" in result["next_action"]
+
+
+@pytest.mark.parametrize("shape", ["aggregate", "per-language"])
+@pytest.mark.parametrize("updates,expected", [
+    pytest.param({"passed": 1, "failed": 5}, "tests_failed", id="failed-cases"),
+    pytest.param({"passed": 2}, "tests_runner_error", id="runner-error"),
+    pytest.param({"passed": 0, "collected": 0}, "tests_incomplete", id="zero-collection"),
+    pytest.param({"timed_out": True}, "tests_incomplete", id="timeout"),
+    pytest.param({"complete": False}, "tests_incomplete", id="incomplete"),
+    pytest.param({"evidence": True}, "tests_incomplete", id="nonzero-with-evidence"),
+    pytest.param({"exit": 0, "evidence": True}, "report_unknown", id="clean-with-evidence"),
+])
+def test_status_classifies_exit_five_from_observed_cases(witness_receipt, capsys, shape, updates, expected):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = dict(check["tests"], exit=5, timed_out=False, evidence=False)
+    tests.update(updates)
+    if shape == "per-language":
+        tests["languages"] = [dict(tests, language="ts")]
+    check.update(passed=tests["exit"] == 0, tests=tests)
+    ledger.append_rows(repo.root, [check])
+    before = hv.ledger_path(repo.root).read_bytes()
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == expected
+    assert result["check"] == check["id"] and result["tree"] == check["tree"]
+    assert f"Rule witness [{expected}]" in _witness_status(repo, capsys)
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["env_class", "head"])
+def test_status_refuses_malformed_projection_history(witness_receipt, capsys, field):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    malformed = dict(check, id="b" * 16, **{field: ["fixture"]})
+    ledger.append_rows(repo.root, [check, _reviewed_report(check), malformed])
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == "evidence_unavailable"
+
+
+@pytest.mark.parametrize("alternative", [False, True], ids=["retry", "alternative"])
+def test_status_skips_stranded_head_after_squash(witness_receipt, capsys, alternative):
+    from aegis_core import credit
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    stranded = dict(check, id="b" * 16, head=repo.commit("topic witness"))
+    landing = repo.git("commit-tree", check["tree"], "-p", check["base"], "-m", "squashed witness")
+    repo.git("update-ref", "refs/heads/main", landing)
+    repo.git("checkout", "-q", "main")
+    retry = dict(check, id="c" * 16, head=landing)
+    if alternative:
+        ledger.append_rows(repo.root, [check, _reviewed_report(check)])
+    ledger.append_rows(repo.root, [stranded, _reviewed_report(stranded), retry])
+    credit.confirm(repo.root, client=hv.FakeCI([hv.ci_run(landing)]))
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == ("confirmed" if alternative else "report_unknown")
+    assert result["check"] == (check["id"] if alternative else retry["id"])
+    assert result.get("commit") == (landing if alternative else None)
 
 
 @pytest.fixture(autouse=True)

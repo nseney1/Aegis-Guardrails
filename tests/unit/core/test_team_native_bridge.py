@@ -368,9 +368,582 @@ def test_result_wire_limit_is_checked_before_result_file_creation(build):
                "{'state':'eligible','native_qualified':False,'payload':[chr(233)*4096]*100}),ensure_ascii=False))")
     result = build(program).observe("work-one", HASH)
     assert result["state"] == "hold" and result["process"]["reaped"]
-    assert result["reason"] == "process bridge evidence unavailable"
-    assert not (Path(result["evidence_dir"]) / "result.json").exists()
+    assert result["reason"] == "process bridge screened result exceeds wire limit"
+    folder = Path(result["evidence_dir"])
+    receipt = (folder / "result.json").read_bytes()
+    assert len(receipt) <= bridge.ProcessBridge.MAX_OUTPUT
+    assert json.loads(receipt) == result
+    assert (folder / "stdout").stat().st_size <= bridge.ProcessBridge.MAX_OUTPUT
+    assert "Reduce the child reply size" in result["next_action"]
+    assert "reconcile possible effects" in result["next_action"]
     assert build().observe("work-one", HASH)["state"] == "eligible"
+
+
+def bound_provider_call(spec, method, *, deadline=None):
+    association = {"request_id": "work-one", "request_sha256": HASH, "source": {},
+                   "provider": spec["provider"], "endpoint_id": spec["endpoint_id"], "thread_id": "thread"}
+    return bridge.process_provider_call(
+        spec, method, {"id": "work-one", "source": {}}, HASH, actor="operator", generation=1,
+        association=association, provider_handle={"thread_id": "thread", "turn_id": "turn"},
+        reason="stop" if method == "cancel" else None,
+        deadline=time.monotonic() + 4 if deadline is None else deadline, evidence_only=True,
+    )
+
+
+@pytest.mark.parametrize("method", ["submit", "observe", "cancel"])
+def test_provider_unsupported_refusal_supplies_platform_repair(tmp_path, monkeypatch, method):
+    monkeypatch.setattr(bridge, "process_supported", lambda: False)
+    result = bound_provider_call(descriptor(tmp_path), method)
+    assert (result["transport"], result["reason"]) == ("not_sent", "process provider requires POSIX waitid WNOWAIT")
+    assert result["next_action"] == (
+        "Use a POSIX host with PollSelector, waitid (P_PID, WEXITED, WNOHANG, WNOWAIT), "
+        "set_blocking, /dev/fd and descriptor-relative no-follow storage."
+    )
+    assert result["process"] is None and result["evidence_dir"] is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("component", ["evi\x1b[31mdence", "gh" + "p_" + "a" * 36], ids=["escape", "redaction"])
+def test_evidence_path_with_lossy_display_is_refused_before_spawn(build, tmp_path, call_form, component):
+    evidence = tmp_path / component
+    evidence.mkdir(mode=0o700)
+    program = "from pathlib import Path; Path('ran').touch()"
+    if call_form == "direct":
+        result = build(program, evidence_dir=evidence).continue_request("work-one", HASH, "op")
+        assert (result["state"], result["effect"]) == ("refused", "none")
+    else:
+        spec = descriptor(tmp_path, program)
+        spec["evidence_dir"] = evidence.as_posix()
+        result = bound_provider_call(spec, "submit")
+        assert (result["transport"], result["result"]) == ("not_sent", None)
+    assert result["reason"] == "process bridge evidence unavailable"
+    assert result["next_action"] == "Choose an evidence directory whose full path is unchanged by display screening."
+    assert result["evidence_dir"] is None and result["process"] is None
+    assert list(tmp_path.iterdir()) == [evidence] and list(evidence.iterdir()) == []
+
+    # A portable path remains a usable receipt name, even with concurrent retry.
+    adapter = build()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: adapter.observe("work-one", HASH), range(2)))
+    assert len({item["evidence_dir"] for item in results}) == 2
+    for item in results:
+        assert item["state"] == "eligible"
+        assert json.loads((Path(item["evidence_dir"]) / "result.json").read_bytes()) == item
+
+
+@pytest.mark.parametrize("stage", ["direct", "provider-constructor", "provider-call"])
+def test_working_directory_custody_refusal_keeps_its_public_outcome(build, tmp_path, monkeypatch, stage):
+    cwd = tmp_path / "working"
+    cwd.mkdir(mode=0o700)
+    root = tmp_path / "evidence"
+    root.mkdir(mode=0o700)
+    program = "from pathlib import Path; Path('ran').touch()"
+    spec = descriptor(tmp_path, program)
+    spec["cwd"] = cwd.as_posix()
+    adapter = bridge.ProcessBridge(spec["argv"], cwd=cwd, evidence_dir=root, evidence_only=True)
+    checks = []
+
+    class ChangedCustody(bridge.Store):
+        @classmethod
+        def from_parent(cls, parent):
+            if parent == cwd:
+                checks.append(parent)
+                if len(checks) == (2 if stage == "provider-constructor" else 3):
+                    cwd.chmod(0o770)
+            return super().from_parent(parent)
+
+    if stage == "direct":
+        cwd.chmod(0o770)
+    else:
+        monkeypatch.setattr(bridge, "Store", ChangedCustody)
+    try:
+        if stage == "direct":
+            result = adapter.continue_request("work-one", HASH, "op")
+            assert (result["state"], result["effect"]) == ("refused", "none")
+        else:
+            result = bound_provider_call(spec, "submit")
+            assert (result["transport"], result["result"]) == ("not_sent", None)
+        assert result["reason"] == ("process provider controls unavailable" if stage == "provider-constructor"
+                                    else "process bridge evidence unavailable")
+        assert result["next_action"] == NEUTRAL_REPAIR
+        assert result["evidence_dir"] is None and result["process"] is None
+        assert list(cwd.iterdir()) == [] and list(root.iterdir()) == []
+    finally:
+        cwd.chmod(0o700)
+    eligible = ("import json,sys;r=json.load(sys.stdin);"
+                "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    retried = bridge.ProcessBridge([sys.executable, "-I", "-c", eligible], cwd=cwd,
+                                   evidence_dir=root, evidence_only=True)
+    assert retried.observe("work-one", HASH)["state"] == "eligible"
+
+
+@pytest.mark.parametrize("stage", ["dev-fd", "dev-fd-inaccessible", "constructor", "descriptor-open"])
+def test_missing_platform_capability_keeps_platform_repair(build, tmp_path, monkeypatch, stage):
+    def dev_fd_is_dir():
+        if stage == "dev-fd-inaccessible":
+            raise OSError(errno.EACCES, "untrusted platform detail")
+        return False
+
+    def path_without_dev_fd(value):
+        return SimpleNamespace(is_dir=dev_fd_is_dir) if value == "/dev/fd" else Path(value)
+
+    class UnsupportedStore(bridge.Store):
+        @classmethod
+        def from_parent(cls, parent):
+            raise bridge.MailboxRefusal("unsupported_platform")
+
+    if stage in {"dev-fd", "dev-fd-inaccessible"}:
+        monkeypatch.setattr(bridge, "Path", path_without_dev_fd)
+    elif stage == "constructor":
+        probe = iter((True, True, False))
+        monkeypatch.setattr(bridge, "process_supported", lambda: next(probe, False))
+    else:
+        monkeypatch.setattr(bridge, "Store", UnsupportedStore)
+
+    if stage == "descriptor-open":
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$") as caught:
+            bound_provider_call(descriptor(tmp_path), "submit")
+        advice = caught.value.next_action
+    else:
+        result = bound_provider_call(descriptor(tmp_path), "submit")
+        reason = ("process provider controls unavailable" if stage == "constructor"
+                  else "process provider requires POSIX waitid WNOWAIT")
+        assert (result["transport"], result["reason"]) == ("not_sent", reason)
+        assert result["evidence_dir"] is None and result["process"] is None
+        assert "untrusted platform detail" not in json.dumps(result)
+        advice = result["next_action"]
+    assert all(name in advice for name in (
+        "POSIX", "PollSelector", "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT",
+        "set_blocking", "/dev/fd", "descriptor-relative no-follow storage",
+    ))
+    assert "untrusted platform detail" not in advice
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_evidence_directory_io_keeps_validation_code(build, tmp_path, monkeypatch):
+    evidence = tmp_path / "evidence"
+
+    class UnavailableEvidence(bridge.Store):
+        @classmethod
+        def from_parent(cls, parent):
+            if parent == evidence:
+                raise bridge.MailboxRefusal("io")
+            return super().from_parent(parent)
+
+    monkeypatch.setattr(bridge, "Store", UnavailableEvidence)
+    with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$") as caught:
+        build(evidence_dir=evidence)
+    assert caught.value.next_action == NEUTRAL_REPAIR
+    assert list(tmp_path.iterdir()) == []
+
+
+PLATFORM_REPAIR = (
+    "Use a POSIX host with PollSelector, waitid (P_PID, WEXITED, WNOHANG, WNOWAIT), "
+    "set_blocking, /dev/fd and descriptor-relative no-follow storage."
+)
+NEUTRAL_REPAIR = "Review the process bridge refusal before retrying."
+
+
+def checked_call(spec, call_form, *, method=None):
+    if call_form == "provider":
+        if method == "inspect":
+            return lambda: bridge.process_provider_call(
+                spec, "inspect", {"id": "work-one", "source": {}}, HASH, actor="operator",
+                generation=1, deadline=time.monotonic() + 4, evidence_only=True,
+            )
+        return lambda: bound_provider_call(spec, method or "submit")
+    adapter = bridge.ProcessBridge(spec["argv"], cwd=spec["cwd"], evidence_dir=spec["evidence_dir"], evidence_only=True)
+    if method == "observe":
+        return lambda: adapter.observe("work-one", HASH)
+    return lambda: adapter.continue_request("work-one", HASH, "op")
+
+
+def checked_setup(tmp_path, call_form, *, inside=False, at_cwd=False, defer_construct=False, method=None):
+    cwd = tmp_path / "working"
+    cwd.mkdir(mode=0o700)
+    evidence = cwd if at_cwd else (cwd if inside else tmp_path) / "evidence"
+    program = (
+        "import json,sys;from pathlib import Path; r=json.load(sys.stdin); Path('ran').touch();"
+        "v={'state':'completed','effect':'confirmed','native_qualified':False};"
+        "v=({'association_sha256':r['association_sha256'],'provider_state':'running',"
+        "'provider_handle':r['provider_handle'],'exit_code':None,'evidence':[{}],'quiescent':False}"
+        " if 'association_sha256' in r else v);print(json.dumps(dict(r,result=v)))"
+    )
+    spec = descriptor(cwd, program)
+    spec["evidence_dir"] = evidence.as_posix()
+    if defer_construct:
+        return cwd, evidence, lambda: checked_call(spec, call_form, method=method)()
+    return cwd, evidence, checked_call(spec, call_form, method=method)
+
+
+def assert_prelaunch_receipt(result, call_form, reason, advice, *, retained=False, method=None):
+    if call_form == "direct":
+        if method == "observe":
+            assert result["state"] == "hold" and "effect" not in result
+        else:
+            assert (result["state"], result["effect"]) == ("refused", "none")
+    else:
+        assert (result["transport"], result["result"]) == ("not_sent", None)
+    assert (result["reason"], result["next_action"]) == (reason, advice)
+    assert result["process"] is None and result["native_qualified"] is False
+    if retained:
+        receipt = Path(result["evidence_dir"]) / "result.json"
+        assert json.loads(receipt.read_bytes()) == result
+    else:
+        assert result["evidence_dir"] is None
+
+
+def exercise_prelaunch_advice(tmp_path, monkeypatch, call_form, failed_check, advice):
+    validation = failed_check.endswith("-validation")
+    if failed_check == "search-at-evidence-validation" and os.geteuid() == 0:
+        pytest.skip("real directory search refusal requires an unprivileged owner")
+    method = {"evidence-before-binding": "inspect" if call_form == "provider" else None,
+              "evidence-after-binding": "cancel" if call_form == "provider" else None,
+              "cwd-fd-at-spawn": "observe"}.get(failed_check)
+    cwd, evidence, call = checked_setup(tmp_path, call_form, inside=validation or failed_check == "evidence-after-binding",
+                                        defer_construct=validation, method=method)
+    if failed_check in {"evidence-before-binding", "swap-at-evidence-validation"}:
+        evidence.mkdir(mode=0o700)
+    checks = {cwd: 0, evidence: 0}
+    launch = failed_check.endswith(("-at-launch", "-at-spawn"))
+    at_call = 1 if call_form == "direct" else 3
+    real_popen = bridge.subprocess.Popen
+    real_selectors = bridge.selectors
+    saved = tmp_path / "saved-working"
+
+    class CheckedStore(bridge.Store):
+        @classmethod
+        def from_parent(cls, path):
+            if validation and path == evidence:
+                if failed_check == "swap-at-evidence-validation":
+                    cwd.rename(saved)
+                    symlink_or_skip(saved, cwd, target_is_directory=True)
+                else:
+                    cwd.chmod(0o600 if failed_check == "search-at-evidence-validation" else 0o770)
+            if path in checks:
+                checks[path] += 1
+                if checks[path] == at_call:
+                    if path == cwd and failed_check == "working-before-binding":
+                        cwd.chmod(0o770)
+                    if path == evidence and failed_check == "evidence-before-binding":
+                        raise bridge.MailboxRefusal("io")
+            return super().from_parent(path)
+
+        def directory(self, path, *args, **kwargs):
+            if path == evidence and failed_check == "evidence-after-binding":
+                raise bridge.MailboxRefusal("unsafe_path")
+            return super().directory(path, *args, **kwargs)
+
+    ready_to_launch = Event()
+
+    class LaunchSelectors:
+        def __getattr__(self, name):
+            if name == "PollSelector" and ready_to_launch.is_set():
+                raise AttributeError(name)
+            return getattr(real_selectors, name)
+
+    def fail_polling():
+        raise OSError(errno.EIO, "untrusted polling detail")
+
+    def open_evidence(name, *args, **kwargs):
+        if name == "stderr":
+            if failed_check == "working-at-launch":
+                cwd.chmod(0o770)
+            ready_to_launch.set()
+        return os.open(name, *args, **kwargs)
+
+    def path_probe(value):
+        if ready_to_launch.is_set():
+            if failed_check == "dev-fd-at-launch" and value == "/dev/fd":
+                return SimpleNamespace(is_dir=lambda: False)
+            if failed_check == "cwd-fd-at-launch" and value.startswith("/dev/fd/"):
+                return SimpleNamespace(stat=missing_alias)
+        return Path(value)
+
+    def missing_alias():
+        raise FileNotFoundError(errno.ENOENT, "untrusted descriptor detail")
+
+    launches = []
+
+    def start(*args, **kwargs):
+        launches.append(True)
+        if failed_check == "search-at-spawn":
+            raise PermissionError(errno.EACCES, "untrusted descriptor detail", kwargs["cwd"])
+        if failed_check == "executable-at-spawn":
+            raise FileNotFoundError(errno.ENOENT, "untrusted descriptor detail", args[0][0])
+        if failed_check.startswith(("dev-fd-", "cwd-fd-")):
+            raise FileNotFoundError(errno.ENOENT, "untrusted descriptor detail", kwargs["cwd"])
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "Store", CheckedStore)
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence}))
+    monkeypatch.setattr(bridge, "Path", path_probe)
+    monkeypatch.setattr(bridge, "subprocess", SimpleNamespace(**{**vars(bridge.subprocess), "Popen": start}))
+    if failed_check == "poll-at-launch":
+        monkeypatch.setattr(bridge, "selectors", LaunchSelectors())
+    elif failed_check == "polling-error-at-launch":
+        monkeypatch.setattr(bridge, "selectors", SimpleNamespace(PollSelector=fail_polling))
+    try:
+        if validation:
+            with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$") as caught:
+                call()
+            assert caught.value.next_action == advice
+            if failed_check == "search-at-evidence-validation":
+                cwd.chmod(0o700)
+            assert evidence.exists() == (failed_check == "swap-at-evidence-validation")
+            assert not (cwd / "ran").exists()
+            return
+        result = call()
+        reason = "process bridge launch failed" if launch else "process bridge evidence unavailable"
+        if failed_check == "polling-error-at-launch":
+            reason = "process bridge observation failed"
+        assert_prelaunch_receipt(result, call_form, reason, advice, retained=launch, method=method)
+        assert launches == ([True] if failed_check.endswith("-at-spawn") else [])
+        assert not (cwd / "ran").exists()
+        assert "untrusted descriptor detail" not in json.dumps(result)
+        assert "untrusted polling detail" not in json.dumps(result)
+    finally:
+        if saved.exists():
+            if cwd.is_symlink():
+                cwd.unlink()
+            saved.rename(cwd)
+        cwd.chmod(0o700)
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("failed_check", [
+    "working-at-evidence-validation", "search-at-evidence-validation", "swap-at-evidence-validation",
+    "working-before-binding", "evidence-before-binding", "evidence-after-binding", "working-at-launch",
+    "cwd-fd-at-launch", "cwd-fd-at-spawn", "search-at-spawn", "executable-at-spawn", "polling-error-at-launch",
+])
+def test_unknown_prelaunch_cause_gets_neutral_advice_matrix(build, tmp_path, monkeypatch, call_form, failed_check):
+    exercise_prelaunch_advice(tmp_path, monkeypatch, call_form, failed_check, NEUTRAL_REPAIR)
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("failed_check", ["dev-fd-at-launch", "poll-at-launch"])
+def test_proven_prelaunch_causes_keep_specific_advice(build, tmp_path, monkeypatch, call_form, failed_check):
+    exercise_prelaunch_advice(tmp_path, monkeypatch, call_form, failed_check, PLATFORM_REPAIR)
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("fault", ["root-mode", "parent-mode", "restored-parent", "restored-exclusive",
+                                   "search-parent", "removed"])
+def test_custody_failure_after_binding_keeps_neutral_advice(build, tmp_path, monkeypatch, call_form, fault):
+    if fault == "search-parent" and os.geteuid() == 0:
+        pytest.skip("real directory search refusal requires an unprivileged owner")
+    exclusive = fault == "restored-exclusive"
+    cwd, evidence, call = checked_setup(tmp_path, call_form, inside=True, at_cwd=exclusive)
+    pending = Event()
+    pending.set()
+
+    class ChangedCustody(bridge.Store):
+        @contextmanager
+        def directory(self, path, *args, **kwargs):
+            target = evidence if fault in {"parent-mode", "restored-parent", "search-parent"} else cwd
+            matches = path.parent == cwd if exclusive else path == target
+            inject = matches and pending.is_set()
+            if inject:
+                pending.clear()
+                if fault == "removed":
+                    cwd.rmdir()
+                else:
+                    cwd.chmod(0o600 if fault == "search-parent" else 0o770)
+            try:
+                with super().directory(path, *args, **kwargs) as fd:
+                    yield fd
+            finally:
+                if inject and fault in {"restored-parent", "restored-exclusive"}:
+                    cwd.chmod(0o700)
+
+    monkeypatch.setattr(bridge, "Store", ChangedCustody)
+    try:
+        result = call()
+        assert_prelaunch_receipt(result, call_form, "process bridge evidence unavailable", NEUTRAL_REPAIR)
+    finally:
+        cwd.mkdir(mode=0o700, exist_ok=True)
+        cwd.chmod(0o700)
+    assert not (cwd / "ran").exists()
+    if exclusive:
+        assert not list(evidence.iterdir())
+    else:
+        assert not evidence.exists()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retried = list(pool.map(lambda _: call(), range(2)))
+    assert len({item["evidence_dir"] for item in retried}) == 2
+    for item in retried:
+        assert item.get("state") == "completed" or item.get("transport") == "received"
+        assert json.loads((Path(item["evidence_dir"]) / "result.json").read_bytes()) == item
+
+
+@pytest.mark.parametrize("boundary,reason,raises", [
+    ("direct-platform-probe", "unsupported_platform", True),
+    ("direct-validation", "unsafe_path", True),
+    ("standalone-validation", "unsafe_path", True),
+    ("provider-validation", "unsafe_path", True),
+    ("provider-platform-probe", "process provider requires POSIX waitid WNOWAIT", False),
+    ("provider-constructor-probe", "process provider controls unavailable", False),
+    ("provider-constructor-validation", "process provider controls unavailable", False),
+    ("direct-binding", "process bridge evidence unavailable", False),
+    ("provider-binding", "process bridge evidence unavailable", False),
+])
+def test_refusal_codes_match_round_two_matrix(build, tmp_path, monkeypatch, boundary, reason, raises):
+    spec = descriptor(tmp_path)
+    evidence = Path(spec["evidence_dir"])
+    evidence.mkdir(mode=0o700)
+    construct = lambda: bridge.ProcessBridge(spec["argv"], cwd=spec["cwd"], evidence_dir=spec["evidence_dir"],
+                                             evidence_only=True)
+    provider = lambda: bound_provider_call(spec, "submit")
+    operation = provider
+    if boundary.startswith("direct-"):
+        operation = checked_call(spec, "direct") if boundary == "direct-binding" else construct
+    elif boundary == "standalone-validation":
+        operation = lambda: bridge.validate_process_provider(spec)
+
+    if boundary.endswith("-probe"):
+        probes = iter({"direct-platform-probe": (), "provider-platform-probe": (True,),
+                       "provider-constructor-probe": (True, True)}[boundary])
+        monkeypatch.setattr(bridge, "process_supported", lambda: next(probes, False))
+    else:
+        opens = []
+
+        class UnsupportedStore(bridge.Store):
+            @classmethod
+            def from_parent(cls, parent):
+                if parent == tmp_path:
+                    opens.append(parent)
+                    if len(opens) == {"provider-constructor-validation": 2, "provider-binding": 3}.get(boundary, 1):
+                        raise bridge.MailboxRefusal("unsupported_platform")
+                return super().from_parent(parent)
+
+        monkeypatch.setattr(bridge, "Store", UnsupportedStore)
+    if raises:
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: " + reason + "$") as caught:
+            operation()
+        assert type(caught.value) is bridge.BridgeRefusal
+        assert (caught.value.reason, caught.value.next_action) == (reason, PLATFORM_REPAIR)
+    else:
+        call_form = "direct" if boundary == "direct-binding" else "provider"
+        assert_prelaunch_receipt(operation(), call_form, reason, PLATFORM_REPAIR)
+    assert list(tmp_path.iterdir()) == [evidence] and list(evidence.iterdir()) == []
+
+
+@pytest.mark.parametrize("method", ["submit", "observe", "cancel"])
+@pytest.mark.parametrize("scenario", ["at-reserve", "below-reserve", "failed-spawn", "failed-child"])
+def test_provider_refusal_advice_follows_launch_state(build, tmp_path, monkeypatch, method, scenario):
+    spec = descriptor(tmp_path, "raise SystemExit(7)")
+    real_subprocess = bridge.subprocess
+    deadline = None
+
+    def fail_spawn(*args, **kwargs):
+        raise OSError(errno.ENOENT, "untrusted spawn detail")
+
+    if scenario in {"at-reserve", "below-reserve"}:
+        # A binary-exact reserve makes the equality case independent of wall time.
+        spec["stop_grace"] = 0.125
+        monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: 100.0))
+        deadline = 100.25 if scenario == "at-reserve" else 100.125
+    elif scenario == "failed-spawn":
+        monkeypatch.setattr(bridge, "subprocess", SimpleNamespace(**{**vars(real_subprocess), "Popen": fail_spawn}))
+    result = bound_provider_call(spec, method, deadline=deadline)
+
+    if scenario == "failed-child":
+        assert (result["transport"], result["reason"]) == ("uncertain", "process bridge exited unsuccessfully")
+        assert result["process"]["reaped"]
+        assert "reconcile possible effects" in result["next_action"]
+    else:
+        assert result["transport"] == "not_sent" and result["process"] is None
+        if scenario == "failed-spawn":
+            assert result["reason"] == "process bridge launch failed"
+            assert result["next_action"] == NEUTRAL_REPAIR
+            assert "untrusted spawn detail" not in json.dumps(result)
+        else:
+            assert result["reason"] == "process provider cleanup reserve exceeds remaining budget"
+            assert "deadline" in result["next_action"] and "cleanup reserve" in result["next_action"]
+            assert list(tmp_path.iterdir()) == []
+        assert "reconcile" not in result["next_action"]
+
+    monkeypatch.setattr(bridge, "time", time)
+    monkeypatch.setattr(bridge, "subprocess", real_subprocess)
+    program = ("import json,sys;r=json.load(sys.stdin);print(json.dumps(dict(r,result={"
+               "'association_sha256':r['association_sha256'],'provider_state':'running',"
+               "'provider_handle':r['provider_handle'],'exit_code':None,'evidence':[{}],'quiescent':False})))")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retries = list(pool.map(lambda _: bound_provider_call(descriptor(tmp_path, program), method), range(2)))
+    assert all(retry["transport"] == "received" and retry["next_action"] == "" for retry in retries)
+    assert len({retry["evidence_dir"] for retry in retries}) == 2
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["below", "exact", "above"])
+@pytest.mark.parametrize("storage_failure", [False, True], ids=["writable", "storage-failure"])
+def test_provider_screened_receipt_wire_boundary(build, tmp_path, monkeypatch, delta, storage_failure):
+    program = """import json, os, sys
+from pathlib import Path
+
+frame = json.load(sys.stdin)
+evidence = [chr(233) * 4096] * 42 + ['']
+result = dict(association_sha256=frame['association_sha256'], provider_state='running',
+              provider_handle=frame['provider_handle'], exit_code=None, evidence=evidence, quiescent=False)
+receipt = dict(schema='aegis.fixture-process-call-result/v1', transport='received', reason='', next_action='',
+               result=result, process=dict(pid=os.getpid(), returncode=0, reaped=True, group_signalled=False),
+               evidence_dir=str(Path(sys.argv[1]) / ('0' * 32)), native_qualified=False)
+size = len(json.dumps(receipt, ensure_ascii=True, separators=(',', ':')).encode('ascii'))
+escaped, tail = divmod(int(sys.argv[2]) - size, 6)
+assert 0 <= escaped + tail <= 4096
+evidence[-1] = chr(233) * escaped + 'x' * tail
+sys.stdout.buffer.write(json.dumps(dict(frame, result=result), ensure_ascii=False).encode('utf-8'))
+"""
+
+    def open_evidence(name, flags, mode, *, dir_fd):
+        if storage_failure and name == "result.json":
+            raise OSError(errno.ENOSPC, "untrusted storage detail")
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
+    def group_gone(pid, number):
+        # This fixture launches a single child and waitid retains it for reaping.
+        raise ProcessLookupError
+
+    limit = bridge.ProcessBridge.MAX_OUTPUT
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence, "killpg": group_gone}))
+    root = tmp_path / "evidence"
+    spec = descriptor(tmp_path, program)
+    spec["argv"].extend((str(root), str(limit + delta)))
+    if delta == 1 and not storage_failure:
+        neighbor = {**spec, "argv": [*spec["argv"][:-1], str(limit - 1)]}
+        start = Barrier(2)
+
+        def call(call_spec):
+            start.wait(timeout=3)
+            return bound_provider_call(call_spec, "submit")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result, other = pool.map(call, (spec, neighbor))
+        assert other["transport"] == "received" and other["evidence_dir"] != result["evidence_dir"]
+        other_receipt = (Path(other["evidence_dir"]) / "result.json").read_bytes()
+        assert len(other_receipt) == limit - 1 and json.loads(other_receipt) == other
+    else:
+        result = bound_provider_call(spec, "submit")
+    folder = Path(result["evidence_dir"])
+    assert folder.parent == root and result["process"]["reaped"]
+    assert 0 < (folder / "stdout").stat().st_size <= limit
+    assert result["native_qualified"] is False
+    path = folder / "result.json"
+    if storage_failure:
+        assert (result["transport"], result["reason"]) == ("uncertain", "process bridge evidence unavailable")
+        assert "reconcile possible effects" in result["next_action"]
+        assert "untrusted storage detail" not in json.dumps(result) and not path.exists()
+        return
+
+    raw = path.read_bytes()
+    assert json.loads(raw) == result
+    if delta == 1:
+        assert result["transport"] == "uncertain" and result["result"] is None
+        assert result["reason"] == "process bridge screened result exceeds wire limit"
+        assert "Reduce the child reply size" in result["next_action"]
+        assert "reconcile possible effects" in result["next_action"] and len(raw) < limit
+    else:
+        assert result["transport"] == "received" and len(raw) == limit + delta
 
 
 def wait_for_started(directory, count, timeout=3):

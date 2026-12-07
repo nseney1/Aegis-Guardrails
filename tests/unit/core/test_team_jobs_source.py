@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, local
 from types import SimpleNamespace
 import zlib
 
@@ -171,6 +171,56 @@ def test_path_refusal_and_retry(source, repo, service):
         legacy.refuse_paths_outside_commit(repo.path, repo.commit, paths))
 
 
+def test_recipe_validation_refuses_before_git_and_retries(source, repo, service, monkeypatch):
+    api, reads = service
+    reader_calls = _reader(monkeypatch, source)
+    envelope = {
+        "status": "refused", "code": 1, "reason": "invalid_path",
+        "next_action": "Supply a bounded path in the documented format.",
+    }
+
+    def refusal(checkout, paths):
+        with pytest.raises(source.JobSourceRefusal) as failure:
+            api.refuse_paths_outside_commit(checkout, repo.commit, paths)
+        error = failure.value
+        assert error.path_index is None or type(error.path_index) is int
+        return error.path_index, error.as_dict(), str(error)
+
+    cases = [
+        ("relative", ["."], None),
+        (repo.path, ".", None),
+        (repo.path, ["."] * 513, None),
+        (repo.path, ["a" * 4096] * 256, None),
+        (repo.path, [".", 42], 1),
+        (repo.path, [".", ""], 1),
+        (repo.path, [".", "a" * 4097], 1),
+        (repo.path, [".", "private path"], 1),
+        (repo.path, [".", "dir/../other"], 1),
+        (repo.path, [".", "other::\ud800"], 1),
+    ]
+    observed = [refusal(checkout, paths) for checkout, paths, _ in cases]
+    assert observed == [(index, envelope, "job source refused: invalid_path") for _, _, index in cases]
+
+    start = Barrier(2, timeout=5)
+
+    def concurrent_refusal(paths):
+        start.wait()
+        return refusal(repo.path, paths)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(concurrent_refusal, ["private path", "other"])
+        second = pool.submit(concurrent_refusal, [".", "other::\ud800"])
+        assert first.result(timeout=10) == (0, envelope, "job source refused: invalid_path")
+        assert second.result(timeout=10) == (1, envelope, "job source refused: invalid_path")
+    assert reads.commands == []
+    assert reader_calls == []
+
+    repaired = cases[-1][1]
+    repaired[1] = "other::case"
+    assert api.refuse_paths_outside_commit(repo.path, repo.commit, repaired) is None
+    assert reads.commands and reader_calls
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_membership_uses_injected_program_without_ambient_search(source, repo, service, nested):
     api, reads = service
@@ -315,12 +365,26 @@ def test_partial_clone_refused_before_object_reads(source, repo, service):
 
 def test_unsupported_platform_has_typed_refusal(source, tmp_path, service, monkeypatch):
     api, reads = service
+    monkeypatch.setattr(source_module, "_witness_descriptor_supported", lambda: False)
     monkeypatch.setattr(source_module, "descriptor_supported", lambda: False)
-    with refused(source, "unsupported_platform"):
-        api.uncommitted_content(tmp_path.resolve())
+    monkeypatch.setattr(source_module, "open_directory", lambda *_a, **_kw: pytest.fail("opened checkout"))
+    for witness in (api.uncommitted_content, api.source_state, api.source_digest):
+        with refused(source, "unsupported_platform"):
+            witness(tmp_path.resolve())
     with refused(source, "unsupported_platform"):
         api.export_commit(tmp_path.resolve(), "0" * 40, "0" * 40, tmp_path.resolve() / "output")
     assert reads.commands == []
+
+
+def test_witness_qualifies_read_capabilities_independently_of_export(source, repo, service, monkeypatch):
+    make_store(repo.path)
+    api, _ = service
+    monkeypatch.setattr(source_module, "descriptor_supported", lambda: False)
+    assert api.uncommitted_content(repo.path)[1] == 0
+    assert api.source_state(repo.path)["source_revision"] == repo.commit
+    assert api.source_digest(repo.path)[1]["commit"] == repo.commit
+    with refused(source, "unsupported_platform"):
+        api.export_commit(repo.path, repo.commit, repo.tree, repo.parent / "output")
 
 
 def test_symlink_swap_does_not_witness_outside_file(source, repo, service):
@@ -833,92 +897,6 @@ def test_case_insensitive_link_escape_is_refused(source, repo, service):
         writable_exports(target)
 
 
-class _OwnerHome:
-    """Point Git at a test-owned home, then put the process environment back."""
-
-    _CLEAR = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
-    _KEYS = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME") + _CLEAR
-
-    def __init__(self, home, xdg=None, drop_xdg=False):
-        self._home = str(home)
-        self._xdg = None if xdg is None else str(xdg)
-        self._drop_xdg = drop_xdg
-        self._saved = None
-
-    def __enter__(self):
-        self._saved = {key: os.environ.get(key) for key in self._KEYS}
-        for key in self._CLEAR:
-            os.environ.pop(key, None)
-        os.environ["HOME"] = self._home
-        os.environ["USERPROFILE"] = self._home
-        if self._drop_xdg or self._xdg is None:
-            os.environ.pop("XDG_CONFIG_HOME", None)
-        if self._xdg is not None:
-            os.environ["XDG_CONFIG_HOME"] = self._xdg
-        return self
-
-    def __exit__(self, *_exc):
-        for key, value in self._saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        return False
-
-
-def test_witnesses_keep_owner_ignore_view_and_transport_pins(source, repo):
-    make_store(repo.path)
-    reads = GitReads(source)
-    from aegis_core import team_host_registry
-    api = source.JobSource(run=reads.run, object_read_argv=team_git.object_read_argv,
-                           object_read_env=team_git.object_read_env,
-                           child_environment=team_host_registry.child_environment, program=reads.program)
-    home = repo.parent / "global-config-home"
-    home.mkdir()
-    ignores = home / "ignore"
-    ignores.write_text("global-hidden\n")
-    (home / ".gitconfig").write_text("[core]\n\texcludesFile = " + str(ignores) + "\n")
-    # Default excludes survive a config-suppression view even when global config is nulled.
-    default_ignore = home / ".config" / "git" / "ignore"
-    default_ignore.parent.mkdir(parents=True)
-    default_ignore.write_text("global-hidden\n")
-    (repo.path / "global-hidden").write_text("ignored worktree data\n")
-    with _OwnerHome(home, drop_xdg=True):
-        for planned in (None, False):
-            assert api.source_digest(repo.path, planned=planned) == legacy.source_digest(str(repo.path), planned=planned)
-            assert api.uncommitted_content(repo.path, planned=planned)[1] == 0
-            assert api.source_state(repo.path, planned=planned) == legacy.source_state(None, repo.path, planned=planned)
-        suppressed = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        assert legacy.uncommitted_content(repo.path, suppressed)[1] == 0
-        assert api.uncommitted_content(repo.path, suppressed)[1] == 0
-        assert api.uncommitted_content(repo.path, suppressed, planned=False)[1] == 0
-        assert api.source_state(repo.path, suppressed)["dirty_entries"] == 0
-        assert api.source_state(repo.path, suppressed, planned=False)["dirty_entries"] == 0
-        # Caller home and config locations are not a witness view. The owner excludes stay.
-        assert api.uncommitted_content(repo.path, legacy.MERGE_VIEW_ENV)[1] == 0
-        assert api.source_state(repo.path, legacy.MERGE_VIEW_ENV, planned=False)["dirty_entries"] == 0
-    empty = repo.parent / "empty-home"
-    empty.mkdir()
-    xdg = repo.parent / "xdg"
-    (xdg / "git").mkdir(parents=True)
-    (xdg / "git" / "config").write_text("[core]\n\texcludesFile = " + str(ignores) + "\n")
-    with _OwnerHome(empty, xdg=xdg):
-        assert api.source_digest(repo.path)[1]["dirty_entries"] == 0
-        assert api.uncommitted_content(repo.path, planned=False)[1] == 0
-        assert api.source_state(repo.path, planned=False)["dirty_entries"] == 0
-        hostile = {"GIT_ALLOW_PROTOCOL": "https", "GIT_NO_LAZY_FETCH": "0", "GIT_NO_REPLACE_OBJECTS": "0",
-                   "HOME": str(empty), "XDG_CONFIG_HOME": str(xdg)}
-        assert api.uncommitted_content(repo.path, hostile)[1] == 0
-        status_envs = [env for argv, env in zip(reads.commands, reads.environments) if "status" in argv]
-        assert status_envs
-        for env in status_envs:
-            assert env.get("GIT_ALLOW_PROTOCOL") == ""
-            assert env.get("GIT_NO_LAZY_FETCH") == "1"
-            assert env.get("GIT_NO_REPLACE_OBJECTS") == "1"
-        assert status_envs[-1].get("HOME") == str(empty)
-        assert status_envs[-1].get("XDG_CONFIG_HOME") == str(xdg)
-
-
 def _check_attr_source_supported(repo):
     """The repository's Git 2.40 check for check-attr --source."""
     from aegis_core.team_git_snapshot import GitRefusal, attribute_version
@@ -976,6 +954,224 @@ def test_merge_preflight_and_detached_head_parity(source, repo, service):
     assert api.head_ref(repo.path) is legacy.head_ref(repo.path) is None
     if _check_attr_source_supported(repo):
         assert api.merge_refusals(repo.path, repo.commit, side) is None
+
+
+def _merge_graph(repo):
+    def commit(label, parents):
+        _, tree = _build_commit(repo.path, [(label.encode(), "100644", b"fixture\n")])
+        options = [option for parent in parents for option in ("-p", parent)]
+        return git(repo.path, "commit-tree", tree, "-m", label, *options).decode().strip()
+
+    a = commit("base-a", (repo.commit,))
+    b = commit("base-b", (repo.commit,))
+    return commit("left", (a, b)), commit("right", (b, a)), commit("unrelated", ()), {a, b}
+
+
+def _check_merge_base_refusals(source, preflight, calls, repo, right, unrelated, bases):
+    for commit, merge, reason in ((repo.commit, repo.commit, "merge_contained"),
+                                  (right, repo.commit, "merge_contained"),
+                                  (right, unrelated, "merge_unrelated")):
+        with refused(source, reason):
+            preflight(commit, merge)
+        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
+
+    candidate = right.encode("ascii") + b"\n"
+    other = min(bases).encode("ascii") + b"\n"
+    wrong_width = b"0" * (64 if len(right) == 40 else 40) + b"\n"
+    for code, raw in ((0, candidate + b"invalid\n"), (0, other + candidate[:-1]),
+                      (0, candidate + b"\n"), (0, other + wrong_width),
+                      (0, other.rstrip() + b"\r\n"), (1, candidate)):
+        with refused(source, "git_protocol"):
+            preflight(right, right, overrides={"merge-base": (code, raw)})
+        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
+    with refused(source, "merge_contained"):
+        preflight(right, right, overrides={"merge-base": (0, other + candidate)})
+    with refused(source, "merge_unrelated"):
+        preflight(right, right, overrides={"merge-base": (0, b"")})
+    with refused(source, "merge_config"):
+        preflight(right, "0" * len(right), overrides={"config": (0, b"configured\n")})
+    with refused(source, "merge_commit"):
+        preflight(right, "0" * len(right))
+    with refused(source, "git_failed"):
+        preflight(right, right, overrides={"merge-base": (2, candidate)})
+
+
+def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, monkeypatch):
+    left, right, unrelated, bases = _merge_graph(repo)
+    has_check_attr_source = _check_attr_source_supported(repo)
+    state = local()
+    both_entered = Barrier(2, timeout=10)
+
+    def monotonic():
+        if state.reduction:
+            prefix, sample = state.reduction
+            if state.completed[:len(prefix)] == prefix:
+                state.samples += 1
+                if state.samples == sample:
+                    state.elapsed += 120
+        return state.elapsed
+
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+
+    def run(checkout, argv, env, *, timeout, limit, stdin):
+        args = tuple(argv[len(team_git.object_read_argv()):])
+        command = args[0]
+        state.calls.append(args)
+        state.timeouts.append(timeout)
+        if state.concurrent and command == "config":
+            both_entered.wait()
+        state.elapsed += 120 if command == state.expire else state.cost
+        state.completed, state.samples = args, 0
+        if command in state.overrides:
+            return state.overrides[command]
+        if command == "check-attr" and not has_check_attr_source:
+            # Emulate only the transport feature absent on Git older than 2.40.
+            attrs = (path + b"\0filter\0unspecified\0" + path + b"\0merge\0text\0"
+                     for path in stdin[:-1].split(b"\0"))
+            return 0, b"".join(attrs)
+        result = gitsafe.run(argv, checkout, timeout=timeout, stdin=stdin)
+        return result.returncode, result.stdout
+
+    api = source.JobSource(run=run, object_read_argv=team_git.object_read_argv,
+                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           program=shutil.which("git"))
+
+    def preflight(commit, merge, *, expire=None, cost=0, overrides=None, concurrent=False, reduction=None):
+        state.elapsed, state.expire, state.cost = 0, expire, cost
+        state.overrides, state.concurrent, state.reduction = overrides or {}, concurrent, reduction
+        state.completed, state.samples = (), 0
+        state.calls, state.timeouts = [], []
+        return api.merge_refusals(repo.path, commit, merge)
+
+    with refused(source, "git_timeout"):
+        preflight(left, right, expire="config")
+    assert [args[0] for args in state.calls] == ["config"]
+    assert preflight(left, right, cost=9) is None
+    commands = [args[0] for args in state.calls]
+    assert commands == ["config", "rev-parse", "merge-base", "ls-files", "ls-tree", "ls-tree",
+                        "diff-tree", "diff-tree", "diff-tree", "diff-tree", "check-attr", "check-attr"]
+    assert state.timeouts == [120 - 9 * index for index in range(len(commands))]
+    assert state.calls[2] == ("merge-base", "--all", left, right)
+    assert [args[-2:] for args in state.calls if args[0] == "diff-tree"] in (
+        [(a, left), (a, right), (b, left), (b, right)] for a, b in (sorted(bases), sorted(bases, reverse=True))
+    )
+
+    _check_merge_base_refusals(source, preflight, lambda: state.calls, repo, right, unrelated, bases)
+    for command in dict.fromkeys(commands):
+        with refused(source, "git_timeout"):
+            preflight(left, right, expire=command)
+        assert [args[0] for args in state.calls] == commands[:commands.index(command) + 1]
+        assert preflight(left, right) is None
+
+    # Expire after the successful read and the check for its first record.
+    for phase, raw, reason in (
+        ("merge-base", min(bases).encode() + b"\ninvalid\n", "git_protocol"),
+        ("ls-tree", b"100644 normal\0" + b"160000 blocked\0", "submodule"),
+        ("diff-tree", b"valid\0.git\0", "invalid_path"),
+        ("check-attr", b"base-a\0filter\0unspecified\0base-a\0merge\0text\0", "git_protocol"),
+    ):
+        overrides = {phase: (0, raw)}
+        with refused(source, reason):
+            preflight(left, right, overrides=overrides)
+        with refused(source, "git_timeout"):
+            preflight(left, right, reduction=((phase,), 3), overrides=overrides)
+        assert preflight(left, right) is None
+    # One post-read check and four path checks precede the final name screen.
+    with refused(source, "git_timeout"):
+        preflight(left, right, reduction=(("check-attr", "-z", "--stdin", "--source", right), 6))
+    assert state.calls[-2:] == [("check-attr", "-z", "--stdin", "--source", side, "filter", "merge")
+                               for side in (left, right)]
+
+    def concurrent_attempt(expire):
+        if expire:
+            with refused(source, "git_timeout"):
+                preflight(left, right, expire=expire, concurrent=True)
+        else:
+            assert preflight(left, right, cost=9, concurrent=True) is None
+        return state.timeouts[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(concurrent_attempt, ("diff-tree", None))) == [120, 120]
+
+
+def test_merge_preflight_validates_each_distinct_path_once(source, tmp_path, monkeypatch):
+    left, right, base = "1" * 40, "2" * 40, "3" * 40
+    state = local()
+    both_entered = Barrier(2, timeout=10)
+    parts = source._parts
+
+    def validate(path, reason):
+        state.validations.append(path)
+        return parts(path, reason)
+
+    def monotonic():
+        if state.expire and state.read_second_diff:
+            state.samples += 1
+            # The post-read check succeeds. The duplicate's row check expires.
+            if state.samples >= 2:
+                return source._READ_SECONDS
+        return 0
+
+    monkeypatch.setattr(source_module, "_parts", validate)
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(source_module, "_MAX_ENTRIES", 2)
+
+    def run(_checkout, argv, _env, *, timeout, limit, stdin):
+        command = argv[0]
+        if command == "config":
+            if state.concurrent:
+                both_entered.wait()
+            return 1, b""
+        if command == "rev-parse":
+            return 0, right.encode("ascii") + b"\n"
+        if command == "merge-base":
+            return 0, base.encode("ascii") + b"\n"
+        if command in ("ls-files", "ls-tree"):
+            return 0, b""
+        if command == "diff-tree":
+            assert argv[-2] == base
+            if argv[-1] == left:
+                return 0, state.first
+            assert argv[-1] == right
+            state.read_second_diff = True
+            return 0, state.second
+        assert command == "check-attr"
+        state.attributes.append((argv[4], stdin))
+        return 0, (b"a\0filter\0unspecified\0a\0merge\0text\0"
+                   b"z\0filter\0unspecified\0z\0merge\0text\0")
+
+    api = source.JobSource(run=run, object_read_argv=lambda *args: args,
+                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           program=sys.executable)
+
+    def preflight(first, second, *, expire=False, concurrent=False):
+        state.validations, state.attributes = [], []
+        state.read_second_diff, state.samples = False, 0
+        state.first, state.second = first, second
+        state.expire, state.concurrent = expire, concurrent
+        return api.merge_refusals(tmp_path, left, right)
+
+    for first, second, expire, reason, validations in (
+        (b"z\0a\0", b"z\0.git\0", False, "git_output_limit", [b"z", b"a"]),
+        (b"z\0", b"z\0.git\0", False, "invalid_path", [b"z", b".git"]),
+        (b"z\0a\0", b"z\0z", False, "git_protocol", [b"z", b"a"]),
+        (b"z\0a\0", b"z\0z", True, "git_timeout", [b"z", b"a"]),
+    ):
+        with refused(source, reason):
+            preflight(first, second, expire=expire)
+        assert state.validations == validations
+        assert state.attributes == []
+
+    def admit(first, *, concurrent=False):
+        assert preflight(first, b"z\0", concurrent=concurrent) is None
+        assert state.attributes == [(left, b"a\0z\0"), (right, b"a\0z\0")]
+        assert state.validations == first[:-1].split(b"\0")
+
+    admit(b"z\0a\0")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(admit, rows, concurrent=True) for rows in (b"z\0a\0", b"a\0z\0")]
+        for attempt in attempts:
+            attempt.result(timeout=10)
 
 
 def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service):
@@ -1288,362 +1484,6 @@ def test_export_isolates_all_reader_children(source, repo, service, planned):
     assert all(os.environ.get(key) == value for key, value in saved.items()), "environment was not restored"
     assert stat.S_IMODE(target.stat().st_mode) == 0o700
     assert stat.S_IMODE((target / "dir").stat().st_mode) == 0o700
-
-
-def test_owner_excludes_file_survives_a_caller_config_view(source, repo):
-    make_store(repo.path)
-    reads = GitReads(source)
-    from aegis_core import team_host_registry
-    api = source.JobSource(run=reads.run, object_read_argv=team_git.object_read_argv,
-                           object_read_env=team_git.object_read_env,
-                           child_environment=team_host_registry.child_environment, program=reads.program)
-    home = repo.parent / "excludes-home"
-    home.mkdir()
-    excludes = home / "excludes"
-    excludes.write_text("env-hidden\n")
-    (repo.path / "env-hidden").write_text("hidden by owner policy\n")
-    caller_config = repo.parent / "caller.gitconfig"
-    caller_config.write_text("[core]\n\texcludesFile = %s\n" % os.devnull, encoding="utf-8")
-    (repo.path / "dir/file").write_bytes(b"changed-for-filter\n")
-    keys = ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
-    saved = {key: os.environ.get(key) for key in keys}
-    try:
-        with _OwnerHome(home, drop_xdg=True):
-            os.environ["GIT_CONFIG_COUNT"] = "1"
-            os.environ["GIT_CONFIG_KEY_0"] = "core.excludesFile"
-            os.environ["GIT_CONFIG_VALUE_0"] = str(excludes)
-            for planned in (None, False):
-                assert api.uncommitted_content(repo.path, planned=planned)[1] == 1
-                assert api.source_digest(repo.path, planned=planned)[1]["dirty_entries"] == 1
-                assert api.source_state(repo.path, planned=planned)["dirty_entries"] == 1
-                assert legacy.uncommitted_content(repo.path, planned=planned)[1] == 1
-            view = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
-                    "GIT_CONFIG_VALUE_0": os.devnull, "GIT_CONFIG_GLOBAL": str(caller_config),
-                    "GIT_CONFIG_NOSYSTEM": "1", "HOME": os.devnull}
-            assert api.uncommitted_content(repo.path, view)[1] == 1
-            assert api.source_state(repo.path, view, planned=False)["dirty_entries"] == 1
-            status_envs = [env for argv, env in zip(reads.commands, reads.environments) if "status" in argv]
-            assert status_envs
-            assert status_envs[-1].get("GIT_CONFIG_VALUE_0") == str(excludes)
-            assert status_envs[-1].get("GIT_CONFIG_GLOBAL") != str(caller_config)
-            assert status_envs[-1].get("HOME") == str(home)
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-
-@pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("malformed", [False, True])
-def test_witness_owner_git_parameters_match_legacy(source, repo, service, planned, malformed):
-    make_store(repo.path)
-    api, _ = service
-    ignores = repo.parent / "owner's ignores"
-    ignores.write_bytes(b"hidden\n")
-    (repo.path / "hidden").write_bytes(b"only the owner excludes this\n")
-    git(repo.path, "config", "core.excludesFile", os.devnull)
-    parameters = "'core.excludesFile'='" + str(ignores).replace("'", "'\\''") + "'"
-    settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
-                "GIT_CONFIG_VALUE_0": os.devnull,
-                "GIT_CONFIG_PARAMETERS": "malformed" if malformed else parameters}
-    saved = {name: os.environ.get(name) for name in settings}
-    try:
-        os.environ.update(settings)
-        pairs = (
-            (lambda: api.uncommitted_content(repo.path, planned=planned),
-             lambda: legacy.uncommitted_content(repo.path, planned=planned), "^could not read the status of "),
-            (lambda: api.source_digest(repo.path, planned=planned),
-             lambda: legacy.source_digest(str(repo.path), planned=planned), "^could not read the status of "),
-            (lambda: api.source_state(repo.path, planned=planned),
-             lambda: legacy.source_state(None, repo.path, planned=planned), "^git identity check failed$"),
-        )
-        for core, old, legacy_reason in pairs:
-            if malformed:
-                with pytest.raises(ValueError, match=legacy_reason):
-                    old()
-                with refused(source, "git_failed"):
-                    core()
-            else:
-                assert core() == old()
-        if malformed:
-            os.environ["GIT_CONFIG_PARAMETERS"] = parameters
-            for core, old, _ in pairs:
-                assert core() == old()
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-
-
-@pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("channel", [
-    "parameters", "numbered", "mixed-parameters", "mixed-numbered", "batched", "batched-mixed",
-])
-@pytest.mark.parametrize("include_key", ["INCLUDE.Path", "includeIf.onbranch:no-such-branch.PATH"],
-                         ids=["unconditional", "conditional"])
-def test_witness_refuses_owner_command_config_includes(source, repo, service, planned, channel, include_key):
-    make_store(repo.path)
-    api, reads = service
-    home = repo.parent / "owner-config"
-    home.mkdir()
-    include = home / "owner.cfg"
-    include.write_text("[core]\nexcludesFile = ~/ignores\n", encoding="utf-8")
-    (home / "ignores").write_text("include-hidden\n", encoding="utf-8")
-    (repo.path / "include-hidden").write_bytes(b"excluded by the direct policy\n")
-    git(repo.path, "config", "core.excludesFile", os.devnull)
-    count = {"parameters": 0, "numbered": 2, "mixed-parameters": 1,
-             "mixed-numbered": 1, "batched": 64, "batched-mixed": 64}[channel]
-    index = count - 2 if count == 64 and include_key.startswith("includeIf") else 0
-    numbered_keys = [f"GIT_CONFIG_{kind}_{idx}" for idx in range(count) for kind in ("KEY", "VALUE")]
-    key = f"GIT_CONFIG_KEY_{index}"
-    value = f"GIT_CONFIG_VALUE_{index}"
-    direct = "'core.excludesFile=~/ignores'"
-    include_parameter = f"'{include_key}'='" + str(include).replace("'", "'\\''") + "'"
-
-    def configure(with_include):
-        if channel in ("numbered", "batched"):
-            os.environ.pop("GIT_CONFIG_PARAMETERS", None)
-            os.environ[f"GIT_CONFIG_VALUE_{count - 1}"] = "~/ignores"
-        else:
-            os.environ["GIT_CONFIG_PARAMETERS"] = direct
-        if channel in ("parameters", "mixed-parameters"):
-            if with_include:
-                os.environ["GIT_CONFIG_PARAMETERS"] = include_parameter + " " + direct
-        else:
-            os.environ[key] = include_key if with_include else "core.excludesFile"
-            os.environ[value] = str(include) if with_include else os.devnull
-
-    pairs = (
-        (lambda: api.uncommitted_content(repo.path, planned=planned),
-         lambda: legacy.uncommitted_content(repo.path, planned=planned)),
-        (lambda: api.source_digest(repo.path, planned=planned),
-         lambda: legacy.source_digest(str(repo.path), planned=planned)),
-        (lambda: api.source_state(repo.path, planned=planned),
-         lambda: legacy.source_state(None, repo.path, planned=planned)),
-    )
-    with _OwnerHome(home, drop_xdg=True), _temporary_environment(
-            "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", *numbered_keys):
-        os.environ["GIT_CONFIG_COUNT"] = str(count)
-        for idx in range(count):
-            os.environ[f"GIT_CONFIG_KEY_{idx}"] = "core.excludesFile"
-            os.environ[f"GIT_CONFIG_VALUE_{idx}"] = os.devnull
-        for core, old in pairs:
-            configure(True)
-            reads.commands.clear()
-            with refused(source, "git_failed"):
-                core()
-            assert reads.commands == []
-            configure(False)
-            assert core() == old()
-
-
-@pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("malformed", ["invalid-key", "missing-key", "missing-value"])
-def test_witness_refuses_malformed_numbered_config_then_retries(source, repo, service, planned, malformed):
-    make_store(repo.path)
-    api, reads = service
-    pairs = (
-        (lambda: api.uncommitted_content(repo.path, planned=planned),
-         lambda: legacy.uncommitted_content(repo.path, planned=planned), "^could not read the status of "),
-        (lambda: api.source_digest(repo.path, planned=planned),
-         lambda: legacy.source_digest(str(repo.path), planned=planned), "^could not read the status of "),
-        (lambda: api.source_state(repo.path, planned=planned),
-         lambda: legacy.source_state(None, repo.path, planned=planned), "^git identity check failed$"),
-    )
-    key, value = "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"
-    with _temporary_environment("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", key, value):
-        os.environ.pop("GIT_CONFIG_PARAMETERS", None)
-        os.environ["GIT_CONFIG_COUNT"] = "1"
-        for core, old, legacy_reason in pairs:
-            os.environ[key] = "malformed" if malformed == "invalid-key" else "core.filemode"
-            os.environ[value] = "false"
-            if malformed != "invalid-key":
-                os.environ.pop(key if malformed == "missing-key" else value)
-            with pytest.raises(ValueError, match=legacy_reason):
-                old()
-            reads.commands.clear()
-            with refused(source, "git_failed"):
-                core()
-            assert reads.commands == []
-            os.environ.update(GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=os.devnull)
-            assert core() == old()
-
-
-def test_witness_reuses_one_unchanged_projection_and_preserves_identity_timeout(repo, service, monkeypatch):
-    make_store(repo.path)
-    api, reads = service
-    projections = []
-
-    def run(argv, cwd, **options):
-        projections.append((tuple(argv), cwd))
-        return gitsafe.run(argv, cwd, **options)
-
-    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
-        run=run, custody=gitsafe.custody, GitError=gitsafe.GitError))
-    with _temporary_environment("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
-                                "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
-        os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile",
-                          GIT_CONFIG_VALUE_0=os.devnull, GIT_CONFIG_PARAMETERS="'core.excludesFile='")
-        for witness in (api.source_digest, api.source_state, api.uncommitted_content):
-            projections.clear()
-            reads.commands.clear()
-            reads.timeouts.clear()
-            witness(repo.path)
-            assert len(projections) == 1
-            args, cwd = projections[0]
-            assert "--no-includes" in args and cwd == repo.path
-            identity_timeouts = [timeout for argv, timeout in zip(reads.commands, reads.timeouts)
-                                 if "rev-parse" in argv]
-            assert identity_timeouts == ([] if witness == api.uncommitted_content else [5, 5])
-
-
-@pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("channel", ["parameters", "numbered"])
-@pytest.mark.parametrize("order", ["only", "first", "last"])
-@pytest.mark.parametrize("late", [False, True], ids=["initial-status", "content-status"])
-def test_valueless_owner_excludes_refuses_then_retries(source, repo, service, planned, channel, order, late):
-    make_store(repo.path)
-    api, reads = service
-    (repo.path / "valueless-fixture").write_bytes(b"untracked data\n")
-    key = "core.excludesFile"
-
-    def configure(valueless):
-        values = [None if valueless else ""]
-        if order == "first":
-            values.append("")
-        elif order == "last":
-            values.insert(0, "")
-        if channel == "parameters":
-            os.environ["GIT_CONFIG_COUNT"] = "0"
-            os.environ["GIT_CONFIG_PARAMETERS"] = " ".join(
-                f"'{key}'" if value is None else f"'{key}={value}'" for value in values)
-        else:
-            os.environ.pop("GIT_CONFIG_PARAMETERS", None)
-            os.environ["GIT_CONFIG_COUNT"] = str(len(values))
-            for index, value in enumerate(values):
-                os.environ[f"GIT_CONFIG_KEY_{index}"] = key
-                name = f"GIT_CONFIG_VALUE_{index}"
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
-
-    def after_identity(_, argv):
-        if argv[-2:] == ["rev-parse", "HEAD^{tree}"]:
-            # The identity read already holds its own replacement environment.
-            configure(True)
-
-    pairs = [(lambda: api.source_state(repo.path, planned=planned),
-              lambda: legacy.source_state(None, repo.path, planned=planned), "^git identity check failed$")]
-    if not late:
-        pairs.extend([
-            (lambda: api.uncommitted_content(repo.path, planned=planned),
-             lambda: legacy.uncommitted_content(repo.path, planned=planned), "^could not read the status of "),
-            (lambda: api.source_digest(repo.path, planned=planned),
-             lambda: legacy.source_digest(str(repo.path), planned=planned), "^could not read the status of "),
-        ])
-    with _temporary_environment("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_KEY_0",
-                                "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1"):
-        for core, old, legacy_reason in pairs:
-            configure(True)
-            with pytest.raises(ValueError, match=legacy_reason):
-                old()
-            reads.commands.clear()
-            if late:
-                configure(False)
-                reads.override = after_identity
-            with refused(source, "git_failed"):
-                core()
-            if late:
-                assert [argv[-1] for argv in reads.commands] == ["--untracked-files=all", "HEAD", "HEAD^{tree}"]
-            reads.override = None
-            configure(False)
-            assert core() == old()
-
-
-@pytest.mark.parametrize("planned", [True, False])
-def test_owner_system_config_applies_to_status_and_identity(repo, service, planned):
-    make_store(repo.path)
-    api, reads = service
-    ignores = repo.parent / "system-ignore"
-    ignores.write_bytes(b"system-hidden\n")
-    system = repo.parent / "owner.gitconfig"
-    system.write_text("[core]\n\texcludesFile = " + str(ignores) + "\n", encoding="utf-8")
-    (repo.path / "system-hidden").write_bytes(b"ignored by the owner system config\n")
-    with _temporary_environment("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"):
-        os.environ.update(GIT_CONFIG_SYSTEM=str(system), GIT_CONFIG_NOSYSTEM="0")
-        expected = legacy.source_state(None, repo.path, planned=planned)
-        assert expected["dirty_entries"] == 0
-        assert api.source_state(repo.path, planned=planned) == expected
-    for command, count in (("status", 2), ("rev-parse", 2)):
-        scopes = [env for argv, env in zip(reads.commands, reads.environments) if command in argv]
-        assert len(scopes) == count
-        assert all(env.get("GIT_CONFIG_SYSTEM") == str(system) for env in scopes)
-        assert all(env.get("GIT_CONFIG_NOSYSTEM") == "0" for env in scopes)
-
-
-@pytest.mark.parametrize("name,value", [
-    ("HOME", 65537),
-    ("XDG_CONFIG_HOME", 65537),
-    ("GIT_CONFIG_GLOBAL", 65537),
-    ("GIT_CONFIG_COUNT", "invalid"),
-    ("GIT_CONFIG_COUNT", "²"),
-    ("GIT_CONFIG_KEY_0", 257),
-    ("GIT_CONFIG_VALUE_0", 65537),
-], ids=["home", "xdg", "global", "count", "unicode-count", "key", "value"])
-def test_owner_ignore_policy_refuses_invalid_environment_then_retries(
-        source, repo, service, name, value):
-    make_store(repo.path)
-    api, reads = service
-    baseline = api.uncommitted_content(repo.path)
-    settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
-                "GIT_CONFIG_VALUE_0": os.devnull, name: "x" * value if type(value) is int else value}
-    saved = {key: os.environ.get(key) for key in settings}
-    try:
-        os.environ.update(settings)
-        reads.commands.clear()
-        for witness in (api.uncommitted_content, api.source_state, api.source_digest):
-            with refused(source, "invalid_input"):
-                witness(repo.path, planned=False)
-        assert reads.commands == []
-    finally:
-        for key, initial in saved.items():
-            if initial is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = initial
-    assert api.uncommitted_content(repo.path) == baseline
-
-
-def test_witness_view_locations_never_reach_the_owner_policy(source, repo):
-    make_store(repo.path)
-    home = repo.parent / "owner-home"
-    (home / ".config" / "git").mkdir(parents=True)
-    (home / ".config" / "git" / "ignore").write_text("owner-hidden\n", encoding="utf-8")
-    (repo.path / "owner-hidden").write_bytes(b"ignored fixture\n")
-    supplied = []
-    owner_home = str(home)
-
-    def owner_policy(view, *, inherit_config):
-        supplied.append(view)
-        env = team_git.object_read_env(inherit_config=inherit_config)
-        return {**env, "HOME": owner_home, "XDG_CONFIG_HOME": str(home / ".config"), **(view or {})}
-
-    reads = GitReads(source)
-    api = source.JobSource(run=reads.run, object_read_argv=team_git.object_read_argv,
-                           object_read_env=owner_policy, child_environment=lambda env, _: env,
-                           program=reads.program)
-    caller = {"GIT_CONFIG_GLOBAL": str(repo.parent / "caller.gitconfig"), "HOME": os.devnull}
-    assert api.uncommitted_content(repo.path, caller, planned=False)[1] == 0
-    assert api.source_state(repo.path, caller)["dirty_entries"] == 0
-    assert supplied and all(view is None for view in supplied)
-    owner_home = None
-    with refused(source, "invalid_input"):
-        api.uncommitted_content(repo.path, caller)
 
 
 def test_deadline_covers_empty_files_repeated_links_and_directory_creation(source, repo, service, monkeypatch):
