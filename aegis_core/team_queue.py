@@ -359,7 +359,7 @@ def _block(reason, action, **fields):
     return {"refused": True, "reason": reason, "next_action": action, **fields}
 
 
-def _blockers(item, state, lanes, found, now, queue_paths, *, config_checked=True, leases_checked=True):
+def _blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_checked=True, leases_checked=True):
     blockers = []
     current = state["items"].get(item["id"])
     holder = current["lane"] if current is not None and _live(current, now) else None
@@ -381,8 +381,8 @@ def _blockers(item, state, lanes, found, now, queue_paths, *, config_checked=Tru
                 blockers.append(_block(kind, "Run aegis team queue list --json to evaluate current live leases before claiming."))
                 continue
             wanted = team_paths.claim_paths(condition["paths"])
-            covered = (bool(found.unreadable) or any(lease.lane != holder and not lease.expired(now) and team_paths.overlap(lease.path_set, wanted)
-                       for lease in found.leases) or any(_live(row, now) and team_paths.overlap(queue_paths[row["item"]["id"]], wanted)
+            covered = (bool(found.unreadable) or any(lease.lane != holder and not lease.expired(now) and overlap(lease.path_set, wanted)
+                       for lease in found.leases) or any(_live(row, now) and overlap(queue_paths[row["item"]["id"]], wanted)
                        for row in state["items"].values() if row["item"]["id"] != item["id"]))
             if covered:
                 blockers.append(_block(kind, "Wait for the covering live leases to expire or be released."))
@@ -426,18 +426,18 @@ def _branch_evidence(value):
         return False, None
 
 
-def _claim_constraints(row, state, lanes, found, now, queue_paths, index, blockers=None):
+def _claim_constraints(row, state, lanes, found, now, queue_paths, index, overlap, blockers=None):
     """Evaluate item-wide conditions once; typed paths remain inert globs."""
     item = row["item"]
-    blockers = (_blockers(item, state, lanes, found, now, queue_paths)
+    blockers = (_blockers(item, state, lanes, found, now, queue_paths, overlap=overlap)
                 if blockers is None else array(blockers))
     scope = queue_paths[item["id"]]
-    overlaps = [other for other in index["live"] if team_paths.overlap(queue_paths[other["item"]["id"]], scope)]
-    covering = {lease.lane: lease for lease in index["leases"] if team_paths.overlap(scope, lease.path_set)}
+    overlaps = [other for other in index["live"] if overlap(queue_paths[other["item"]["id"]], scope)]
+    covering = {lease.lane: lease for lease in index["leases"] if overlap(scope, lease.path_set)}
     return {"blockers": blockers, "overlaps": overlaps, "covering": covering}
 
 
-def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, policy=None, queue_paths=None):
+def _change(state, verb, now, comparisons, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, policy=None, queue_paths=None):
     if verb == "add":
         _require(item["id"] not in state["items"] and item["id"] not in state["completed"], "item_exists")
         _require(sum(row["state"] != "done" for row in state["items"].values()) < MAX_ITEMS, "queue_live_limit")
@@ -449,7 +449,7 @@ def _change(state, verb, now, *, item=None, identifier=None, expect=None, lane=N
     row = state["items"][identifier]
     _require(row["revision"] == expect, "stale_revision")
     if verb == "claim":
-        _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy)
+        _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons)
         row.update(state="claimed", lane=lane, expires_at=now + ttl_s, branch=branch)
     else:
         _require(row["state"] == "claimed", "not_claimed")
@@ -480,8 +480,8 @@ def _claim_policy(root):
     return policy
 
 
-def _registry_conflict(paths, policy):
-    return any(team_paths.first_match(paths, row["path"]) is not None for row in policy.get("registries", ()))
+def _registry_paths(policy):
+    return tuple(row["path"] for row in policy.get("registries", ()))
 
 
 def _claim_index(state, found, now):
@@ -527,14 +527,14 @@ def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
     return command if clean == command and redact_command_secrets(clean) == command else fallback
 
 
-def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy):
+def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons):
     """Claims and fingerprints share item constraints and lane predicates."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
     index = _claim_index(state, found, now)
     _require(lane not in index["busy"], "lane_busy")
     _require(set(row["item"]["capabilities"]) <= set(capabilities), "capability_mismatch")
-    constraints = _claim_constraints(row, state, lanes, found, now, queue_paths, index)
+    constraints = _claim_constraints(row, state, lanes, found, now, queue_paths, index, comparisons.overlap)
     blockers = constraints["blockers"]
     overlaps = _foreign_lease(constraints["covering"], lane, found, now)
     overlaps.extend(
@@ -553,23 +553,25 @@ def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths,
     if blockers:
         raise QueueRefusal("blocked", blockers=blockers)
     _require(policy["valid"], "profile_unavailable")
-    _require(not _registry_conflict(queue_paths[row["item"]["id"]], policy), "registry_conflict")
+    _require(not comparisons.matches_any(queue_paths[row["item"]["id"]], _registry_paths(policy)), "registry_conflict")
     _require(not found.unreadable and _capacity(index, lane, policy), "capacity_full")
 
 
-def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers):
+def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons):
     result = []
     if not leases_checked or not policy["valid"]:
         return result
     index = _claim_index(state, found, moment)
+    registries = _registry_paths(policy)
     eligible = {lane for lane in (lanes or {})
                 if lane not in index["busy"] and _capacity(index, lane, policy)}
     for identifier, row in sorted(state["items"].items()):
         if row["state"] == "done" or _live(row, moment):
             continue
-        constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index,
+        constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
                                          item_blockers[identifier])
-        if constraints["blockers"] or constraints["overlaps"] or found.unreadable or _registry_conflict(queue_paths[identifier], policy):
+        if (constraints["blockers"] or constraints["overlaps"] or found.unreadable
+                or comparisons.matches_any(queue_paths[identifier], registries)):
             continue
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
@@ -651,14 +653,14 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
         raise
 
 
-def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original):
+def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons):
     """Publish the validated transition and append its receipt under the caller's lock."""
     previous = state["items"].get(arguments.get("identifier"))
     previous = dict(previous) if previous is not None else None
     branch = arguments.get("branch")
     tip = team.branch_tip(root, branch) if verb == "claim" else None
     policy = _claim_policy(root) if verb == "claim" else None
-    row = _change(state, verb, moment, lanes=lanes, found=found, policy=policy, queue_paths=queue_paths, **arguments)
+    row = _change(state, verb, moment, comparisons, lanes=lanes, found=found, policy=policy, queue_paths=queue_paths, **arguments)
 
     if verb == "claim":
         _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip)
@@ -677,7 +679,7 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, argume
               "from_expires_at": previous["expires_at"] if previous else None,
               "expires_at": row["expires_at"] if row["state"] == "claimed" else None}
     blockers = ([] if row["state"] == "done" else
-        _blockers(row["item"], state, lanes, found, moment, queue_paths,
+        _blockers(row["item"], state, lanes, found, moment, queue_paths, overlap=comparisons.overlap,
                   config_checked=verb == "claim", leases_checked=verb == "claim"))
     result = {"item": _view(row, moment, blockers)}
     # Reuse the existing kind; queue/action distinguish these from lane receipts.
@@ -730,11 +732,11 @@ def _lease_findings(state, found, moment):
     return findings
 
 
-def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view):
+def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons):
     rows, findings, item_blockers = [], [], {}
     for identifier in sorted(state["items"]):
         row = state["items"][identifier]
-        blockers = (_blockers(row["item"], state, lanes, found, moment, queue_paths,
+        blockers = (_blockers(row["item"], state, lanes, found, moment, queue_paths, overlap=comparisons.overlap,
                              leases_checked=leases_checked) if row["state"] != "done" else [])
         item_blockers[identifier] = blockers
         if row["state"] == "done" and not include_done:
@@ -766,7 +768,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
                 next_action="Run aegis team queue list --include-done --view full --json and read full constraints before changing holds or work.")
     if verb == "list":
         policy = _claim_policy(root)
-        claimable = _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers)
+        claimable = _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons)
         result["claimable_fingerprint"] = team_claims.fingerprint(
             state, found, moment, claimable, dict(lanes) if lanes is not None else None, policy, leases_checked)
         if view == "fingerprint":
@@ -788,7 +790,7 @@ def _unclaim(root, state, moment, caller, arguments, covering, warn_metrics):
     row = result.pop("row")
     final = result.pop("state")
     queue_paths = {key: team_paths.claim_paths(value["item"]["paths"]) for key, value in final["items"].items()}
-    blockers = _blockers(row["item"], final, None, team.LeaseSet((), ()), moment, queue_paths,
+    blockers = _blockers(row["item"], final, None, team.LeaseSet((), ()), moment, queue_paths, overlap=team_paths.overlap,
                          config_checked=False, leases_checked=False)
     return {**result, "item": _view(row, moment, blockers)}
 
@@ -921,15 +923,16 @@ def _run(root, verb, now=None, caller=None, **arguments):
             # values stay separate from the JSON state that will be published.
             queue_paths = {key: team_paths.claim_paths(row["item"]["paths"])
                            for key, row in state["items"].items()}
+            comparisons = team_paths.ScopeComparisons()
             lanes = _lanes(root) if verb in ("claim", "list", "audit") else None
             leases_checked = verb in ("claim", "audit")
             found = team.read_leases(root) if leases_checked else team.LeaseSet((), ())
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original))
+                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons))
             else:
-                payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view))
+                payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
             OSError, ValueError, RuntimeError, gitsafe.GitError) as error:
         return _project(payload, error)
