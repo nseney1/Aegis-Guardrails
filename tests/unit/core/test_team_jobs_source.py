@@ -1094,6 +1094,86 @@ def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, mo
         assert list(pool.map(concurrent_attempt, ("diff-tree", None))) == [120, 120]
 
 
+def test_merge_preflight_validates_each_distinct_path_once(source, tmp_path, monkeypatch):
+    left, right, base = "1" * 40, "2" * 40, "3" * 40
+    state = local()
+    both_entered = Barrier(2, timeout=10)
+    parts = source._parts
+
+    def validate(path, reason):
+        state.validations.append(path)
+        return parts(path, reason)
+
+    def monotonic():
+        if state.expire and state.read_second_diff:
+            state.samples += 1
+            # The post-read check succeeds. The duplicate's row check expires.
+            if state.samples >= 2:
+                return source._READ_SECONDS
+        return 0
+
+    monkeypatch.setattr(source_module, "_parts", validate)
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(source_module, "_MAX_ENTRIES", 2)
+
+    def run(_checkout, argv, _env, *, timeout, limit, stdin):
+        command = argv[0]
+        if command == "config":
+            if state.concurrent:
+                both_entered.wait()
+            return 1, b""
+        if command == "rev-parse":
+            return 0, right.encode("ascii") + b"\n"
+        if command == "merge-base":
+            return 0, base.encode("ascii") + b"\n"
+        if command in ("ls-files", "ls-tree"):
+            return 0, b""
+        if command == "diff-tree":
+            assert argv[-2] == base
+            if argv[-1] == left:
+                return 0, state.first
+            assert argv[-1] == right
+            state.read_second_diff = True
+            return 0, state.second
+        assert command == "check-attr"
+        state.attributes.append((argv[4], stdin))
+        return 0, (b"a\0filter\0unspecified\0a\0merge\0text\0"
+                   b"z\0filter\0unspecified\0z\0merge\0text\0")
+
+    api = source.JobSource(run=run, object_read_argv=lambda *args: args,
+                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           program=sys.executable)
+
+    def preflight(first, second, *, expire=False, concurrent=False):
+        state.validations, state.attributes = [], []
+        state.read_second_diff, state.samples = False, 0
+        state.first, state.second = first, second
+        state.expire, state.concurrent = expire, concurrent
+        return api.merge_refusals(tmp_path, left, right)
+
+    for first, second, expire, reason, validations in (
+        (b"z\0a\0", b"z\0.git\0", False, "git_output_limit", [b"z", b"a"]),
+        (b"z\0", b"z\0.git\0", False, "invalid_path", [b"z", b".git"]),
+        (b"z\0a\0", b"z\0z", False, "git_protocol", [b"z", b"a"]),
+        (b"z\0a\0", b"z\0z", True, "git_timeout", [b"z", b"a"]),
+    ):
+        with refused(source, reason):
+            preflight(first, second, expire=expire)
+        assert state.validations == validations
+        assert state.attributes == []
+
+    def admit(first, *, concurrent=False):
+        assert preflight(first, b"z\0", concurrent=concurrent) is None
+        assert state.attributes == [(left, b"a\0z\0"), (right, b"a\0z\0")]
+        assert state.validations == first[:-1].split(b"\0")
+
+    admit(b"z\0a\0")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(admit, rows, concurrent=True) for rows in (b"z\0a\0", b"a\0z\0")]
+        for attempt in attempts:
+            attempt.result(timeout=10)
+
+
 def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service):
     """OUTPUT is a different path from output, including through a nested link."""
     make_store(repo.path)
