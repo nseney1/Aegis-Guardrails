@@ -29,11 +29,11 @@ from aegis_core import team_roles
 __all__ = [
     "NativeRolloutRefusal", "MAX_ROLLOUT_BYTES", "MAX_RECORD_BYTES", "NATIVE_GAP",
     "EXEC_SCHEMA", "MULTI_AGENT_SCHEMA", "AGENT_NAMESPACE", "AGENT_TOOL_NAMES",
-    "PATCH_CALLS", "PATCH_HEADERS", "UNCONFIRMED_SHAPE", "codex_roles", "rollout_records",
+    "PATCH_CALLS", "PATCH_HEADERS", "UNCONFIRMED_SHAPE", "codex_roles", "rollout_call_boundary", "rollout_records",
     "witness_of", "event_type", "turn_start", "inspect_codex", "observed_permissions",
     "restricted_profile", "bounded_write_path", "check_profile", "assess_role",
     "text_or_absent", "command_execution", "patch_apply", "patch_input", "patch_paths",
-    "patch_output", "response_patch",
+    "patch_output", "response_patch", "recorded_response_patch", "rollout_session_id",
 ]
 
 MAX_ROLLOUT_BYTES = 128 * 1024 * 1024
@@ -61,7 +61,10 @@ _INVALID_RECORD_NEXT = {
     "session_mismatch": "Select the rollout for the requested session, then retry.",
     "missing_metadata": "Restore session metadata from trusted rollout evidence, then retry.",
     "pending_context": "Wait for the current turn context to be recorded, then retry.",
+    "completed_context": "The turn completed. Restore its matching context from trusted rollout evidence, then retry.",
+    "aborted_context": "The turn was aborted. Restore its matching context from trusted rollout evidence, then retry.",
 }
+_TERMINAL_CONTEXT = {"task_complete": "completed_context", "turn_aborted": "aborted_context"}
 
 
 class NativeRolloutRefusal(ValueError):
@@ -69,21 +72,32 @@ class NativeRolloutRefusal(ValueError):
     def __init__(self, reason, *, cause=None, line=None):
         self.reason = reason if type(reason) is str and reason in _NEXT else "invalid_record"
         self.state, self.status, self.code = "NATIVE_HOLD", "refused", 2
-        self.next_action = _NEXT[self.reason]
-        if self.reason == "invalid_record":
-            if type(line) is int and 1 <= line <= MAX_ROLLOUT_BYTES:
-                self.next_action = f"Restore a valid native rollout record at line {line} from trusted evidence, then retry."
-            elif type(cause) is str:
-                self.next_action = _INVALID_RECORD_NEXT.get(cause, self.next_action)
+        self.cause = cause if type(cause) is str and cause in _INVALID_RECORD_NEXT else None
+        self.line = line if type(line) is int and 1 <= line <= MAX_ROLLOUT_BYTES else None
+        self.next_action = self._advice()
         super().__init__("native rollout refused: " + self.reason)
+
+    def _advice(self):
+        if self.reason == "invalid_record":
+            if self.cause is not None:
+                return _INVALID_RECORD_NEXT[self.cause]
+            if self.line is not None:
+                return f"Restore a valid native rollout record at line {self.line} from trusted evidence, then retry."
+        return _NEXT[self.reason]
+
+    def with_record_line(self, line):
+        """Keep a specific cause or an earlier attribution from a nested reader."""
+        if self.reason != "invalid_record" or self.line is not None or line is None:
+            return self
+        return NativeRolloutRefusal(self.reason, cause=self.cause, line=line)
 
     def as_dict(self):
         return {"state": self.state, "status": self.status, "code": self.code,
                 "reason": self.reason, "next_action": self.next_action}
 
 
-def _boundary(function):
-    """Check call shape explicitly, rather than introducing a TypeError handler."""
+def _boundary(function, *, translate_errors=True):
+    """Check argument binding before entering the rollout error translation."""
     parameters = signature(function).parameters
     names = frozenset(parameters)
     positional = tuple(name for name, parameter in parameters.items()
@@ -92,10 +106,14 @@ def _boundary(function):
                          if parameter.default is parameter.empty)
     @wraps(function)
     def call(*args, **kwargs):
+        if len(args) > len(positional) or not kwargs.keys() <= names:
+            raise NativeRolloutRefusal("invalid_record") from None
+        provided = frozenset(positional[:len(args)])
+        if provided & kwargs.keys() or not required <= provided | kwargs.keys():
+            raise NativeRolloutRefusal("invalid_record") from None
+        if not translate_errors:
+            return function(*args, **kwargs)
         try:
-            require(len(args) <= len(positional) and kwargs.keys() <= names)
-            provided = frozenset(positional[:len(args)])
-            require(not provided & kwargs.keys() and required <= provided | kwargs.keys())
             return function(*args, **kwargs)
         except NativeRolloutRefusal:
             raise
@@ -109,6 +127,11 @@ def _boundary(function):
         except (ValueError, KeyError, IndexError, AttributeError, RecursionError, OverflowError):
             raise NativeRolloutRefusal("invalid_record") from None
     return call
+
+
+def rollout_call_boundary(function):
+    """Give bad call shapes a typed refusal and propagate implementation errors."""
+    return _boundary(function, translate_errors=False)
 
 
 def _mapping(value):
@@ -145,9 +168,20 @@ def _record_value(read, value, line):
     try:
         return read(value)
     except NativeRolloutRefusal as error:
-        if error.reason != "invalid_record":
-            raise
-        raise NativeRolloutRefusal(error.reason, line=line) from None
+        raise error.with_record_line(line) from None
+
+
+@rollout_call_boundary
+def rollout_session_id(payload, cid, line):
+    """Check an observed session row, preserving catalog identity when CID is omitted."""
+    _require_record(type(payload) is dict and (cid is None or type(cid) is str), line)
+    recorded_id = payload.get("id")
+    if cid is not None:
+        if type(recorded_id) is not str or not recorded_id:
+            raise NativeRolloutRefusal("invalid_record", cause="missing_metadata", line=line)
+        if recorded_id != cid:
+            raise NativeRolloutRefusal("invalid_record", cause="session_mismatch", line=line)
+    return recorded_id
 
 
 def _embedded_json(raw):
@@ -288,6 +322,7 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
     require(qualification_gate is None or callable(qualification_gate))
     metadata, context = None, None
     started_turn, running = None, False
+    context_cause = "pending_context"
     applied, pending = None, None
     witnesses = {}
     with closing(rollout_records(rollout, tolerant)) as records:
@@ -297,6 +332,7 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
             event = event_type(record)
             if event == "task_started":
                 started_turn, running = _record_value(turn_start, payload, number), True
+                context_cause = "pending_context"
                 context = None
                 witnesses.pop("turn_record", None)
                 applied = None
@@ -304,8 +340,10 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
                     applied = pending
                 pending = None
                 continue
-            if event in ("task_complete", "turn_aborted"):
+            if event in _TERMINAL_CONTEXT:
                 running = False
+                if started_turn is None or payload.get("turn_id") in (None, started_turn):
+                    context_cause = _TERMINAL_CONTEXT[event]
                 continue
             if event == "thread_settings_applied":
                 values = payload.get("thread_settings")
@@ -319,23 +357,19 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
                 continue
             if kind not in ("session_meta", "turn_context"):
                 continue
-            _require_record(type(payload) is dict, number)
-            witness = witness_of(path, number, raw, record)
             if kind == "session_meta":
-                recorded_cid = payload.get("id")
-                if type(recorded_cid) is not str or not recorded_cid:
-                    raise NativeRolloutRefusal("invalid_record", cause="missing_metadata")
-                if recorded_cid != cid:
-                    raise NativeRolloutRefusal("invalid_record", cause="session_mismatch")
-                metadata, witnesses["session_record"] = payload, witness
+                rollout_session_id(payload, cid, number)
+                metadata, witnesses["session_record"] = payload, witness_of(path, number, raw, record)
             else:
-                context, witnesses["turn_record"] = payload, witness
+                _require_record(type(payload) is dict, number)
+                context, witnesses["turn_record"] = payload, witness_of(path, number, raw, record)
     if started_turn is None and pending is not None:
         applied = pending
     if metadata is None:
         raise NativeRolloutRefusal("invalid_record", cause="missing_metadata")
     if context is None or (started_turn is not None and context.get("turn_id") != started_turn):
-        raise NativeRolloutRefusal("invalid_record", cause="pending_context")
+        line = witnesses["turn_record"]["line"] if context is not None else None
+        raise NativeRolloutRefusal("invalid_record", cause=context_cause, line=line)
     profile = {key: context.get(key) for key in ("model", "effort", "cwd", "approval_policy",
                                                 "approvals_reviewer", "sandbox_policy", "permission_profile")}
     served, source, settings = None, None, None
@@ -647,8 +681,20 @@ def patch_output(payload):
 
 @_boundary
 def response_patch(call, output, turn, witness):
+    return _response_patch(call, output, turn, witness)
+
+
+@_boundary
+def recorded_response_patch(call, output, turn, witness):
+    """Attribute embedded patch schema errors to the observed call or output row."""
+    return _response_patch(call, output, turn, witness, observed=True)
+
+
+def _response_patch(call, output, turn, witness, *, observed=False):
     call, witness = _mapping(call), _mapping(witness)
-    text, code = patch_output(output) if output is not None else ("", None)
+    output_line = witness.get("line") if observed else None
+    call_line = witness.get("call_line", output_line) if observed else None
+    text, code = _record_value(patch_output, output, output_line) if output is not None else ("", None)
     if output is None:
         success = None
     elif code is not None:
@@ -658,6 +704,7 @@ def response_patch(call, output, turn, witness):
     else:
         success = False
     declined = "declined" in (call.get("status"), None if output is None else output.get("status"))
+    patch = _record_value(patch_input, call, call_line)
     return {"turn_id": turn, "call_id": call.get("call_id"), "success": success,
-            "paths": patch_paths(patch_input(call) or ""), "stdout": None, "stderr": text,
+            "paths": patch_paths(patch or ""), "stdout": None, "stderr": text,
             "source": call.get("type"), "declined": declined, "shape": UNCONFIRMED_SHAPE, **witness}

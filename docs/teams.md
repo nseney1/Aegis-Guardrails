@@ -467,6 +467,10 @@ every hostile child's sandbox. The product does not verify this deployment
 prerequisite, and file modes do not isolate unrestricted processes sharing the
 owner UID. The separate OS-principal boundary remains `OS-PRINCIPAL-1`.
 
+If the server reports `role_stale` during launch, retry the launch.
+
+#### Recover a refused claim
+
 Claim refusals return the queue claim envelope with `isError: true`, fixed reasons
 and recovery guidance. Malformed input returns `invalid_arguments` before IO;
 authority reasons are `role_missing`, `role_invalid`, `role_foreign`, `role_stale`,
@@ -475,6 +479,17 @@ failures return `queue_io_unavailable`; unsupported hosts return
 `unsupported_platform`. Existing queue refusals, such as `stale_revision`,
 `blocked` and `queue_lock_timeout`, retain their core semantics. Exit codes in the
 envelope are 0 for success, 2 for invalid arguments and 1 for other refusals.
+
+If the registration or session record becomes unreadable at either authority
+check (before acquiring the queue lock or while holding it), the claim returns
+`role_stale`. The connection continues to refuse valid claims even if the record
+becomes readable again. Ask the owner to restart the queue connection with a
+fresh session record. On the new connection, list with `aegis_team_queue` and use
+the item's current `revision` as `expect` when retrying the claim.
+
+For `queue_io_unavailable`, check the trusted workspace and queue paths. Once
+they are accessible, list with `aegis_team_queue` and use the item's current
+`revision` as `expect` when retrying the claim.
 
 ## Inspect every lane
 

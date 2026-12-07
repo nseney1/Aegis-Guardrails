@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from threading import Event
 import time
 from types import SimpleNamespace
 
@@ -670,6 +671,146 @@ def test_background_success_keeps_the_background_turn_running(tmp_path, monkeypa
     monkeypatch.setattr(core, "stop_group", lambda process: stopped.append(process))
     assert core.start_background({}, tmp_path, "wake-one", "prompt") == (0, {})
     assert stopped == []
+
+
+def test_declared_background_launch_requires_its_own_ack(tmp_path, monkeypatch, local_owner):
+    source, endpoint = "delta/front-door", "delta/orchestrator"
+    options = {**OPTIONS, "hosts": {registry.CLAUDE: registry.entry(registry.CLAUDE)}}
+    root, directory = tmp_path / "build-queue", tmp_path / "delivery-records"
+    manifest = {**MANIFEST, "endpoints": {source: {}, endpoint: {}}, "writer_limit": 3}
+    mail.initialize(root, manifest, roles=ROLES, caller_role="owner")
+    with mail.Mailbox(root, **options) as box:
+        for name in (source, endpoint):
+            box.bind({"endpoint": name, "host": registry.CLAUDE, "session": name, "expected_generation": 0})
+        box.publish({"message_id": "build-request", "from": source, "to": endpoint, "host": registry.CLAUDE,
+                     "session": source, "binding_generation": 1, "type": "info", "body": "build"})
+    path, request = profile(tmp_path, host=registry.CLAUDE, endpoint=endpoint, session=endpoint,
+                            argv=["build-launcher", endpoint], mode="background", control=["build-control"],
+                            launch_ack="aegis.detached-launch/v1")
+    child, launched, observed, stopped = StubProcess(), [], [], []
+
+    def popen(*args, **kwargs):
+        launched.append(child)
+        return child
+
+    monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
+    monkeypatch.setattr(core, "control_command", lambda *args: subprocess.CompletedProcess([], 0, "[]"))
+    monkeypatch.setattr(core, "BACKGROUND_START_SECONDS", 0)
+    monkeypatch.setattr(core, "stop_group", lambda process: stopped.append(process))
+
+    def invoke_wake(reader=None):
+        ports = {} if reader is None else {"read_launch_ack": reader}
+        return core.wake(root, directory, endpoint, path, mailbox_options=options,
+                         find_transcript=lambda host, session: None, **ports)
+
+    def receipts():
+        return [json.loads(file.read_text(encoding="utf-8")) for file in (directory / "wakes").rglob("*.json")]
+
+    code, result = invoke_wake()
+    assert (code, result["reason"]) == (2, "launch_ack_unavailable")
+    assert launched == receipts() == []
+
+    mode_refusal = "Unsafe launch directory mode 0777"
+    mode_repair = "Set the directory mode to 0700."
+    location_refusal = "Detached job is outside the configured job location."
+    location_repair = "Use build-runtime/jobs for the detached job."
+    cases = [
+        (7, "refused", (mode_refusal + "\x1b[31m token=mode-secret\x1b[0m " + "x" * 450,
+                        mode_repair + "\x1b[31m token=repair-secret\x1b[0m " + "y" * 450), "launch_failed"),
+        (8, "refused", (location_refusal, location_repair), "launch_failed"),
+        (0, None, (), "launch_unknown"),
+        (0, "stale", (), "launch_unknown"),
+        (0, "refused", (mode_refusal, mode_repair), "launch_unknown"),
+        (9, "acknowledged", (), "launch_unknown"),
+        (9, "refused", ("x" * 8193, mode_repair), "launch_unknown"),
+        (0, "unavailable", (), "launch_unknown"),
+    ]
+    for launch_code, status, diagnostic, expected in cases:
+        child.returncode = launch_code
+
+        def read_ack(wake_id, log):
+            assert child.communications and log["stdout"].endswith(wake_id + ".stdout")
+            assert not any(row["wake_id"] == wake_id for row in receipts())
+            observed.append(wake_id)
+            if status == "unavailable":
+                raise OSError(errno.EIO, "private-receipt-path")
+            if status == "stale":
+                return observed[0], "acknowledged"
+            return None if status is None else (wake_id, status, *diagnostic)
+
+        code, result = invoke_wake(read_ack)
+        assert (code, result["state"], result["reason"]) == (3, "failed_to_start", expected)
+        assert result["still_unread"] == ["build-request"]
+        if expected == "launch_failed":
+            refusal = result["launch_refusal"]
+            assert refusal["exit_code"] == launch_code
+            if launch_code == 7:
+                assert refusal["reason"].startswith(mode_refusal)
+                assert refusal["next_action"].startswith(mode_repair)
+                assert all(len(refusal[field]) <= 400 for field in ("reason", "next_action"))
+            else:
+                assert refusal == {"exit_code": 8, "reason": location_refusal, "next_action": location_repair}
+        else:
+            assert "launch_refusal" not in result
+        wire = json.dumps(result)
+        assert all(secret not in wire for secret in ("mode-secret", "repair-secret", "private-receipt-path", "\\u001b"))
+        assert [(row["wake_id"], row["state"]) for row in receipts() if row["wake_id"] == observed[-1]] == [
+            (observed[-1], "failed_to_start")]
+        assert not list(root.glob(".wake-*"))
+
+    child.returncode = 0
+    reading, release = Event(), Event()
+    before = len(launched)
+
+    def acknowledge(wake_id, log):
+        observed.append(wake_id)
+        reading.set()
+        assert release.wait(timeout=5)
+        return wake_id, "acknowledged"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(invoke_wake, acknowledge)
+        try:
+            assert reading.wait(timeout=5)
+            assert not any(row["wake_id"] == observed[-1] for row in receipts())
+            code, result = invoke_wake(acknowledge)
+            assert (code, result["reason"]) == (2, "busy")
+            assert len(launched) == before + 1
+        finally:
+            release.set()
+        code, result = pending.result(timeout=5)
+    assert code == 3 and result["state"] == "woken_unread"
+    assert {row["state"] for row in receipts() if row["wake_id"] == observed[-1]} == {"started", "exited"}
+    assert not list(root.glob(".wake-*")) and len(set(observed)) == len(observed)
+    assert len(stopped) == 4
+
+    request.pop("launch_ack")
+    path.write_text(json.dumps(request), encoding="utf-8")
+    code, result = invoke_wake()
+    assert code == 3 and result["state"] == "woken_unread"
+    assert {row["state"] for row in receipts() if row["wake_id"] == result["wake_id"]} == {"started", "exited"}
+
+    path.write_text(json.dumps({**request, "launch_ack": "aegis.detached-launch/v1"}), encoding="utf-8")
+    child.returncode = 7
+    settling = Event()
+
+    def refuse_and_lose_host(wake_id, log):
+        settling.set()
+        return wake_id, "refused", mode_refusal, mode_repair
+
+    def control(profile, *words):
+        return subprocess.CompletedProcess([], 1 if settling.is_set() else 0, "[]")
+
+    def cannot_stop(process):
+        raise OSError(errno.EPERM, "private-process-group")
+
+    monkeypatch.setattr(core, "control_command", control)
+    monkeypatch.setattr(core, "stop_group", cannot_stop)
+    code, result = invoke_wake(refuse_and_lose_host)
+    assert (code, result["reason"]) == (3, "stop_unconfirmed")
+    assert result["launch_refusal"] == {"exit_code": 7, "reason": mode_refusal, "next_action": mode_repair}
+    assert {row["state"] for row in receipts() if row["wake_id"] == result["wake_id"]} == {"failed_to_start"}
+    assert list(root.glob(".wake-*"))
 
 
 def test_background_communication_io_error_keeps_unknown_launch_outcome(tmp_path, monkeypatch):

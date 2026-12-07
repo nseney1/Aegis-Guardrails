@@ -2948,3 +2948,36 @@ def test_unsupported_platform_writes_no_landing_document(tmp_path, monkeypatch):
     with pytest.raises(profile.ProfileError, match="unsupported platform"):
         profile.load(tmp_path, user_root=tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("vote_deadline_s", 1), ("vote_deadline_s", 30), ("vote_deadline_s", 86400),
+    ("recurrence_threshold", 1), ("recurrence_threshold", 3), ("recurrence_threshold", 100),
+])
+def test_review_scheduler_policy_resolves_repository_value(field, value):
+    resolved = profile.resolve(repo={"version": 1, "preset": "ci-only", "policy": {"review": {field: value}}})
+    profile.validate_resolved(resolved)
+    assert resolved["profile"]["policy"]["review"][field] == value
+    assert resolved["values"]["policy.review." + field]["layer"] == "repo"
+
+
+@pytest.mark.parametrize("field,maximum", [("vote_deadline_s", 86400), ("recurrence_threshold", 100)])
+@pytest.mark.parametrize("defect", ["zero", "above", "string", "boolean"])
+def test_review_scheduler_policy_uses_existing_profile_refusals(field, maximum, defect):
+    value = {"zero": 0, "above": maximum + 1, "string": "3", "boolean": True}[defect]
+    path = "policy.review." + field
+    reason = "value out of range" if defect in ("zero", "above") else "wrong type"
+    doc = {"version": 1, "policy": {"review": {field: value}}}
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo=doc)
+    assert (str(refused.value), refused.value.path, refused.value.exit_code) == (reason + ": " + path, path, 1)
+
+
+def test_review_scheduler_policy_is_optional_and_review_schema_stays_closed():
+    resolved = profile.resolve(repo={"version": 1, "preset": "ci-only"})
+    assert resolved["profile"]["policy"]["review"] == {
+        "require_cross_family": False, "cap": None, "mode": "full", "extra_lens_blocks_on": "confirmed", "lenses": [],
+    }
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo={"version": 1, "policy": {"review": {"deadline_seconds": 30}}})
+    assert (refused.value.path, refused.value.exit_code) == ("policy.review.deadline_seconds", 1)

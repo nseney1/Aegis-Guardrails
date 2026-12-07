@@ -5135,7 +5135,9 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
     if route == "pager":
         return pager_module.bounded_inbox({"messages": [], "remaining": 0}, fail)
     if route == "lifecycle":
-        return lifecycle_module.boundary(fail)()
+        def fail_lifecycle():
+            raise error
+        return lifecycle_module.boundary(fail_lifecycle)()
     if route == "roles":
         monkeypatch.setattr(roles_module, "json_preflight", fail)
         return roles_module.load_registry("{}")

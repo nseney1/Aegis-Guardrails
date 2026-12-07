@@ -26,6 +26,7 @@ from aegis_core.primitives import utc_stamp
 from aegis_core.rule_integrity import ReportAttribution
 from aegis_core.storage import RowsResult, ledger_locked, read_jsonl
 from aegis_core.telemetry_engine import ledger
+from aegis_core.witness_status import flaky_keys
 
 __all__ = [
     "EVENTS", "MAX_REPORT_ROWS_PER_SESSION", "CIUnavailable", "Credit", "CreditProjection",
@@ -122,28 +123,15 @@ def _of(rows: Iterable[Mapping[str, Any]], event: str) -> List[Mapping[str, Any]
     return [r for r in rows if r.get("event") == event]
 
 
-def flaky_keys(rows: Iterable[Mapping[str, Any]]) -> Set[Tuple[Any, Any, Any]]:
-    seen: Dict[Tuple[Any, Any, Any], Set[bool]] = {}
-    for row in _of(rows, "check"):
-        seen.setdefault((row.get("tree"), row.get("cmd_digest"), row.get("env_class")), set()).add(bool(row.get("passed")))
-    return {key for key, outcomes in seen.items() if len(outcomes) == 2}
-
-
 def _passed(check: Mapping[str, Any]) -> bool:
     return check.get("passed") is True and not check.get("partial")
 
 
 def _tested(check: Mapping[str, Any]) -> bool:
-    """A complete passing test receipt; historical rows may omit the optional completeness field.
-    A Layer-1-only row says nothing about the tests and never credits."""
-    tests = check.get("tests")
-    if not isinstance(tests, dict):
-        return False
-    exit_code, passed = tests.get("exit"), tests.get("passed")
-    failed = tests.get("failed", 0)
-    return (type(exit_code) is int and exit_code == 0 and not tests.get("timed_out")
-            and type(passed) is int and passed > 0 and type(failed) is int and failed == 0
-            and tests.get("complete", True) is True)
+    """Evaluate test evidence for a counted observation. The check verdict sets its sign."""
+    from aegis_core.witness_status import assess_test_receipt
+
+    return assess_test_receipt(check.get("tests")).reason == ""
 
 
 def _sign(claimed: Any, check: Mapping[str, Any]) -> str:
@@ -850,6 +838,8 @@ def project_credits(
     approved: Optional[Callable[[str, Sequence[str]], bool]] = None,
     verify_ci: bool = False,
 ) -> CreditProjection:
+    from aegis_core.witness_status import projection_checks_usable
+
     c_root = _canon_root(root)
     if landed is not None:
         try:
@@ -859,19 +849,21 @@ def project_credits(
     # confirm() appends ci rows, so with a client the snapshot is read again after it.
     rows, read_err = _read_ledger_events(root, view if client is None else None)
     view_err = getattr(view, "incomplete", None) if view is not None else None
-    err = view_err or read_err
+    err = view_err or read_err or (None if projection_checks_usable(rows) else "unusable check metadata")
     # Credits derive from report rows only (confirm() iterates them too): without one there is
     # nothing to land, verify or approve, so no git, no gh and no CI.
     if not any(r.get("event") == "report" for r in rows):
         return CreditProjection((), (), available=not err, error=str(err) if err else None)
+    if err:
+        return CreditProjection((), (), available=False, error=str(err))
     workflow = required_workflow(root) if workflow is None else workflow
     look = landed or landed_lookup(root)
     if client is not None:
         confirm(root, client=client, workflow=workflow, landed=look)
         rows, read_err = _read_ledger_events(root)  # confirm() appends ci rows
-        err = view_err or read_err
-    if err:
-        return CreditProjection((), (), available=False, error=str(err))
+        err = view_err or read_err or (None if projection_checks_usable(rows) else "unusable check metadata")
+        if err:
+            return CreditProjection((), (), available=False, error=str(err))
     stopped: Optional[str] = None
     p_branch: Optional[str] = None
     # Read paths (scan, status, list) pass verify_ci=False and stay offline: a ``ci`` row then counts

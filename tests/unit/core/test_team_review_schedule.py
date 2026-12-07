@@ -1,0 +1,472 @@
+"""Repository-neutral tests of the review scheduler's public transitions."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError, replace
+import json
+import shutil
+
+import pytest
+
+from aegis_core import team_profile
+from tests.helpers_team_git import git, queue_seed_env
+
+
+TREE = "a" * 40
+EVIDENCE = "b" * 64
+
+
+@pytest.fixture
+def scheduler():
+    from aegis_core import team_review_schedule
+
+    return team_review_schedule
+
+
+def document(**review):
+    return {
+        "version": 1,
+        "preset": "ci-only",
+        "policy": {
+            "landing": {"target_branch": "workbench/orchard"},
+            "review": {
+                "require_cross_family": True,
+                "cap": 4,
+                "lenses": [{"name": "style", "host_pref": ["maple"], "voting": False}],
+                **review,
+            },
+        },
+        "model_settings": {
+            "hosts": {"cedar": {"kind": "codex-cli"}, **{
+                name: {"kind": "claude-code"} for name in ("birch", "maple", "oak")
+            }},
+            "roles": {
+                "writer": {"hosts": ["cedar"]},
+                "reviewer.correctness": {"hosts": ["birch", "maple", "oak"]},
+            },
+        },
+        "run_config": {"limits": {"votes_max": 2}},
+    }
+
+
+def open_schedule(scheduler, doc=None):
+    resolved = team_profile.resolve(repo=document() if doc is None else doc)
+    result = scheduler.create_schedule(resolved)
+    assert result.effect.status == "ready"
+    return result.state
+
+
+def vote(scheduler, attempt, *, obj=None, tree=TREE, role="reviewer.correctness", retry_of=None):
+    target = scheduler.ReviewTarget(obj or attempt, tree, "round-one", "review-owner", "codex")
+    return scheduler.VoteAttempt(target, attempt, role, retry_of)
+
+
+def enqueue(scheduler, state, attempt, now):
+    result = scheduler.queue_vote(state, attempt, now=now)
+    assert result.effect.status == "queued"
+    return result.state
+
+
+def capacity(scheduler, **slots):
+    return tuple(scheduler.HostCapacity(host, host + "-reader", "claude", count) for host, count in slots.items())
+
+
+def dispatch(scheduler, state, event, now, **slots):
+    return scheduler.reserve_vote(state, event, capacity(scheduler, **slots), now=now)
+
+
+def terminal(scheduler, reservation, at, **changes):
+    record = scheduler.TerminalVote(
+        reservation.vote, reservation.host, reservation.reviewer, reservation.family, at,
+        "completed", "accept", EVIDENCE,
+    )
+    return replace(record, **changes)
+
+
+def test_fifo_after_capacity_recovers_in_another_repository(scheduler, tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    env = queue_seed_env(tmp_path)
+    git(tmp_path, "init", "-q", "-b", "workbench/orchard", env=env)
+    (tmp_path / "fruit.txt").write_text("pear\n", encoding="utf-8")
+    git(tmp_path, "add", "--", "fruit.txt", env=env)
+    tree = git(tmp_path, "write-tree", env=env).decode("ascii").strip()
+    assert git(tmp_path, "symbolic-ref", "--short", "HEAD", env=env).strip() == b"workbench/orchard"
+    target = tmp_path.joinpath(*team_profile.REPO_PATH)
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps(document()), encoding="utf-8")
+    state = open_schedule(scheduler, json.loads(target.read_text(encoding="utf-8")))
+    state = enqueue(scheduler, state, vote(scheduler, "running", tree=tree), 0)
+    running = dispatch(scheduler, state, "start", 0, birch=1)
+    oldest = vote(scheduler, "earlier", tree=tree)
+    state = enqueue(scheduler, running.state, oldest, 1)
+    state = enqueue(scheduler, state, vote(scheduler, "later", tree=tree), 2)
+    waiting = dispatch(scheduler, state, "after-release", 3, birch=1)
+    assert waiting.effect.status == "waiting" and waiting.state is state
+    done = scheduler.settle_vote(state, terminal(scheduler, running.effect.reservation, 4), now=4)
+    issued = dispatch(scheduler, done.state, "after-release", 5, birch=1)
+    reservation = issued.effect.reservation
+    assert (reservation.vote, reservation.wait_s, reservation.family) == (oldest, 4, "claude")
+    assert reservation.deadline == 3605
+    assert dispatch(scheduler, issued.state, "after-release", 6, birch=1).effect == issued.effect
+    with pytest.raises(FrozenInstanceError):
+        issued.state.clock = 99
+
+
+def test_ineligible_older_waiter_keeps_priority_when_its_route_recovers(scheduler):
+    state = open_schedule(scheduler)
+    optional = vote(scheduler, "first", role="style")
+    state = enqueue(scheduler, state, optional, 1)
+    state = enqueue(scheduler, state, vote(scheduler, "second"), 2)
+    granted = dispatch(scheduler, state, "grant", 3, birch=0, maple=1, oak=0)
+    assert granted.effect.reservation.vote.attempt == "second"
+    skip, = granted.effect.waits[0].skips
+    assert (skip.host, skip.reason) == ("maple", "correctness_reserved")
+    settled = scheduler.settle_vote(granted.state, terminal(scheduler, granted.effect.reservation, 4), now=4)
+    granted = dispatch(scheduler, settled.state, "next", 5, birch=1, maple=1)
+    assert (granted.effect.reservation.vote, granted.effect.reservation.wait_s) == (optional, 4)
+
+
+def test_fallback_records_each_skip_and_the_actual_reviewer(scheduler):
+    state = open_schedule(scheduler)
+    state = enqueue(scheduler, state, vote(scheduler, "fallback"), 1)
+    live = (*capacity(scheduler, birch=0, oak=1), scheduler.HostCapacity("maple", "wrong-reader", "codex", 1))
+    result = scheduler.reserve_vote(state, "fallback-event", live, now=2)
+    row = result.effect.reservation
+    assert (row.host, row.reviewer, row.family) == ("oak", "oak-reader", "claude")
+    assert [(skip.host, skip.reason) for skip in row.skips] == [
+        ("birch", "capacity_exhausted"), ("maple", "family_mismatch"),
+    ]
+
+
+def test_optional_pressure_reserves_global_capacity(scheduler):
+    doc = document()
+    doc["run_config"]["limits"]["votes_max"] = 1
+    state = open_schedule(scheduler, doc)
+    state = enqueue(scheduler, state, vote(scheduler, "optional", role="style"), 1)
+    state = enqueue(scheduler, state, vote(scheduler, "required"), 2)
+    result = dispatch(scheduler, state, "grant", 3, birch=1, maple=1)
+    assert result.effect.reservation.vote.attempt == "required"
+    assert result.effect.waits[0].skips[0].reason == "correctness_reserved"
+
+
+@pytest.mark.parametrize("alpha", ["live", "live-with-beta-queued", "cap-exhausted"])
+def test_other_round_cannot_hide_correctness_host_protection(scheduler, alpha):
+    state = open_schedule(scheduler, document(cap=1, vote_deadline_s=7))
+    first = vote(scheduler, "first", obj="alpha")
+    active = dispatch(scheduler, enqueue(scheduler, state, first, 1), "alpha-start", 2, birch=1)
+    assert active.effect.reservation.host == "birch"
+    state = active.state
+    birch = 1
+    if alpha == "cap-exhausted":
+        deadline = active.effect.reservation.deadline
+        expired = terminal(scheduler, active.effect.reservation, deadline, state="stopped", verdict=None, evidence=None)
+        settled = scheduler.settle_vote(state, expired, now=deadline)
+        assert settled.effect.settlement.retry_allowed is True
+        retry = replace(first, attempt="alpha-retry", retry_of=first.attempt)
+        state = enqueue(scheduler, settled.state, retry, deadline)
+        birch = 0
+
+    optional = vote(scheduler, "style", obj="beta", role="style")
+    required = vote(scheduler, "required", obj="beta")
+    state = enqueue(scheduler, state, optional, 10)
+    if alpha == "live-with-beta-queued":
+        state = enqueue(scheduler, state, required, 11)
+    result = dispatch(scheduler, state, "beta-start", 12, birch=birch, maple=1)
+    if alpha != "live-with-beta-queued":
+        assert result.effect.status == "waiting" and result.state is state
+        if alpha == "cap-exhausted":
+            assert (result.effect.waits[0].vote, result.effect.waits[0].reason) == (retry, "review_cap")
+        state = enqueue(scheduler, state, required, 13)
+        result = dispatch(scheduler, state, "beta-start", 14, birch=birch, maple=1)
+    assert (result.effect.reservation.vote, result.effect.reservation.host) == (required, "maple")
+    held = next(row for row in result.effect.waits if row.vote == optional)
+    assert [(skip.host, skip.reason) for skip in held.skips] == [("maple", "correctness_reserved")]
+
+
+@pytest.mark.parametrize("settled_verdict", ["accept", "incomplete"])
+def test_other_lens_can_use_host_after_correctness_settles(scheduler, settled_verdict):
+    doc = document(vote_deadline_s=7,
+                   lenses=[{"name": "correctness-peer", "host_pref": ["maple"], "voting": True}])
+    doc["run_config"]["limits"]["votes_max"] = 1
+    state = open_schedule(scheduler, doc)
+    required = vote(scheduler, "required", obj="orchard")
+    issued = dispatch(scheduler, enqueue(scheduler, state, required, 1), "start", 2, maple=1)
+    row = issued.effect.reservation
+    if settled_verdict == "accept":
+        record = terminal(scheduler, row, 3)
+    else:
+        record = terminal(scheduler, row, row.deadline, state="stopped", verdict=None, evidence=None)
+    settled = scheduler.settle_vote(issued.state, record, now=record.finished_at)
+    assert settled.effect.settlement.verdict == settled_verdict
+
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    state = enqueue(scheduler, settled.state, peer, 10)
+    result = dispatch(scheduler, state, "peer-start", 11, maple=1)
+    assert result.effect.status == "reserved"
+    assert result.effect.reservation.vote == peer
+
+
+def test_solo_correctness_can_reserve_same_family_host(scheduler):
+    doc = {
+        "version": 1,
+        "preset": "solo",
+        "policy": {"review": {"lenses": [{"name": "style", "host_pref": ["primary"], "voting": False}]}},
+        "run_config": {"limits": {"votes_max": 1}},
+    }
+    state = open_schedule(scheduler, doc)
+    optional = vote(scheduler, "style", obj="orchard", role="style")
+    required = vote(scheduler, "required", obj="orchard")
+    state = enqueue(scheduler, enqueue(scheduler, state, optional, 1), required, 2)
+    live = (scheduler.HostCapacity("primary", "primary-reader", "codex", 1),)
+    result = scheduler.reserve_vote(state, "start", live, now=3)
+    row = result.effect.reservation
+    assert (row.vote, row.host, row.family) == (required, "primary", "codex")
+    assert result.effect.waits[0].skips[0].reason == "correctness_reserved"
+
+
+def test_cross_family_policy_keeps_pinned_security_exception(scheduler):
+    doc = document()
+    doc["model_settings"]["roles"]["reviewer.security"] = {"hosts": ["cedar"], "pinned_family": True}
+    state = open_schedule(scheduler, doc)
+    security = vote(scheduler, "security", obj="orchard", role="reviewer.security")
+    required = vote(scheduler, "required", obj="orchard")
+    state = enqueue(scheduler, enqueue(scheduler, state, security, 1), required, 2)
+    live = (scheduler.HostCapacity("cedar", "cedar-reader", "codex", 1), *capacity(scheduler, birch=1))
+    first = scheduler.reserve_vote(state, "security-start", live, now=3)
+    assert (first.effect.reservation.vote, first.effect.reservation.family) == (security, "codex")
+    second = scheduler.reserve_vote(first.state, "correctness-start", live, now=4)
+    assert (second.effect.reservation.vote, second.effect.reservation.family) == (required, "claude")
+
+    doc["model_settings"]["roles"]["reviewer.correctness"] = {"hosts": ["cedar"]}
+    with pytest.raises(team_profile.ProfileError) as refused:
+        team_profile.resolve(repo=doc)
+    assert (refused.value.path, refused.value.exit_code) == ("model_settings.roles.reviewer.correctness.hosts", 1)
+
+
+def test_boundary_timeout_releases_once_and_only_admits_unchanged_retry(scheduler):
+    state = open_schedule(scheduler, document(vote_deadline_s=7))
+    original = vote(scheduler, "original", obj="orchard")
+    state = enqueue(scheduler, state, original, 2)
+    issued = dispatch(scheduler, state, "run", 3, birch=1)
+    row = issued.effect.reservation
+    assert row.deadline == 10
+    retry = replace(original, attempt="retry", retry_of="original")
+    early = scheduler.queue_vote(issued.state, retry, now=9)
+    assert early.state is issued.state and early.effect.reason == "retry_not_authorized"
+    handoff = scheduler.WriterCheckpoint(original.target, "writer-router", EVIDENCE)
+    stopped = terminal(scheduler, row, 10, state="stopped", verdict=None, evidence=None, checkpoint=handoff)
+    mismatched = replace(stopped, vote=replace(original, target=replace(original.target, round_id="other")))
+    mismatch = scheduler.settle_vote(issued.state, mismatched, now=10)
+    assert mismatch.state is issued.state and mismatch.effect.reason == "reservation_mismatch"
+    early_stop = scheduler.settle_vote(issued.state, replace(stopped, finished_at=9), now=10)
+    assert early_stop.state is issued.state and early_stop.effect.reason == "deadline_not_reached"
+    done = scheduler.settle_vote(issued.state, stopped, now=10)
+    assert (done.effect.settlement.verdict, done.effect.settlement.checkpoint) == ("incomplete", handoff)
+    assert done.effect.settlement.retry_allowed is True
+    assert done.effect.next_action == "request_replacement_vote"
+    for changed in (
+        replace(retry, target=replace(original.target, tree="c" * 40)),
+        replace(retry, target=replace(original.target, round_id="different")),
+        replace(retry, target=replace(original.target, owner="another-owner")),
+    ):
+        refused = scheduler.queue_vote(done.state, changed, now=10)
+        assert refused.state is done.state and refused.effect.reason == "retry_not_authorized"
+    state = enqueue(scheduler, done.state, retry, 10)
+    duplicate = scheduler.queue_vote(state, replace(retry, attempt="parallel-retry"), now=10)
+    assert duplicate.state is state and duplicate.effect.reason == "retry_not_authorized"
+    recovered = dispatch(scheduler, state, "recovered", 10, birch=1)
+    assert recovered.effect.reservation.vote == retry
+    replay = scheduler.settle_vote(recovered.state, stopped, now=11)
+    assert replay.state is recovered.state and replay.effect == done.effect
+    waiting = enqueue(scheduler, replay.state, vote(scheduler, "next"), 11)
+    assert dispatch(scheduler, waiting, "next", 11, birch=1).effect.status == "waiting"
+
+
+@pytest.mark.parametrize("finish,expected", [(9, "accept"), (10, "incomplete"), (11, "incomplete")])
+def test_completion_receipt_uses_finish_time_and_preserves_checkpoint_action(scheduler, finish, expected):
+    state = open_schedule(scheduler, document(vote_deadline_s=7))
+    requested = vote(scheduler, "finish")
+    state = enqueue(scheduler, state, requested, 2)
+    issued = dispatch(scheduler, state, "run", 3, birch=1)
+    checkpoint = scheduler.WriterCheckpoint(requested.target, "writer-router", None)
+    record = terminal(scheduler, issued.effect.reservation, finish, checkpoint=checkpoint)
+    result = scheduler.settle_vote(issued.state, record, now=12)
+    assert result.effect.settlement.verdict == expected
+    assert result.effect.settlement.terminal.evidence == EVIDENCE
+    assert result.effect.settlement.checkpoint == checkpoint
+    assert result.effect.next_action == "route_writer_checkpoint"
+    assert result.effect.settlement.retry_allowed is (expected == "incomplete")
+
+
+def test_review_cap_is_object_scoped_and_keeps_correctness_headroom(scheduler):
+    doc = document(cap=1, lenses=[{"name": "correctness-peer", "host_pref": ["maple"], "voting": True}])
+    state = open_schedule(scheduler, doc)
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    state = enqueue(scheduler, state, peer, 0)
+    original = vote(scheduler, "sole", obj="orchard")
+    state = enqueue(scheduler, state, original, 1)
+    reserved = dispatch(scheduler, state, "run", 1, birch=1)
+    assert reserved.effect.reservation.vote == original
+    assert reserved.effect.waits[0].reason == "review_cap"
+    result = scheduler.settle_vote(reserved.state, terminal(scheduler, reserved.effect.reservation, 2), now=2)
+    next_round = vote(scheduler, "new-round", obj="orchard")
+    next_round = replace(next_round, target=replace(next_round.target, round_id="round-two"))
+    state = enqueue(scheduler, result.state, next_round, 3)
+    state = enqueue(scheduler, state, vote(scheduler, "another-object"), 4)
+    granted = dispatch(scheduler, state, "new-run", 4, birch=1)
+    assert granted.effect.reservation.vote.attempt == "another-object"
+    assert granted.effect.waits[0].reason == "review_cap"
+
+
+@pytest.mark.parametrize("cap", [2, 1], ids=["last-slot", "exhausted"])
+def test_review_cap_keeps_headroom_for_queued_correctness_replacement(scheduler, cap):
+    doc = document(cap=cap, vote_deadline_s=7,
+                   lenses=[{"name": "correctness-peer", "host_pref": ["maple"], "voting": True}])
+    state = open_schedule(scheduler, doc)
+    original = vote(scheduler, "original", obj="orchard")
+    state = enqueue(scheduler, state, original, 1)
+    issued = dispatch(scheduler, state, "original-start", 2, birch=1, maple=1)
+    reservation = issued.effect.reservation
+    expired = terminal(scheduler, reservation, reservation.deadline, state="stopped", verdict=None, evidence=None)
+    settled = scheduler.settle_vote(issued.state, expired, now=reservation.deadline)
+    assert settled.effect.settlement.verdict == "incomplete"
+    assert settled.effect.settlement.retry_allowed is True
+
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    replacement = replace(original, attempt="replacement", retry_of=original.attempt)
+    state = enqueue(scheduler, settled.state, peer, reservation.deadline)
+    state = enqueue(scheduler, state, replacement, reservation.deadline + 1)
+    result = dispatch(scheduler, state, "next-start", reservation.deadline + 2, birch=1, maple=1)
+    if cap == 1:
+        assert result.state is state and result.effect.status == "waiting"
+        assert [(row.vote, row.reason) for row in result.effect.waits] == [
+            (peer, "review_cap"), (replacement, "review_cap"),
+        ]
+    else:
+        remaining = dispatch(scheduler, result.state, "another-start", reservation.deadline + 2, birch=1, maple=1)
+        assert (result.effect.reservation.vote, [(row.vote, row.reason) for row in remaining.effect.waits]) == (
+            replacement, [(peer, "review_cap")],
+        )
+        assert [(row.vote, row.reason) for row in result.effect.waits] == [(peer, "review_cap")]
+
+
+@pytest.mark.parametrize("correctness", ["live", "completed", "expired", "no-route"])
+def test_review_cap_releases_headroom_when_correctness_is_not_owed(scheduler, correctness):
+    doc = document(cap=2, vote_deadline_s=7,
+                   lenses=[{"name": "correctness-peer", "host_pref": ["maple"], "voting": True}])
+    if correctness == "no-route":
+        del doc["model_settings"]["roles"]["reviewer.correctness"]
+        doc["policy"]["review"].update(require_cross_family=False, cap=1)
+    state = open_schedule(scheduler, doc)
+    if correctness != "no-route":
+        state = enqueue(scheduler, state, vote(scheduler, "original", obj="orchard"), 1)
+        issued = dispatch(scheduler, state, "original-start", 2, birch=1, maple=1)
+        state = issued.state
+        if correctness == "completed":
+            state = scheduler.settle_vote(state, terminal(scheduler, issued.effect.reservation, 3), now=3).state
+        elif correctness == "expired":
+            reservation = issued.effect.reservation
+            expired = terminal(scheduler, reservation, reservation.deadline, state="stopped", verdict=None, evidence=None)
+            state = scheduler.settle_vote(state, expired, now=reservation.deadline).state
+
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    state = enqueue(scheduler, state, peer, 10)
+    result = dispatch(scheduler, state, "peer-start", 11, birch=1, maple=1)
+    assert result.effect.reservation.vote == peer
+    assert result.effect.waits == ()
+
+
+def test_terminal_binding_and_replay_cannot_release_another_round(scheduler):
+    state = open_schedule(scheduler)
+    original = vote(scheduler, "original", obj="orchard")
+    newer = vote(scheduler, "newer", obj="orchard")
+    newer = replace(newer, target=replace(newer.target, round_id="round-two"))
+    state = enqueue(scheduler, state, original, 1)
+    started = dispatch(scheduler, state, "start", 1, birch=2)
+    state = enqueue(scheduler, started.state, newer, 2)
+    concurrent = dispatch(scheduler, state, "start-newer", 2, birch=2)
+    obsolete = terminal(scheduler, started.effect.reservation, 3, state="superseded", verdict=None, evidence=None)
+    for changed in (
+        replace(obsolete, vote=replace(original, target=replace(original.target, owner="other-owner"))),
+        replace(obsolete, vote=replace(original, target=replace(original.target, tree="c" * 40))),
+        replace(obsolete, vote=replace(original, target=replace(original.target, review_object="other-object"))),
+        replace(obsolete, vote=replace(original, attempt="newer")),
+        replace(obsolete, host="maple"), replace(obsolete, family="codex"), replace(obsolete, reviewer="other-reviewer"),
+    ):
+        refused = scheduler.settle_vote(concurrent.state, changed, now=3)
+        assert refused.state is concurrent.state and refused.effect.reason == "reservation_mismatch"
+    retired = scheduler.settle_vote(concurrent.state, obsolete, now=3)
+    assert retired.effect.settlement.retry_allowed is False
+    conflicting = scheduler.settle_vote(retired.state, replace(obsolete, finished_at=4), now=4)
+    assert conflicting.state is retired.state and conflicting.effect.reason == "terminal_conflict"
+    pending = enqueue(scheduler, retired.state, vote(scheduler, "third"), 4)
+    assert dispatch(scheduler, pending, "waiting", 4, birch=1).effect.status == "waiting"
+    replay = scheduler.settle_vote(pending, obsolete, now=4)
+    assert replay.state is pending and replay.effect == retired.effect
+    live = terminal(scheduler, concurrent.effect.reservation, 4)
+    done = scheduler.settle_vote(replay.state, live, now=4)
+    assert dispatch(scheduler, done.state, "opened", 5, birch=1).effect.reservation.vote.attempt == "third"
+
+
+def test_malformed_capacity_and_multiline_identity_leave_state_untouched(scheduler):
+    state = open_schedule(scheduler)
+    candidate = vote(scheduler, "candidate")
+    invalid = scheduler.queue_vote(state, replace(candidate, attempt="candidate\nextra"), now=1)
+    assert invalid.state is state and invalid.effect.reason == "invalid_input"
+    state = enqueue(scheduler, state, candidate, 1)
+    live = capacity(scheduler, birch=1)
+    for snapshot, reason in ((live * 17, "limit_exceeded"), (live * 2, "invalid_capacity"), (None, "invalid_input")):
+        refused = scheduler.reserve_vote(state, "grant", snapshot, now=1)
+        assert refused.state is state and refused.effect.reason == reason
+    assert dispatch(scheduler, state, "grant", 1, birch=1).effect.reservation.vote == candidate
+
+
+def test_concurrent_reconciliation_produces_one_immutable_successor(scheduler):
+    state = enqueue(scheduler, open_schedule(scheduler), vote(scheduler, "candidate"), 1)
+    result = dispatch(scheduler, state, "grant", 1, birch=1)
+    record = terminal(scheduler, result.effect.reservation, 2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(scheduler.settle_vote, result.state, record, now=2) for _ in range(2)]
+        first, second = (item.result(timeout=5) for item in pending)
+    assert first.state == second.state and first.effect == second.effect
+    assert first.state is not result.state
+    replay = scheduler.settle_vote(first.state, record, now=2)
+    assert replay.state is first.state and replay.effect == first.effect
+
+
+def test_recurrence_requires_per_consumer_admission_and_is_lineage_scoped(scheduler):
+    state = open_schedule(scheduler)
+    first = scheduler.FindingPass("orchard", "cross-ref", "one", EVIDENCE)
+    recorded = scheduler.record_finding(state, first)
+    assert recorded.effect.status == "recorded"
+    second = replace(first, pass_id="two")
+    consumers = (
+        scheduler.ConsumerSite("fruit-reader", "orchard/fruit.py", "validator-a"),
+        scheduler.ConsumerSite("seed-reader", "orchard/seed.py", "validator-b"),
+    )
+    admissions = tuple(scheduler.ConsumerAdmission(site, "lease-" + site.consumer) for site in consumers)
+    comparison = scheduler.Comparison(30, 6, admissions)
+    for invalid in (None, replace(comparison, consumers=admissions[:1]),
+                    replace(comparison, consumers=(replace(admissions[0], lease=None), admissions[1]))):
+        refused = scheduler.record_finding(recorded.state, second, expected_consumers=consumers, comparison=invalid)
+        assert refused.state is recorded.state and refused.effect.reason == "comparison_required"
+    assessed = scheduler.record_finding(recorded.state, second, expected_consumers=consumers, comparison=comparison)
+    assert assessed.effect.status == "comparison_recorded"
+    assert assessed.effect.next_action == "request_coordinator_disposition"
+    assert assessed.effect.comparison == comparison
+    revised = scheduler.record_finding(assessed.state, replace(second, receipt="c" * 64))
+    assert revised.state is assessed.state and revised.effect == assessed.effect
+    other = scheduler.record_finding(revised.state, replace(first, lineage="nursery"))
+    assert other.effect.status == "recorded"
+    assert other.effect.comparison is None
+
+
+def test_explicit_recurrence_threshold_counts_distinct_passes(scheduler):
+    state = open_schedule(scheduler, document(recurrence_threshold=3))
+    first = scheduler.FindingPass("orchard", "cross-ref", "one", EVIDENCE)
+    result = scheduler.record_finding(state, first)
+    replay = scheduler.record_finding(result.state, replace(first, receipt="c" * 64))
+    assert replay.state is result.state and replay.effect == result.effect
+    second = scheduler.record_finding(replay.state, replace(first, pass_id="two"))
+    assert second.effect.status == "recorded"
+    third = scheduler.record_finding(second.state, replace(first, pass_id="three"))
+    assert third.state is second.state and third.effect.reason == "comparison_required"

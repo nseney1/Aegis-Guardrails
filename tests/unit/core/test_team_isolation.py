@@ -624,7 +624,7 @@ def _catalogue_roots(rows):
 def _non_teams_catalogue_host(config_paths):
     """Copy of a catalogue host outside the Teams registry, with injected paths."""
     source = next(row for row in hosts.HOSTS if row.id not in team_host_registry.TEAM_HOSTS)
-    return dataclasses.replace(source, config_paths=tuple(config_paths))
+    return dataclasses.replace(source, config_paths=config_paths)
 
 
 def _refusal_roots(rows):
@@ -689,17 +689,21 @@ def _plan(path, rw, extra=()):
     return check(dict(config(), **{field: path}), observer=_observing(extra), host_table=_BASELINE_HOSTS)
 
 
+def _assert_catalogue_roots_observed(rows, observed_roots):
+    catalogue = {parts[0] for parts in catalogue_config_parts(rows, HOME)}
+    assert catalogue
+    assert catalogue <= observed_roots
+
+
 def test_catalogue_oracle_covers_home_relative_config_roots():
     """The refusal matrix follows the host catalogue and keeps the fixed minimum."""
-    catalogue = {parts[0] for parts in catalogue_config_parts(hosts.HOSTS, HOME)}
-    assert catalogue
+    _assert_catalogue_roots_observed(hosts.HOSTS, _OBSERVED_ROOTS.keys())
     minimum = {
         (".aws", "dir"), (".config", "dir"), (".docker", "dir"), (".git-credentials", "file"),
         (".gnupg", "dir"), (".kube", "dir"), (".local", "dir"), (".netrc", "file"), (".ssh", "dir"),
     }
     assert set(_refusal_roots(())) == minimum
     assert minimum <= set(_ROOTS)
-    assert catalogue <= _OBSERVED_ROOTS.keys()
     assert _ELIGIBLE_NAME not in _OBSERVED_ROOTS
 
 
@@ -709,6 +713,44 @@ def _matrix_cases(roots):
 
 
 _MATRIX_CASES = _matrix_cases(_ROOTS)
+
+
+def test_catalogue_row_shapes_in_matrix_and_coverage():
+    """Even with known roots present, both coverage consumers refuse malformed rows."""
+    baseline = (_non_teams_catalogue_host(("~/.ssh/state",)),)
+    baseline_cases = set(_matrix_cases(_refusal_roots(baseline)))
+    path = "~/other/../.next-host/config"
+    item_error = "catalogue-defect: config_paths members must be strings"
+    cases = [(path, "catalogue-defect: config_paths must be a list or tuple", False)]
+    for sequence in (list, tuple):
+        cases.extend([
+            (sequence([None, path]), item_error, False),
+            (sequence([path, None]), item_error, False),
+            (sequence(), None, False),
+            (sequence(["/outside"]), None, False),
+            (sequence([path]), None, True),
+        ])
+
+    def check(case):
+        paths, error, adds_root = case
+        rows = (*baseline, _non_teams_catalogue_host(paths))
+        if error is not None:
+            with pytest.raises(AssertionError) as matrix:
+                _matrix_cases(_refusal_roots(rows))
+            with pytest.raises(AssertionError) as coverage:
+                _assert_catalogue_roots_observed(rows, {".ssh", ".next-host"})
+            assert str(matrix.value) == str(coverage.value) == error
+            return
+
+        extra_cases = {(".next-host", "dir", False), (".next-host", "dir", True)} if adds_root else set()
+        assert set(_matrix_cases(_refusal_roots(rows))) == baseline_cases | extra_cases
+        names = {".ssh", ".next-host"} if adds_root else {".ssh"}
+        _assert_catalogue_roots_observed(rows, names)
+
+    for case in cases:
+        check(case)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check, cases, timeout=10))
 
 
 @pytest.mark.parametrize("reverse", [False, True])

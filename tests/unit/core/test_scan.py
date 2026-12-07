@@ -210,13 +210,15 @@ def test_simulation_names_only_omitted_builtin_profiles_on_retry_and_concurrentl
     monkeypatch.setattr(scan_service.gitsafe, "changed_files", lambda *a, **k: ["src/a.py"])
     inventory = inventory_rules(tmp_path)
     ruleset = load_rules(tmp_path, inventory=inventory)
+    # The sweep changes only jit.max_tokens, so the profile slots stay fixed.
+    registries = {profile: scan_registry(profile, tmp_path) for profile in PLATFORM_SLOT_PROFILES}
     sweep = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for budget in range(100, 513):
             (tmp_path / ".aegis/config.json").write_text(json.dumps({"jit": {"max_tokens": budget}}), encoding="utf-8")
             scanned = {
-                profile: scan(tmp_path, ["src/a.py"], registry=scan_registry(profile, tmp_path))
-                for profile in PLATFORM_SLOT_PROFILES}
+                profile: scan(tmp_path, ["src/a.py"], registry=registry)
+                for profile, registry in registries.items()}
             assert all(result.get("status") != "FAIL" for result in scanned.values()), (budget, scanned)
             omitted = sorted(
                 profile for profile, result in scanned.items() if "sample" not in result.exposure_rule_ids())

@@ -15,6 +15,8 @@ from tests.unit.core.test_team_host_qualify import _report as producer_report
 
 
 CANARY = "CANARY-SECRET-VALUE"
+HOST_HELP = "aegis team qualify host --help"
+WAIT_ADVICE = f"See {HOST_HELP}. Retain the report until live version reading is available."
 QUALIFY_USAGE = (
     '{"host": null, "next_action": {"actor": "owner", "command": "aegis team qualify host KIND"}, '
     '"reason": "invalid_usage", "status": "refused"}\n'
@@ -77,6 +79,8 @@ def test_selected_qualify_help_keeps_its_own_bytes_with_composed_policies(capsys
               "model", "--report", "board", "--help"])
     assert clean.value.code == composed.value.code == 0
     assert expected.err == "" and expected.out.startswith("usage: aegis team qualify host ")
+    producers = ", ".join(spec.id for spec in hosts.HOSTS if spec.team_report_producer and not spec.retired)
+    assert f"The report-producing host IDs are {producers}." in " ".join(expected.out.split())
     assert capsys.readouterr() == expected
 
 
@@ -104,9 +108,23 @@ def roots(tmp_path, monkeypatch):
     return work, state
 
 
-def _version_refusal(spec):
-    return {"status": "unqualified", "reason": "version_unavailable", "host": spec.id,
-            "next_action": {"actor": "owner", "command": "aegis team qualify host KIND --report PATH --record"}}
+def _advice(spec, reason, command=WAIT_ADVICE):
+    return {"status": "unqualified", "reason": reason, "host": spec.id,
+            "next_action": {"actor": "owner", "command": command}}
+
+
+def _assert_advice(capsys, work, state, spec, reason, *options, command=WAIT_ADVICE):
+    expected = _advice(spec, reason, command)
+    for spelling in (spec.id, spec.aliases[0]):
+        for format_flags in ((), ("--json",)):
+            code, out, err = _invoke(capsys, work, state, spelling, *options, *format_flags)
+            assert (code, err) == (1, "")
+            if format_flags:
+                assert json.loads(out) == expected
+            else:
+                assert out == (
+                    f"status unqualified\nreason {reason}\nhost {spec.id}\nnext_action owner {command}\n"
+                )
 
 
 def test_cli_live_version_unavailable_leaves_receipt_bytes_alone(roots, capsys):
@@ -114,26 +132,48 @@ def test_cli_live_version_unavailable_leaves_receipt_bytes_alone(roots, capsys):
     spec = _spec()
     report = work / "report.json"
     report.write_bytes(producer_report(spec))
-    options = ("--report", str(report), "--record", "--json")
+    options = ("--report", str(report), "--record")
     receipt = state.joinpath(*qualify.record_relative(spec.id))
 
-    code, out, err = _invoke(capsys, work, state, spec.id, *options)
-    assert (code, err, json.loads(out)) == (1, "", _version_refusal(spec))
+    _assert_advice(capsys, work, state, spec, "missing_record")
+    _assert_advice(capsys, work, state, spec, "version_unavailable", *options)
     assert not receipt.parent.exists()
 
     stored = qualify.record(str(state), spec.id, report.read_bytes(), version_reader=lambda: "1.2.3")
     assert stored["reason"] == "receipt_recorded"
     before = receipt.read_bytes()
-    code, out, err = _invoke(capsys, work, state, spec.aliases[0], "--json")
-    assert (code, err, json.loads(out)) == (1, "", _version_refusal(spec))
+    _assert_advice(capsys, work, state, spec, "version_unavailable")
     assert receipt.read_bytes() == before
-    assert "1.2.3" not in out
 
     report.write_bytes(producer_report(spec, host_version="9.9.9"))
-    code, out, err = _invoke(capsys, work, state, spec.id, *options)
-    assert (code, err, json.loads(out)) == (1, "", _version_refusal(spec))
+    _assert_advice(capsys, work, state, spec, "version_unavailable", *options)
     assert receipt.read_bytes() == before
-    assert "9.9.9" not in out
+
+
+def test_cli_host_without_a_report_producer_points_to_selected_help(roots, capsys):
+    work, state = roots
+    spec = hosts.get("claude-code")
+    _assert_advice(capsys, work, state, spec, "no_probe_runner", command=HOST_HELP)
+    _assert_advice(capsys, work, state, spec, "no_probe_runner",
+                   "--report", str(work / "missing.json"), "--record", command=HOST_HELP)
+
+    for host in (_spec(), spec):
+        with pytest.raises(SystemExit) as caught:
+            main(["team", "qualify", "host", host.id, "--help"])
+        captured = capsys.readouterr()
+        assert (caught.value.code, captured.err) == (0, "")
+        assert f"The report-producing host IDs are {_spec().id}." in " ".join(captured.out.split())
+
+
+def test_cli_unsupported_platform_keeps_its_refusal(monkeypatch, capsys):
+    monkeypatch.setattr(qualify, "descriptor_supported", lambda: False)
+    assert main(["team", "qualify", "host", _spec().id, "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "status": "refused", "reason": "unsupported_platform", "host": None,
+        "next_action": {"actor": "owner", "command": "aegis team qualify host KIND"},
+    }
 
 
 @pytest.mark.parametrize("recording", [False, True])
@@ -144,15 +184,17 @@ def test_cli_supplies_an_unavailable_core_reader_on_every_platform(monkeypatch, 
     def core(_state, host, *paths, version_reader, workspace):
         reached.append((host, paths))
         assert version_reader() is None
-        return _version_refusal(spec)
+        return _advice(spec, "version_unavailable", "aegis team qualify host KIND --report PATH --record")
 
-    monkeypatch.setattr(adapter, "qualify", SimpleNamespace(status=core, record_file=core))
+    monkeypatch.setattr(adapter, "qualify", SimpleNamespace(
+        status=core, record_file=core, probe_runner_ids=qualify.probe_runner_ids,
+    ))
     monkeypatch.setattr(adapter, "state_root_for", lambda _args: str(tmp_path))
     options = ["--report", str(tmp_path / "report.json"), "--record"] if recording else []
     argv = ["team", "qualify", "host", spec.id, "--json", *options]
     assert main(argv) == 1
     captured = capsys.readouterr()
-    assert captured.err == "" and json.loads(captured.out) == _version_refusal(spec)
+    assert captured.err == "" and json.loads(captured.out) == _advice(spec, "version_unavailable")
     assert reached == [(spec.id, (options[1],) if recording else ())]
 
 

@@ -4,13 +4,34 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
-from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.primitives import envelope
+from aegis_core.team_review_control import (
+    LENSES as _LENSES,
+    MAX_CONTROL_INCARNATION as _MAX_CONTROL_INCARNATION,
+    RETRY_STATES as _RETRY_STATES,
+    ReviewRefusal as _Refuse,
+    check_correction as _check_correction,
+    closed as _closed,
+    flag as _flag,
+    identifier as _identifier,
+    label as _label,
+    launch_value as _launch_value,
+    require as _require,
+    sha as _sha,
+    site_set as _site_set,
+    tree_oid as _tree_oid,
+    validate_items as _validate_items,
+    validate_ruling as _validate_ruling,
+    validate_signed_request as _validate_signed_request,
+    verified_value as _verified_value,
+    whole as _whole,
+)
 
 __all__ = [
     "DEFAULT_POLICY",
@@ -27,31 +48,16 @@ __all__ = [
     "repair_copy",
     "review_record",
     "served_identity",
+    "settle_review",
 ]
 
 _RECORD_SCHEMA = "aegis.team.review.record/v1"
 _MAX_OBJECTS = 128
 _MAX_ROUNDS = 32
 _MAX_EVENTS = 4 * _MAX_ROUNDS
-_MAX_SITES = 64
 _MAX_FINDINGS = 64
-_MAX_CONTROL_INCARNATION = 320
-_MAX_ITEMS = 32
-_MAX_KNOWN = 64
 _MAX_UNCHANGED = 10000
-_MAX_RULING = 200
-_LENSES = frozenset(("gating", "advisory", "second_family"))
-_LAUNCH_KEYS = ("family", "model", "host", "fallback", "lens", "state", "brief_seen")
-_STATES = frozenset(("completed", "error", "timeout", "content_filter", "unavailable"))
-_FALLBACK_REASONS = frozenset(("capacity", "content_filter", "timeout", "provider_refusal", "declared"))
 _COVERS = frozenset(("cross_family", "cap", "both"))
-_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
-_IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
-# Match the served receipt grammar in model_served, including model punctuation.
-_SERVED_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-_SERVED_MODEL = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
-_TREE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-_SHA = re.compile(r"[0-9a-f]{64}\Z")
 _CANONICAL_DISPOSITIONS = {
     b"VERDICT: ACCEPT": "accept",
     b"VERDICT: ACCEPT\n": "accept",
@@ -103,6 +109,7 @@ REFUSALS = MappingProxyType({
     "stale_report": "review report does not match the current tree, round or ruling",
     "limit_exceeded": "review report exceeds the configured bound",
     "unauthorized_waiver": "review observations do not authorize waivers",
+    "unauthorized_disposition": "review recovery and hold settlement are handled by the coordinator",
     "multiline_signed_value": "a signed review value must be a single line",
     "not_provenance_bound": "a completed observation requires served family and model",
     "incomplete_evidence": "the current observation lacks complete checked evidence",
@@ -115,6 +122,7 @@ NEXT = MappingProxyType({
     "stale_report": "bind the report that matches the current tree and ruling",
     "limit_exceeded": "submit a report inside the profile limit",
     "unauthorized_waiver": "ask the coordinator to review the waiver request",
+    "unauthorized_disposition": "ask the coordinator to handle the review disposition",
     "multiline_signed_value": "submit the signed value as a single line",
     "not_provenance_bound": "submit the served family and model for the completed review",
     "incomplete_evidence": "obtain a checked receipt for the current report and all declared sites",
@@ -136,58 +144,6 @@ GATE_NEXT = MappingProxyType({
 _USAGE = frozenset(("invalid_input", "limit_exceeded", "multiline_signed_value", "not_provenance_bound"))
 EXIT_CODES = MappingProxyType({code: (2 if code in _USAGE else 1) for code in REFUSALS})
 
-class _Refuse(Exception):
-    def __init__(self, code, verb="bind"):
-        self.code = code
-        self.verb = verb
-
-def _require(condition, code="invalid_input", verb="bind"):
-    if not condition:
-        raise _Refuse(code, verb)
-
-def _identifier(value, verb="bind"):
-    _require(type(value) is str and len(value) <= 64 and _IDENT.fullmatch(value) is not None, verb=verb)
-    _require(receipt_value(value, limit=64, identifier=True) == value, verb=verb)
-    return value
-
-def _site_set(value, verb):
-    _require(type(value) in (tuple, list), verb=verb)
-    _require(len(value) <= _MAX_SITES, "limit_exceeded", verb)
-    submitted = value[:_MAX_SITES + 1]
-    _require(len(submitted) <= _MAX_SITES, "limit_exceeded", verb)
-    sites = {_identifier(site, verb) for site in submitted}
-    _require(len(sites) == len(submitted), verb=verb)
-    return tuple(sorted(sites))
-
-def _served_token(value, pattern=_SERVED_TOKEN):
-    _require(type(value) is str and len(value) <= 128 and pattern.fullmatch(value) is not None)
-    _require(receipt_value(value, limit=128, identifier=True) == value)
-    return value
-
-def _tree_oid(value, verb="bind"):
-    _require(type(value) is str and len(value) in (40, 64) and _TREE.fullmatch(value) is not None, verb=verb)
-    return value
-
-def _sha(value, verb="bind"):
-    _require(type(value) is str and len(value) == 64 and _SHA.fullmatch(value) is not None, verb=verb)
-    return value
-
-def _closed(value, keys, verb="bind"):
-    _require(type(value) is dict and len(value) == len(keys), verb=verb)
-    _require(all(type(key) is str for key in value) and value.keys() == set(keys), verb=verb)
-    return value
-
-def _flag(value, verb="bind"):
-    _require(type(value) is bool, verb=verb)
-    return value
-
-def _whole(value, low, high, verb="bind"):
-    _require(type(value) is int and low <= value <= high, verb=verb)
-    return value
-
-def _label(value, allowed, verb="bind"):
-    _require(type(value) is str and len(value) <= max(map(len, allowed)) and value in allowed, verb=verb)
-
 def _policy_value(value):
     if value is None or value is DEFAULT_POLICY:
         value = dict(DEFAULT_POLICY)
@@ -205,42 +161,6 @@ def _policy_value(value):
     _label(policy["mode"], ("full", "delta"))
     return policy
 
-def _fallback_value(value):
-    if value is None:
-        return None
-    body = _closed(value, ("family", "model", "reason"))
-    reason = body["reason"]
-    _label(reason, _FALLBACK_REASONS)
-    return {
-        "family": _served_token(body["family"]),
-        "model": _served_token(body["model"], _SERVED_MODEL),
-        "reason": reason,
-    }
-
-def _launch_value(value):
-    _require(type(value) is dict and len(value) <= len(_LAUNCH_KEYS))
-    _require(all(type(key) is str for key in value))
-    state = value.get("state")
-    _label(state, _STATES)
-    if state == "completed":
-        value = {"family": None, "model": None, **value}
-    body = _closed(value, _LAUNCH_KEYS)
-    lens = body["lens"]
-    _label(lens, _LENSES)
-    family = None if body["family"] is None else _served_token(body["family"])
-    model = None if body["model"] is None else _served_token(body["model"], _SERVED_MODEL)
-    launch = {
-        "family": family,
-        "model": model,
-        "host": _served_token(body["host"]),
-        "fallback": _fallback_value(body["fallback"]),
-        "lens": lens,
-        "state": state,
-        "brief_seen": _flag(body["brief_seen"]),
-    }
-    _require(state == "completed" or family is not None)
-    return launch
-
 def _round_value(value):
     body = _closed(value, ("review_object", "round_id", "owner", "number", "expected_generation"))
     return {
@@ -256,12 +176,6 @@ def _copy_value(value):
         return None
     body = _closed(value, ("ok", "tree", "manifest_sha256"))
     return {"ok": _flag(body["ok"]), "tree": _tree_oid(body["tree"]), "manifest_sha256": _sha(body["manifest_sha256"])}
-
-def _verified_value(value):
-    if value is None:
-        return None
-    body = _closed(value, ("tree", "verified"))
-    return {"tree": _tree_oid(body["tree"]), "verified": _flag(body["verified"])}
 
 def _unchanged_value(value):
     if value is None:
@@ -453,7 +367,7 @@ class _Vote:
     sites: tuple
 
 def _prepare(launch, tree, report, review_round, policy, copy_evidence, verified, unchanged_lines, qualification,
-             previous, expected_sites):
+             previous, expected_sites, namespace):
     launch = _launch_value(launch)
     tree = _tree_oid(tree)
     identity = _round_value(review_round)
@@ -492,6 +406,8 @@ def _prepare(launch, tree, report, review_round, policy, copy_evidence, verified
     }
     if sites:
         payload["expected_sites"] = sites
+    if namespace is not None:
+        payload["ledger_namespace"] = namespace
     operation = "bound" if previous is None else "corrected"
     return _Observation(expected, expected, payload, _version(payload, previous, operation), parsed, note,
                         disposition, findings, overflow, previous, operation)
@@ -516,8 +432,9 @@ def _row(observation, reason, *, counted=False, obsolete=False):
     }
 
 class _ReviewState:
-    def __init__(self, events):
+    def __init__(self, events, managed):
         self.generation = len(events)
+        self.managed = managed
         self.observations = {event.version: event for event in events if isinstance(event, _Observation)}
         self.authorizations = {event.version: event for event in events if isinstance(event, _Vote)}
         self.rounds = {event.round_id: event for event in self.observations.values()}
@@ -527,18 +444,21 @@ class _ReviewState:
                              key=lambda row: row.bound_origin)
         self.families = {row.family: row for row in self.active}
         current = [row for row in self.observations.values() if row.number == self.number and row.voting]
+        tree = self.latest.payload["tree"] if self.latest is not None else None
         self.refusals = self._unresolved(row for row in current if row.refuses)
         self.unread = self._unresolved((row for row in current if row.overflow), refusal_disposes=True)
-        # A new round on identical bytes cannot stand in for disposition of a policy stop.
-        self.policy_stop = self.latest is not None and any(
-            row.voting and row.disposition == "content_filter" and row.payload["tree"] == self.latest.payload["tree"]
-            for row in self.observations.values()
-        )
+        self.policy_stop = any(row.voting and row.disposition == "content_filter" and row.payload["tree"] == tree
+                               for row in self.observations.values())
         self.counted = {
             row.version for row in self.families.values()
             if row.version in self.authorizations and self._can_count(row)
         }
         self.accept_reason = self._accept_reason(current)
+
+    def hold(self, row):
+        return {**{key: row.payload[key] for key in ("review_object", "round_id", "owner", "tree")},
+                "evidence_version": row.version, "incarnation": row.origin + 1,
+                "state": "cancelled" if row.refuses else "open"}
 
     def _unresolved(self, history, *, refusal_disposes=False):
         pending = {row.round_id for row in history}
@@ -549,11 +469,11 @@ class _ReviewState:
         }
 
     def _can_count(self, row):
-        return row.disposition == "request_changes" or not (self.refusals or self.policy_stop)
+        return self.managed or row.disposition == "request_changes" or not (self.refusals or self.policy_stop)
 
     def _needs_independent_gating(self, current, counted_gating):
         successful = [row for row in current if row.disposition == "accept" and row.version in self.authorizations]
-        failures = (row for row in self.active if row.gating and row.disposition in ("unavailable", "timeout"))
+        failures = (row for row in self.active if row.gating and row.disposition in ("unavailable", "timeout", "cancelled"))
         for failed in failures:
             # Authorization, repair and correction may arrive after the failure.
             prior = {row.family for row in successful if row.bound_origin < failed.bound_origin}
@@ -600,14 +520,17 @@ class _ReviewState:
 
     def record(self, review_object):
         rounds = sorted(self.rounds.values(), key=lambda row: (row.number, row.round_id))
-        attempts = [_attempt(row) for row in rounds if row.payload["launch"]["state"] != "completed"]
+        attempts = [_attempt(row, versioned=self.managed) for row in (self.observations.values() if self.managed else rounds)
+                    if row.payload["launch"]["state"] != "completed"]
         votes = [
             _vote_record(row, self.authorizations[row.version]) for row in rounds if row.version in self.counted
         ]
         return {
             "schema": _RECORD_SCHEMA, "review_object": review_object, "generation": self.generation,
             "manual_flag": False, "qualification_voided": False, "rounds": [self.row(row) for row in rounds],
-            "history": self.history(), "holds": [], "votes": votes, "attempts": attempts,
+            "history": self.history(),
+            "holds": [self.hold(row) for row in self.active] if self.managed else [],
+            "votes": votes, "attempts": attempts,
         }
 
     def history(self):
@@ -629,12 +552,16 @@ class _ReviewState:
         return sorted(events, key=lambda event: event["generation"])
 
 
-def _attempt(row):
+def _attempt(row, *, versioned):
     launch = row.payload["launch"]
-    return {
+    detail = {
         "family": launch["family"], "model": launch["model"], "round_id": row.round_id,
         "tree": row.payload["tree"], "lens": launch["lens"], "state": row.disposition,
     }
+    if versioned:
+        detail.update(host=launch["host"], owner=row.payload["owner"], evidence_version=row.version,
+                      review_object=row.payload["review_object"], generation=row.origin + 1)
+    return detail
 
 
 def _vote_record(row, vote, *, counted=True):
@@ -664,14 +591,21 @@ def _refusal(verb, code):
 class ReviewLedger:
     """An in-memory append-only ledger of review observations."""
 
-    def __init__(self):
+    def __init__(self, *, owner_keys=None):
+        # Preserve the managed-mode selection without retaining signing keys.
+        _require(owner_keys is None or type(owner_keys) is dict and len(owner_keys) <= _MAX_OBJECTS)
+        owners = dict(owner_keys or {})
+        for owner, key in owners.items():
+            _identifier(owner)
+            _require(type(key) is bytes and len(key) == 32)
+        self._namespace = secrets.token_hex(32) if owners else None
         self._lock = threading.Lock()
         self._objects = {}
 
     def _append(self, verb, effect, review_object, round_id, events, event):
         _require(len(events) < _MAX_EVENTS, "limit_exceeded", verb)
         proposed = (*events, event)
-        result = _success(verb, effect, review_object, _ReviewState(proposed), round_id)
+        result = _success(verb, effect, review_object, self._state(proposed), round_id)
         self._objects[review_object] = proposed
         return result
 
@@ -683,7 +617,10 @@ class ReviewLedger:
             if events is None:
                 _require(len(self._objects) < _MAX_OBJECTS, "limit_exceeded")
                 events = ()
-            state = _ReviewState(events)
+            state = self._state(events)
+            if state.managed and events:
+                first = events[0]
+                _require(row.number == first.number and supplied["tree"] == first.payload["tree"], "stale_report")
             current = state.rounds.get(row.round_id)
             if current is not None:
                 _require(current.payload["owner"] == owner, "hold_mismatch")
@@ -695,6 +632,9 @@ class ReviewLedger:
                              == (row.operation, row.previous, row.payload)
                              and row.origin in (current.origin, state.generation), "stale_report")
                     return _success("bind", "already", review_object, state, row.round_id)
+                if state.managed:
+                    _require(current.disposition != "content_filter" and (not current.voting or
+                             (not current.refuses and current.disposition not in _RETRY_STATES)), "incomplete_evidence")
                 _check_correction(current, row)
                 row = replace(row, bound_origin=current.bound_origin)
             else:
@@ -703,6 +643,7 @@ class ReviewLedger:
                     reference = state.latest.payload
                     _require(supplied["tree"] == reference["tree"] and supplied["policy"] == reference["policy"],
                              "stale_report")
+                    _require(not state.managed or not row.voting or row.family not in state.families, "stale_report")
                 _require(len(state.rounds) < _MAX_ROUNDS, "limit_exceeded")
             _require(row.origin == state.generation, "stale_report")
             return self._append("bind", row.operation, review_object, row.round_id, events, row)
@@ -710,11 +651,14 @@ class ReviewLedger:
     def _target(self, review_object, round_id, owner, verb):
         events = self._objects.get(review_object)
         _require(events is not None, "unknown_review", verb)
-        state = _ReviewState(events)
+        state = self._state(events)
         current = state.rounds.get(round_id)
         _require(current is not None, "stale_report", verb)
         _require(current.payload["owner"] == owner, "hold_mismatch", verb)
         return events, state, current
+
+    def _state(self, events):
+        return _ReviewState(events, self._namespace is not None)
 
     def _authorize(self, review_object, round_id, owner, vote):
         verb = "vote"
@@ -745,6 +689,9 @@ class ReviewLedger:
                 _require(expected in (current.origin, state.generation), "stale_report", verb)
                 return _success(verb, "already", review_object, state, round_id)
             _require(expected == state.generation and current.version == previous, "stale_report", verb)
+            if state.managed:
+                _require(current.disposition != "content_filter" and (not current.voting or
+                         current.disposition not in _RETRY_STATES), "incomplete_evidence", verb)
             _require(old_copy is not None and not old_copy["ok"] and copy == {**old_copy, "ok": True},
                      "stale_report", verb)
             payload = {**current.payload, "copy": copy}
@@ -761,7 +708,7 @@ class ReviewLedger:
             events = self._objects.get(review_object)
             if events is None:
                 return _refusal("read", "unknown_review")
-            state = _ReviewState(events)
+            state = self._state(events)
             return _success("read", "read", review_object, state, state.latest.round_id)
 
     def identities(self, tree):
@@ -770,7 +717,7 @@ class ReviewLedger:
         except _Refuse as refused:
             return _refusal(refused.verb, refused.code)
         with self._lock:
-            states = (_ReviewState(events) for events in self._objects.values())
+            states = (self._state(events) for events in self._objects.values())
             rows = [_identity(row, row.version in state.counted) for state in states for row in state.rounds.values()
                     if row.payload["tree"] == tree]
         rows.sort(key=lambda item: (item["review_object"], item["round_id"]))
@@ -778,14 +725,6 @@ class ReviewLedger:
         payload.update(refused=False, reason="", next_action="", exit_code=0, effect="read",
                        record=None, round=None, tree=tree, identities=rows)
         return payload
-
-def _check_correction(current, replacement):
-    _require(replacement.previous == current.version and current.payload["launch"]["state"] == "completed",
-             "stale_report")
-    _require(replacement.payload != current.payload and all(
-        replacement.payload[key] == value for key, value in current.payload.items()
-        if key not in ("report_sha256", "verified", "expected_sites")
-    ), "stale_report")
 
 
 def _identity(row, counted):
@@ -809,23 +748,9 @@ def bind_report(ledger, launch, tree, report, review_round, policy=None, copy_ev
     try:
         return ledger._bind(_prepare(
             launch, tree, report, review_round, policy, copy_evidence, verified, unchanged_lines, qualification,
-            replaces, expected_sites))
+            replaces, expected_sites, ledger._namespace))
     except _Refuse as refused:
         return _refusal(refused.verb, refused.code)
-
-def _validate_ruling(value, verb):
-    _require(type(value) is str, verb=verb)
-    _require(len(value) <= _MAX_RULING, "limit_exceeded", verb)
-    _require(value != "" and not any(char in value for char in _BREAKS), "multiline_signed_value", verb)
-    _require(receipt_value(value, limit=_MAX_RULING) == value, verb=verb)
-
-def _validate_items(deferred_items, known_items, verb):
-    _require(type(deferred_items) in (list, tuple) and type(known_items) in (list, tuple), verb=verb)
-    _require(len(deferred_items) <= _MAX_ITEMS and len(known_items) <= _MAX_KNOWN, "limit_exceeded", verb)
-    items = {_identifier(item, verb) for item in deferred_items}
-    _require(len(items) == len(deferred_items), verb=verb)
-    for item in known_items:
-        _identifier(item, verb)
 
 def _validate_control(ledger, review_object, round_id, owner, generation, verb):
     _require(type(ledger) is ReviewLedger, verb=verb)
@@ -833,6 +758,22 @@ def _validate_control(ledger, review_object, round_id, owner, generation, verb):
     _identifier(round_id, verb)
     _identifier(owner, verb)
     _whole(generation, 0, 1000000000, verb)
+
+def settle_review(ledger, review_object, round_id, owner, expected_generation, *, tree, evidence_version,
+                  incarnation, action, ruling, signature, items=(), basis=None):
+    """Validate a disposition request and refer it to the coordinator."""
+    return _signed_control(ledger, "settle", (review_object, round_id, owner, expected_generation),
+                           tree, evidence_version, incarnation, action, ruling, signature, items, basis)
+
+
+def _signed_control(ledger, verb, target, tree, evidence_version, incarnation, action, ruling, signature,
+                    items=(), basis=None):
+    try:
+        _validate_control(ledger, *target, verb)
+        _validate_signed_request(verb, tree, evidence_version, incarnation, action, ruling, signature, items, basis)
+    except _Refuse as refused:
+        return _refusal(verb, refused.code)
+    return _refusal(verb, "unauthorized_disposition")
 
 
 def authorize_vote(ledger, review_object, round_id, owner, evidence_version, expected_generation, checked_sites):
@@ -865,8 +806,9 @@ def repair_copy(ledger, review_object, round_id, owner, evidence_version, expect
 
 
 def authorize_waiver(ledger, review_object, round_id, owner, report_sha256, tree, ruling,
-                     deferred_items, known_items, covers, expected_generation, *, evidence_version=None):
-    """Validate a waiver request for compatibility and decline authorization."""
+                     deferred_items, known_items, covers, expected_generation, *, evidence_version=None,
+                     incarnation=None, signature=None):
+    """Validate a waiver request and refer it to the coordinator."""
     verb = "waive"
     try:
         _validate_control(ledger, review_object, round_id, owner, expected_generation, verb)
@@ -876,27 +818,38 @@ def authorize_waiver(ledger, review_object, round_id, owner, report_sha256, tree
             _sha(evidence_version, verb)
         _label(covers, _COVERS, verb)
         _validate_ruling(ruling, verb)
-        _validate_items(deferred_items, known_items, verb)
+        items, known = _validate_items(deferred_items, known_items, verb)
+        if signature is not None:
+            _require(all(item in known for item in items), "incomplete_evidence", verb)
+            action = {"cross_family": "waive", "cap": "waive_cap", "both": "waive_both"}[covers]
+            return _signed_control(ledger, verb, (review_object, round_id, owner, expected_generation), tree,
+                                   evidence_version, incarnation, action, ruling, signature, items)
     except _Refuse as refused:
         return _refusal(refused.verb, refused.code)
     return _refusal(verb, "unauthorized_waiver")
 
-def _decline_waiter(ledger, verb, review_object, round_id, owner, expected_generation, incarnation):
+def _settle_waiter(ledger, verb, target, incarnation, tree, evidence_version, ruling, signature):
+    if signature is not None:
+        return _signed_control(ledger, verb, target, tree, evidence_version, incarnation, verb, ruling, signature)
     try:
-        _validate_control(ledger, review_object, round_id, owner, expected_generation, verb)
+        _validate_control(ledger, *target, verb)
         if incarnation is not None:
             _whole(incarnation, 1, _MAX_CONTROL_INCARNATION, verb)
     except _Refuse as refused:
         return _refusal(refused.verb, refused.code)
     return _refusal(verb, "hold_mismatch")
 
-def notify_waiter(ledger, review_object, round_id, owner, expected_generation, *, incarnation=None):
-    """Decline notification for the evidence-only ledger."""
-    return _decline_waiter(ledger, "notify", review_object, round_id, owner, expected_generation, incarnation)
+def notify_waiter(ledger, review_object, round_id, owner, expected_generation, *, incarnation=None, tree=None,
+                  evidence_version=None, ruling=None, signature=None):
+    """Validate a notification request and refer it to the coordinator."""
+    return _settle_waiter(ledger, "notify", (review_object, round_id, owner, expected_generation),
+                          incarnation, tree, evidence_version, ruling, signature)
 
-def release_hold(ledger, review_object, round_id, owner, expected_generation, *, incarnation=None):
-    """Decline release for the evidence-only ledger."""
-    return _decline_waiter(ledger, "release", review_object, round_id, owner, expected_generation, incarnation)
+def release_hold(ledger, review_object, round_id, owner, expected_generation, *, incarnation=None, tree=None,
+                 evidence_version=None, ruling=None, signature=None):
+    """Validate a hold release request and refer it to the coordinator."""
+    return _settle_waiter(ledger, "release", (review_object, round_id, owner, expected_generation),
+                          incarnation, tree, evidence_version, ruling, signature)
 
 def review_record(ledger, review_object):
     """Read the observations for one review object."""

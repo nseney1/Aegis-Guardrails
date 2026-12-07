@@ -482,7 +482,7 @@ Subcommands: `host`.
 
 Inspect receipt status or validate a submitted report
 
-Live version reading is deferred. Receipt operations requiring it return version_unavailable.
+Live version reading is deferred. Receipt operations requiring it return version_unavailable. Retain the report until live version reading is available. The report-producing host IDs are codex-cli.
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
