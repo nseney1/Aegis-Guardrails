@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import math
+from types import MappingProxyType
 import uuid
 
 from aegis_core.team_lifecycle_refusal_advice import CONTINUATION_ADVICE, MAX_CONTINUATION_REASON_LENGTH
@@ -232,38 +233,38 @@ MAX_REQUESTS = 256
 
 MAX_BYTES = 1048576
 
-ROLES = {'root', 'router', 'coordinator', 'operator', 'reviewer', 'decider'}
+ROLES = frozenset({'root', 'router', 'coordinator', 'operator', 'reviewer', 'decider'})
 
-OPTIONAL_ROLES = {'decider'}  # Policies written before the Decider role remain valid.
+OPTIONAL_ROLES = frozenset({'decider'})  # Policies written before the Decider role remain valid.
 
 INITIAL_ENVELOPE = 'aegis.initial-bootstrap-envelope/v1'
 
 UINT64 = (1 << 64) - 1
 
-PERMISSIONS = {
-    'publish': {'coordinator', 'router'},
-    'read': {'router', 'coordinator', 'operator', 'reviewer'},
-    'route': {'router'},
-    'decision': {'root'},
-    'delegated_decision': {'decider'},
-    'admit': {'operator'},
-    'wait': {'operator'},
-    'intent': {'operator'},
-    'start': {'operator'},
-    'terminal': {'operator'},
-    'meter': {'operator'},
-    'review': {'reviewer'},
-    'delivery': {'coordinator'},
-    'disposition': {'coordinator'},
-    'resolve': {'coordinator'},
+PERMISSIONS = MappingProxyType({
+    'publish': frozenset({'coordinator', 'router'}),
+    'read': frozenset({'router', 'coordinator', 'operator', 'reviewer'}),
+    'route': frozenset({'router'}),
+    'decision': frozenset({'root'}),
+    'delegated_decision': frozenset({'decider'}),
+    'admit': frozenset({'operator'}),
+    'wait': frozenset({'operator'}),
+    'intent': frozenset({'operator'}),
+    'start': frozenset({'operator'}),
+    'terminal': frozenset({'operator'}),
+    'meter': frozenset({'operator'}),
+    'review': frozenset({'reviewer'}),
+    'delivery': frozenset({'coordinator'}),
+    'disposition': frozenset({'coordinator'}),
+    'resolve': frozenset({'coordinator'}),
     'succeed': ROLES,
-    'associate': {'operator'},
-    'observe': {'operator'},
-    'cancel_attempt': {'operator'},
-    'small_change_plan': {'coordinator', 'router'},
-    'small_change_decision': {'root'},
-    'small_change_admit': {'operator'},
-}
+    'associate': frozenset({'operator'}),
+    'observe': frozenset({'operator'}),
+    'cancel_attempt': frozenset({'operator'}),
+    'small_change_plan': frozenset({'coordinator', 'router'}),
+    'small_change_decision': frozenset({'root'}),
+    'small_change_admit': frozenset({'operator'}),
+})
 
 GATES = {'source', 'capability', 'lease', 'capacity', 'observer', 'job'}
 
