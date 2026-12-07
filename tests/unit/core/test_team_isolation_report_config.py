@@ -431,3 +431,50 @@ def test_concurrent_owner_reports_screen_labels_independently(public_labels):
         readings = [pool.submit(labels.read) for _ in range(2)]
         assert [result.result(timeout=15) for result in readings] == [original, original]
     assert sorted(labels.screened) == sorted([labels.inventory, labels.shared, labels.distinct] * 2)
+
+
+def test_documented_owner_declaration(owner_config):
+    source, workspace, _home = owner_config
+    guide = Path(__file__).resolve().parents[3] / "docs" / "teams-container-isolation.md"
+    _, heading, section = guide.read_text(encoding="utf-8").partition("\n### Example owner declaration\n")
+    assert heading, "The guide must include an owner declaration example"
+    _, opening, block = section.partition("\n```json\n")
+    raw, closing, _ = block.partition("\n```\n")
+    assert opening and closing, "The owner declaration example must be a complete JSON block"
+    example_pin = '"/srv/aegis-workspaces/demo"'
+    assert raw.count(example_pin) == 1
+    raw = raw.replace(example_pin, json.dumps(str(workspace)))
+    source.write_text(raw, encoding="utf-8")
+
+    def report(role):
+        loaded = config.load_report_config(str(workspace), role, _HOST)
+        return capability.capability_report(loaded.document, vocabulary=loaded.vocabulary, hosts=loaded.hosts)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reading = pool.submit(report, _READER)
+        writing = pool.submit(report, _WRITER)
+        reader = reading.result(timeout=10)
+        writer = writing.result(timeout=10)
+    assert reader["status"] == writer["status"] == "resolved"
+    assert reader["file_tools"] == ["Read", "Glob", "Grep"]
+    assert reader["capabilities"] == ["mcp:board/status", "read", "shell"]
+    assert writer["file_tools"] == ["Grep", "Edit"]
+    assert writer["capabilities"] == ["read", "shell", "write-scope"]
+
+    declaration = json.loads(raw)
+    profile = declaration["workspaces"][str(workspace)]["profiles"][_READER][_HOST]
+    assert profile["file_tools"] is None
+    denied = profile["prohibited_call_tools"]
+    merge_tools = denied.pop("merge")
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+    _refuses("uncovered_prohibited_calls", workspace)
+    denied["merge"] = merge_tools
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+    assert report(_READER) == reader
+
+    profile["file_tools"] = []
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+    assert report(_READER) == {**reader, "file_tools": []}
+    _refuses("pair_not_configured", workspace, role="decider")
+    source.write_text(raw, encoding="utf-8")
+    assert report(_READER) == reader
