@@ -184,6 +184,22 @@ def test_every_contained_sample_remains_protected_by_the_overlap_guard():
                 assert team_paths.overlap(first, second), (first.raw, second.raw, path)
 
 
+def test_scope_comparisons_keep_matching_globs_and_file_sets_distinct():
+    comparisons = team_paths.ScopeComparisons()
+    markdown = team_paths.claim_paths(["/docs/*.md"])
+    text = team_paths.claim_paths(["/docs/*.txt"])
+    legacy = team_paths.stored_paths(["README.md"])
+    files = ("docs/guide.md",)
+
+    assert comparisons.overlap(markdown, text)
+    assert comparisons.overlap(legacy, text)
+    assert comparisons.matches_any(markdown, files)
+    assert not comparisons.matches_any(text, files)
+    assert comparisons.matches_any(text, ("docs/guide.txt",))
+    assert not comparisons.matches_any(text, files)
+    assert not comparisons.matches_any(markdown, ())
+
+
 def _assert_lease_parser_use(source, rule_scopes):
     tree = ast.parse(source)
     # Exempt named rule policy/CLI matching and actual-file protection checks.
