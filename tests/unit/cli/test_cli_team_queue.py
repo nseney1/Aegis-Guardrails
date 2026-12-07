@@ -654,6 +654,87 @@ def test_cli_unclaim_releases_lane_lease_and_preserves_refusal_envelope(workspac
     assert run(capsys, workspace, "unclaim", "ONE", "--expect", revision, "--lane", "writer", "--writer-stopped")[0] == 1
 
 
+def test_cli_unclaim_reports_metrics_failure_once(workspace, capsys, monkeypatch):
+    value = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
+    assert code == 0
+    revision = added["item"]["revision"]
+    warning = {"refused": True, "reason": "event_not_recorded",
+               "next_action": "Ask the coordinator to check the events log; list before retrying this completed mutation."}
+    failures = (("return", {"queue_unclaim"}), ("raise", {"queue_unclaim"}),
+                ("raise", {"released"}), ("return", {"released", "queue_unclaim"}), ("ok", set()))
+    for mode, failed_metrics in failures:
+        code, claimed = run(capsys, workspace, "claim", "ONE", "--expect", revision, "--lane", "writer")
+        assert code == 0
+        lease = team.claim(workspace, "writer", ["src/**"])
+        attempts = []
+
+        def append(root, kind, result, detail):
+            attempts.append(result)
+            if result not in failed_metrics:
+                return events.try_append(root, kind, result, detail)
+            if mode == "raise":
+                raise OSError("token=private-value")
+            return OSError("token=private-value")
+
+        args = ("unclaim", "ONE", "--expect", claimed["item"]["revision"], "--lane", "writer", "--writer-stopped")
+        monkeypatch.setattr(team_claims, "events", SimpleNamespace(try_append=append))
+        code, completed = run(capsys, workspace, *args)
+        assert code == 0 and completed["item"]["state"] == "queued", completed
+        assert completed["released_lease_ids"] == [lease.oid]
+        assert completed.get("warnings") == (None if mode == "ok" else [warning])
+        assert "private-value" not in json.dumps(completed)
+        code, repeated = run(capsys, workspace, *args)
+        assert code == 1 and repeated["reason"] == "stale_revision"
+        assert "warnings" not in repeated and attempts == ["released", "queue_unclaim"]
+        monkeypatch.setattr(team_claims, "events", events)
+        revision = completed["item"]["revision"]
+
+
+@pytest.mark.parametrize(("metric", "phase"), [("queue_unclaim", "cleanup"), ("released", "unlock")])
+def test_cli_unclaim_refusal_keeps_observed_metrics_failure(workspace, capsys, monkeypatch, metric, phase):
+    value = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
+    assert code == 0
+    code, claimed = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
+    assert code == 0
+    team.claim(workspace, "writer", ["src/**"])
+    attempts = []
+    workspace_lock = team_queue.locked
+
+    def append(root, kind, result, detail):
+        attempts.append(result)
+        if result == metric:
+            raise OSError("token=private-value\nmetrics failed")
+        return events.try_append(root, kind, result, detail)
+
+    def unlink(name, **kwargs):
+        if name.endswith(".json"):
+            raise OSError("token=private-value\ncleanup failed")
+        return os.unlink(name, **kwargs)
+
+    @contextmanager
+    def unlock_then_fail(root, **kwargs):
+        with workspace_lock(root, **kwargs):
+            yield
+        raise OSError("token=private-value\nunlock failed")
+
+    monkeypatch.setattr(team_claims, "events", SimpleNamespace(try_append=append))
+    if phase == "cleanup":
+        monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+    else:
+        monkeypatch.setattr(team_queue, "locked", unlock_then_fail)
+
+    code, result = run(capsys, workspace, "unclaim", "ONE", "--expect", claimed["item"]["revision"],
+                       "--lane", "writer", "--writer-stopped")
+    assert attempts == ["released", "queue_unclaim"]
+    assert code == result["exit_code"] == 1 and result["refused"] and result["status"] == "refused", result
+    assert result["reason"] == "queue_io_unavailable" and "private-value" not in json.dumps(result), result
+    assert result.get("warnings") == [{
+        "refused": True, "reason": "event_not_recorded",
+        "next_action": "Ask the coordinator to check the events log; list before retrying this completed mutation."}]
+
+
 def test_cli_unclaim_live_binding_defeats_stop_acknowledgement(workspace, capsys, monkeypatch):
     if not binding.descriptor_supported():
         pytest.skip("requires Linux process identity and confined storage")
