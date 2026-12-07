@@ -26,6 +26,7 @@ from aegis_core.primitives import utc_stamp
 from aegis_core.rule_integrity import ReportAttribution
 from aegis_core.storage import RowsResult, ledger_locked, read_jsonl
 from aegis_core.telemetry_engine import ledger
+from aegis_core.witness_receipt import assess_test_receipt
 from aegis_core.witness_status import flaky_keys
 
 __all__ = [
@@ -129,8 +130,6 @@ def _passed(check: Mapping[str, Any]) -> bool:
 
 def _tested(check: Mapping[str, Any]) -> bool:
     """Evaluate test evidence for a counted observation. The check verdict sets its sign."""
-    from aegis_core.witness_status import assess_test_receipt
-
     return assess_test_receipt(check.get("tests")).reason == ""
 
 
