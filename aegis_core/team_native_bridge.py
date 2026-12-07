@@ -57,6 +57,7 @@ _PLATFORM_REQUIRED = "process provider requires POSIX waitid WNOWAIT"
 _RESERVE_EXHAUSTED = "process provider cleanup reserve exceeds remaining budget"
 _CONTROLS_UNAVAILABLE = "process provider controls unavailable"
 _DISPLAY_LIMIT = 4096
+_INSPECTION_GATES = frozenset({"source", "capability", "lease", "capacity", "observer", "job"})
 
 _DESCRIPTOR_CAPABILITY = "descriptor_capability"
 _CAUSE_ADVICE = {
@@ -192,6 +193,88 @@ def _wire(value, *, limit=1048576):
     with _boundary():
         bounded_tree(value, limit=limit, ascii_strings=True)
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _compact_string_size(text):
+    """Count the shortest JSON UTF-8 spelling without encoding the string."""
+    if text.isascii() and text.isprintable():
+        return 2 + len(text) + text.count('"') + text.count("\\")
+    size = 2
+    for char in text:
+        code = ord(char)
+        if char in '"\\\b\f\n\r\t':
+            size += 2
+        elif code < 32:
+            size += 6
+        else:
+            size += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+    return size
+
+
+def _compact_float_size(value):
+    """Shortest JSON float spelling of a validated finite value."""
+    sign = int(math.copysign(1, value) < 0)
+    if value == 0:
+        return sign + 3  # 0.0, with the original zero sign.
+
+    mantissa, _, exponent = repr(abs(value)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    coefficient = digits.rstrip("0")
+    width = len(coefficient)
+    power = int(exponent or "0") - len(fraction) + len(digits) - width
+    point = width + power
+    if point <= 0:
+        fixed = 2 - point + width  # "0." followed by leading zeros and digits.
+    elif point < width:
+        fixed = width + 1
+    else:
+        fixed = point + 2  # An integer-looking float needs ".0" or an exponent.
+
+    scientific = width + 1 + len(str(power))  # Integer coefficient followed by e and exponent.
+    for right_digits in range(1, width):
+        scientific = min(scientific, width + 2 + len(str(power + right_digits)))
+    # Extra coefficient zeros cannot save more exponent characters than they add.
+    return sign + min(fixed, scientific)
+
+
+def _compact_size_floor(value, *, echo):
+    """Budget an already validated tree using the shortest legal scalar tokens."""
+    if type(value) is str:
+        return _compact_string_size(value)
+    if type(value) is dict:
+        return 2 + max(0, len(value) - 1) + sum(
+            _compact_string_size(key) + 1 + _compact_size_floor(item, echo=echo)
+            for key, item in value.items())
+    if type(value) is list:
+        return 2 + max(0, len(value) - 1) + sum(_compact_size_floor(item, echo=echo) for item in value)
+    if value is None:
+        return 4
+    # The parsed echo must reproduce the same canonical wire bytes, including
+    # numeric types and float signs. The result source only requires equality.
+    if type(value) is bool:
+        return (4 if value else 5) if echo else 1
+    if type(value) is int:
+        digits = len(str(value))
+        if echo:
+            return digits
+        floating = float(value)
+        return min(digits, _compact_float_size(floating)) if floating == value else digits
+    digits = _compact_float_size(value)
+    if not echo and value.is_integer():
+        integer = int(value)
+        if integer.bit_length() <= 64:
+            return min(digits, len(str(integer)))
+    return digits
+
+
+def _inspection_reply_size_floor(frame):
+    # true, an empty reason, and one-digit gate values are the shortest valid
+    # choices. Add the result member without requiring a trailing newline.
+    result = {"qualified": True, "mode": "fixture", "source": {},
+              "gates": dict.fromkeys(_INSPECTION_GATES, 0), "reason": ""}
+    return (_compact_size_floor(frame, echo=True) + len(b',"result":') + len(_wire(result)) - len(b"{}")
+            + _compact_size_floor(frame["request"]["source"], echo=False))
 
 
 def _path(value):
@@ -675,7 +758,7 @@ def _validate_provider_observation(result, frame):
         if not (type(result) is dict and set(result) == {"qualified", "mode", "source", "gates", "reason"}
                 and type(result["qualified"]) is bool and result["mode"] == "fixture"
                 and result["source"] == frame["request"]["source"] and type(result["gates"]) is dict
-                and set(result["gates"]) == {"source", "capability", "lease", "capacity", "observer", "job"}
+                and set(result["gates"]) == _INSPECTION_GATES
                 and type(result["reason"]) is str and len(result["reason"]) <= 1024):
             return "invalid process provider inspection"
         return None
@@ -738,6 +821,8 @@ def process_provider_call(spec, method, request, request_sha256, *, actor, gener
              "association_sha256": hashlib.sha256(_wire(association)).hexdigest() if association is not None else None,
              "provider_handle": provider_handle, "reason": reason}
     _plain_json(frame)
+    if method == "inspect":
+        _require(_inspection_reply_size_floor(frame) <= ProcessBridge.MAX_OUTPUT, "too_large")
     _require(len(_wire(frame)) + 1 <= ProcessBridge.MAX_OUTPUT, "too_large")
     if not process_supported():
         return _provider_answer("not_sent", _PLATFORM_REQUIRED, cause=_DESCRIPTOR_CAPABILITY)

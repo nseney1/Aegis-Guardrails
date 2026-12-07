@@ -166,10 +166,14 @@ def _check_public_labels(profile):
     for label in profile["mcp_tools"]:
         if receipt_value(label, limit=len(label)) != label:
             raise ReportConfigRefusal("invalid_mcp_tools")
+    admitted = set(profile["mcp_tools"])
     for labels in profile["prohibited_call_tools"].values():
         for label in labels:
+            if label in admitted:
+                continue
             if receipt_value(label, limit=len(label)) != label:
                 raise ReportConfigRefusal("invalid_prohibited_call_tools")
+            admitted.add(label)
 
 
 def load_report_config(workspace, role, host):
