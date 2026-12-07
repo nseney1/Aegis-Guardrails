@@ -967,51 +967,44 @@ def _merge_graph(repo):
     return commit("left", (a, b)), commit("right", (b, a)), commit("unrelated", ()), {a, b}
 
 
-def _check_merge_base_refusals(source, preflight, calls, repo, right, unrelated, bases):
-    for commit, merge, reason in ((repo.commit, repo.commit, "merge_contained"),
-                                  (right, repo.commit, "merge_contained"),
-                                  (right, unrelated, "merge_unrelated")):
-        with refused(source, reason):
-            preflight(commit, merge)
-        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
-
-    candidate = right.encode("ascii") + b"\n"
-    other = min(bases).encode("ascii") + b"\n"
-    wrong_width = b"0" * (64 if len(right) == 40 else 40) + b"\n"
-    for code, raw in ((0, candidate + b"invalid\n"), (0, other + candidate[:-1]),
-                      (0, candidate + b"\n"), (0, other + wrong_width),
-                      (0, other.rstrip() + b"\r\n"), (1, candidate)):
-        with refused(source, "git_protocol"):
-            preflight(right, right, overrides={"merge-base": (code, raw)})
-        assert [args[0] for args in calls()] == ["config", "rev-parse", "merge-base"]
-    with refused(source, "merge_contained"):
-        preflight(right, right, overrides={"merge-base": (0, other + candidate)})
-    with refused(source, "merge_unrelated"):
-        preflight(right, right, overrides={"merge-base": (0, b"")})
-    with refused(source, "merge_config"):
-        preflight(right, "0" * len(right), overrides={"config": (0, b"configured\n")})
-    with refused(source, "merge_commit"):
-        preflight(right, "0" * len(right))
-    with refused(source, "git_failed"):
-        preflight(right, right, overrides={"merge-base": (2, candidate)})
+_MERGE_COMMANDS = (
+    "config", "rev-parse", "merge-base", "ls-files", "ls-tree", "ls-tree",
+    "diff-tree", "diff-tree", "diff-tree", "diff-tree", "check-attr", "check-attr",
+)
 
 
-def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, monkeypatch):
+@pytest.fixture
+def merge_preflight(source, repo, monkeypatch):
     left, right, unrelated, bases = _merge_graph(repo)
     has_check_attr_source = _check_attr_source_supported(repo)
     state = local()
     both_entered = Barrier(2, timeout=10)
+    rows, oid = source._rows, source._OID
 
-    def monotonic():
-        if state.reduction:
-            prefix, sample = state.reduction
-            if state.completed[:len(prefix)] == prefix:
-                state.samples += 1
-                if state.samples == sample:
-                    state.elapsed += 120
-        return state.elapsed
+    def expire():
+        state.elapsed += 120
 
-    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+    def check_oid(raw):
+        match = oid.fullmatch(raw)
+        if match and state.reduction == "merge-base" and state.completed[:1] == ("merge-base",):
+            expire()
+        return match
+
+    def observe_rows(raw, *args):
+        command = state.completed[0]
+        for index, row in enumerate(rows(raw, *args)):
+            # Attribute rows are path, name, value for each of filter and merge.
+            first_path = 5 if command == "check-attr" else 0
+            if state.reduction == command and index == first_path:
+                expire()
+            yield row
+        if state.reduction == "name-screen" and state.completed[:5] == (
+                "check-attr", "-z", "--stdin", "--source", right):
+            expire()
+
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=lambda: state.elapsed))
+    monkeypatch.setattr(source_module, "_OID", SimpleNamespace(fullmatch=check_oid))
+    monkeypatch.setattr(source_module, "_rows", observe_rows)
 
     def run(checkout, argv, env, *, timeout, limit, stdin):
         args = tuple(argv[len(team_git.object_read_argv()):])
@@ -1021,7 +1014,7 @@ def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, mo
         if state.concurrent and command == "config":
             both_entered.wait()
         state.elapsed += 120 if command == state.expire else state.cost
-        state.completed, state.samples = args, 0
+        state.completed = args
         if command in state.overrides:
             return state.overrides[command]
         if command == "check-attr" and not has_check_attr_source:
@@ -1036,65 +1029,148 @@ def test_merge_preflight_shares_budget_and_uses_validated_bases(source, repo, mo
                            object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
                            program=shutil.which("git"))
 
-    def preflight(commit, merge, *, expire=None, cost=0, overrides=None, concurrent=False, reduction=None):
-        state.elapsed, state.expire, state.cost = 0, expire, cost
+    def preflight(commit=left, merge=right, *, expire_at=None, cost=0, overrides=None,
+                  concurrent=False, reduction=None):
+        state.elapsed, state.expire, state.cost = 0, expire_at, cost
         state.overrides, state.concurrent, state.reduction = overrides or {}, concurrent, reduction
-        state.completed, state.samples = (), 0
+        state.completed = ()
         state.calls, state.timeouts = [], []
         return api.merge_refusals(repo.path, commit, merge)
 
-    with refused(source, "git_timeout"):
-        preflight(left, right, expire="config")
-    assert [args[0] for args in state.calls] == ["config"]
-    assert preflight(left, right, cost=9) is None
-    commands = [args[0] for args in state.calls]
-    assert commands == ["config", "rev-parse", "merge-base", "ls-files", "ls-tree", "ls-tree",
-                        "diff-tree", "diff-tree", "diff-tree", "diff-tree", "check-attr", "check-attr"]
-    assert state.timeouts == [120 - 9 * index for index in range(len(commands))]
-    assert state.calls[2] == ("merge-base", "--all", left, right)
+    return SimpleNamespace(run=preflight, state=state, left=left, right=right, unrelated=unrelated, bases=bases)
+
+
+def test_merge_preflight_shares_budget_and_uses_validated_bases(merge_preflight):
+    preflight = merge_preflight
+    state = preflight.state
+    assert preflight.run(cost=9) is None
+    assert tuple(args[0] for args in state.calls) == _MERGE_COMMANDS
+    assert state.timeouts == [120 - 9 * index for index in range(len(_MERGE_COMMANDS))]
+    assert state.calls[2] == ("merge-base", "--all", preflight.left, preflight.right)
     assert [args[-2:] for args in state.calls if args[0] == "diff-tree"] in (
-        [(a, left), (a, right), (b, left), (b, right)] for a, b in (sorted(bases), sorted(bases, reverse=True))
+        [(a, preflight.left), (a, preflight.right), (b, preflight.left), (b, preflight.right)]
+        for a, b in (sorted(preflight.bases), sorted(preflight.bases, reverse=True))
     )
 
-    _check_merge_base_refusals(source, preflight, lambda: state.calls, repo, right, unrelated, bases)
-    for command in dict.fromkeys(commands):
-        with refused(source, "git_timeout"):
-            preflight(left, right, expire=command)
-        assert [args[0] for args in state.calls] == commands[:commands.index(command) + 1]
-        assert preflight(left, right) is None
 
-    # Expire after the successful read and the check for its first record.
-    for phase, raw, reason in (
-        ("merge-base", min(bases).encode() + b"\ninvalid\n", "git_protocol"),
-        ("ls-tree", b"100644 normal\0" + b"160000 blocked\0", "submodule"),
-        ("diff-tree", b"valid\0.git\0", "invalid_path"),
-        ("check-attr", b"base-a\0filter\0unspecified\0base-a\0merge\0text\0", "git_protocol"),
-    ):
-        overrides = {phase: (0, raw)}
-        with refused(source, reason):
-            preflight(left, right, overrides=overrides)
-        with refused(source, "git_timeout"):
-            preflight(left, right, reduction=((phase,), 3), overrides=overrides)
-        assert preflight(left, right) is None
-    # One post-read check and four path checks precede the final name screen.
+@pytest.mark.parametrize("case,reason", [
+    ("same", "merge_contained"),
+    ("ancestor", "merge_contained"),
+    ("unrelated", "merge_unrelated"),
+])
+def test_merge_preflight_refuses_graph_and_retries(source, repo, merge_preflight, case, reason):
+    preflight = merge_preflight
+    commit, merge = {
+        "same": (repo.commit, repo.commit),
+        "ancestor": (preflight.right, repo.commit),
+        "unrelated": (preflight.right, preflight.unrelated),
+    }[case]
+    with refused(source, reason):
+        preflight.run(commit, merge)
+    assert [args[0] for args in preflight.state.calls] == ["config", "rev-parse", "merge-base"]
+    assert preflight.run() is None
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("invalid-oid", "git_protocol"),
+    ("missing-lf", "git_protocol"),
+    ("empty-line", "git_protocol"),
+    ("wrong-width", "git_protocol"),
+    ("crlf", "git_protocol"),
+    ("nonzero-with-output", "git_protocol"),
+    ("contains-tip", "merge_contained"),
+    ("no-bases", "merge_unrelated"),
+    ("git-failed", "git_failed"),
+])
+def test_merge_preflight_refuses_extended_merge_base_input_and_retries(source, merge_preflight, case, reason):
+    preflight = merge_preflight
+    candidate = preflight.right.encode("ascii") + b"\n"
+    other = min(preflight.bases).encode("ascii") + b"\n"
+    wrong_width = b"0" * (64 if len(preflight.right) == 40 else 40) + b"\n"
+    reply = {
+        "invalid-oid": (0, candidate + b"invalid\n"),
+        "missing-lf": (0, other + candidate[:-1]),
+        "empty-line": (0, candidate + b"\n"),
+        "wrong-width": (0, other + wrong_width),
+        "crlf": (0, other.rstrip() + b"\r\n"),
+        "nonzero-with-output": (1, candidate),
+        "contains-tip": (0, other + candidate),
+        "no-bases": (0, b""),
+        "git-failed": (2, candidate),
+    }[case]
+    with refused(source, reason):
+        preflight.run(preflight.right, preflight.right, overrides={"merge-base": reply})
+    assert [args[0] for args in preflight.state.calls] == ["config", "rev-parse", "merge-base"]
+    assert preflight.run() is None
+
+
+@pytest.mark.parametrize("configured", [True, False], ids=["merge-config", "missing-commit"])
+def test_merge_preflight_refuses_before_reducing_bases(source, merge_preflight, configured):
+    preflight = merge_preflight
+    overrides = {"config": (0, b"configured\n")} if configured else None
+    with refused(source, "merge_config" if configured else "merge_commit"):
+        preflight.run(preflight.right, "0" * len(preflight.right), overrides=overrides)
+    assert preflight.run() is None
+
+
+@pytest.mark.parametrize("command", tuple(dict.fromkeys(_MERGE_COMMANDS)))
+def test_merge_preflight_times_out_at_git_read_and_retries(source, merge_preflight, command):
+    preflight = merge_preflight
     with refused(source, "git_timeout"):
-        preflight(left, right, reduction=(("check-attr", "-z", "--stdin", "--source", right), 6))
-    assert state.calls[-2:] == [("check-attr", "-z", "--stdin", "--source", side, "filter", "merge")
-                               for side in (left, right)]
+        preflight.run(expire_at=command)
+    assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:_MERGE_COMMANDS.index(command) + 1]
+    assert preflight.run() is None
 
-    def concurrent_attempt(expire):
-        if expire:
+
+@pytest.mark.parametrize("phase,reason", [
+    ("merge-base", "git_protocol"),
+    ("ls-tree", "submodule"),
+    ("diff-tree", "invalid_path"),
+    ("check-attr", "git_protocol"),
+])
+@pytest.mark.parametrize("expired", [False, True], ids=["invalid", "expired"])
+def test_merge_preflight_refuses_extended_input_during_reduction(source, merge_preflight, phase, reason, expired):
+    preflight = merge_preflight
+    raw = {
+        "merge-base": min(preflight.bases).encode() + b"\ninvalid\n",
+        "ls-tree": b"100644 normal\0" + b"160000 blocked\0",
+        "diff-tree": b"valid\0.git\0",
+        "check-attr": b"base-a\0filter\0unspecified\0base-a\0merge\0text\0",
+    }[phase]
+    with refused(source, "git_timeout" if expired else reason):
+        preflight.run(overrides={phase: (0, raw)}, reduction=phase if expired else None)
+    assert preflight.state.calls[-1][0] == phase
+    assert preflight.run() is None
+
+
+def test_merge_preflight_times_out_at_final_name_screen(source, merge_preflight):
+    preflight = merge_preflight
+    with refused(source, "git_timeout"):
+        preflight.run(reduction="name-screen")
+    assert preflight.state.calls[-2:] == [
+        ("check-attr", "-z", "--stdin", "--source", side, "filter", "merge")
+        for side in (preflight.left, preflight.right)
+    ]
+    assert preflight.run() is None
+
+
+def test_merge_preflight_budgets_are_independent_across_threads(source, merge_preflight):
+    preflight = merge_preflight
+
+    def concurrent_attempt(expire_at):
+        if expire_at:
             with refused(source, "git_timeout"):
-                preflight(left, right, expire=expire, concurrent=True)
+                preflight.run(expire_at=expire_at, concurrent=True)
         else:
-            assert preflight(left, right, cost=9, concurrent=True) is None
-        return state.timeouts[0]
+            assert preflight.run(cost=9, concurrent=True) is None
+        return preflight.state.timeouts[0]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(concurrent_attempt, ("diff-tree", None))) == [120, 120]
+        assert list(pool.map(concurrent_attempt, ("diff-tree", None), timeout=20)) == [120, 120]
 
 
-def test_merge_preflight_validates_each_distinct_path_once(source, tmp_path, monkeypatch):
+@pytest.fixture
+def distinct_merge_paths(source, tmp_path, monkeypatch):
     left, right, base = "1" * 40, "2" * 40, "3" * 40
     state = local()
     both_entered = Barrier(2, timeout=10)
@@ -1104,16 +1180,17 @@ def test_merge_preflight_validates_each_distinct_path_once(source, tmp_path, mon
         state.validations.append(path)
         return parts(path, reason)
 
-    def monotonic():
-        if state.expire and state.read_second_diff:
-            state.samples += 1
-            # The post-read check succeeds. The duplicate's row check expires.
-            if state.samples >= 2:
-                return source._READ_SECONDS
-        return 0
+    rows = source._rows
+
+    def observe_rows(raw, *args):
+        for row in rows(raw, *args):
+            if state.expire and state.read_second_diff and row == b"z":
+                state.elapsed = source._READ_SECONDS
+            yield row
 
     monkeypatch.setattr(source_module, "_parts", validate)
-    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(source_module, "_rows", observe_rows)
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=lambda: state.elapsed))
     monkeypatch.setattr(source_module, "_MAX_ENTRIES", 2)
 
     def run(_checkout, argv, _env, *, timeout, limit, stdin):
@@ -1146,30 +1223,38 @@ def test_merge_preflight_validates_each_distinct_path_once(source, tmp_path, mon
 
     def preflight(first, second, *, expire=False, concurrent=False):
         state.validations, state.attributes = [], []
-        state.read_second_diff, state.samples = False, 0
+        state.read_second_diff, state.elapsed = False, 0
         state.first, state.second = first, second
         state.expire, state.concurrent = expire, concurrent
         return api.merge_refusals(tmp_path, left, right)
-
-    for first, second, expire, reason, validations in (
-        (b"z\0a\0", b"z\0.git\0", False, "git_output_limit", [b"z", b"a"]),
-        (b"z\0", b"z\0.git\0", False, "invalid_path", [b"z", b".git"]),
-        (b"z\0a\0", b"z\0z", False, "git_protocol", [b"z", b"a"]),
-        (b"z\0a\0", b"z\0z", True, "git_timeout", [b"z", b"a"]),
-    ):
-        with refused(source, reason):
-            preflight(first, second, expire=expire)
-        assert state.validations == validations
-        assert state.attributes == []
 
     def admit(first, *, concurrent=False):
         assert preflight(first, b"z\0", concurrent=concurrent) is None
         assert state.attributes == [(left, b"a\0z\0"), (right, b"a\0z\0")]
         assert state.validations == first[:-1].split(b"\0")
 
-    admit(b"z\0a\0")
+    return SimpleNamespace(run=preflight, admit=admit, state=state)
+
+
+@pytest.mark.parametrize("first,second,expire,reason,validations", [
+    (b"z\0a\0", b"z\0.git\0", False, "git_output_limit", [b"z", b"a"]),
+    (b"z\0", b"z\0.git\0", False, "invalid_path", [b"z", b".git"]),
+    (b"z\0a\0", b"z\0z", False, "git_protocol", [b"z", b"a"]),
+    (b"z\0a\0", b"z\0z", True, "git_timeout", [b"z", b"a"]),
+], ids=["path-count", "invalid-path", "unterminated-path", "expired-duplicate"])
+def test_merge_preflight_validates_each_distinct_path_once(
+        source, distinct_merge_paths, first, second, expire, reason, validations):
+    preflight = distinct_merge_paths
+    with refused(source, reason):
+        preflight.run(first, second, expire=expire)
+    assert preflight.state.validations == validations
+    assert preflight.state.attributes == []
+    preflight.admit(b"z\0a\0")
+
+
+def test_merge_preflight_tracks_distinct_paths_independently_across_threads(distinct_merge_paths):
     with ThreadPoolExecutor(max_workers=2) as pool:
-        attempts = [pool.submit(admit, rows, concurrent=True) for rows in (b"z\0a\0", b"a\0z\0")]
+        attempts = [pool.submit(distinct_merge_paths.admit, rows, concurrent=True) for rows in (b"z\0a\0", b"a\0z\0")]
         for attempt in attempts:
             attempt.result(timeout=10)
 
