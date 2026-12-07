@@ -4,7 +4,7 @@ import stat
 
 from aegis_core import team_isolation_mounts as mount_policy
 from aegis_core.team_isolation_refusal import IsolationRefusal, plan_response, with_document_stage
-from aegis_core.team_isolation_verify import container_name, container_user, expected_plan, load_inspection, verify
+from aegis_core.team_isolation_verify import admit_inspection, container_name, container_user, expected_plan
 
 __all__ = ["build_image_argv", "check", "create_argv", "exec_argv", "image_inspect_argv",
            "inspect_argv", "rm_argv", "stop_argv"]
@@ -192,10 +192,10 @@ def check(config, *, observer, owner_homes, cpu_count, platform, host_table, sou
         if isolation is None:
             mount_policy.require(inspect is None, "container_required")
             return dict(status="ok", mode="host", isolation=None, mounts=[], create_argv=None)
-        inspected = None
+        compare_inspection = None
         if inspect is not None:
-            inspected = load_inspection(_read_supplied(inspect, "container-inspection"))
-            if inspected is None:
+            compare_inspection = admit_inspection(_read_supplied(inspect, "container-inspection"))
+            if compare_inspection is None:
                 return dict(status="mismatch", mismatches=["inspect"])
             mount_policy.require(inspector is not None, "image_inspect")
 
@@ -204,13 +204,13 @@ def check(config, *, observer, owner_homes, cpu_count, platform, host_table, sou
             owner_uid, owner_gid = owner_identity()
         run, rows, context = _plan(config, source=source, owner_homes=owner_homes, owner_uid=owner_uid,
                                    observer=observer, private_groups=private_groups, policy=policy)
-        if inspect is None:
+        if compare_inspection is None:
             argv = _create_argv(isolation, run, rows, policy, owner_uid, owner_gid)
             return dict(status="ok", mode="container", run=run, isolation=isolation, mounts=rows, create_argv=argv)
         image = _read_supplied(inspector, "image-inspection", image_inspect_argv(isolation["engine"], isolation["image"]))
         expected = expected_plan(isolation, run=run, mounts=rows, image_inspect=image, host_table=policy,
                                  cpu_count=cpu_count, platform=platform, uid=owner_uid, gid=owner_gid, **context)
-        mismatches = verify(inspected, expected, host_table=policy, **context)
+        mismatches = compare_inspection(expected, host_table=policy, **context)
         return dict(status="mismatch" if mismatches else "ok", mismatches=mismatches)
     except IsolationRefusal as error:
         return plan_response(error)
