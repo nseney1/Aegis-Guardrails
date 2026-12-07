@@ -27,6 +27,7 @@ from aegis_core.storage_confined import (
 )
 from aegis_core.team_jobs_witness_config import (
     MAX_CONFIG as _MAX_CONFIG,
+    OBJECT_READ_PIN_KEYS as _OBJECT_READ_PIN_KEYS,
     TRANSPORT_PINS as _TRANSPORT_PINS,
     apply_owner_policy,
 )
@@ -739,7 +740,9 @@ class JobSource:
         if projection is not None:
             env = apply_owner_policy(env, projection, require=_require,
                                      read_rows=partial(self._witness_config_rows, checkout, deadline))
-        _require(all(env.get(key) == value for key, value in _TRANSPORT_PINS[:3]), "invalid_input")
+        transport_pins = dict(_TRANSPORT_PINS)
+        _require(all(key in transport_pins and env.get(key) == transport_pins[key]
+                     for key in _OBJECT_READ_PIN_KEYS), "invalid_input")
         return env
 
     def _read(self, checkout, *arguments, planned=None, env=None, timeout=_READ_SECONDS, deadline=None,

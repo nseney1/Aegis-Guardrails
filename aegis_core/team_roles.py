@@ -377,7 +377,7 @@ def _connection(name, role, allowed):
     _budget(role)
     provision = _provision(role)
     require('adapter' in provision, repair="missing_field")
-    _member(provision['adapter'], {'mailbox', 'decision'})
+    _member(provision['adapter'], _ADAPTERS)
     require(type(allowed) is dict, repair="field_type")
     require(set(VOCABULARY) <= allowed.keys(), repair="missing_field")
     for group in VOCABULARY:
