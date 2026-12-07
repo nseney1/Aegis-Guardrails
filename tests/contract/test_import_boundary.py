@@ -206,6 +206,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.human_gate": 1,
     "aegis_core.approval_policy": 1,
     "aegis_core.approval_shape": 0,
+    "aegis_core.witness_receipt": 0,
     "aegis_core.witness_status": 1,
     # Literal workflow parsing (text in, verdicts out; stdlib only).
     "aegis_core.workflow_jobs": 0,
