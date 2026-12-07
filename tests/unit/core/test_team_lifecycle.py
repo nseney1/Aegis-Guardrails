@@ -978,6 +978,45 @@ def test_protected_decision_parity_and_recovery(decision, monkeypatch):
     assert writer.commit_decision(invocation, command) == recovered
 
 
+def test_protected_decision_envelopes_match_public_contract(decision):
+    reader, writer, invocation, command, hooks = decision
+    before = lifecycle_bytes(reader.root)
+    base = {"schema": "aegis.protected-decision-commit/v1", "native_qualified": False,
+            "event_id": "approval", "request_id": command["request_id"],
+            "request_sha256": command["request_sha256"]}
+    negative = dict(base, receipt=None, next_action="Reconcile original canonical evidence before retrying.")
+    malformed = dict(command, request_id="not a valid id")
+    assert writer.commit_decision(invocation, malformed) == dict(
+        negative, request_id=None, state="refused", effect="none",
+        code="INVALID_DECISION_INPUT", reason="invalid decision command",
+    )
+
+    def unknown(*args):
+        raise host_module.HostAuthorityError("PROVIDER_OUTCOME_UNKNOWN", "private host detail")
+
+    hooks.append(unknown)
+    assert writer.commit_decision(invocation, command) == dict(
+        negative, state="unknown", effect="possible", code="PUBLICATION_UNKNOWN",
+        reason="canonical decision publication is unresolved",
+    )
+    hooks.clear()
+    assert lifecycle_bytes(reader.root) == before
+
+    recorded = writer.commit_decision(invocation, command)
+    receipt = reader.load()[1]["receipts"]["approval"]
+    success = dict(base, code=None, receipt={
+        "event_id": "approval", "sequence": 2,
+        "event_sha256": receipt["event_sha256"], "execution_enabled": False,
+    })
+    assert recorded == dict(success, state="recorded", effect="canonical_decision",
+                            reason="canonical decision recorded")
+    after = lifecycle_bytes(reader.root)
+    assert writer.commit_decision(invocation, command) == dict(
+        success, state="recovered", effect="none", reason="original canonical receipt recovered",
+    )
+    assert lifecycle_bytes(reader.root) == after
+
+
 def test_protected_target_changed_preserves_records_and_retry(decision, core, monkeypatch):
     reader, writer, invocation, command, hooks = decision
     original = reader.root / "events"
