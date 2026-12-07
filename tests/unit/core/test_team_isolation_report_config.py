@@ -87,87 +87,144 @@ def test_refuses_unsupported_platform_before_looking_up_home(monkeypatch):
     _assert_unsupported_platform(monkeypatch)
 
 
-def _parse_refusals(source, workspace, monkeypatch):
-    for raw, code in (
-        (b"\xff", "invalid_document"),
-        (b'{"version": NaN}', "invalid_document"),
-        (b'{"version": true, "workspaces": {}}', "invalid_document"),
-        (b'{"version": 1, "workspaces": { "' + _MARKER.encode() + b'":0,"' +
-         _MARKER.encode() + b'":1}}', "ambiguous"),
-    ):
-        source.write_bytes(raw)
-        _refuses(code, workspace)
+@pytest.mark.parametrize("raw,code", [
+    pytest.param(b"\xff", "invalid_document", id="utf8"),
+    pytest.param(b'{"version": NaN}', "invalid_document", id="nonfinite"),
+    pytest.param(b'{"version": true, "workspaces": {}}', "invalid_document", id="version"),
+    pytest.param(b'{"version": 1, "workspaces": { "' + _MARKER.encode() + b'":0,"' +
+                 _MARKER.encode() + b'":1}}', "ambiguous", id="duplicate-workspace"),
+])
+def test_owner_report_retries_after_parse_refusal(owner_config, raw, code):
+    source, workspace, _home = owner_config
+    original = source.read_bytes()
+    source.write_bytes(raw)
+    _refuses(code, workspace)
+    source.write_bytes(original)
+    _assert_reports(workspace)
 
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(b" " * 131073, id="bytes"),
+    pytest.param(b"[" * 9, id="depth"),
+    pytest.param(b"0" * 65, id="number"),
+    pytest.param(b'"' + b"x" * 4097 + b'"', id="string"),
+    pytest.param(b"[" + b"0," * 256 + b"0]", id="items"),
+    pytest.param(b"[" + (b"[" + b"0," * 255 + b"0],") * 32 + b"[]]", id="nodes"),
+])
+def test_owner_report_refuses_limits_before_parsing(owner_config, raw, monkeypatch):
+    source, workspace, _home = owner_config
+    original = source.read_bytes()
+    source.write_bytes(raw)
     loads = config.strict_loads
     monkeypatch.setattr(config, "strict_loads", _unexpected)
-    many_nodes = b"[" + (b"[" + b"0," * 255 + b"0],") * 32 + b"[]]"
-    for raw in (b" " * 131073, b"[" * 9, b"0" * 65, b'"' + b"x" * 4097 + b'"',
-                b"[" + b"0," * 256 + b"0]", many_nodes):
-        source.write_bytes(raw)
-        _refuses("oversized", workspace)
+    _refuses("oversized", workspace)
     monkeypatch.setattr(config, "strict_loads", loads)
+    source.write_bytes(original)
+    _assert_reports(workspace)
 
 
-def _pair_refusals(source, workspace):
+@pytest.mark.parametrize("case,code", [
+    ("invalid-workspace", "invalid_workspace"),
+    ("missing-workspace", "workspace_not_configured"),
+    ("unknown-role", "unknown_role"),
+    ("ineligible-role", "ineligible_role"),
+    ("unknown-host", "unknown_host"),
+    ("unqualified-host", "unqualified_host"),
+    ("unconfigured-host", "pair_not_configured"),
+    ("unconfigured-role", "pair_not_configured"),
+])
+def test_owner_report_retries_after_pair_refusal(owner_config, case, code):
+    _source, workspace, _home = owner_config
+    selected, role, host = {
+        "invalid-workspace": (str(workspace) + "/.", _READER, _HOST),
+        "missing-workspace": (workspace / _MARKER, _READER, _HOST),
+        "unknown-role": (workspace, _MARKER, _HOST),
+        "ineligible-role": (workspace, "owner", _HOST),
+        "unknown-host": (workspace, _READER, _MARKER),
+        "unqualified-host": (workspace, _READER, "codex"),
+        "unconfigured-host": (workspace, _READER, "claude-code"),
+        "unconfigured-role": (workspace, "decider", _HOST),
+    }[case]
+    _refuses(code, selected, role, host)
+    _assert_reports(workspace)
+
+
+@pytest.mark.parametrize("key,value,code", [
+    ("mcp_tools", ["mcp:public/" + _MARKER + "\nextra"], "invalid_mcp_tools"),
+    ("mcp_tools", ["shell"], "invalid_mcp_tools"),
+    ("mcp_tools", ["mcp:denied/merge"], "prohibited_capability"),
+    ("file_tools", ["Read", "Write"], "invalid_file_tools"),
+    ("prohibited_call_tools", {"merge": ["private tool argument"]}, "invalid_prohibited_call_tools"),
+    ("prohibited_call_tools", {}, "uncovered_prohibited_calls"),
+    (_MARKER, {}, "invalid_document"),
+], ids=["multiline-tool", "invalid-tool", "prohibited-tool", "file-tools",
+        "invalid-call-tool", "uncovered-call", "unknown-field"])
+def test_owner_report_retries_after_profile_refusal(owner_config, key, value, code):
+    source, workspace, _home = owner_config
+    original = source.read_bytes()
     body = _declaration(workspace)
-    selected = body["workspaces"][str(workspace)]
-    profile = selected["profiles"][_READER][_HOST]
-    raw = json.dumps(body)
-    source.write_text(raw, encoding="utf-8")
-    _refuses("invalid_workspace", str(workspace) + "/.")
-    _refuses("workspace_not_configured", workspace / _MARKER)
-    _refuses("unknown_role", workspace, role=_MARKER)
-    _refuses("ineligible_role", workspace, role="owner")
-    _refuses("unknown_host", workspace, host=_MARKER)
-    _refuses("unqualified_host", workspace, host="codex")
-    _refuses("pair_not_configured", workspace, host="claude-code")
-    _refuses("pair_not_configured", workspace, role="decider")
+    body["workspaces"][str(workspace)]["profiles"][_READER][_HOST][key] = value
+    source.write_text(json.dumps(body), encoding="utf-8")
+    _refuses(code, workspace)
+    source.write_bytes(original)
+    _assert_reports(workspace)
 
-    for key, value, code in (
-        ("mcp_tools", ["mcp:public/" + _MARKER + "\nextra"], "invalid_mcp_tools"),
-        ("mcp_tools", ["shell"], "invalid_mcp_tools"),
-        ("mcp_tools", ["mcp:denied/merge"], "prohibited_capability"),
-        ("file_tools", ["Read", "Write"], "invalid_file_tools"),
-        ("prohibited_call_tools", {"merge": ["private tool argument"]}, "invalid_prohibited_call_tools"),
-        ("prohibited_call_tools", {}, "uncovered_prohibited_calls"),
-        (_MARKER, {}, "invalid_document"),
-    ):
-        original = dict(profile)
-        profile[key] = value
-        source.write_text(json.dumps(body), encoding="utf-8")
-        _refuses(code, workspace)
-        profile.clear()
-        profile.update(original)
-    selected["hosts"][_HOST]["reader_shell"] = 1
+
+def test_owner_report_retries_after_invalid_host_mapping(owner_config):
+    source, workspace, _home = owner_config
+    original = source.read_bytes()
+    body = _declaration(workspace)
+    body["workspaces"][str(workspace)]["hosts"][_HOST]["reader_shell"] = 1
     source.write_text(json.dumps(body), encoding="utf-8")
     _refuses("invalid_host_mapping", workspace)
-    source.write_text(raw, encoding="utf-8")
+    source.write_bytes(original)
+    _assert_reports(workspace)
 
 
-def _storage_refusals(source, workspace, home, monkeypatch):
+@pytest.mark.parametrize("kind,code", [
+    ("missing", "missing_config"), ("directory", "unsafe_config"), ("fifo", "unsafe_config"),
+])
+def test_owner_report_retries_after_invalid_config_entry(owner_config, kind, code):
+    source, workspace, _home = owner_config
+    if kind == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("requires FIFO support")
     raw = source.read_bytes()
     source.unlink()
-    _refuses("missing_config", workspace)
-    source.mkdir()
-    _refuses("unsafe_config", workspace)
-    source.rmdir()
-    os.mkfifo(source)
-    _refuses("unsafe_config", workspace)
-    source.unlink()
+    if kind == "directory":
+        source.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(source)
+    _refuses(code, workspace)
+    if kind == "directory":
+        source.rmdir()
+    elif kind == "fifo":
+        source.unlink()
     source.write_bytes(raw)
+    _assert_reports(workspace)
 
-    for path in (source, source.parent, home / ".config", home):
-        permitted = path.stat().st_mode & 0o777
-        for mode in (0o020, 0o002):
-            path.chmod(permitted | mode)
-            try:
-                _refuses("unsafe_config", workspace)
-            finally:
-                path.chmod(permitted)
-    monkeypatch.setattr(config, "os", SimpleNamespace(getuid=lambda: source.stat().st_uid + 1))
-    _refuses("unsafe_config", workspace)
-    monkeypatch.setattr(config, "os", os)
 
+@pytest.fixture(params=["source", "aegis", "config", "home"])
+def config_component(request, owner_config):
+    source, workspace, home = owner_config
+    paths = {"source": source, "aegis": source.parent, "config": home / ".config", "home": home}
+    return paths[request.param], workspace
+
+
+@pytest.mark.parametrize("mode", [0o020, 0o002], ids=["group-write", "other-write"])
+def test_owner_report_retries_after_unsafe_permissions(config_component, mode):
+    path, workspace = config_component
+    permitted = path.stat().st_mode & 0o777
+    path.chmod(permitted | mode)
+    try:
+        _refuses("unsafe_config", workspace)
+    finally:
+        path.chmod(permitted)
+    _assert_reports(workspace)
+
+
+@pytest.mark.parametrize("location", ["home", "source"])
+def test_owner_report_retries_after_foreign_owner(owner_config, monkeypatch, location):
+    source, workspace, _home = owner_config
     confined_file = config.ConfinedFile
 
     class ForeignLeaf(confined_file):
@@ -176,48 +233,59 @@ def _storage_refusals(source, workspace, home, monkeypatch):
                 policy(SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode))
             return super().read_checked(limit, policy=changed_owner)
 
-    monkeypatch.setattr(config, "ConfinedFile", ForeignLeaf)
+    if location == "home":
+        monkeypatch.setattr(config, "os", SimpleNamespace(getuid=lambda: source.stat().st_uid + 1))
+    else:
+        monkeypatch.setattr(config, "ConfinedFile", ForeignLeaf)
     _refuses("unsafe_config", workspace)
+    monkeypatch.setattr(config, "os", os)
     monkeypatch.setattr(config, "ConfinedFile", confined_file)
+    _assert_reports(workspace)
+
+
+def test_owner_report_retries_after_missing_home(owner_config, monkeypatch):
+    _source, workspace, home = owner_config
     monkeypatch.setattr(config, "_owner_home", lambda: home / "missing")
     _refuses("missing_config", workspace)
     monkeypatch.setattr(config, "_owner_home", lambda: home)
+    _assert_reports(workspace)
 
 
-def _swapped_paths(source, workspace, home, monkeypatch):
+def test_owner_report_retries_after_config_component_swap(config_component, monkeypatch):
+    path, workspace = config_component
     original_open = config.open_directory
     seen = []
-    for path in (source, source.parent, home / ".config", home):
-        displaced = path.with_name(path.name + ".displaced")
+    displaced = path.with_name(path.name + ".displaced")
 
-        def swap(opener, root, **kwargs):
-            anchor = original_open(opener, root, **kwargs)
-            try:
-                path.rename(displaced)
-                symlink_or_skip(displaced, path, target_is_directory=displaced.is_dir())
-            except BaseException:
-                anchor.close()
-                raise
-            seen.append(anchor.fd)
-            return anchor
-
+    def swap(opener, root, **kwargs):
+        anchor = original_open(opener, root, **kwargs)
         try:
-            monkeypatch.setattr(config, "open_directory", swap)
-            _refuses("unsafe_config", workspace)
-            monkeypatch.setattr(config, "open_directory", original_open)
-            with pytest.raises(OSError) as error:
-                os.fstat(seen[-1])
-            assert error.value.errno == errno.EBADF
-            _refuses("unsafe_config", workspace)
-        finally:
-            if path.is_symlink():
-                path.unlink()
-            if displaced.exists():
-                displaced.rename(path)
-        _assert_reports(workspace)
+            path.rename(displaced)
+            symlink_or_skip(displaced, path, target_is_directory=displaced.is_dir())
+        except BaseException:
+            anchor.close()
+            raise
+        seen.append(anchor.fd)
+        return anchor
+
+    try:
+        monkeypatch.setattr(config, "open_directory", swap)
+        _refuses("unsafe_config", workspace)
+        monkeypatch.setattr(config, "open_directory", original_open)
+        with pytest.raises(OSError) as error:
+            os.fstat(seen[-1])
+        assert error.value.errno == errno.EBADF
+        _refuses("unsafe_config", workspace)
+    finally:
+        if path.is_symlink():
+            path.unlink()
+        if displaced.exists():
+            displaced.rename(path)
+    _assert_reports(workspace)
 
 
-def _check_concurrency(workspace):
+def test_concurrent_owner_reports_are_independent(owner_config):
+    _source, workspace, _home = owner_config
     def read():
         return config.load_report_config(str(workspace), _READER, _HOST)
 
@@ -233,7 +301,8 @@ def _check_concurrency(workspace):
     assert read() == baseline
 
 
-def _source_hidden(tmp_path, home, workspace):
+def test_owner_report_loads_without_source_tree(tmp_path, owner_config):
+    _source, workspace, home = owner_config
     site = tmp_path / "installed"
     package = Path(config.__file__).resolve().parent
     shutil.copytree(package, site / package.name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -263,33 +332,28 @@ assert report["file_tools"] == ["Read", "Glob", "Grep"]
     assert run.returncode == 0, run.stderr
 
 
-def test_owner_report_inputs(tmp_path, monkeypatch):
+@pytest.fixture
+def owner_config(tmp_path, monkeypatch):
     workspace = make_store(tmp_path)
     home = make_home(tmp_path)
     source = home / ".config" / "aegis" / "team-isolation.json"
     raw = json.dumps(_declaration(workspace))
     source.write_text(raw, encoding="utf-8")
-    probe = config.descriptor_supported
-    _assert_unsupported_platform(monkeypatch)
-    monkeypatch.setattr(config, "descriptor_supported", probe)
     monkeypatch.setattr(config, "_owner_home", lambda: home)
+    return source, workspace, home
+
+
+def test_owner_report_ignores_workspace_config(owner_config):
+    source, workspace, _home = owner_config
     local = workspace / ".config" / "aegis"
     local.mkdir(parents=True)
-    (local / source.name).write_text(raw, encoding="utf-8")
+    (local / source.name).write_bytes(source.read_bytes())
     _assert_reports(workspace)
-    _storage_refusals(source, workspace, home, monkeypatch)
-    _swapped_paths(source, workspace, home, monkeypatch)
-    _parse_refusals(source, workspace, monkeypatch)
-    _pair_refusals(source, workspace)
-    _check_concurrency(workspace)
-    _source_hidden(tmp_path, home, workspace)
 
 
-def test_owner_report_screens_each_public_label_once_per_load(tmp_path, monkeypatch):
-    workspace = make_store(tmp_path)
-    home = make_home(tmp_path)
-    source = home / ".config" / "aegis" / "team-isolation.json"
-    monkeypatch.setattr(config, "_owner_home", lambda: home)
+@pytest.fixture
+def public_labels(owner_config, monkeypatch):
+    source, workspace, _home = owner_config
     body = _declaration(workspace)
     profile = body["workspaces"][str(workspace)]["profiles"][_READER][_HOST]
     denied = profile["prohibited_call_tools"]
@@ -301,46 +365,69 @@ def test_owner_report_screens_each_public_label_once_per_load(tmp_path, monkeypa
     denied["merge"].append(distinct)
 
     screened = []
-    overlap = None
     receipt_value = config.receipt_value
 
-    def screen(label, *, limit):
-        if overlap is not None and label == inventory:
-            overlap.wait()
-        screened.append(label)
-        return receipt_value(label, limit=limit)
+    def observe(overlap=None):
+        def screen(label, *, limit):
+            if overlap is not None and label == inventory:
+                overlap.wait()
+            screened.append(label)
+            return receipt_value(label, limit=limit)
+
+        monkeypatch.setattr(config, "receipt_value", screen)
+
+    def write():
+        source.write_text(json.dumps(body), encoding="utf-8")
 
     def read():
         return config.load_report_config(str(workspace), _READER, _HOST)
 
-    monkeypatch.setattr(config, "receipt_value", screen)
-    source.write_text(json.dumps(body), encoding="utf-8")
-    original = read()
-    assert json.loads(original.document)["prohibited_call_tools"] == denied
-    assert screened == [inventory, shared, distinct]
+    write()
+    return SimpleNamespace(profile=profile, denied=denied, inventory=inventory, shared=shared,
+                           distinct=distinct, screened=screened, observe=observe, write=write, read=read)
 
+
+def test_owner_report_screens_each_public_label_once_per_load(public_labels):
+    labels = public_labels
+    labels.observe()
+    original = labels.read()
+    assert json.loads(original.document)["prohibited_call_tools"] == labels.denied
+    assert labels.screened == [labels.inventory, labels.shared, labels.distinct]
+
+
+@pytest.mark.parametrize("case", ["inventory", "denied"])
+def test_owner_report_retries_after_unsafe_public_label(public_labels, case):
+    labels = public_labels
+    labels.observe()
     unsafe_inventory = "mcp:/home/" + _MARKER + "/inventory"
     unsafe_denied = "mcp:/home/" + _MARKER + "/denied"
-    denied["merge"][-1] = unsafe_denied
-    for label, code, command, order in (
-        (unsafe_inventory, "invalid_mcp_tools", "provisioned MCP tools are malformed", [unsafe_inventory]),
-        (inventory, "invalid_prohibited_call_tools", "prohibited-call mapping is malformed",
-         [inventory, shared, unsafe_denied]),
-    ):
-        profile["mcp_tools"] = [label]
-        source.write_text(json.dumps(body), encoding="utf-8")
-        screened.clear()
-        with pytest.raises(config.ReportConfigRefusal, match="^" + code + "$") as error:
-            read()
-        assert error.value.code == code
-        assert error.value.next_action == {"actor": "operator", "command": command}
-        assert screened == order
+    labels.denied["merge"][-1] = unsafe_denied
+    if case == "inventory":
+        labels.profile["mcp_tools"] = [unsafe_inventory]
+        code, command = "invalid_mcp_tools", "provisioned MCP tools are malformed"
+        order = [unsafe_inventory]
+    else:
+        code, command = "invalid_prohibited_call_tools", "prohibited-call mapping is malformed"
+        order = [labels.inventory, labels.shared, unsafe_denied]
+    labels.write()
+    with pytest.raises(config.ReportConfigRefusal, match="^" + code + "$") as error:
+        labels.read()
+    assert error.value.code == code
+    assert error.value.next_action == {"actor": "operator", "command": command}
+    assert labels.screened == order
+    labels.profile["mcp_tools"] = [labels.inventory]
+    labels.denied["merge"][-1] = labels.distinct
+    labels.screened.clear()
+    labels.write()
+    assert json.loads(labels.read().document)["prohibited_call_tools"] == labels.denied
+    assert labels.screened == [labels.inventory, labels.shared, labels.distinct]
 
-    denied["merge"][-1] = distinct
-    source.write_text(json.dumps(body), encoding="utf-8")
-    screened.clear()
-    overlap = Barrier(2, timeout=10)
+
+def test_concurrent_owner_reports_screen_labels_independently(public_labels):
+    labels = public_labels
+    original = labels.read()
+    labels.observe(Barrier(2, timeout=10))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        readings = [pool.submit(read) for _ in range(2)]
+        readings = [pool.submit(labels.read) for _ in range(2)]
         assert [result.result(timeout=15) for result in readings] == [original, original]
-    assert sorted(screened) == sorted([inventory, shared, distinct] * 2)
+    assert sorted(labels.screened) == sorted([labels.inventory, labels.shared, labels.distinct] * 2)
