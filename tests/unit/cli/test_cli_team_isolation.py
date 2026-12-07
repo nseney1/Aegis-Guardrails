@@ -577,6 +577,33 @@ def test_invalid_cli_inspection_does_not_observe_or_spawn(store, capsys, monkeyp
         1, {"status": "mismatch", "mismatches": ["inspect"]})
 
 
+def test_cli_wrong_shape_inspection_can_be_repaired(mount_inputs, capsys, monkeypatch):
+    store = mount_inputs
+    config, image = container_inputs(store)
+    matching = _matching_container_document(store, config, capsys)
+    actual = store / "inspect.json"
+    actual.write_bytes(b"[]")
+    arguments = ("--config", str(config), "--inspect", str(actual))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("wrong inspection shape reached observation or image inspection")
+
+    observer = adapter.observe
+    monkeypatch.setattr(adapter, "observe", unexpected)
+    monkeypatch.setattr(adapter, "inspect_image", unexpected)
+    assert invoke(store, capsys, *arguments) == (1, {"status": "mismatch", "mismatches": ["inspect"]})
+
+    monkeypatch.setattr(adapter, "observe", observer)
+    actual.write_bytes(matching)
+
+    def inspector(argv, *, workspace):
+        assert argv == ["docker", "image", "inspect", image]
+        return _image_document(image)
+
+    monkeypatch.setattr(adapter, "inspect_image", inspector)
+    _assert_verified(store, capsys, arguments)
+
+
 def test_engine_lookup_refuses_shared_writable_path(engine_store):
     store = engine_store
     workspace = store / "workspace"

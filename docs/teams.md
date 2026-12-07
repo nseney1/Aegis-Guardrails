@@ -358,12 +358,14 @@ accepts a UTF-8 BOM and uses its own limits. Prerequisites
 must be done; missing prerequisites remain visible with `next_action`. Claim checks
 the lane declaration, capability labels, overlap with other live queue claims and
 available writer slots. Under the queue mutation lock, claim re-reads repository
-leases and refuses `foreign_lease` for overlapping live foreign leases or unreadable
-lease records, even without a `lease_free` condition. The requested lane's own
-repository lease is exempt from this scope check. `brief_paths` are validated
-against the item's admitted globs at add time; an out-of-scope declaration refuses
-add with `brief_outside_scope` before the item enters the queue. Claim rechecks
-this declaration as part of its preflight.
+leases and reports `foreign_lease` blockers for overlapping foreign leases that
+are live or still record a branch, and for unreadable lease records, even without
+a `lease_free` condition. The requested lane's own readable repository lease is
+exempt from this scope check. See [claim recovery](#recover-a-refused-claim) for
+retry guidance. `brief_paths` are validated against the item's admitted globs at
+add time. An out-of-scope declaration refuses add with `brief_outside_scope`
+before the item enters the queue. Claim rechecks this declaration as part of its
+preflight.
 The lease observation is a snapshot; queue and repository lease stores are separate
 and this command grants no cross-store transaction or execution authority.
 The layered team profile supplies `run_config.limits.writers_max`; live repository
@@ -479,6 +481,27 @@ failures return `queue_io_unavailable`; unsupported hosts return
 `unsupported_platform`. Existing queue refusals, such as `stale_revision`,
 `blocked` and `queue_lock_timeout`, retain their core semantics. Exit codes in the
 envelope are 0 for success, 2 for invalid arguments and 1 for other refusals.
+
+Use `status` and `reason` to decide when to retry a claim from either the CLI
+or the owner-bound connection.
+
+- If the only reported blockers are overlapping live foreign repository leases
+  or live queue claims, the refusal has status `wait` and reason
+  `lease_overlap_wait`. `wait_until` is the earliest reported `expires_at`.
+  Follow `next_action` at or after that time, or retry sooner if the blockers
+  clear. Each retry checks current state, so other overlaps may still block it.
+  On the owner-bound connection, retry with `aegis_team_queue_claim` using the
+  current item revision as `expect`.
+- A hold has status `hold`, reason `lease_overlap_hold` and no `wait_until`.
+  An expired foreign lease that still records a branch keeps blocking. Expiry
+  leaves custody of that branch and any uncommitted work unresolved. Reconcile
+  the lease and its checkout before retrying. An expired repository lease without
+  a branch drops out of the overlap check.
+- An unreadable lease record also causes a hold. Its blocker has
+  `readable: false`. Repair or release the record before retrying. An overlap
+  combined with another blocker, such as an unmet prerequisite or `lease_free`
+  condition, also causes a hold. Resolve the listed blockers, then list the queue
+  and retry with the current item revision as `expect`.
 
 If the registration or session record becomes unreadable at either authority
 check (before acquiring the queue lock or while holding it), the claim returns
