@@ -969,7 +969,9 @@ class JobSource:
                 _require(code == 0, "git_failed")
                 for name in _rows(raw, _MAX_PATH):
                     _clock(deadline)
-                    _require(len(changed) < _MAX_ENTRIES or name in changed, "git_output_limit")
+                    if name in changed:
+                        continue
+                    _require(len(changed) < _MAX_ENTRIES, "git_output_limit")
                     _parts(name, "invalid_path")
                     changed.add(name)
         _clock(deadline)

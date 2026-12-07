@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -282,3 +283,64 @@ def test_owner_report_inputs(tmp_path, monkeypatch):
     _pair_refusals(source, workspace)
     _check_concurrency(workspace)
     _source_hidden(tmp_path, home, workspace)
+
+
+def test_owner_report_screens_each_public_label_once_per_load(tmp_path, monkeypatch):
+    workspace = make_store(tmp_path)
+    home = make_home(tmp_path)
+    source = home / ".config" / "aegis" / "team-isolation.json"
+    monkeypatch.setattr(config, "_owner_home", lambda: home)
+    body = _declaration(workspace)
+    profile = body["workspaces"][str(workspace)]["profiles"][_READER][_HOST]
+    denied = profile["prohibited_call_tools"]
+    inventory = profile["mcp_tools"][0]
+    shared = "mcp:denied/shared"
+    distinct = "mcp:denied/merge"
+    for call in denied:
+        denied[call] = [shared]
+    denied["merge"].append(distinct)
+
+    screened = []
+    overlap = None
+    receipt_value = config.receipt_value
+
+    def screen(label, *, limit):
+        if overlap is not None and label == inventory:
+            overlap.wait()
+        screened.append(label)
+        return receipt_value(label, limit=limit)
+
+    def read():
+        return config.load_report_config(str(workspace), _READER, _HOST)
+
+    monkeypatch.setattr(config, "receipt_value", screen)
+    source.write_text(json.dumps(body), encoding="utf-8")
+    original = read()
+    assert json.loads(original.document)["prohibited_call_tools"] == denied
+    assert screened == [inventory, shared, distinct]
+
+    unsafe_inventory = "mcp:/home/" + _MARKER + "/inventory"
+    unsafe_denied = "mcp:/home/" + _MARKER + "/denied"
+    denied["merge"][-1] = unsafe_denied
+    for label, code, command, order in (
+        (unsafe_inventory, "invalid_mcp_tools", "provisioned MCP tools are malformed", [unsafe_inventory]),
+        (inventory, "invalid_prohibited_call_tools", "prohibited-call mapping is malformed",
+         [inventory, shared, unsafe_denied]),
+    ):
+        profile["mcp_tools"] = [label]
+        source.write_text(json.dumps(body), encoding="utf-8")
+        screened.clear()
+        with pytest.raises(config.ReportConfigRefusal, match="^" + code + "$") as error:
+            read()
+        assert error.value.code == code
+        assert error.value.next_action == {"actor": "operator", "command": command}
+        assert screened == order
+
+    denied["merge"][-1] = distinct
+    source.write_text(json.dumps(body), encoding="utf-8")
+    screened.clear()
+    overlap = Barrier(2, timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        readings = [pool.submit(read) for _ in range(2)]
+        assert [result.result(timeout=15) for result in readings] == [original, original]
+    assert sorted(screened) == sorted([inventory, shared, distinct] * 2)
