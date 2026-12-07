@@ -153,6 +153,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_mailbox_service": 1,
     "aegis_core.team_mailbox_store": 0,
     "aegis_core.team_meter": 0,
+    "aegis_core.team_meter_reducers": 0,
     "aegis_core.team_metrics": 1,
     "aegis_core.team_native_authority": 1,
     "aegis_core.team_native_bridge": 1,

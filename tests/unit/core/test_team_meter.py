@@ -73,6 +73,50 @@ def test_claude_parity(tmp_path):
     assert meter.measure("claude-code", SESSION, path, home=tmp_path) == legacy.measure("claude-code", SESSION, path)
 
 
+def test_claude_discovery_keeps_prompt_boundaries(tmp_path):
+    supported()
+    path = tmp_path / "projects" / "project" / (SESSION + ".jsonl")
+    path.parent.mkdir(parents=True)
+    prompt = {"type": "user", "message": {"content": [{"type": "text", "text": "prompt"}]}}
+    tool_result = {"type": "user", "message": {"content": [{"type": "tool_result"}]}}
+    rows = [
+        (0, prompt), (20, {"type": "assistant"}), (25, tool_result),
+        (30, {"type": "queue-operation"}), (40, prompt), (70, tool_result),
+    ]
+    path.write_text("".join(json.dumps({**row, "timestamp": event(seconds, "unused")["timestamp"]}) + "\n"
+                            for seconds, row in rows), encoding="utf-8")
+    assert meter.find_transcript("claude-code", SESSION, home=tmp_path) == path
+    result = meter.measure("claude-code", SESSION, limit=50, home=tmp_path)
+    assert result == legacy.measure("claude-code", SESSION, path, limit=50)
+    assert (result["active_seconds"], result["turns"], result["open_turn"], result["state"]) == (
+        25, 1, True, "rotate_soon",
+    )
+
+
+def test_measure_keeps_the_reducer_selected_at_admission(tmp_path, monkeypatch):
+    path = transcript(tmp_path)
+    registry = meter.hosts
+    host = registry.NATIVE
+    expected = legacy.measure(host, SESSION, path)
+    families = iter(("codex", "claude"))
+    monkeypatch.setattr(meter, "hosts", SimpleNamespace(**{**vars(registry), "family": lambda _: next(families)}))
+    assert meter.measure(host, SESSION, home=tmp_path) == expected
+
+    monkeypatch.setattr(meter, "hosts", registry)
+    assert meter.find_transcript(host, SESSION, home=tmp_path) == path
+    assert meter.measure(host, SESSION, home=tmp_path) == expected
+
+
+def test_unmapped_family_refuses_before_transcript_access(monkeypatch):
+    host = meter.hosts.CODEX
+    monkeypatch.setattr(meter, "hosts", SimpleNamespace(**{**vars(meter.hosts), "family": lambda _: "future"}))
+    monkeypatch.setattr(meter, "descriptor_supported", lambda: False)
+    assert meter.find_transcript(host, SESSION) is None
+    with pytest.raises(meter.MeterRefusal) as caught:
+        meter.measure(host, SESSION)
+    refused(caught, "unknown_host")
+
+
 @pytest.mark.parametrize("host,session,limit,reason", [
     ([], SESSION, 3600, "unknown_host"), ("unknown", SESSION, 3600, "unknown_host"),
     ("codex-cli", "../x", 3600, "invalid_session"), ("codex-cli", [], 3600, "invalid_session"),
