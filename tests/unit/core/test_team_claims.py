@@ -51,7 +51,7 @@ def unclaim(root, revision, **kwargs):
                          now=kwargs.pop("now", 102), caller="owner", writer_stopped=True, **kwargs)
 
 
-def receipts(root):
+def unclaim_metric_rows(root):
     return [row for row in events.read(root).rows if row["detail"].get("action") == "unclaim"]
 
 
@@ -110,7 +110,7 @@ def test_unclaim_preserves_queue_workspace_contract(make_store, binding_home, mo
     result = unclaim(root, revision)
     assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
     assert team.read_leases(root).get("alpha") is None
-    assert len(receipts(root)) == 1
+    assert len(unclaim_metric_rows(root)) == 1
     assert "unclaim" not in json.loads((root / ".aegis/state/team-queue.json").read_bytes())
 
 
@@ -131,7 +131,7 @@ def test_unclaim_preserves_queue_common_directory_contract(make_store, binding_h
     result = unclaim(make_store, revision)
     assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
     assert team.read_leases(make_store).get("alpha") is None
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
     assert "unclaim" not in json.loads((make_store / ".aegis/state/team-queue.json").read_bytes())
 
 
@@ -459,8 +459,9 @@ def test_binding_verdict_precedes_acknowledgement(make_store, binding_home, monk
         assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
     else:
         assert result["reason"] == expected and result["exit_code"] == 1, result
+        assert result["next_action"] == queue.refusal(expected, verb="unclaim")["next_action"]
         assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-        assert receipts(make_store) == []
+        assert unclaim_metric_rows(make_store) == []
     assert calls and all(found.get("alpha").oid == oid and len(found.leases) == 1 for _, found in calls)
     assert all(home == binding_home for home, _ in calls)
     assert all(str(home) != os.environ["HOME"] for home, _ in calls)
@@ -481,7 +482,7 @@ def test_binding_live_refusal_retries_and_concurrent_callers(make_store, monkeyp
     monkeypatch.setattr(binding, "judge", lambda home, found, summary:
                         {"state": "dead", "reason": "writer_absent", "leases": summary})
     assert unclaim(make_store, revision)["exit_code"] == 0
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("phase", ["before-release", "after-release", "before-final-publication"])
@@ -510,14 +511,14 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
     assert json.loads(path.read_bytes())["items"]["ONE"]["state"] == "claimed"
     if phase == "before-release":
         assert path.read_bytes() == before
-        assert team.read_leases(make_store).get("alpha").oid == oid and receipts(make_store) == []
+        assert team.read_leases(make_store).get("alpha").oid == oid and unclaim_metric_rows(make_store) == []
     else:
         assert "unclaim" in json.loads(path.read_bytes())
         assert team.read_leases(make_store).get("alpha") is None
     monkeypatch.setattr(queue, "_publish", original)
     live[0] = False
     assert unclaim(make_store, revision)["exit_code"] == 0
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("released", [False, True])
@@ -547,7 +548,7 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
     monkeypatch.setattr(binding, "judge", lambda home, found, summary:
                         {"state": "dead", "reason": "writer_absent", "leases": summary})
     assert unclaim(make_store, revision)["exit_code"] == 0
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("verdict", [None, {}, {"reason": []}, {"reason": "private-value\ntrailer"}])
@@ -572,7 +573,7 @@ def test_binding_real_live_identity_cannot_be_acknowledged(make_store, binding_h
                                caller="owner", writer_stopped=ack)
         assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
         assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-    assert receipts(make_store) == []
+    assert unclaim_metric_rows(make_store) == []
 
 
 def test_binding_unrelated_live_writer_does_not_block_item(make_store, binding_home):
@@ -631,7 +632,7 @@ def test_unclaim_releases_intersecting_lease_and_records_once(make_store):
     assert result["item"]["state"] == "queued" and result["released_lease_ids"] == [oid]
     assert team.read_leases(make_store).get("alpha") is None
     assert team.read_leases(make_store).get("beta").oid == unrelated.oid
-    rows = receipts(make_store)
+    rows = unclaim_metric_rows(make_store)
     assert len(rows) == 1
     assert rows[0]["detail"]["reason"] == "Waiting for review"
     assert rows[0]["detail"]["released_lease_ids"] == [oid]
@@ -639,7 +640,7 @@ def test_unclaim_releases_intersecting_lease_and_records_once(make_store):
     assert rows[0]["detail"]["writer_stopped"] is True and rows[0]["detail"]["caller"] == "owner"
     assert queue.list(make_store, now=102)["claimable_fingerprint"] != before
     assert unclaim(make_store, revision)["reason"] == "stale_revision"
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("case,reason", [("stale", "stale_revision"), ("lane", "lane_mismatch"),
@@ -654,7 +655,7 @@ def test_unclaim_refusals_preserve_queue_and_leases(make_store, case, reason):
                      lane="beta" if "lane" in case else "alpha", now=10000 if case == "expired-lane" else 103)
     assert result["reason"] == reason and result["exit_code"] == 1
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-    assert receipts(make_store) == []
+    assert unclaim_metric_rows(make_store) == []
 
 
 @pytest.mark.parametrize("reason,code", [("token=private-value", "credential_like_text"),
@@ -711,10 +712,10 @@ def test_unclaim_moved_oid_is_refused_before_any_change(make_store, monkeypatch)
     result = unclaim(make_store, revision)
     assert result["reason"] == "unclaim_lease_refused" and result["exit_code"] == 1
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid != oid
-    assert receipts(make_store) == []
+    assert unclaim_metric_rows(make_store) == []
 
 
-@pytest.mark.parametrize("phase", ["before-release", "after-release", "after-event"])
+@pytest.mark.parametrize("phase", ["before-release", "after-release", "after-receipt"])
 def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, monkeypatch, phase):
     revision, _ = held(make_store)
     original_release, original_publish = team_claims._release_lease, queue._publish
@@ -729,7 +730,7 @@ def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, mo
             raise OSError("private-value")
         return original_publish(root, state, **kwargs)
 
-    if phase == "after-event":
+    if phase == "after-receipt":
         monkeypatch.setattr(queue, "_publish", crash_publish)
     else:
         monkeypatch.setattr(team_claims, "_release_lease", crash_release)
@@ -743,7 +744,7 @@ def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, mo
         assert result["reason"] == "unclaim_recovery_required"
     recovered = unclaim(make_store, revision)
     assert not recovered["refused"] and recovered["item"]["state"] == "queued"
-    assert team.read_leases(make_store).get("alpha") is None and len(receipts(make_store)) == 1
+    assert team.read_leases(make_store).get("alpha") is None and len(unclaim_metric_rows(make_store)) == 1
 
 
 def race_unclaim(arguments):
@@ -773,7 +774,7 @@ def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home):
         results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
     assert sorted(row["refused"] for row in results) == [False, True]
     assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
 def test_unclaim_unsupported_platform_is_fixed(tmp_path, monkeypatch):
@@ -782,7 +783,7 @@ def test_unclaim_unsupported_platform_is_fixed(tmp_path, monkeypatch):
     assert result["reason"] == "unsupported_platform" and result["exit_code"] == 1
 
 
-def test_oversized_receipt_log_refuses_before_releasing(make_store, monkeypatch):
+def test_oversized_receipt_refuses_before_releasing(make_store, monkeypatch):
     revision, oid = held(make_store)
     target = receipt_path(make_store, "ab" * 32)
     target.parent.mkdir()
@@ -796,12 +797,12 @@ def test_oversized_receipt_log_refuses_before_releasing(make_store, monkeypatch)
 
 
 
-def test_event_failure_after_release_can_be_retried(make_store, monkeypatch):
+def test_metrics_failure_leaves_no_private_receipt_after_unclaim(make_store, monkeypatch):
     revision, oid = held(make_store)
     monkeypatch.setattr(team_claims, "events", SimpleNamespace(**{**vars(events), "try_append": lambda *a, **kw: OSError("private-value")}))
     result = unclaim(make_store, revision)
     assert result["exit_code"] == 0 and result["released_lease_ids"] == [oid], result
-    assert "private-value" not in json.dumps(result) and receipts(make_store) == []
+    assert "private-value" not in json.dumps(result) and unclaim_metric_rows(make_store) == []
     assert not receipt_path(make_store, result["item"]["revision"]).exists()
     assert unclaim(make_store, revision)["reason"] == "stale_revision"
 
@@ -824,10 +825,10 @@ def test_intent_publication_failure_returns_recovery_step(make_store, monkeypatc
     assert "private-value" not in json.dumps(result)
     assert team.read_leases(make_store).get("alpha").oid == oid
     assert not unclaim(make_store, revision)["refused"]
-    assert len(receipts(make_store)) == 1
+    assert len(unclaim_metric_rows(make_store)) == 1
 
 
-def test_symlink_receipt_log_refuses_without_echo_or_changes(make_store, tmp_path):
+def test_symlink_receipt_directory_refuses_without_echo_or_changes(make_store, tmp_path):
     revision, oid = held(make_store)
     outside = tmp_path / "private-value"
     outside.write_text("token=private-value", encoding="utf-8")
@@ -907,7 +908,7 @@ def test_recovery_keeps_intent_when_a_new_lane_lease_appears(make_store, monkeyp
     assert path.read_bytes() == before and "unclaim" in json.loads(before)
 
 
-def test_event_capacity_is_checked_before_any_change(make_store, monkeypatch):
+def test_receipt_size_refusal_can_be_retried_after_release(make_store, monkeypatch):
     revision, oid = held(make_store)
     # The size bound is for this receipt, independent of events history.
     monkeypatch.setattr(team_claims, "MAX_RECEIPT_BYTES", 32)
@@ -1030,7 +1031,7 @@ def test_crash_and_lease_state_matrix(make_store, monkeypatch, record_property, 
     before_retry = path.read_bytes()
     result = unclaim(make_store, revision)
     after_retry = path.read_bytes()
-    rows = receipts(make_store)
+    rows = unclaim_metric_rows(make_store)
     evidence = {"phase": phase, "mutation": mutation, "original_bytes": original_bytes.decode(),
         "fault_bytes": fault_bytes.decode(), "intent": json.loads(fault_bytes).get("unclaim"),
         "before_retry_bytes": before_retry.decode(), "after_retry_bytes": after_retry.decode(),
@@ -1084,7 +1085,7 @@ def test_initial_lease_less_race_restores_exact_bytes(make_store, monkeypatch, m
     monkeypatch.setattr(queue, "_publish", publication)
     result = unclaim(make_store, revision)
     assert result["reason"] == "unclaim_lease_refused"
-    assert path.read_bytes() == before and receipts(make_store) == []
+    assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
 
 
 def test_externally_removed_lease_is_not_attested(make_store, monkeypatch):
@@ -1102,7 +1103,7 @@ def test_externally_removed_lease_is_not_attested(make_store, monkeypatch):
     monkeypatch.setattr(queue, "_publish", publication)
     result = unclaim(make_store, revision)
     assert result["reason"] == "unclaim_lease_refused"
-    assert path.read_bytes() == before and receipts(make_store) == []
+    assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
 
 
 @pytest.mark.parametrize("mutation", ["same-lane", "foreign", "unreadable"])
@@ -1123,7 +1124,7 @@ def test_last_publication_guard_refuses_a_new_lease(make_store, monkeypatch, mut
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
-def test_event_reservation_boundaries(make_store, monkeypatch, offset):
+def test_private_receipt_byte_limit_boundaries(make_store, monkeypatch, offset):
     revision, oid, path = plant_pending(make_store, monkeypatch)
     pending = json.loads(path.read_bytes())["unclaim"]
     target = receipt_path(make_store, pending["to_revision"])
@@ -1186,7 +1187,7 @@ def test_recovery_blockers_and_returned_hold_view(make_store, monkeypatch):
     assert result["item"]["blockers"][0]["reason"] == "lease_free"
 
 
-def test_initial_receipt_log_is_read_once(make_store, monkeypatch):
+def test_initial_receipt_absence_is_checked_once(make_store, monkeypatch):
     revision, _ = held(make_store)
     opened = []
     original = storage.confined_file
@@ -1204,7 +1205,7 @@ def test_initial_receipt_log_is_read_once(make_store, monkeypatch):
 
 
 
-def test_recovery_reads_bounded_event_slack(make_store, monkeypatch):
+def test_private_receipt_recovery_ignores_malformed_metrics(make_store, monkeypatch):
     revision, _ = held(make_store)
     original_publish = queue._publish
 
@@ -1298,7 +1299,7 @@ def test_external_delete_inside_cas_is_never_attested(make_store, monkeypatch):
     monkeypatch.setattr(team_claims, "gitsafe", proxy)
     result = unclaim(make_store, revision)
     assert oid not in result.get("released_lease_ids", [])
-    assert all(oid not in row["detail"]["released_lease_ids"] for row in receipts(make_store))
+    assert all(oid not in row["detail"]["released_lease_ids"] for row in unclaim_metric_rows(make_store))
     monkeypatch.setattr(team, "gitsafe", gitsafe)
     monkeypatch.setattr(team_claims, "gitsafe", gitsafe)
     if result["refused"]:
@@ -1346,7 +1347,7 @@ def test_unclaim_queue_size_failure_preserves_phase_and_compact_guidance(make_st
         assert [row["reason"] for row in result["blockers"]] == [
             "unclaim_recovery_required", "queue_size_limit"]
         assert set(result["blockers"][1]) == {"refused", "reason", "next_action"}
-    assert receipts(make_store) == []
+    assert unclaim_metric_rows(make_store) == []
     if phase == "intent":
         assert path.read_bytes() == before
         assert team.read_leases(make_store).get("alpha").oid == oid
@@ -1357,7 +1358,7 @@ def test_unclaim_queue_size_failure_preserves_phase_and_compact_guidance(make_st
         recovered = unclaim(make_store, revision)
         assert not recovered["refused"] and recovered["item"]["state"] == "queued"
         assert recovered["released_lease_ids"] == []
-        assert len(receipts(make_store)) == 1 and "unclaim" not in json.loads(path.read_bytes())
+        assert len(unclaim_metric_rows(make_store)) == 1 and "unclaim" not in json.loads(path.read_bytes())
 
 
 @pytest.mark.timing
@@ -1661,7 +1662,7 @@ def cause_of(result):
     return result["blockers"][1]
 
 
-def test_initial_event_refusal_restores_queue_bytes(make_store):
+def test_initial_receipt_refusal_restores_queue_bytes(make_store):
     revision, oid = held(make_store)
     target = make_store / ".aegis/state/unclaim-receipts"
     target.write_bytes(b"not a directory")
@@ -1979,12 +1980,12 @@ def test_unclaim_early_exit_preserves_state_and_retry_reads_again(make_store, mo
     assert first["reason"] == reason and first["refused"], first
     assert "private-value" not in json.dumps(first)
     assert reads == [oid]
-    assert path.read_bytes() == before and receipts(make_store) == []
+    assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
     assert gitsafe.read_ref(make_store, ref) == oid
     retried = unclaim(make_store, revision)
     assert retried["exit_code"] == 0 and retried["released_lease_ids"] == [oid], retried
     assert reads == [oid, oid]
-    assert gitsafe.read_ref(make_store, ref) is None and len(receipts(make_store)) == 1
+    assert gitsafe.read_ref(make_store, ref) is None and len(unclaim_metric_rows(make_store)) == 1
 
 
 def test_overlapping_unclaims_in_one_context_keep_their_own_covering_lease(make_store, monkeypatch):
@@ -2016,7 +2017,7 @@ def test_overlapping_unclaims_in_one_context_keep_their_own_covering_lease(make_
     for root, result in zip((second, make_store), results):
         assert result["exit_code"] == 0 and result["released_lease_ids"] == [oid], result
         assert gitsafe.read_ref(root, team.lane_ref("alpha")) is None
-        assert len(receipts(root)) == 1
+        assert len(unclaim_metric_rows(root)) == 1
 
 
 @pytest.mark.parametrize("returning, unreadable", [(False, False), (True, False), (True, True)])
@@ -2066,13 +2067,13 @@ def test_unclaim_observes_renewed_and_returning_oids_once(make_store, monkeypatc
         assert result["reason"] == "unclaim_lease_refused" and result["exit_code"] == 1, result
         assert result["blockers"][0]["lease_oid"] == first
         assert gitsafe.read_ref(make_store, ref) == first
-        assert queue_path.read_bytes() == before and receipts(make_store) == []
+        assert queue_path.read_bytes() == before and unclaim_metric_rows(make_store) == []
     else:
         assert snapshots == [first, renewed, renewed, None, None, None]
         assert result["exit_code"] == 0 and result["released_lease_ids"] == [renewed], result
         assert gitsafe.read_ref(make_store, ref) is None
         assert json.loads(queue_path.read_bytes())["items"]["ONE"]["state"] == "queued"
-        assert len(receipts(make_store)) == 1
+        assert len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("phase, unreadable", [
@@ -2090,7 +2091,7 @@ def test_unclaim_preflight_observes_replacement_ref(make_store, monkeypatch, pha
     gitsafe.update_ref(make_store, ref, current, renewed, single_attempt=True)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    old_receipts = receipts(make_store)
+    old_metrics = unclaim_metric_rows(make_store)
     snapshots, reads, judged = [], [], []
 
     def list_refs(root, prefix):
@@ -2126,7 +2127,7 @@ def test_unclaim_preflight_observes_replacement_ref(make_store, monkeypatch, pha
         blocker = cause_of(result)
     assert blocker["reason"] == "unclaim_lease_refused" and blocker["lease_oid"] == renewed
     assert "private-value" not in json.dumps(result)
-    assert path.read_bytes() == before and receipts(make_store) == old_receipts
+    assert path.read_bytes() == before and unclaim_metric_rows(make_store) == old_metrics
     assert gitsafe.read_ref(make_store, ref) == renewed
 
 
@@ -2559,7 +2560,7 @@ def _assert_recovery_cause(result, category, *, lane=None, lease_oid=None):
     return cause
 
 
-def _append_correlated(root, pending, **overrides):
+def _write_correlated_receipt(root, pending, **overrides):
     body = receipt_detail(pending)
     body.update(overrides)
     target = receipt_path(root, pending["to_revision"])
@@ -2586,7 +2587,7 @@ def _finish_without_attestation(root, path, revision, recovered):
     assert recovered["released_lease_ids"] == []
     assert "unclaim" not in json.loads(path.read_bytes())
     assert "private-value" not in json.dumps(recovered) and "/tmp/" not in json.dumps(recovered)
-    rows = receipts(root)
+    rows = unclaim_metric_rows(root)
     assert len(rows) == 1 and rows[0]["detail"]["released_lease_ids"] == []
     after = path.read_bytes()
     again = unclaim(root, recovered["item"]["revision"])
@@ -2596,14 +2597,14 @@ def _finish_without_attestation(root, path, revision, recovered):
 
 
 @pytest.mark.parametrize("defect", ["writer-stopped", "released-ids"])
-def test_inconsistent_receipt_names_event_cause(make_store, monkeypatch, defect):
+def test_inconsistent_receipt_reports_its_recovery_cause(make_store, monkeypatch, defect):
     revision, oid, path = plant_pending(make_store, monkeypatch)
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
     if defect == "writer-stopped":
-        log, original = _append_correlated(make_store, pending, writer_stopped=False)
+        log, original = _write_correlated_receipt(make_store, pending, writer_stopped=False)
     else:
-        log, original = _append_correlated(make_store, pending, released_lease_ids=["ab" * 20])
+        log, original = _write_correlated_receipt(make_store, pending, released_lease_ids=["ab" * 20])
     for _ in range(2):
         result = unclaim(make_store, revision)
         _assert_recovery_cause(result, "unclaim_event_unavailable")
@@ -2616,11 +2617,11 @@ def test_inconsistent_receipt_names_event_cause(make_store, monkeypatch, defect)
     assert team.read_leases(make_store).get("alpha") is None
 
 
-def test_concurrent_inconsistent_receipts_keep_the_event_cause(make_store, passwd_home, monkeypatch):
+def test_concurrent_receipt_conflicts_keep_the_recovery_cause(make_store, passwd_home, monkeypatch):
     revision, _oid, path = plant_pending(make_store, monkeypatch)
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
-    log, original = _append_correlated(make_store, pending, writer_stopped=False)
+    log, original = _write_correlated_receipt(make_store, pending, writer_stopped=False)
     with ProcessPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
     assert path.read_bytes() == before
@@ -2636,7 +2637,7 @@ def test_receipt_while_lease_held_names_observed_oid(make_store, monkeypatch):
     revision, oid, path = plant_pending(make_store, monkeypatch)
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
-    log, original = _append_correlated(make_store, pending)
+    log, original = _write_correlated_receipt(make_store, pending)
     for _ in range(2):
         result = unclaim(make_store, revision)
         _assert_recovery_cause(result, "unclaim_lease_refused", lane="alpha", lease_oid=oid)
@@ -3088,14 +3089,14 @@ def test_finalized_receipt_recovery_consumes_only_its_transaction(make_store, pa
         assert claimed["exit_code"] == 0, claimed
         assert not target.exists(), "the old receipt must not lose its revision reference"
         assert unclaim(make_store, revision)["reason"] == "stale_revision"
-        assert len(receipts(make_store)) == 1
+        assert len(unclaim_metric_rows(make_store)) == 1
         return
     with ProcessPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
     assert sorted(row["refused"] for row in results) == [False, True]
     recovered = next(row for row in results if not row["refused"])
     assert recovered["released_lease_ids"] == [oid]
-    assert not target.exists() and len(receipts(make_store)) == 1
+    assert not target.exists() and len(unclaim_metric_rows(make_store)) == 1
 
 
 @pytest.mark.parametrize("failure", ["unlink", "fsync"])
