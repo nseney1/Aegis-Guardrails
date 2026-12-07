@@ -1,4 +1,5 @@
 """Queue behaviour through its service, with real storage and process races."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import json
@@ -13,7 +14,8 @@ from unittest.mock import patch as queue_patch
 import pytest
 
 from conftest import symlink_or_skip
-from aegis_core import atomicio, primitives, storage, storage_confined, team, team_queue as queue
+from aegis_core import atomicio, primitives, storage, storage_confined, team, team_paths, team_queue as queue
+from aegis_core import team_claims as queue_claims
 from aegis_core.redaction import redact_command_secrets
 
 
@@ -1356,6 +1358,110 @@ def add(root, identifier="ONE", **fields):
 def claim(root, revision, identifier="ONE", lane="alpha", now=101, ttl_s=10, branch="lane/alpha"):
     return queue.claim(root, identifier, expect=revision, lane=lane,
                        capabilities=["core"], ttl_s=ttl_s, now=now, branch=branch)
+
+
+def test_scope_comparisons_reuse_only_the_current_observation(make_store, monkeypatch):
+    from aegis_core import team_profile
+
+    root = make_store
+    paths = {
+        "SOURCE": ["src/**"], "SOURCE-TWO": ["src/**"],
+        "POLICY": ["policy/**"], "POLICY-TWO": ["policy/**"],
+        "DOCS": ["docs/**"], "NOTES": ["notes/**"],
+    }
+    condition = {"kind": "lease_free", "paths": paths["SOURCE"]}
+    revisions = {key: add(root, key, paths=scope, hold_until=[condition] if key == "SOURCE" else [])
+                 for key, scope in paths.items()}
+    legacy = team.claim(root, "m-legacy", ["README.md"], owner="legacy",
+                        branch="lane/legacy", now=70, ttl_s=10)
+    expired = team.claim(root, "z-expired", paths["SOURCE"], owner="expired",
+                         branch="lane/expired", now=90, ttl_s=10)
+    team.claim(root, "a-live", paths["SOURCE"], owner="live", now=100, ttl_s=10)
+    state_path = storage.state_dir(root) / "team-queue.json"
+    before = state_path.read_bytes()
+
+    profile_path = root.joinpath(*team_profile.REPO_PATH)
+    profile_path.parent.mkdir(exist_ok=True)
+
+    def set_registry(path):
+        profile_path.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
+            {"path": path, "encoding": "line_table", "key": "name", "separator": "|"}
+        ]}}}), encoding="utf-8")
+
+    prefixes, matches, claimable_sets = [], [], []
+    original_prefix = getattr(team_paths, "_literal_prefix")
+    original_match = team_paths.first_match
+    original_fingerprint = queue_claims.fingerprint
+
+    def observe_prefix(glob):
+        prefixes.append(glob)
+        return original_prefix(glob)
+
+    def observe_match(scope, path):
+        matches.append((scope.matching, path))
+        return original_match(scope, path)
+
+    def observe_fingerprint(state, found, now, claimable, lanes, policy, leases_checked):
+        claimable_sets.append(claimable)
+        return original_fingerprint(state, found, now, claimable, lanes, policy, leases_checked)
+
+    monkeypatch.setattr(team_paths, "_literal_prefix", observe_prefix)
+    monkeypatch.setattr(team_paths, "first_match", observe_match)
+    monkeypatch.setattr(queue_claims, "fingerprint", observe_fingerprint)
+    refused = claim(root, revisions["SOURCE"], "SOURCE")
+    assert (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
+    assert [(row["reason"], row.get("lane")) for row in refused["blockers"]] == [
+        ("lease_free", None), ("foreign_lease", "a-live"),
+        ("foreign_lease", "m-legacy"), ("foreign_lease", "z-expired"),
+    ]
+    assert state_path.read_bytes() == before
+    assert Counter(prefixes) == {"src/**": 1, "README.md": 1}
+
+    prefixes.clear()
+    listed = queue.list(root, now=101)
+    assert not listed["refused"], listed
+    source = next(row for row in listed["items"] if row["id"] == "SOURCE")
+    assert source["conditions_met"] is False
+    assert Counter(prefixes) == dict.fromkeys(("src/**", "policy/**", "docs/**", "notes/**", "README.md"), 1)
+    claimable_sets.clear()
+
+    team.release(root, "m-legacy", legacy.oid, caller="legacy")
+    team.release(root, "z-expired", expired.oid, caller="expired")
+    prefixes.clear()
+    retry = claim(root, revisions["SOURCE"], "SOURCE")
+    assert retry["reason"] == "lease_overlap_hold"
+    assert [row.get("lane") for row in retry["blockers"]] == [None, "a-live"]
+    assert Counter(prefixes) == {"src/**": 1}
+    assert state_path.read_bytes() == before
+
+    def fingerprint():
+        result = queue.list(root, view="fingerprint", now=111)
+        assert not result["refused"], result
+        return result["claimable_fingerprint"]
+
+    set_registry("policy/index.txt")
+    baseline = fingerprint()
+    expected = [[key, revisions[key]] for key in ("DOCS", "NOTES", "SOURCE", "SOURCE-TWO")]
+    assert claimable_sets == [expected]
+    scope_keys = {tuple(scope) for scope in paths.values()}
+    assert Counter(matches) == {(scope, "policy/index.txt"): 1 for scope in scope_keys}
+
+    matches.clear()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(fingerprint) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == [baseline, baseline]
+    assert claimable_sets == [expected] * 3
+    assert Counter(matches) == {(scope, "policy/index.txt"): 2 for scope in scope_keys}
+
+    matches.clear()
+    set_registry("docs/index.txt")
+    assert fingerprint() != baseline
+    assert claimable_sets[-1] == [[key, revisions[key]]
+                                  for key in ("NOTES", "POLICY", "POLICY-TWO", "SOURCE", "SOURCE-TWO")]
+    assert Counter(matches) == {(scope, "docs/index.txt"): 1 for scope in scope_keys}
+    assert claim(root, revisions["DOCS"], "DOCS", now=111)["reason"] == "registry_conflict"
+    assert state_path.read_bytes() == before
+    assert not claim(root, revisions["SOURCE"], "SOURCE", now=111)["refused"]
 
 
 def test_claim_admission_snapshot(make_store):
