@@ -141,7 +141,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_lease_custody": 0,
     "aegis_core.team_lifecycle": 1,
     "aegis_core.team_lifecycle_refusal_advice": 0,
-    "aegis_core.team_lifecycle_schema": 0,
+    "aegis_core.team_lifecycle_schema": 1,
     "aegis_core.team_lifecycle_writers": 1,
     "aegis_core.team_mailbox": 1,
     "aegis_core.team_mailbox_delivery": 1,
@@ -482,6 +482,15 @@ def test_the_checker_rejects(source, target):
 )
 def test_the_checker_accepts(source, target):
     assert boundary_violations([Edge(source, target, "x.py:1")]) == []
+
+
+def test_lifecycle_schema_is_domain_policy():
+    schema = "aegis_core.team_lifecycle_schema"
+    primitive_edge = Edge("aegis_core.storage", schema, "aegis_core/storage.py:1")
+    lifecycle_edge = Edge("aegis_core.team_lifecycle", schema, "aegis_core/team_lifecycle.py:19")
+    assert boundary_violations([primitive_edge, lifecycle_edge]) == [
+        f"{primitive_edge}: L0 imports L1",
+    ]
 
 
 def test_the_checker_flags_third_party_imports():
