@@ -1381,10 +1381,26 @@ def test_legacy_refusal_changes_only_by_optional_hint(workspace, capsys, monkeyp
 # Operational compatibility rows are captured from review_base e983c16226dd
 # under the original
 # module names. Digests cover [exit, complete stdout, complete stderr]; full raw
-# captures and source identities accompany the handoff.
+# captures and source identities accompany the handoff. The added unclaim
+# writer refusals pin the envelope at 3cf4eb05.
 OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
  'cli-queue/unclaim/writer_live/json': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
  'core-queue/unclaim/writer_live/dict': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
+ 'cli-queue/unclaim/identity_unavailable/text': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'cli-queue/unclaim/identity_unavailable/json': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'core-queue/unclaim/identity_unavailable/dict': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'cli-queue/unclaim/binding_scope_mismatch/text': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'cli-queue/unclaim/binding_scope_mismatch/json': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'core-queue/unclaim/binding_scope_mismatch/dict': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'cli-queue/unclaim/bindings_unavailable/text': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'cli-queue/unclaim/bindings_unavailable/json': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'core-queue/unclaim/bindings_unavailable/dict': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'cli-queue/unclaim/writer_absent/text': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'cli-queue/unclaim/writer_absent/json': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'core-queue/unclaim/writer_absent/dict': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'cli-queue/unclaim/writer_replaced/text': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
+ 'cli-queue/unclaim/writer_replaced/json': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
+ 'core-queue/unclaim/writer_replaced/dict': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
  'cli-queue/add/valid/text': 'fe60c6c01c8f5adeaa653e6bf7a8fc21258ce0c4da7c1faeec909b181a56e5ff',
  'cli-queue/add/valid/json': 'fe60c6c01c8f5adeaa653e6bf7a8fc21258ce0c4da7c1faeec909b181a56e5ff',
  'cli-queue/add/oversized/text': 'ba8f7e0d3282be2939562f05a367cd1be9b9fa507d02c11e6b5d507055e4e85f',
@@ -2004,15 +2020,21 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'mixed/msg/oversized/json': 'ba8f7e0d3282be2939562f05a367cd1be9b9fa507d02c11e6b5d507055e4e85f',
  'mixed/msg/workspace/json': '4b305060eb0acb7ee5f98f87d2e7470f05191f720c2fe51ef1c1fa0e41deb31e'}
 QUEUE_VERBS = ("add", "list", "claim", "release", "unclaim", "done", "audit", "compact")
+BOUND_WRITER_REFUSALS = (
+    "writer_live", "identity_unavailable", "binding_scope_mismatch",
+    "bindings_unavailable", "writer_absent", "writer_replaced",
+)
 QUEUE_REFUSALS = {
     "add": ("invalid_item", "credential_like_text", "brief_outside_scope", "item_exists", "queue_live_limit"),
     "claim": ("item_missing", "stale_revision", "already_claimed", "lane_busy",
               "capability_mismatch", "blocked", "profile_unavailable", "capacity_full", "item_done"),
     "release": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "item_done"),
     "done": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "lease_expired", "item_done"),
-    "unclaim": ("item_missing", "stale_revision", "not_claimed", "lane_mismatch", "writer_not_stopped", "writer_live", "invalid_item",
-                "credential_like_text", "unclaim_lease_refused", "unclaim_event_unavailable",
-                "unclaim_recovery_required", "item_done"),
+    "unclaim": (
+        "item_missing", "stale_revision", "not_claimed", "lane_mismatch", "writer_not_stopped",
+        *BOUND_WRITER_REFUSALS, "invalid_item", "credential_like_text", "unclaim_lease_refused",
+        "unclaim_event_unavailable", "unclaim_recovery_required", "item_done",
+    ),
     "compact": ("queue_history_limit",),
 }
 LEASE_VERBS = ("claim", "renew", "transfer", "release", "gc", "list", "status", "metrics")
@@ -2056,6 +2078,8 @@ def _operation_rows():
                 cases += ("malformed_identifier", "malformed_revision")
             elif verb == "list":
                 cases += ("malformed_capability",)
+            if surface == "cli" and verb == "unclaim":
+                cases += ("no_bound_liveness_source",)
             for case in dict.fromkeys(cases):
                 for mode in (("text", "json") if surface == "cli" else ("dict",)):
                     rows.append((surface + "-queue", verb, case, mode))
@@ -2100,6 +2124,8 @@ def test_operation_matrix_covers_refusal_siblings():
             for case in ("item_done", "malformed_identifier", "malformed_revision"):
                 required.update((family, verb, case, mode) for mode in modes)
         required.update((family, "list", "malformed_capability", mode) for mode in modes)
+        for case in ("writer_not_stopped",) + BOUND_WRITER_REFUSALS:
+            required.update((family, "unclaim", case, mode) for mode in modes)
     for case in ("invalid_log_path", "unsafe_decision_path", "unsafe_decision_directory", "anchored_io_unavailable"):
         required.add(("model", "model", case, "json"))
         required.add(("core-model", "read_decisions", case, "exception"))
@@ -2213,8 +2239,9 @@ def _compat_queue_refusal(root, verb, case, value, row, arguments):
         state["items"]["ONE"]["expires_at"] = 99
     elif case == "writer_not_stopped":
         arguments["writer_stopped"] = False
-    elif case == "writer_live":
+    elif case in (*BOUND_WRITER_REFUSALS, "no_bound_liveness_source"):
         team.claim(root, "writer", ["src/**"], now=100, owner="owner", branch="lane/writer")
+        arguments["writer_stopped"] = case == "writer_live"
     elif case == "unclaim_lease_refused":
         team.claim(root, "foreign", ["src/**"], now=100, owner="foreign", branch="lane/writer")
     elif case == "unclaim_event_unavailable":
@@ -2488,9 +2515,11 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
             expected_reason = case
         if case == "unsupported_platform":
             monkeypatch.setattr(team_queue, "descriptor_supported", lambda: False)
-        elif case == "writer_live":
+        elif case in BOUND_WRITER_REFUSALS:
+            reason = "writer_bound" if case == "writer_live" else case
+            state = "dead" if case in ("writer_absent", "writer_replaced") else "unknown"
             monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                                {"state": "unknown", "reason": "writer_bound", "leases": summary})
+                                {"state": state, "reason": reason, "leases": summary})
         elif case == "queue_lock_timeout":
             def refuse_lock(*args, **options):
                 raise storage.LockTimeoutError("boundary unavailable")
@@ -2547,6 +2576,8 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
             argv += ["--unknown=private-value"]
         elif case == "workspace":
             root = root.parent / "missing"
+    if case == "no_bound_liveness_source":
+        binding_token = binding.observation_token()
     capsys.readouterr()
     if family == "core-model":
         history = root / argv[argv.index("--history") + 1]
@@ -2593,7 +2624,12 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         assert code == 0, (family, verb, stdout, stderr)
     else:
         assert code != 0, (family, verb, case, stdout, stderr)
-    key = "/".join((family, verb, case, mode))
+    golden_case = case
+    if case == "no_bound_liveness_source":
+        observed = binding.observation_since(binding_token)
+        assert observed is not None and observed["binding"] == "no_binding_config", observed
+        golden_case = "writer_not_stopped"
+    key = "/".join((family, verb, golden_case, mode))
     _compat_observation(key, [code, stdout, stderr], workspace)
 
 

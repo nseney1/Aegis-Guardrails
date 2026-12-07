@@ -18,8 +18,8 @@ from aegis_core.config import MAX_CONFIG_BYTES
 from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import redact_command_secrets
 
-__all__ = ["LeaseGlob", "LeasePathError", "PathSet", "glob_problem", "claim_paths", "stored_paths", "overlap",
-           "legacy_recovery", "anchor_next_action", "first_match", "STORED_PATH_ERROR"]
+__all__ = ["LeaseGlob", "LeasePathError", "PathSet", "ScopeComparisons", "glob_problem", "claim_paths",
+           "stored_paths", "overlap", "legacy_recovery", "anchor_next_action", "first_match", "STORED_PATH_ERROR"]
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _WILDCARD = re.compile(r"[*?\[]")
@@ -169,9 +169,37 @@ def stored_paths(paths: object) -> PathSet:
 
 def overlap(first: PathSet, second: PathSet) -> bool:
     """Conservative overlap of boundary-parsed sets, with no repeated validation."""
-    others = tuple(_literal_prefix(glob) for glob in second.matching)
+    return _overlap(first, second, _literal_prefix)
+
+
+def _overlap(first, second, prefix):
+    others = tuple(prefix(glob) for glob in second.matching)
     return any(a.startswith(b) or b.startswith(a)
-               for a in (_literal_prefix(glob) for glob in first.matching) for b in others)
+               for a in (prefix(glob) for glob in first.matching) for b in others)
+
+
+class ScopeComparisons:
+    """Reuse immutable comparisons within a single scheduling observation."""
+
+    def __init__(self):
+        self._prefixes = {}
+        self._file_matches = {}
+
+    def _prefix(self, glob: LeaseGlob) -> str:
+        if glob not in self._prefixes:
+            self._prefixes[glob] = _literal_prefix(glob)
+        return self._prefixes[glob]
+
+    def overlap(self, first: PathSet, second: PathSet) -> bool:
+        return _overlap(first, second, self._prefix)
+
+    def matches_any(self, paths: PathSet, files: Tuple[str, ...]) -> bool:
+        if not files:
+            return False
+        key = (paths.matching, files)
+        if key not in self._file_matches:
+            self._file_matches[key] = any(first_match(paths, path) is not None for path in files)
+        return self._file_matches[key]
 
 
 def _literal_prefix(glob: str) -> str:

@@ -1652,6 +1652,50 @@ def test_isolation_queue_token_refusal_streams(capsys, arguments, parser_error):
         assert captured.err == ""
 
 
+def test_isolation_documented_raw_token_retry(store, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from conftest import REPO_ROOT
+
+    workspace = store / "model"
+    (workspace / ".aegis").mkdir(parents=True)
+    config = store / "queue"
+    config.write_text("{}", encoding="utf-8")
+    check = ["team", "isolation", "check"]
+
+    assert main([*check, "--workspace", workspace.name, "--config", str(config)]) == 2
+    captured = capsys.readouterr()
+    assert (json.loads(captured.out), captured.err) == ({"error": "invalid_model_arguments"}, "")
+
+    assert main([*check, "--workspace", "..", "--config", config.name]) == 2
+    captured = capsys.readouterr()
+    refusal = json.loads(captured.out)
+    assert (refusal["schema"], refusal["reason"], captured.err) == (
+        "aegis.team.queue.usage/v1", "invalid_arguments", "")
+
+    guide = (Path(REPO_ROOT) / "docs" / "teams-container-isolation.md").read_text(encoding="utf-8")
+    retry = guide.partition("### Retry with absolute paths\n")[2].partition("\n## ")[0]
+    commands = [shlex.split(line) for line in retry.splitlines() if line.startswith("/opt/aegis-cli/bin/aegis ")]
+    assert len(commands) == 1, "the guide must include the isolation retry command"
+    example_workspace = "/srv/aegis-workspaces/model"
+    example_config = "/srv/aegis-operator/demo/queue"
+    assert commands[0][1:] == [*check, "--workspace", example_workspace, "--config", example_config]
+    paths = {example_workspace: str(workspace), example_config: str(config)}
+    argv = [paths.get(argument, argument) for argument in commands[0][1:]]
+
+    # Run both output modes with the same pinned workspace and config in independent processes.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        text_run = executor.submit(_run_isolation_with_pin, workspace, *argv)
+        json_run = executor.submit(_run_isolation_with_pin, workspace, *argv, "--json")
+        plain = text_run.result()
+        structured = json_run.result()
+    assert (plain.returncode, plain.stdout, plain.stderr) == (0, "Isolation plan (host)\n", "")
+    assert (structured.returncode, structured.stderr) == (0, "")
+    assert json.loads(structured.stdout) == {
+        "create_argv": None, "isolation": None, "mode": "host", "mounts": [], "status": "ok",
+    }
+
+
 @pytest.mark.parametrize("root", ["home", "filesystem"])
 @pytest.mark.parametrize("source", ["explicit", "cwd"])
 def test_isolation_denied_workspace_root_with_json(fake_home, root, source):

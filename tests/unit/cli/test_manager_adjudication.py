@@ -130,6 +130,81 @@ def _build_adjudication_wheel(checkout, scratch, cwd):
     return python
 
 
+def _adjudication_recipe_blocks(guide, language):
+    return [block.split("\n```", 1)[0] for block in guide.split(f"\n```{language}\n")[1:]]
+
+
+@pytest.mark.parametrize("language", ["sh", "powershell"])
+def test_documented_adjudication_recipes_preserve_shell_argv(language, tmp_path):
+    guide = (Path(REPO_ROOT) / "docs" / "manager-adjudication.md").read_text(encoding="utf-8")
+    recipes = {shell: _adjudication_recipe_blocks(guide, shell) for shell in ("sh", "powershell")}
+    for shell, blocks in recipes.items():
+        assert len(blocks) == 3, f"{shell} needs help, prepare and verify recipe blocks"
+
+    if language == "sh":
+        if os.name == "nt":
+            pytest.skip("the POSIX recipes run on a POSIX host")
+        shell = shutil.which("sh")
+        template = "/absolute/path/to/reviewed-venv/bin/python"
+    else:
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        template = r"C:\Aegis Review\reviewed-venv\Scripts\python.exe"
+    if shell is None:
+        pytest.skip(f"{language} is unavailable")
+
+    # An isolated venv records the arguments the documented command received.
+    venv = tmp_path / "reviewed  venv"
+    created = run([sys.executable, "-I", "-m", "venv", "--without-pip", str(venv)], cwd=tmp_path, timeout=60)
+    _require_success(created, "Recipe probe venv creation")
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    queried = run([str(python), "-I", "-c", 'import json, sysconfig; print(json.dumps(sysconfig.get_path("purelib")))'],
+                  cwd=tmp_path, timeout=30)
+    _require_success(queried, "Recipe probe package directory")
+    purelib = Path(json.loads(queried.stdout))
+    assert purelib.resolve().is_relative_to(venv.resolve()) and purelib.is_dir()
+    package = purelib / "aegis_cli"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "manager_adjudication.py").write_text(
+        "import json, sys\n"
+        "print(json.dumps([sys.executable, sys.flags.isolated, sys.argv[1:]]))\n",
+        encoding="utf-8",
+    )
+    env = {
+        "MANAGER_CONFIG": str(tmp_path / "registered  manager config.json"),
+        "MANAGER_CONFIG_SHA256": "a" * 64,
+        "REVIEWED_MANIFEST_COMMIT": "b" * 40,
+        "ACCEPTED_ADJUDICATION_COMMIT": "c" * 40,
+    }
+    config = ["--config", env["MANAGER_CONFIG"], "--config-digest", env["MANAGER_CONFIG_SHA256"]]
+    expected = (
+        [["prepare", "--help"], ["verify", "--help"]],
+        [["prepare", *config, "--manifest", env["REVIEWED_MANIFEST_COMMIT"]]],
+        [["verify", *config, "--anchor", env["ACCEPTED_ADJUDICATION_COMMIT"]]],
+    )
+
+    for index, (recipe, expected_args) in enumerate(zip(recipes[language], expected)):
+        assert template in recipe
+        if language == "sh":
+            script = tmp_path / f"recipe-{index}.sh"
+            path = "".join("\\" + char if char in '\\"$`' else char for char in str(python))
+            script.write_text(recipe.replace(template, path) + "\n", encoding="utf-8")
+            argv = [shell, "-e", str(script)]
+        else:
+            script = tmp_path / f"recipe-{index}.ps1"
+            path = str(python).replace("'", "''")
+            # Windows PowerShell recognizes UTF-8 script files by the BOM.
+            script.write_text("$ErrorActionPreference = 'Stop'\n" + recipe.replace(template, path)
+                              + "\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
+            argv = [shell, "-NoProfile", "-NonInteractive", "-File", str(script)]
+        result = run(argv, cwd=tmp_path, env=env, timeout=30)
+        _require_success(result, f"Documented {language} recipe {index + 1}")
+        assert result.stderr == ""
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [
+            [str(python), 1, args] for args in expected_args
+        ]
+
+
 def test_documented_adjudication_help_uses_installed_wheel(tmp_path):
     checkout = Path(REPO_ROOT).resolve()
     caller = tmp_path.resolve() / "caller"
@@ -156,7 +231,8 @@ def test_documented_adjudication_help_uses_installed_wheel(tmp_path):
         assert _imports_installed_adjudication(python, checkout, caller, env)
 
     guide = (checkout / "docs" / "manager-adjudication.md").read_text(encoding="utf-8")
-    examples = [shlex.split(line) for line in guide.splitlines()
+    help_block = _adjudication_recipe_blocks(guide, "sh")[0]
+    examples = [shlex.split(line) for line in help_block.splitlines()
                 if "aegis_cli.manager_adjudication" in line and line.endswith(" --help")]
     assert len(examples) == 2 and {example[-2] for example in examples} == {"prepare", "verify"}
     for verb, option, meaning in (
