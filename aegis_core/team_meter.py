@@ -46,6 +46,18 @@ _NEXT = {
     "invalid_timestamp": "Use consistently timezone-aware or consistently naive turn timestamps.",
     "invalid_record": "Use scalar event kind values in transcript records.",
 }
+_TRANSCRIPT_CEILINGS = {
+    "file_size": "the transcript file-size limit",
+    "decoded_bytes": "the cumulative decoded transcript byte limit",
+    "line_size": "the transcript line-size limit",
+    "records": "the transcript record-count limit",
+    "json_size": "the transcript JSON byte-size limit",
+    "json_nesting": "the transcript JSON nesting limit",
+    "json_nodes": "the transcript JSON node-count limit",
+    "json_container": "the transcript JSON container item-count limit",
+    "json_string": "the transcript JSON string-length limit",
+    "json_atom": "the transcript JSON atom-length limit",
+}
 
 
 class MeterRefusal(ValueError):
@@ -133,21 +145,33 @@ def _opened(home, path):
         os.close(parent)
 
 
+def _transcript_limit(ceiling):
+    refusal = MeterRefusal("transcript_limit")
+    refusal.next_action = (
+        "Metering is unavailable. Keep the original transcript and retry with complete eligible evidence that fits "
+        + _TRANSCRIPT_CEILINGS[ceiling] + "."
+    )
+    return refusal
+
+
 def _line_size(text):
     """Check UTF-8 replacement-decoded bytes without an encoded allocation."""
-    _require(len(text) <= MAX_LINE_BYTES, "transcript_limit")
+    if len(text) > MAX_LINE_BYTES:
+        raise _transcript_limit("line_size")
     size = 0
     for char in text:
         code = ord(char)
         size += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
-        _require(size <= MAX_LINE_BYTES, "transcript_limit")
+        if size > MAX_LINE_BYTES:
+            raise _transcript_limit("line_size")
     return size
 
 
 def _read_records(home, path):
     records, malformed, total, count = [], 0, 0, 0
     with _opened(home, path) as fd:
-        _require(os.fstat(fd).st_size <= MAX_TRANSCRIPT_BYTES, "transcript_limit")
+        if os.fstat(fd).st_size > MAX_TRANSCRIPT_BYTES:
+            raise _transcript_limit("file_size")
         # The enclosing descriptor context owns fd even if fdopen raises.
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline=None, closefd=False) as stream:
             while True:
@@ -155,8 +179,10 @@ def _read_records(home, path):
                 if not line:
                     break
                 total, count = total + _line_size(line), count + 1
-                _require(total <= MAX_TRANSCRIPT_BYTES and count <= MAX_RECORDS,
-                         "transcript_limit")
+                if total > MAX_TRANSCRIPT_BYTES:
+                    raise _transcript_limit("decoded_bytes")
+                if count > MAX_RECORDS:
+                    raise _transcript_limit("records")
                 if not line.strip():
                     continue
                 text = line
@@ -164,8 +190,9 @@ def _read_records(home, path):
                     json_preflight(text, max_bytes=MAX_LINE_BYTES, max_depth=128,
                                    max_nodes=10000, max_items=10000, max_string=MAX_LINE_BYTES, max_atom=128)
                 except ValueError as error:
-                    if str(error) in ("size", "nesting", "nodes", "container", "string", "atom"):
-                        raise MeterRefusal("transcript_limit") from None
+                    ceiling = "json_" + str(error)
+                    if ceiling in _TRANSCRIPT_CEILINGS:
+                        raise _transcript_limit(ceiling) from None
                     malformed += 1
                     continue
                 try:
