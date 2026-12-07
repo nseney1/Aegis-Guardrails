@@ -364,8 +364,13 @@ def _review_limit(state, vote, route):
                  and run.issued.reservation.vote.target.review_object == vote.target.review_object)
     if issued >= limit:
         return True
-    return (route.name != _CORRECTNESS and limit - issued == 1 and _route(state, _CORRECTNESS) is not None
-            and _correctness_owed(state, vote.target))
+    if route.name == _CORRECTNESS or _route(state, _CORRECTNESS) is None:
+        return False
+    # Keep one cap entry for each known round that still owes correctness.
+    rounds = {_round(item.target): item.target for item in (vote, *_known_votes(state))
+              if item.target.review_object == vote.target.review_object}
+    owed = sum(1 for target in rounds.values() if _correctness_owed(state, target))
+    return limit - issued <= owed
 
 
 def _independence(state, route):

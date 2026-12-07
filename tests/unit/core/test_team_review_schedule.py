@@ -1,6 +1,7 @@
 """Repository-neutral tests of the review scheduler's public transitions."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
+from itertools import permutations
 import json
 import shutil
 
@@ -54,8 +55,8 @@ def open_schedule(scheduler, doc=None):
     return result.state
 
 
-def vote(scheduler, attempt, *, obj=None, tree=TREE, role="reviewer.correctness", retry_of=None):
-    target = scheduler.ReviewTarget(obj or attempt, tree, "round-one", "review-owner", "codex")
+def vote(scheduler, attempt, *, obj=None, tree=TREE, round_id="round-one", role="reviewer.correctness", retry_of=None):
+    target = scheduler.ReviewTarget(obj or attempt, tree, round_id, "review-owner", "codex")
     return scheduler.VoteAttempt(target, attempt, role, retry_of)
 
 
@@ -373,6 +374,203 @@ def test_review_cap_releases_headroom_when_correctness_is_not_owed(scheduler, co
     result = dispatch(scheduler, state, "peer-start", 11, birch=1, maple=1)
     assert result.effect.reservation.vote == peer
     assert result.effect.waits == ()
+
+
+@pytest.mark.parametrize("second_round", ["queued", "live", "expired", "replacement", "other-object"])
+@pytest.mark.parametrize("cross_family", [False, True], ids=["family-off", "family-on"])
+def test_review_cap_reserves_headroom_across_rounds(scheduler, second_round, cross_family):
+    second_issued = second_round in ("live", "expired", "replacement")
+    doc = document(cap=3 if second_issued else 2, require_cross_family=cross_family, vote_deadline_s=7,
+                   lenses=[{"name": "correctness-peer", "host_pref": ["maple"], "voting": True}])
+    doc["model_settings"]["roles"]["reviewer.correctness"] = {"hosts": ["birch", "maple"]}
+    state = open_schedule(scheduler, doc)
+    first = vote(scheduler, "first", obj="orchard")
+    issued = dispatch(scheduler, enqueue(scheduler, state, first, 1), "first-start", 2, birch=1, maple=1)
+    settled = scheduler.settle_vote(issued.state, terminal(scheduler, issued.effect.reservation, 3), now=3)
+    assert settled.effect.settlement.verdict == "accept"
+
+    second = vote(scheduler, "second", obj="nursery" if second_round == "other-object" else "orchard")
+    second = replace(second, target=replace(second.target, round_id="round-two", tree="c" * 40))
+    state = settled.state
+    if second_issued:
+        started = dispatch(scheduler, enqueue(scheduler, state, second, 4), "second-start", 5, birch=1, maple=1)
+        state = started.state
+        if second_round != "live":
+            row = started.effect.reservation
+            expired = terminal(scheduler, row, row.deadline, state="stopped", verdict=None, evidence=None)
+            incomplete = scheduler.settle_vote(state, expired, now=row.deadline)
+            assert incomplete.effect.settlement.verdict == "incomplete"
+            assert incomplete.effect.settlement.retry_allowed is True
+            state = incomplete.state
+
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    state = enqueue(scheduler, state, peer, 13)
+    if second_round in ("queued", "other-object"):
+        state = enqueue(scheduler, state, second, 14)
+    elif second_round == "replacement":
+        second = replace(second, attempt="replacement", retry_of=second.attempt)
+        state = enqueue(scheduler, state, second, 14)
+
+    if second_round in ("queued", "replacement"):
+        waiting = dispatch(scheduler, state, "next-start", 15, birch=0, maple=0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(dispatch, scheduler, state, "next-start", 16, birch=1, maple=1) for _ in range(2)]
+            result, concurrent = (call.result(timeout=5) for call in calls)
+        assert result == concurrent
+        assert result.effect.reservation.vote == second
+        assert [(row.vote, row.reason) for row in result.effect.waits] == [(peer, "review_cap")]
+        assert waiting.state is state and waiting.effect.status == "waiting"
+        assert [(row.vote, row.reason) for row in waiting.effect.waits] == [
+            (peer, "review_cap"), (second, "route_unavailable"),
+        ]
+        replay = dispatch(scheduler, result.state, "next-start", 17, birch=1, maple=1)
+        assert replay.state is result.state and replay.effect == result.effect
+        full = dispatch(scheduler, replay.state, "peer-start", 17, birch=1, maple=1)
+        assert full.state is replay.state and full.effect.status == "waiting"
+        assert [(row.vote, row.reason) for row in full.effect.waits] == [(peer, "review_cap")]
+    else:
+        granted = dispatch(scheduler, state, "peer-start", 16, birch=1, maple=1)
+        assert granted.effect.reservation.vote == peer
+        assert granted.effect.waits == ()
+
+
+def headroom_document(cap, *, cross_family=True):
+    doc = document(cap=cap, require_cross_family=cross_family, lenses=[
+        {"name": "correctness-peer", "host_pref": ["maple"], "voting": True},
+        {"name": "style", "host_pref": ["maple"], "voting": False},
+    ])
+    doc["model_settings"]["roles"]["reviewer.correctness"] = {"hosts": ["birch", "maple"]}
+    return doc
+
+
+def settle_required_first_round(scheduler, state):
+    required = vote(scheduler, "first", obj="orchard")
+    started = dispatch(scheduler, enqueue(scheduler, state, required, 1), "first-start", 2, birch=1, maple=1)
+    done = scheduler.settle_vote(started.state, terminal(scheduler, started.effect.reservation, 3), now=3)
+    assert done.effect.settlement.verdict == "accept"
+    return done.state
+
+
+@pytest.mark.parametrize("known_by", ["pending", "live", "settled"])
+@pytest.mark.parametrize("cross_family", [False, True], ids=["family-off", "family-on"])
+def test_review_cap_reserves_for_round_known_through_a_lens(scheduler, known_by, cross_family):
+    state = open_schedule(scheduler, headroom_document(2, cross_family=cross_family))
+    state = settle_required_first_round(scheduler, state)
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    required = vote(scheduler, "second", obj="orchard", round_id="round-two")
+    if known_by == "pending":
+        other_lens = replace(required, attempt="other-lens", role="correctness-peer")
+        state = enqueue(scheduler, enqueue(scheduler, state, peer, 4), other_lens, 5)
+        waiting_votes = [peer, other_lens]
+    else:
+        other_lens = replace(required, attempt="other-lens", role="style")
+        started = dispatch(scheduler, enqueue(scheduler, state, other_lens, 4), "style-start", 5, birch=1, maple=2)
+        assert started.effect.reservation.vote == other_lens and started.effect.reservation.voting is False
+        state = started.state
+        if known_by == "settled":
+            record = terminal(scheduler, started.effect.reservation, 6)
+            state = scheduler.settle_vote(state, record, now=6).state
+        state = enqueue(scheduler, state, peer, 7)
+        waiting_votes = [peer]
+
+    waiting = dispatch(scheduler, state, "second-start", 8, birch=1, maple=2)
+    assert waiting.effect.status == "waiting" and waiting.state is state
+    assert [(row.vote, row.reason) for row in waiting.effect.waits] == [
+        (item, "review_cap") for item in waiting_votes
+    ]
+    retried = dispatch(scheduler, enqueue(scheduler, state, required, 9), "second-start", 10, birch=1, maple=2)
+    assert retried.effect.reservation.vote == required
+    assert [(row.vote, row.reason) for row in retried.effect.waits] == [
+        (item, "review_cap") for item in waiting_votes
+    ]
+
+    done = scheduler.settle_vote(retried.state, terminal(scheduler, retried.effect.reservation, 11), now=11)
+    full = dispatch(scheduler, done.state, "peer-start", 12, birch=1, maple=2)
+    assert full.state is done.state and full.effect.status == "waiting"
+    assert [(row.vote, row.reason) for row in full.effect.waits] == [
+        (item, "review_cap") for item in waiting_votes
+    ]
+
+
+@pytest.mark.parametrize("cap", [3, 4], ids=["two-owed-no-spare", "two-owed-one-spare"])
+def test_review_cap_reserves_one_entry_per_owing_round(scheduler, cap):
+    state = settle_required_first_round(scheduler, open_schedule(scheduler, headroom_document(cap)))
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    second = vote(scheduler, "second", obj="orchard", round_id="round-two")
+    third = vote(scheduler, "third", obj="orchard", round_id="round-three")
+    second_lens = replace(second, attempt="second-lens", role="correctness-peer")
+    third_lens = replace(third, attempt="third-lens", role="correctness-peer")
+    for now, item in enumerate((peer, second_lens, third_lens, second), start=4):
+        state = enqueue(scheduler, state, item, now)
+
+    result = dispatch(scheduler, state, "next-start", 8, birch=2, maple=2)
+    if cap == 3:
+        assert result.effect.reservation.vote == second
+        assert [(row.vote, row.reason) for row in result.effect.waits] == [
+            (item, "review_cap") for item in (peer, second_lens, third_lens)
+        ]
+    else:
+        assert result.effect.reservation.vote == peer
+        done = scheduler.settle_vote(result.state, terminal(scheduler, result.effect.reservation, 9), now=9)
+        result = dispatch(scheduler, done.state, "second-start", 10, birch=2, maple=2)
+        assert result.effect.reservation.vote == second
+        assert [(row.vote, row.reason) for row in result.effect.waits] == [
+            (item, "review_cap") for item in (second_lens, third_lens)
+        ]
+
+    result = dispatch(scheduler, enqueue(scheduler, result.state, third, 11), "third-start", 12, birch=2, maple=2)
+    assert result.effect.reservation.vote == third
+    remaining_lenses = (peer, second_lens, third_lens) if cap == 3 else (second_lens, third_lens)
+    assert [(row.vote, row.reason) for row in result.effect.waits] == [
+        (item, "review_cap") for item in remaining_lenses
+    ]
+
+
+def test_review_cap_ignores_lens_rounds_of_another_object(scheduler):
+    state = settle_required_first_round(scheduler, open_schedule(scheduler, headroom_document(2)))
+    other = vote(scheduler, "other", obj="nursery", round_id="round-two", role="correctness-peer")
+    peer = vote(scheduler, "peer", obj="orchard", role="correctness-peer")
+    state = enqueue(scheduler, enqueue(scheduler, state, peer, 4), other, 5)
+    result = dispatch(scheduler, state, "peer-start", 6, birch=2, maple=2)
+    assert result.effect.reservation.vote == peer
+    assert result.effect.waits == ()
+
+
+@pytest.mark.parametrize("cap,case_count", [(2, 65), (3, 517)], ids=["two-rounds", "three-rounds"])
+def test_review_cap_headroom_for_all_short_request_orders(scheduler, cap, case_count):
+    doc = headroom_document(cap)
+    doc["run_config"]["limits"]["votes_max"] = 4
+    initial = open_schedule(scheduler, doc)
+    requests = tuple(
+        vote(scheduler, f"{kind}-{index}", obj="orchard", round_id=f"round-{index}", role=role)
+        for index in range(cap)
+        for kind, role in (("required", "reviewer.correctness"), ("lens", "correctness-peer"))
+    )
+    tested = 0
+    for length in range(5):
+        for order in permutations(requests, length):
+            state = initial
+            known_rounds = set()
+            issued_correctness = set()
+            issued = 0
+            for now, request in enumerate(order, start=1):
+                state = enqueue(scheduler, state, request, now)
+                known_rounds.add(request.target.round_id)
+                result = dispatch(scheduler, state, f"start-{now}", now, birch=4, maple=4)
+                state = result.state
+                row = result.effect.reservation
+                if row is None:
+                    assert result.effect.status == "waiting"
+                    continue
+                assert row.voting is True
+                if row.vote.role == "reviewer.correctness":
+                    issued_correctness.add(row.vote.target.round_id)
+                else:
+                    owing_rounds = known_rounds - issued_correctness
+                    assert cap - issued > len(owing_rounds), (order, row.vote, owing_rounds)
+                issued += 1
+            tested += 1
+    assert tested == case_count
 
 
 def test_terminal_binding_and_replay_cannot_release_another_round(scheduler):
