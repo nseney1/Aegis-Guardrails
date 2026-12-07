@@ -19,6 +19,7 @@ import stat
 from typing import Any
 
 from aegis_core import hosts as host_registry, pathlookup, storage, team_profile_schema, team_supervisor
+from aegis_core import team_capacity_policy
 from aegis_core.primitives import json_preflight
 from aegis_core.team_profile_display import (
     NEXT_ACTION_TEMPLATES, TERMINAL_NAMES as _TERMINALS,
@@ -48,7 +49,7 @@ MAX_LENSES = 16
 MAX_FALLBACK_EDGES = 64
 CAPACITY_KINDS = ("writer", "review", "extra-review", "doc", "research",
                   "reviewer.correctness", "reviewer.security", "lens.extra")
-CAPACITY_DEFAULTS = {"hold_pct": 99, "route_pct": 95, "flex_route_pct": 80}
+CAPACITY_DEFAULTS = team_capacity_policy.CAPACITY_DEFAULTS
 MAX_CAPACITY_WINDOWS = 8
 CAPACITY_WINDOW_PATTERN = r"^[1-9][0-9]{0,7}(?:s|m|h|d|w|mo)$"
 _CAPACITY_ALIASES = {"review": "reviewer.correctness", "extra-review": "lens.extra"}
@@ -279,23 +280,7 @@ def _leaves(value, prefix=()):
 
 def capacity_thresholds(capacity, *, window=None):
     """Inherited values fit a lower explicit hold/route threshold."""
-    supplied = capacity.get("thresholds", {})
-    defaults = CAPACITY_DEFAULTS
-    if window is not None:
-        defaults = capacity_thresholds(capacity)
-        supplied = capacity.get("window_thresholds", {}).get(window, {})
-    hold = supplied.get("hold_pct", defaults["hold_pct"])
-    route = supplied.get("route_pct", min(hold, defaults["route_pct"]))
-    flex = supplied.get("flex_route_pct", min(route, defaults["flex_route_pct"]))
-    return {"hold_pct": hold, "route_pct": route, "flex_route_pct": flex}
-
-
-def _invalid_threshold_path(capacity):
-    for window in (None, *sorted(capacity.get("window_thresholds", {}))):
-        thresholds = capacity_thresholds(capacity, window=window)
-        if not thresholds["flex_route_pct"] <= thresholds["route_pct"] <= thresholds["hold_pct"]:
-            return "thresholds" if window is None else "window_thresholds." + window
-    return None
+    return team_capacity_policy.capacity_thresholds(capacity, window=window)
 
 
 def _capacity_complete(settings):
@@ -305,10 +290,11 @@ def _capacity_complete(settings):
         path = "model_settings.capacity." + name
         if name not in hosts:
             raise ProfileError("capacity references undeclared host", path=path)
-        invalid_path = _invalid_threshold_path(capacity)
-        if invalid_path:
+        invalid, window = team_capacity_policy.first_threshold_violation(capacity)
+        if invalid:
+            field = "thresholds" if window is None else "window_thresholds." + window
             raise ProfileError("capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
-                               path=path + "." + invalid_path)
+                               path=path + "." + field)
         fallbacks = capacity.get("fallback", {})
         for kind in sorted(fallbacks):
             chain = fallbacks[kind]
@@ -570,7 +556,8 @@ def _user_threshold_hosts(repository, names, entry):
     for name in names:
         prior = repository["model_settings"]["capacity"].get(name, {})
         thresholds = {**prior.get("thresholds", {}), **entry.get("thresholds", {})}
-        if _invalid_threshold_path({**prior, "thresholds": thresholds}) is None:
+        invalid, _ = team_capacity_policy.first_threshold_violation({**prior, "thresholds": thresholds})
+        if not invalid:
             compatible.append(name)
     return compatible
 

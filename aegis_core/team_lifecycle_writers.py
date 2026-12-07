@@ -9,6 +9,7 @@ import hashlib
 import os
 from threading import local
 
+from aegis_core import team_decision_envelope as decision_envelope
 from aegis_core import team_lifecycle as domain
 from aegis_core.team_mailbox import Mailbox
 from aegis_core.team_mailbox_index import Index
@@ -660,10 +661,12 @@ _DECISION_ERRORS = {
 
 
 def _decision_correlations(command):
-    if type(command) is not dict or len(command) != 5 or not all(type(key) is str for key in command):
-        return {name: None for name in ("event_id", "request_id", "request_sha256")}
+    if (type(command) is not dict or len(command) != len(decision_envelope.COMMAND_FIELDS)
+            or not all(type(key) is str for key in command)):
+        return dict.fromkeys(decision_envelope.CORRELATION_FIELDS)
     result = {}
-    for name, pattern in (("event_id", domain.SLUG), ("request_id", domain.SLUG), ("request_sha256", domain.SHA256)):
+    for name in decision_envelope.CORRELATION_FIELDS:
+        pattern = domain.SHA256 if name == "request_sha256" else domain.SLUG
         value = command.get(name)
         result[name] = (
             value if type(value) is str and len(value) <= 80 and pattern.fullmatch(value) is not None else None
@@ -672,8 +675,8 @@ def _decision_correlations(command):
 
 
 def _decision_command(command):
-    if (type(command) is not dict or len(command) != 5 or not all(type(key) is str for key in command)
-            or set(command) != {"event_id", "request_id", "request_sha256", "decision", "reason"}
+    if (type(command) is not dict or len(command) != len(decision_envelope.COMMAND_FIELDS)
+            or not all(type(key) is str for key in command) or command.keys() != decision_envelope.COMMAND_FIELDS
             or any(value is None for value in _decision_correlations(command).values())):
         return None
     decision, reason = command["decision"], command["reason"]
@@ -685,12 +688,11 @@ def _decision_command(command):
 
 def _decision_result(command, state, code=None, receipt=None):
     reasons = {"recorded": "canonical decision recorded", "recovered": "original canonical receipt recovered"}
-    return {"schema": "aegis.protected-decision-commit/v1", "state": state,
-            "effect": {"recorded": "canonical_decision", "recovered": "none",
-                       "refused": "none", "unknown": "possible"}[state],
+    return {"schema": decision_envelope.RESULT_SCHEMA, "state": state,
+            "effect": decision_envelope.STATE_EFFECTS[state],
             "code": code, "reason": _DECISION_ERRORS[code] if code else reasons[state],
             **_decision_correlations(command), "receipt": copy.deepcopy(receipt), "native_qualified": False,
-            **({"next_action": "Reconcile original canonical evidence before retrying."} if code else {})}
+            **({"next_action": decision_envelope.NEXT_ACTION} if code else {})}
 
 
 class ProtectedCanonicalDecisionWriter(_ProtectedWriter):
