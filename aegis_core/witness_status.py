@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import cached_property
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
@@ -12,7 +13,8 @@ from aegis_core.treeid import tree_of
 from aegis_core.witness_receipt import assess_test_receipt, assess_test_run, receipt_suites
 
 __all__ = ["assess_test_run", "assess_test_receipt", "check_qualification", "flaky_keys",
-           "projection_checks_usable", "receipt_suites", "status_qualification", "qualification_line"]
+           "projection_checks_usable", "receipt_suites", "status_qualification", "qualification_line",
+           "WitnessSnapshot"]
 
 _OID = re.compile(r"[0-9a-f]+")
 _RECORD = "Run `aegis check --record --tests --base <base-ref>` against the intended diff."
@@ -93,26 +95,59 @@ def _receipt_code(row: Mapping) -> tuple[str, bool]:
     return ("report_same_session" if row.get("passed") is True else "check_failed"), False
 
 
-def _history_unavailable(view: LedgerView) -> bool:
-    return bool(view.incomplete or view.torn_tail or view.raw_rows is None
-                or not projection_checks_usable(view.raw_rows))
+class WitnessSnapshot(LedgerView):
+    """Classified witness evidence owned by one ledger read."""
+
+    @classmethod
+    def from_view(cls, view: LedgerView) -> WitnessSnapshot:
+        # Even a failed read is the only read for this response.
+        if view.raw_rows is None and view.incomplete is not None:
+            view = replace(view, raw_rows=())
+        return view if isinstance(view, cls) else cls(**vars(view))
+
+    @cached_property
+    def credit_events(self) -> tuple[dict, ...]:
+        return tuple(ledger.credit_event_rows(self.raw_rows or ()))
+
+    @cached_property
+    def checks(self) -> tuple[dict, ...]:
+        return tuple(row for row in self.credit_events if row["event"] == "check")
+
+    @cached_property
+    def checks_usable(self) -> bool:
+        return _check_shapes_usable(self.checks)
+
+    @cached_property
+    def flakes(self) -> frozenset[tuple]:
+        return frozenset(flaky_keys(self.checks))
+
+    @cached_property
+    def joined_reports(self) -> tuple:
+        return tuple(ledger.checked_reports(self.credit_events))
+
+    @property
+    def witness_unavailable(self) -> bool:
+        return bool(self.raw_rows is None or self.incomplete or self.torn_tail or not self.checks_usable)
 
 
 def projection_checks_usable(rows: Sequence[Mapping]) -> bool:
     """Check shapes needed for run keys, ancestry and protected categories."""
+    return _check_shapes_usable(row for row in rows if _is_check_event(row))
+
+
+def _check_shapes_usable(checks: Iterable[Mapping]) -> bool:
     return all(all(value is None or isinstance(value, str) for value in (*_run_key(row), row.get("head")))
                and (not row.get("protected") or isinstance(row["protected"], (list, tuple)))
-               for row in rows if _is_check_event(row))
+               for row in checks)
 
 
 def check_qualification(root: Path | str, status: str, row: Mapping, *,
                         project_snapshot, approval_lookup) -> Optional[Dict[str, str]]:
     """Describe the next operation supported by an actual recorded-check receipt."""
     if status == "recorded" and _is_check(row):
-        view = ledger.read(root)
-        rows = view.raw_rows or ()
-        if _history_unavailable(view) or not any(_is_check(item) and item["id"] == row["id"]
-                                                 and item["tree"] == row["tree"] for item in rows):
+        view = WitnessSnapshot.from_view(ledger.read(root))
+        if view.witness_unavailable or not any(_is_check(item) and item["id"] == row["id"]
+                                               and item["tree"] == row["tree"] for item in view.checks):
             return _qualification("evidence_unavailable", row=row)
         return _qualify_receipt(root, row, view, unlinked="report_same_session",
                                 project_snapshot=project_snapshot, approval_lookup=approval_lookup)
@@ -135,9 +170,9 @@ def _current_check(rows: Sequence[Mapping], tree: str, passing_check) -> Optiona
     return latest
 
 
-def _exact_links(rows: Sequence[Mapping], tree: str) -> dict[tuple[str, str], Mapping]:
+def _exact_links(events: Sequence[Mapping], tree: str) -> dict[tuple[str, str], Mapping]:
     """Use the projection's first valid report for each check/rule, with explicit tree equality."""
-    relevant = [item for item in ledger.credit_event_rows(rows)
+    relevant = [item for item in events
                 if (item["event"] == "check" and item.get("tree") == tree)
                 or (item["event"] == "report" and item.get("tree") in (None, tree))]
     return {identity: report for identity, report, check in ledger.checked_reports(relevant)
@@ -182,6 +217,8 @@ def flaky_keys(rows: Iterable[Mapping]) -> set[tuple]:
 
 
 def _linked_view(view: LedgerView, links, candidates) -> LedgerView:
+    if view.raw_rows is None:
+        return view
     reports = {id(report) for (check_id, _), report in links.items() if check_id in candidates}
     raw = tuple(row for row in view.raw_rows if row.get("event") != "report" or id(row) in reports)
     return replace(view, raw_rows=raw)
@@ -200,24 +237,25 @@ def _retry_link(check, candidates, joined, look):
     return None if look(check["tree"], head or None) else usable[0]
 
 
-def _qualify_receipt(root: Path | str, check: Mapping, view: LedgerView, *, unlinked: str,
+def _qualify_receipt(root: Path | str, check: Mapping, view: WitnessSnapshot, *, unlinked: str,
                      approval_lookup, project_snapshot=None, projection: Any = None, landed=None) -> Dict[str, str]:
-    rows = view.raw_rows or ()
-    voided = {row["check"] for row in ledger.credit_event_rows(rows)
+    if view.raw_rows is None:
+        return _qualification("evidence_unavailable", row=check)
+    voided = {row["check"] for row in view.credit_events
               if row["event"] == "void" and _hex(row.get("check"), 16)}
     if check["id"] in voided:
         return _qualification("voided", row=check)
-    flakes = flaky_keys(ledger.credit_event_rows(rows))
+    flakes = view.flakes
     code, incomplete = _receipt_code(check)
     if _run_key(check) in flakes:
         code, incomplete = "flaky", False
-    links = _exact_links(rows, check["tree"])
+    links = _exact_links(view.credit_events, check["tree"])
     linked_ids = {check_id for check_id, _ in links}
     own = check["id"] in linked_ids
-    empty = _empty_join(rows, check)
+    empty = _empty_join(view.raw_rows, check)
     candidates = {check["id"]: check} if own else {}
     if not own and code == "report_same_session" and not empty and linked_ids:
-        for row in reversed(rows):
+        for row in reversed(view.checks):
             if (_is_check(row) and row["tree"] == check["tree"] and row["id"] in linked_ids
                     and row["id"] not in voided and _run_key(row) not in flakes
                     and _receipt_code(row)[0] == "report_same_session"):
@@ -252,18 +290,18 @@ def _qualify_receipt(root: Path | str, check: Mapping, view: LedgerView, *, unli
 def status_qualification(root: Path, view: LedgerView, projection: Any, *,
                          approval_lookup, passing_check, landed) -> Optional[Dict[str, str]]:
     """Show the next step for the current tree from one read snapshot."""
-    rows = view.raw_rows or ()
-    if not any(_is_check(row) for row in rows):
+    snapshot = WitnessSnapshot.from_view(view)
+    if not any(_is_check(row) for row in snapshot.checks):
         return None
-    if _history_unavailable(view) or not projection.available:
+    if snapshot.witness_unavailable or not projection.available:
         return _qualification("evidence_unavailable")
     binding = tree_of(root)
     if binding.status != "ok" or binding.tree is None:
         return _qualification("tree_unavailable")
-    check = _current_check(rows, binding.tree, passing_check)
+    check = _current_check(snapshot.checks, binding.tree, passing_check)
     if check is None:
         return _qualification("wrong_tree", tree=binding.tree)
-    return _qualify_receipt(root, check, view, unlinked="report_unknown",
+    return _qualify_receipt(root, check, snapshot, unlinked="report_unknown",
                             projection=projection, landed=landed, approval_lookup=approval_lookup)
 
 
