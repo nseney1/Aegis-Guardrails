@@ -187,6 +187,174 @@ def test_provider_inspection_closed_schema(build, tmp_path):
     assert result["native_qualified"] is False
 
 
+def test_provider_inspection_reply_budget(build, tmp_path, monkeypatch):
+    program = """import json, sys
+from pathlib import Path
+
+frame = json.load(sys.stdin)
+Path('started-' + frame['call_id']).touch()
+result = dict(qualified=True, mode='fixture', source=frame['request']['source'],
+              gates=dict.fromkeys(('source', 'capability', 'lease', 'capacity', 'observer', 'job'), 0),
+              reason='')
+raw = json.dumps(dict(frame, result=result), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+sys.stdout.buffer.write(raw + ''.join(sys.argv[1:]).encode('ascii'))
+"""
+
+    def inspect(label, padding=""):
+        spec = descriptor(tmp_path, program)
+        if padding:
+            spec["argv"].append(padding)
+        return bridge.process_provider_call(spec, "inspect", {"id": "work-one", "source": {"label": label}},
+                                            HASH, actor="operator", generation=1,
+                                            deadline=time.monotonic() + 4, evidence_only=True)
+
+    def evidence(result):
+        assert result["process"]["reaped"] is True
+        folder = Path(result["evidence_dir"])
+        assert json.loads((folder / "result.json").read_bytes()) == result
+        frame = json.loads((folder / "request.json").read_bytes())
+        assert (tmp_path / ("started-" + frame["call_id"])).is_file()
+        return folder, (folder / "stdout").read_bytes()
+
+    baseline = inspect("")
+    assert baseline["transport"] == "received"
+    _, smallest = evidence(baseline)
+    limit = len(smallest) + 600
+    observed_paths = set(tmp_path.rglob("*"))
+    constructed = []
+
+    class ObservedBridge(bridge.ProcessBridge):
+        MAX_OUTPUT = limit
+
+        def __init__(self, *args, **kwargs):
+            constructed.append(True)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "ProcessBridge", ObservedBridge)
+
+    def refused():
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+            inspect("x" * 301)
+        assert caught.value.reason == "too_large"
+        assert caught.value.next_action == "Reduce the input to the documented process-port limits."
+
+    refused()
+    assert constructed == []
+    assert set(tmp_path.rglob("*")) == observed_paths
+
+    exact = inspect("x" * 300)
+    assert exact["transport"] == "received"
+    exact_folder, raw = evidence(exact)
+    assert len(raw) == limit
+
+    # The compact UTF-8 response fits, although escaping the same reply would overflow.
+    label = "é雪🌩" * 31 + "\"\n\\"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rejected = pool.submit(refused)
+        accepted = pool.submit(inspect, label)
+        rejected.result(timeout=6)
+        compact = accepted.result(timeout=6)
+    assert compact["transport"] == "received"
+    compact_folder, raw = evidence(compact)
+    assert len(raw) < limit < len(json.dumps(json.loads(raw), separators=(",", ":")).encode("ascii"))
+    assert json.loads(raw)["result"]["source"] == {"label": label}
+
+    oversized = inspect("x" * 300, padding=" ")
+    assert oversized["transport"] == "uncertain"
+    assert oversized["reason"] == "process bridge output limit exceeded"
+    assert oversized["result"] is None and "reconcile possible effects" in oversized["next_action"]
+    oversized_folder, raw = evidence(oversized)
+    assert len(raw) == limit
+    assert exact_folder != compact_folder != oversized_folder
+    assert set((tmp_path / "evidence").iterdir()) == {
+        Path(baseline["evidence_dir"]), exact_folder, compact_folder, oversized_folder}
+    assert len(constructed) == 3
+    assert len(list(tmp_path.glob("started-*"))) == 4
+
+
+@pytest.mark.parametrize("value, echo_token, source_token", [
+    (10 ** 18, "1000000000000000000", "1e18"),
+    (-1234567, "-1234567", "-1234567"),
+    (101.0, "101.0", "101"),
+    (-0.0, "-0.0", "0"),
+    (1.25, "1.25", "1.25"),
+    (1.25e100, "125e98", "125e98"),
+    (1e-5, "1e-5", "1e-5"),
+], ids=["int", "negative-int", "integral-float", "negative-zero", "fractional-float",
+        "large-exponent", "small-exponent"])
+@pytest.mark.parametrize("extra_byte", [0, 1], ids=["exact", "one-over"])
+def test_provider_inspection_numeric_reply_budget(build, tmp_path, value, echo_token, source_token, extra_byte):
+    program = """import json, sys
+from pathlib import Path
+
+frame = json.load(sys.stdin)
+Path('started').touch()
+source = frame['request']['source']
+result = dict(qualified=True, mode='fixture', source=dict(source, n='source-token'),
+              gates=dict.fromkeys(('source', 'capability', 'lease', 'capacity', 'observer', 'job'), 0),
+              reason='')
+source['n'] = 'echo-token'
+wire = json.dumps(dict(frame, result=result), separators=(',', ':'))
+wire = wire.replace('"echo-token"', sys.argv[1]).replace('"source-token"', sys.argv[2])
+sys.stdout.buffer.write(wire.encode('ascii'))
+"""
+    # Escaped quotes leave room in the decoded-tree budget for canonical numeric
+    # spellings that take more bytes than the literal tokens on stdout.
+    pad = '"' * 16
+    actor = "operator"
+    sample = {
+        "schema": "aegis.fixture-process-call/v1", "call_id": "0" * 32, "method": "inspect",
+        "request": {"id": "work-one", "source": {"n": "echo-token", "pad": pad}},
+        "request_sha256": HASH, "actor": actor, "generation": 1, "association": None,
+        "association_sha256": None, "provider_handle": None, "reason": None,
+        "result": {"qualified": True, "mode": "fixture", "source": {"n": "source-token", "pad": pad},
+                   "gates": dict.fromkeys(("source", "capability", "lease", "capacity", "observer", "job"), 0),
+                   "reason": ""},
+    }
+    wire = json.dumps(sample, separators=(",", ":"))
+    shortest = len(wire.replace('"echo-token"', echo_token).replace('"source-token"', source_token))
+    limit = bridge.ProcessBridge.MAX_OUTPUT
+    copies, spare = divmod(limit + extra_byte - shortest, 2)
+    request = {"id": "work-one", "source": {"n": value, "pad": pad + "x" * copies}}
+    spec = descriptor(tmp_path, program)
+    spec["argv"].extend((echo_token, source_token))
+
+    def inspect():
+        return bridge.process_provider_call(spec, "inspect", request, HASH, actor=actor + "x" * spare,
+                                            generation=1, deadline=time.monotonic() + 5, evidence_only=True)
+
+    if extra_byte:
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+            inspect()
+        assert caught.value.reason == "too_large"
+        assert list(tmp_path.iterdir()) == []
+    else:
+        result = inspect()
+        assert result["transport"] == "received" and result["process"]["reaped"]
+        assert (tmp_path / "started").is_file()
+        stdout = Path(result["evidence_dir"]) / "stdout"
+        assert stdout.stat().st_size == limit
+
+
+@pytest.mark.parametrize("value, padding", [
+    (1234567, 524022),
+    (101.0, 524025),
+    (1.25, 524024),
+    (1000000000000000001, 524015),
+    (1234567890123456.0, 524015),
+    (0.12345678901234568, 524015),
+], ids=["seven-digit-int", "integral-float", "fractional-float", "inexact-int-to-float",
+        "wide-integral-float", "wide-fractional-float"])
+def test_provider_inspection_numeric_review_inputs(build, tmp_path, value, padding):
+    spec = descriptor(tmp_path, "from pathlib import Path; Path('started').touch()")
+    request = {"id": "work-one", "source": {"n": value, "pad": "x" * padding}}
+    with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+        bridge.process_provider_call(spec, "inspect", request, HASH, actor="operator", generation=1,
+                                     deadline=time.monotonic() + 4, evidence_only=True)
+    assert caught.value.reason == "too_large"
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_launch_failure_never_echoes_exception(build, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("private-untrusted-input")
