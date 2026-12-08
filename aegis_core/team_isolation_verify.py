@@ -78,6 +78,18 @@ def load_inspection(raw):
     return _inspection(decoded)
 
 
+def admit_inspection(raw):
+    """Bind a comparison to the inspection decoded for the composed check."""
+    actual = load_inspection(raw)
+    if actual is None:
+        return None
+
+    def compare(expected, **context):
+        return _verify_admitted(actual, expected, **context)
+
+    return compare
+
+
 def _bounded_inspection(value, stage):
     """Decode a transport or bound an already decoded inspection."""
     try:
@@ -704,6 +716,12 @@ def verify(inspect_json, expected, *, host_table, home, observed, owner_uid, pri
     fresh injected path facts before comparing any engine observations.
     """
     inspect_json = _bounded_inspection(inspect_json, "container-inspection")
+    return _verify_admitted(inspect_json, expected, host_table=host_table, home=home, observed=observed,
+                            owner_uid=owner_uid, private_gids=private_gids, owner_homes=owner_homes)
+
+
+def _verify_admitted(inspect_json, expected, *, host_table, home, observed, owner_uid,
+                     private_gids=(), owner_homes=None):
     bounded_value(expected)
     host_table = host_policy(host_table)
     # Qualify even if expected has no mount field. Structural row errors are
