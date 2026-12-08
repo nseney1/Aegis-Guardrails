@@ -965,8 +965,12 @@ class JobSource:
         _require(merge not in bases, "merge_contained")
         self._submodules(checkout, (commit, merge), planned, deadline, preflight=True)
         changed = set()
-        for base in bases:
-            for side in (commit, merge):
+        # Deduplicate comparisons after validating all topology rows.
+        sides = tuple(dict.fromkeys((commit, merge)))
+        for base in dict.fromkeys(bases):
+            for side in sides:
+                if base == side:
+                    continue
                 code, raw = self._read(checkout, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
                                        base, side, planned=planned, deadline=deadline)
                 _require(code == 0, "git_failed")

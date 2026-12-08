@@ -1053,6 +1053,49 @@ def test_merge_preflight_shares_budget_and_uses_validated_bases(merge_preflight)
     )
 
 
+def test_merge_preflight_compares_distinct_nonidentity_pairs(source, merge_preflight):
+    preflight = merge_preflight
+    first, second = sorted(preflight.bases, reverse=True)
+    repeated = (first + "\n") * 2
+    topology = {"merge-base": (0, (repeated + second + "\n").encode("ascii"))}
+    expected_pairs = [(base, side) for base in (first, second) for side in (preflight.left, preflight.right)]
+
+    def pairs():
+        return [args[-2:] for args in preflight.state.calls if args[0] == "diff-tree"]
+
+    assert preflight.run(overrides=topology) is None
+    assert pairs() == expected_pairs
+
+    identity = {"merge-base": (0, repeated.encode("ascii"))}
+    with refused(source, "submodule"):
+        preflight.run(first, overrides={**identity, "ls-tree": (0, b"160000 blocked\0")})
+    assert pairs() == []
+    assert preflight.run(first, overrides=identity) is None
+    assert tuple(args[0] for args in preflight.state.calls) == (*_MERGE_COMMANDS[:7], "check-attr", "check-attr")
+    assert pairs() == [(first, preflight.right)]
+
+    for tail, reason in (("invalid\n", "git_protocol"), (preflight.right + "\n", "merge_contained")):
+        with refused(source, reason):
+            preflight.run(overrides={"merge-base": (0, (repeated + tail).encode("ascii"))})
+        assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:3]
+    with refused(source, "git_timeout"):
+        preflight.run(overrides=topology, reduction="merge-base")
+    assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:3]
+
+    def attempt(expire_at):
+        if expire_at:
+            with refused(source, "git_timeout"):
+                preflight.run(overrides=topology, expire_at=expire_at, concurrent=True)
+        else:
+            assert preflight.run(overrides=topology, cost=9, concurrent=True) is None
+        return pairs()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(attempt, ("diff-tree", None), timeout=20)) == [expected_pairs[:1], expected_pairs]
+    assert preflight.run(overrides=topology) is None
+    assert pairs() == expected_pairs
+
+
 @pytest.mark.parametrize("case,reason", [
     ("same", "merge_contained"),
     ("ancestor", "merge_contained"),
