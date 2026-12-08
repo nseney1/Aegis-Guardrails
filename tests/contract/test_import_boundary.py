@@ -257,6 +257,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_schedule": 2,
     "aegis_core.team_review_verify": 0,
     "aegis_core.team_roles": 0,
+    "aegis_core.team_route_policy": 0,
     "aegis_core.team_session_census": 1,
     "aegis_core.team_session_custody": 1,
     "aegis_core.team_session_stop": 1,
