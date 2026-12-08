@@ -68,24 +68,23 @@ def descriptor_supported():
     return storage.confined_descriptor_supported()
 
 
-def _shown(value):
-    if type(value) is _QueueLabel:
-        # Redact each source field before adding the label's punctuation. The
-        # generated colon must not turn an ordinary id such as BL-AUTH into a
-        # credential assignment and redact its separately validated title.
-        label = _shown(value.identifier) + ": " + _shown(value.title)
-        lane = _shown(value.lane)
-        if lane is not None:
-            label = lane + " [" + label + "]"
-        return primitives.sanitize_display(label, max_len=MAX_TEXT)
+def _shown(value, memo=None):
     if type(value) is str:
+        if memo is not None and value in memo:
+            return memo[value]
         clean = primitives.sanitize_display(value, max_len=None)
-        return primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        shown = primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        if memo is not None and len(memo) < MAX_JSON_NODES:
+            memo[value] = shown
+        return shown
+    if type(value) is _QueueLabel:
+        # Screen fields before adding punctuation that could look like credentials.
+        label = f"{_shown(value.identifier, memo)}: {_shown(value.title, memo)}"
+        lane = _shown(value.lane, memo)
+        return primitives.sanitize_display(f"{lane} [{label}]" if lane is not None else label, max_len=MAX_TEXT)
     if type(value) is dict:
-        return {_shown(key): _shown(item) for key, item in value.items()}
-    if type(value) in (array, tuple):
-        return [_shown(item) for item in value]
-    return value
+        return {_shown(key, memo): _shown(item, memo) for key, item in value.items()}
+    return [_shown(item, memo) for item in value] if type(value) in (array, tuple) else value
 
 
 def _require(condition, reason="invalid_item"):
@@ -879,6 +878,7 @@ def _arguments(verb, valid_clock, caller, arguments):
 
 def _project(payload, error=None):
     """Render the fixed envelope after an operation or its documented refusal."""
+    memo = {}
     if isinstance(error, (QueueRefusal, team_claims.ClaimRefusal)):
         payload.update(refused=True, status="refused", reason=error.reason, next_action=_NEXT[error.reason],
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
@@ -887,7 +887,7 @@ def _project(payload, error=None):
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
             # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload), "next_action": error.next_action}
+            return {**_shown(payload, memo), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (
@@ -895,7 +895,7 @@ def _project(payload, error=None):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:
         payload.update(refused=True, status="refused", reason="queue_io_unavailable", next_action=_NEXT["queue_io_unavailable"], exit_code=1)
-    return _shown(payload)
+    return _shown(payload, memo)
 
 
 def _run(root, verb, now=None, caller=None, **arguments):
