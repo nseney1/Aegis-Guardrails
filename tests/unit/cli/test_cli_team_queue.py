@@ -1118,6 +1118,52 @@ def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, c
     assert run(capsys, workspace, *arguments)[1]["reason"] == "stale_revision"
 
 
+def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys, monkeypatch):
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    branch = "study/shared"
+    holders = (("alpha", branch), ("beta", branch), ("gamma", "Different keeper"))
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    for lane, holder in holders:
+        team.claim(workspace, lane, [f"src/{lane}/**"], owner=holder, now=100, ttl_s=20)
+    arguments = ["claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer", "--branch", branch]
+    command = shlex.join(["aegis", "team", "queue", *arguments, "--ttl", "3600"])
+    advice = "Wait for the foreign repository lease to expire or be released."
+    expected = [
+        {"refused": True, "reason": "foreign_lease", "next_action": advice,
+         "lane": lane, "holder": holder, "expires_at": 120, "readable": True}
+        for lane, holder in holders
+    ]
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    seen = []
+    redact = team_queue.redact_command_secrets
+    reject_command = False
+
+    def screen(value):
+        if value in (branch, "Different keeper", "holder", advice, command):
+            seen.append(value)
+        if reject_command and value == command:
+            return "[redacted]"
+        return redact(value)
+
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
+    for action in (command, "Retry the claim with the current revision after the covering leases clear."):
+        code, result = run(capsys, workspace, *arguments)
+        assert code == 1 and (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
+        assert result["wait_until"] == 120 and result["next_action"] == action
+        assert json.dumps(result["blockers"]) == json.dumps(expected)
+        assert queue_file.read_bytes() == before
+        # The branch is screened separately for command construction and blocker display.
+        assert seen.count(branch) == 2
+        assert {value: seen.count(value) for value in ("Different keeper", "holder", advice, command)} == {
+            "Different keeper": 1, "holder": 1, advice: 1, command: 1,
+        }
+        seen.clear()
+        reject_command = True
+
+
 def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
     root = workspace
     scope = "tiles/ridge.txt"
