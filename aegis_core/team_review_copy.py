@@ -30,6 +30,7 @@ SIDES = ("base", "candidate")
 GIT_TIMEOUT_SECONDS = 300
 SCAFFOLD_TIMEOUT_SECONDS = 60
 CHUNK_BYTES = 1048576
+_LISTING_BLOCK_BYTES = 64 * 1024
 MAX_PROBLEMS = 100
 MAX_OBJECT_BYTES = 64 * 1024 * 1024
 MAX_SIDE_BYTES = 512 * 1024 * 1024
@@ -471,19 +472,25 @@ def _export_side(repository, pending_fd, side, entries, env, program, deadline):
                 rows.append({"path": path, "mode": mode, **payload})
             del blobs
     return rows
-def _listing_payload(rows):
-    chunks, total = [], 0
-    for row in rows:
-        line = (json.dumps(row, sort_keys=True) + "\n").encode("ascii")
-        total += len(line)
-        if total > MAX_LISTING_BYTES:
-            raise ReviewRefusal("limit_exceeded")
-        chunks.append(line)
-    return b"".join(chunks)
 def _store_listing(dir_fd, side, rows):
-    payload = _listing_payload(rows)
-    _write_named(dir_fd, side + ".files.jsonl", payload)
-    return hashlib.sha256(payload).hexdigest()
+    digest = hashlib.sha256()
+    block = bytearray()
+    remaining = MAX_LISTING_BYTES
+    with _held(_create_file(side + ".files.jsonl", dir_fd)) as fd:
+        for row in rows:
+            line = (json.dumps(row, sort_keys=True) + "\n").encode("ascii")
+            if len(line) > remaining:
+                raise ReviewRefusal("limit_exceeded")
+            remaining -= len(line)
+            # The validated path fits within one block even at six bytes per escaped byte.
+            if len(block) + len(line) > _LISTING_BLOCK_BYTES:
+                _write_full(fd, block)
+                digest.update(block)
+                block.clear()
+            block.extend(line)
+        _write_full(fd, block)
+        digest.update(block)
+    return digest.hexdigest()
 def _write_named(dir_fd, name, payload):
     with _held(_create_file(name, dir_fd)) as fd:
         _write_full(fd, payload)
