@@ -2,7 +2,7 @@
 
 Aegis connects project rules, checks and evidence. This guide explains those concepts and follows a change through them. It describes the development branch; the [changelog](../CHANGELOG.md) identifies released changes.
 
-Start with the [README](../README.md) for installation. The [reference](reference.md) lists every command and schema; [architecture](architecture.md), [hosts and hooks](hosts-and-hooks.md), and [agent teams](teams.md#on-this-branch) cover their respective setup and implementation boundaries. Model admission is in [model selection](model-selection.md).
+Start with the [README](../README.md) for installation and the [reference](reference.md) for commands and schemas. For Teams, see [installed actions](teams.md#on-this-branch) and [setup and activation limits](teams.md#setup-and-limits-of-each-surface). See [hosts and hooks](hosts-and-hooks.md) for host setup, [model selection](model-selection.md) for admission and [Architecture](architecture.md) for implementation.
 
 ## The loop
 
@@ -495,11 +495,17 @@ Proposal bytes accept sources `insight`, `mine`, `one` and `lint`. Merging propo
 
 ## Git delivery
 
+`aegis team queue` manages [work items](teams.md#queue-work-for-teams). A claim
+supplies scheduling information and starts no agent. Path leases are separate.
+Lane Git delivery and qualification are library operations. Publisher activation
+is still unwired, and automatic landing remains separate work.
+
 The lane Git library keeps worktree snapshots and plans private. A snapshot
 captures the worktree. Merge, pick and revert plans use supplied Git objects, and
 a tested commit uses a supplied tree. Publication updates a ref by
 compare-and-swap. Custody journals the effect before publication, and the merge
-queue checks qualification for the exact landing tree. See
+queue checks qualification for the exact landing tree. See the
+[merge-queue checkpoint contract](architecture.md#git-delivery) and
 [tree-bound qualification](architecture.md#tree-bound-teams-qualification).
 
 Worktree snapshots, supplied-object Git plans and tested commits, the work queue
@@ -507,8 +513,7 @@ and the proposal store are unavailable on Windows. Plans and tested commits skip
 the snapshot check and still require descriptor procfs (`/proc/self/fd`) and
 native Git. Linux subreaper support is required for qualification writes and
 merge-queue admission, candidate preparation, issued checks, landing observation
-and reconciliation. Publisher activation is still unwired, and automatic
-landing remains separate work.
+and reconciliation.
 Processes sharing the trusted owner UID can access owner records despite file
 modes. See [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities).
 
@@ -536,6 +541,7 @@ Flags and defaults for every command are in the [reference](reference.md); this 
 | add or remove a host's pre-tool hook | `aegis hook install --host claude-code` / `aegis hook uninstall --host claude-code` |
 | declare a lane's paths | `aegis team claim LANE --paths 'docs/**'` (`aegis team list` to see leases) |
 | list the team work queue | `aegis team queue list --json` |
+| inspect Teams mail or board health | `aegis team mail doctor` or `aegis team board status` |
 | report rule lint findings | `aegis rule lint` (`aegis rule lint --json` for the report-only payload) |
 | plan or compare container isolation | `aegis team isolation check` |
 | check what a lane changed | `aegis check --lane LANE` (`--base-policy` for the witnessed form) |

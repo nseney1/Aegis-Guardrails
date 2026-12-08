@@ -1645,6 +1645,58 @@ def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypat
     assert claim(arguments)["reason"] == "stale_revision"
 
 
+def test_queue_list_responses_screen_under_their_own_policy(owner_factory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aegis_mcp.tools import execute_tool
+
+    _, _, _, workspace, _ = owner_factory()
+    item = {"title": "Repair cloth", "paths": ["src/**"], "capabilities": [],
+            "hold_until": [{"kind": "milestone", "name": "one"}, {"kind": "milestone", "name": "two"},
+                           {"kind": "owner"}]}
+    assert not team_queue.add(workspace, dict(item, id="CLOTH"), caller="owner")["refused"]
+    advice = "Wait for the coordinator to record the milestone."
+    owner_advice = "Wait for the named actor to record a decision; this condition never self-clears."
+    first_rendered, finish_first = threading.Event(), threading.Event()
+    policy = threading.local()
+    redact = team_queue.redact_command_secrets
+
+    def screen(value):
+        if value == advice:
+            policy.screens += 1
+            if policy.strict:
+                return "[redacted]"
+        if value == owner_advice and not policy.strict:
+            first_rendered.set()
+            assert finish_first.wait(timeout=10)
+        return redact(value)
+
+    def listing(strict):
+        policy.strict, policy.screens = strict, 0
+        result = execute_tool("aegis_team_queue", {"workspace": str(workspace)})
+        return result, policy.screens
+
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(listing, False)
+        try:
+            assert first_rendered.wait(timeout=10)
+            strict_result = pool.submit(listing, True).result(timeout=10)
+        finally:
+            finish_first.set()
+        first_result = first.result(timeout=10)
+
+    for (result, screens), shown in ((first_result, advice), (strict_result, "[redacted]")):
+        assert result["refused"] is False
+        row, = result["items"]
+        assert json.dumps(row["blockers"]) == json.dumps([
+            {"refused": True, "reason": "milestone", "next_action": shown, "milestone": "one"},
+            {"refused": True, "reason": "milestone", "next_action": shown, "milestone": "two"},
+            {"refused": True, "reason": "owner", "next_action": owner_advice},
+        ])
+        assert screens == 1
+
+
 def test_claim_preserves_process_refusal_cleanup_behavior(owner_factory, monkeypatch):
     role, root, path, workspace, _ = owner_factory()
     start_owner()

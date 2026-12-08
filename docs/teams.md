@@ -1,7 +1,8 @@
 # Agent teams
 
-This guide covers repository lanes. Use the [team surface chooser](../README.md#agent-teams)
-for management audit or the source-checkout runtime prototype.
+Use `aegis team claim` to lease paths and `aegis check --lane` to check a lane's changes.
+See [setup and limits](#setup-and-limits-of-each-surface) before claiming queue work,
+activating management audit or starting the source-checkout runtime prototype.
 
 A lane is an agent's worktree and branch. A dispatcher or person assigns paths,
 then checks the lane's committed changes before integration. The lease and lane-check
@@ -11,40 +12,17 @@ exact tree it reviewed. Review verdicts belong in the pull request, not the ledg
 
 ## On this branch
 
-These surfaces are in the tree. This page is the entry; the linked pages are the depth.
-
-| Surface | What you can use | Depth |
+| Task | Installed command or tool | Guide |
 |---|---|---|
-| Repository lanes | `aegis team claim` and `aegis check --lane` | the sections below |
-| Work queue | `aegis team queue` | [Queue work for teams](#queue-work-for-teams) |
+| Repository lanes | `aegis team claim` and `aegis check --lane` | [Claim and finish a lane](#claim-and-finish-a-lane) |
+| Work queue | `aegis team queue list --json` and `aegis team queue claim` | [Queue setup and claims](#queue-work-for-teams) |
 | Model selection | `aegis team model` and the `aegis_team_model` tool; a choice requires an admitted binding | [Model selection](model-selection.md) |
 | Team profile | `aegis team config`, `aegis team doctor` and `aegis team hosts` | [Team profiles](teams-profile.md) |
 | Message codec | `aegis msg` plus `aegis_msg_read` and `aegis_msg_write` | [Delivery over MCP](how-it-works.md#delivery-over-mcp) |
-| Product mailbox | `aegis team mail send` and `aegis team mail read` over `aegis_core.team_mailbox`; `aegis team mail doctor` over `aegis_core.team_mailbox_doctor` | [Mail and board](#mail-and-board) |
-| Team board | `aegis team board` configures, reads and inspects the board over `aegis_core.team_board` | [Mail and board](#mail-and-board) |
+| Product mailbox | `aegis team mail send`, `aegis team mail read` and `aegis team mail doctor` | [Mail and board](#mail-and-board) |
+| Team board | `aegis team board` configures, reads and inspects the board | [Mail and board](#mail-and-board) |
 | Container isolation | `aegis team isolation check` plans from an absolute team-run file or compares an inspection; it does not start a container | [Container isolation](teams-container-isolation.md) |
-| Source pages | `aegis_core.team_source` serves pinned object pages from an owner-selected root; refusals are fixed envelopes | [Architecture](architecture.md#where-to-read-next) |
-| Session wake | `aegis_core.team_session_wake` validates the profile binding and attempts a turn for unread mail | [Session wakes](#session-wakes) |
-| Codex stdio wire | `aegis_core.team_native_wire.ProtocolClient` launches no process; the caller owns and reaps the process and transfers both pipe streams to the client, which closes them on `close()` or a terminal protocol error; cancel through `client.close()` and never close or reuse the streams directly | [Architecture](architecture.md#where-to-read-next) |
-| Workspace ledger | `aegis_core.team_workspace_store` and `aegis_core.team_workspace_display`; `tools/hierarchy_workspace.py` stays outside the wheel | [Architecture](architecture.md#where-to-read-next) |
-| Session stop | `aegis_core.team_session_stop`, `team_session_census` and `team_session_custody`; a stop signals only a process proven to belong to the recorded session | [Security](../SECURITY.md#teams-trust-model) |
-| Served identity | `aegis_core.model_served.observe_served` records host, model, level, family and a fallback reason; it adds no command | [Model selection](model-selection.md) |
-| Job recipes and packets | `aegis_core.team_jobs_recipes`; validation includes typed `unknown_recipe` and `invalid_packet` refusals and grants no execution authority | [Architecture](architecture.md#where-to-read-next) |
-| Hierarchy runs | `tools/hierarchy_team.py`, outside the installed wheel | [Runtime guide](agent-hierarchies.md) and [prerequisites](hierarchy-team.md#prerequisites) |
-| Git delivery | snapshots, plans, compare-and-swap publishing and qualification as libraries. Publisher activation is still unwired. | [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities) |
-| Proposals and lint | proposal records, including source `mine`; `aegis rule lint` reports and exits 0 | [Proposals and rule lint](how-it-works.md#proposals-and-rule-lint) |
-| Supervisor | profile-driven pauses and backoff | [Supervisor profile](teams-supervisor.md) |
-
-Worktree snapshots, supplied-object Git plans and tested commits, the work queue
-and the proposal store are unavailable on Windows. Plans and tested commits skip
-the snapshot check and still require descriptor procfs (`/proc/self/fd`) and
-native Git. Linux subreaper support is required for qualification writes and
-merge-queue admission, candidate preparation, issued checks, landing observation
-and reconciliation. Automatic landing remains separate work.
-Processes sharing the trusted owner UID can access owner records despite file
-modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
-
-`tools/hierarchy_templates/` is outside the wheel. The wheel includes `job-recipes.json` and `role-registry.json` under `aegis_core/team_templates/`. `team_roles.registry` reads the role registry. An `invalid_registry` refusal keeps that reason; a missing field, a field type or routes puts the matching repair in `next_action`. [Absorption](teams-absorption.md) describes the package boundary for templates that are not moved yet.
+| Proposals and lint | `aegis rule lint` reports and exits 0. Proposal records include source `mine`. | [Proposals and rule lint](how-it-works.md#proposals-and-rule-lint) |
 
 ## Setup and limits of each surface
 
@@ -52,6 +30,10 @@ modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
 the installed CLI. Leases supply cooperative conflict information; these commands
 do not launch agents or reserve runtime capacity. The sections below cover lane
 setup, checks and lease operations.
+
+**Work queue** setup starts by declaring the lane in `.aegis/team.json` and
+establishing a separate path lease. Claims grant no execution authority and start
+no agent. See [queue prerequisites and commands](#queue-work-for-teams).
 
 **Management audit** uses `aegis workspace` from the reviewed, source-pinned
 prototype CLI, with a separate manager registration and owner-approved policy
@@ -62,22 +44,31 @@ authority and no native Teams enforcement. Follow the
 **Runtime team tools** are a source-checkout prototype; `tools/hierarchy_team.py`
 is outside the installed wheel. Team runs need Linux, Python 3.9+, Git, `bwrap`,
 the selected host CLI and a dedicated host login. They set up runs, start and stop
-supported CLI sessions, and inspect run status. Fixed start failures are
-recorded as `failed_to_start` or `start_incomplete`, with the reasons in the
-[runtime guide](agent-hierarchies.md#start-resume-and-stop-sessions). The job
-runner calls `check_settlement_processes` on settlement and recovery before it
-treats a stopped job as finished, and refuses while the recorded process group
-still has members. The small-change dispatcher calls `check_stopped` before it
-accepts a completed retained job. Under a host plan, a handoff checkpoint keeps open-work briefs, the last touching brief, briefs listed in `entries[].briefs`, and the last inherited brief when none qualifies; without a plan, briefs carry forward unchanged. Start with the
-[runtime guide](agent-hierarchies.md) and the
+supported CLI sessions, and inspect run status. Start with the
 [team-run prerequisites and configuration](hierarchy-team.md#prerequisites).
+Fixed start failures are recorded as `failed_to_start` or `start_incomplete`.
+See the [runtime guide](agent-hierarchies.md#start-resume-and-stop-sessions) for reasons.
+
+**Git delivery** provides snapshots, plans, compare-and-swap publishing and
+qualification as libraries. Publisher activation is still unwired. Automatic
+landing remains separate work. See [Architecture](architecture.md#git-delivery)
+for the merge-queue checkpoint and publisher contract.
+
+Worktree snapshots, supplied-object Git plans and tested commits, the work queue
+and the proposal store are unavailable on Windows. Plans and tested commits skip
+the snapshot check and still require descriptor procfs (`/proc/self/fd`) and
+native Git. Linux subreaper support is required for qualification writes and
+merge-queue admission, candidate preparation, issued checks, landing observation
+and reconciliation. See [Teams platform capabilities](architecture.md#teams-platform-capabilities).
+Processes sharing the trusted owner UID can access owner records despite file
+modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
 
 ### Mail and board
 
-`aegis team mail send` publishes a request, `aegis team mail read` reads a
-bounded page, and `aegis team mail doctor` inspects mailbox health without
-writes. The doctor is `aegis_core.team_mailbox_doctor`, folded into that command;
-it is not a separate tool. `aegis team doctor` checks the team profile. `aegis team board` can
+`aegis team mail send` publishes a request and `aegis team mail read` reads a
+bounded page. Both use `aegis_core.team_mailbox`. `aegis team mail doctor` uses
+`aegis_core.team_mailbox_doctor` to inspect mailbox health without writes.
+`aegis team doctor` checks the team profile. `aegis team board` can
 configure channels and access, read pages and inspect board health through
 `aegis_core.team_board`. See the
 [mail](reference.md#aegis-team-mail) and [board](reference.md#aegis-team-board)
@@ -89,14 +80,6 @@ includes `O_NOFOLLOW`, `O_DIRECTORY`, descriptor-relative `open`, `mkdir`,
 After successful argument parsing and workspace resolution, missing descriptor
 support yields `unsupported_platform` for mail send, mail read and every board
 command, and `MD_PLATFORM` for mail doctor. A malformed option before `mail` or `board` is a fixed usage refusal (exit 2) and does not echo the caller's tokens. A board write waits up to 5.0 seconds for the board lock, then refuses `busy` if the lock is still held. A post or disposition refuses `rate_limited` when that endpoint already has 30 actions in the last 60 seconds: the refusal tells the caller to wait for the window and writes nothing.
-
-### Session wakes
-
-`aegis_core.team_session_wake.wake` refuses a mismatched profile with
-`binding_mismatch` before starting a turn. With a valid profile, an empty inbox
-returns `nothing_unread` and a dry run with unread mail returns `dry_run`. An
-actual wake with unread mail on a supported platform refuses with `busy` if
-the endpoint is already claimed. See [Security](../SECURITY.md#repository-trust).
 
 ## Claim and finish a lane
 
@@ -711,3 +694,34 @@ Lease operations and lane checks write operational events. Events cannot award
 fitness or compliance credit, and CI-runner events disappear unless uploaded.
 For storage paths see [how Aegis works](how-it-works.md); for every team command and
 flag see the [reference](reference.md).
+
+## Core libraries and runtime tools
+
+- [Architecture](architecture.md#where-to-read-next) describes pinned source pages,
+  the workspace ledger, and pipe ownership and cancellation in the Codex stdio
+  client. The client launches no process. See [Security](../SECURITY.md#teams-trust-model)
+  for frame authentication and the process custody required to stop a session.
+- [Model selection](model-selection.md) explains how `aegis_core.model_served.observe_served`
+  records the served host, model, level, family and fallback reason. It adds no command.
+- `aegis_core.team_jobs_recipes` validates recipes and packets. Its typed refusals
+  include `unknown_recipe` and `invalid_packet`. Validation grants no execution authority.
+- The [runtime guide](agent-hierarchies.md#replace-a-hostsession) describes which
+  briefs a host-plan handoff checkpoint keeps and how briefs carry forward
+  unchanged without a host plan. [Architecture](architecture.md#where-to-read-next)
+  covers stopped-process checks during job settlement and recovery.
+- The [supervisor profile](teams-supervisor.md) configures pauses and backoff.
+
+`tools/hierarchy_templates/` is outside the wheel. The wheel includes
+`job-recipes.json` and `role-registry.json` under `aegis_core/team_templates/`.
+`team_roles.registry` reads the role registry. An `invalid_registry` refusal
+keeps that reason. Missing fields, field types and routes have matching repairs
+in `next_action`. See [Absorption](teams-absorption.md) for the remaining templates.
+
+### Session wakes
+
+`aegis_core.team_session_wake.wake` validates the profile binding before
+attempting a turn for unread mail. A mismatch yields `binding_mismatch`. With
+a valid profile, an empty inbox returns `nothing_unread` and a dry run with
+unread mail returns `dry_run`. An actual wake with unread mail on a supported
+platform refuses with `busy` if the endpoint is already claimed. See
+[Security](../SECURITY.md#repository-trust).

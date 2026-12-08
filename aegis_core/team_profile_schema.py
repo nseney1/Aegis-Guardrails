@@ -10,7 +10,10 @@ import os
 from pathlib import Path
 import re
 
-__all__ = ["SupervisorError", "validate_input"]
+__all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "SupervisorError", "route_policy_schema", "validate_input"]
+
+MAX_ROUTE_TIERS = 32
+MAX_ROUTE_TIMESTAMP = 253402300799  # Last second representable as an RFC3339 UTC date.
 
 _IDENT = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _NATIVE_PATH_TYPE = type(Path())
@@ -96,6 +99,38 @@ def _field_schema(schema, path):
             return None
         schema = child
     return schema
+
+
+def route_policy_schema(object_schema, array, mapping, identifier, window, chain_limit):
+    """Bound and close the profile spelling before binding and route validation."""
+    model = {"type": "string", "maxLength": 128, "pattern": r"[A-Za-z0-9_.-]+"}
+    timestamp = {"type": "integer", "minimum": 0, "maximum": MAX_ROUTE_TIMESTAMP}
+    levels = {"type": ["string", "null"], "maxLength": 64, "pattern": identifier["pattern"]}
+    bindings = object_schema({
+        "schema": {"type": "string", "enum": ["aegis.model-bindings/v1"]},
+        "roles": array(object_schema({
+            "kind": identifier, "model_class": identifier,
+            "band": object_schema(dict.fromkeys(("floor", "default", "ceiling"), identifier)),
+        }), 5),
+        "hosts": array(object_schema({
+            "host": identifier, "class": identifier, "model": model,
+            "levels": mapping(levels, 6), "admission": mapping(identifier, 6),
+            "effort_encoding": identifier, "served_aliases": array(model, 64), "host_status": identifier,
+        }), 64),
+    })
+    return object_schema({
+        "bindings": bindings,
+        "aliases": mapping(identifier, MAX_ROUTE_TIERS),
+        "tiers": array(object_schema({
+            "name": identifier, "host": identifier, "class": identifier, "effort": identifier,
+            "window": {"type": "string", "maxLength": 10, "pattern": window},
+            "weight": {"type": "number", "minimum": 0, "maximum": 1000000},
+        }), MAX_ROUTE_TIERS),
+        "chains": mapping(array(identifier, chain_limit), MAX_ROUTE_TIERS),
+        "overrides": array(object_schema({
+            "role": identifier, "tier": identifier, "starts_at": timestamp, "expires_at": timestamp,
+        }), MAX_ROUTE_TIERS),
+    })
 
 
 def _provenance_input(records, schema, layer, registry_fields):

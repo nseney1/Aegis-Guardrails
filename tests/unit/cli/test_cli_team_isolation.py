@@ -577,6 +577,33 @@ def test_invalid_cli_inspection_does_not_observe_or_spawn(store, capsys, monkeyp
         1, {"status": "mismatch", "mismatches": ["inspect"]})
 
 
+def test_cli_wrong_shape_inspection_can_be_repaired(mount_inputs, capsys, monkeypatch):
+    store = mount_inputs
+    config, image = container_inputs(store)
+    matching = _matching_container_document(store, config, capsys)
+    actual = store / "inspect.json"
+    actual.write_bytes(b"[]")
+    arguments = ("--config", str(config), "--inspect", str(actual))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("wrong inspection shape reached observation or image inspection")
+
+    observer = adapter.observe
+    monkeypatch.setattr(adapter, "observe", unexpected)
+    monkeypatch.setattr(adapter, "inspect_image", unexpected)
+    assert invoke(store, capsys, *arguments) == (1, {"status": "mismatch", "mismatches": ["inspect"]})
+
+    monkeypatch.setattr(adapter, "observe", observer)
+    actual.write_bytes(matching)
+
+    def inspector(argv, *, workspace):
+        assert argv == ["docker", "image", "inspect", image]
+        return _image_document(image)
+
+    monkeypatch.setattr(adapter, "inspect_image", inspector)
+    _assert_verified(store, capsys, arguments)
+
+
 def test_engine_lookup_refuses_shared_writable_path(engine_store):
     store = engine_store
     workspace = store / "workspace"
@@ -1492,6 +1519,8 @@ def test_display_memo_does_not_persist_across_failure_retry_or_policy_change(cap
 
 def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
     """Concurrent renders keep independent per-render memos with zero cross-thread leakage."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     cases = [
         "safe-unicode",
         "sensitive-original",
@@ -1504,35 +1533,52 @@ def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
     local = threading.local()
 
     def thread_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        if not local.calls:
+            local.rendezvous()
         local.calls.append(value)
-        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+        return local.screen(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
 
     monkeypatch.setattr(adapter, "receipt_value", thread_spy)
-    barrier = threading.Barrier(len(cases))
-    results = {}
 
-    def worker(case_name):
-        payload, expected_body, _ = _display_matrix_case(case_name)
-        local.calls = []
-        try:
-            barrier.wait(timeout=10)
-            shown = adapter._display(payload)
-            results[case_name] = (shown, expected_body, list(local.calls))
-        except BaseException as exc:
-            results[case_name] = exc
+    def render_pair(payload, *, screen=real_receipt_value, second=adapter._display, timeout=10):
+        barrier = threading.Barrier(2)
 
-    threads = [threading.Thread(target=worker, args=(name,), name=name) for name in cases]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-    assert [thread.is_alive() for thread in threads] == [False] * len(cases)
+        def rendezvous():
+            barrier.wait(timeout=timeout)
+
+        def worker(display):
+            local.calls = []
+            local.rendezvous = rendezvous
+            local.screen = screen
+            shown = display(payload)
+            return shown, local.calls
+
+        # Executor shutdown drains both workers before fixture teardown, even on error.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker, display) for display in (adapter._display, second)]
+            return [future.result() for future in as_completed(futures)]
+
+    payload, _, _ = _display_matrix_case(cases[0])
+    failed_workers = []
+
+    def fail_screening(*args, **kwargs):
+        failed_workers.append(threading.current_thread())
+        raise RuntimeError("synthetic-concurrent-screening-failure")
+
+    with pytest.raises(RuntimeError, match="^synthetic-concurrent-screening-failure$"):
+        render_pair(payload, screen=fail_screening)
+    assert len(failed_workers) == 2 and all(not worker.is_alive() for worker in failed_workers)
+
+    with pytest.raises(threading.BrokenBarrierError):
+        render_pair(payload, second=lambda _payload: None, timeout=0)
+
     for name in cases:
-        outcome = results[name]
-        assert not isinstance(outcome, BaseException), outcome
-        shown, expected_body, seen = outcome
-        assert shown == expected_body
-        assert len(seen) > 0 and len(seen) == len(set(seen))
+        payload, expected_body, _ = _display_matrix_case(name)
+        first, second = render_pair(payload)
+        for shown, seen in (first, second):
+            assert shown == expected_body
+            assert len(seen) > 0 and len(seen) == len(set(seen))
+        assert first[1] == second[1]
 
 
 @pytest.mark.parametrize("kind", ["safe-unicode", "sensitive-original", "sensitive-normalized"])
