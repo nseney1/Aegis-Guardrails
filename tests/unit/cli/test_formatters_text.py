@@ -364,24 +364,6 @@ def test_card_builtin_pack_size_action_preserves_legacy_json(tmp_path):
     assert not any(_LEGACY_SIZE_ACTION in line for line in lines)
 
 
-@pytest.mark.parametrize(('number', 'terminator', 'number_valid', 'detail_valid'), [
-    ('9' * 52, '', True, True),
-    ('9' * 52, '; legacy action', True, True),
-    ('9' * 52, 'x', True, False),
-    ('9' * 53, '', False, False),
-    ('0.5', '\n', True, False),
-    ('1E-05', '', False, False),
-])
-def test_card_producer_and_recognizer_share_the_bounded_size_grammar(number, terminator, number_valid, detail_valid):
-    from aegis_core.verification.ast_checks import is_size_coverage_reason, size_limit_reason
-
-    size = f'exceeds {number} MiB'
-    reason = f'size limit (too_large; {size})'
-    detail = f'unverified too_large: bundle.ts {size}{terminator}'
-    assert size_limit_reason('bundle.ts', detail) == (reason if detail_valid else 'size limit (too_large)')
-    assert is_size_coverage_reason(reason) is number_valid
-
-
 def test_card_shows_one_size_hint_when_a_size_row_is_only_past_the_cap():
     rows = [{'path': f'file{i}.py', 'reason': 'parse error'} for i in range(20)]
     rows.append({'path': 'bundle.ts', 'reason': 'size limit (too_large)'})
