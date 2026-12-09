@@ -776,8 +776,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     return result
 
 
-def _unclaim(root, state, moment, caller, arguments, covering, warn_metrics):
-    original = _queue_bytes(root)
+def _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics):
     def restore():
         _publish(root, state, raw=original)
     try:
@@ -823,7 +822,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             root = _root(root)
             stack.enter_context(locked(root, timeout=5.0))
             stack.enter_context(team_writer_binding.claim_exclusion(root, validated_workspace=True))
-            state = _state(root)
+            state, original = _state(root, with_bytes=True)
             covering = team_claims.check_writer(root, state, arguments["identifier"],
                                                 arguments["lane"], arguments["writer_stopped"])
         except team_claims.ClaimRefusal:
@@ -834,7 +833,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             raise
         if input_error is not None:
             raise input_error
-        return _unclaim(root, state, moment, caller, arguments, covering, warn_metrics)
+        return _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics)
 
 
 def _arguments(verb, valid_clock, caller, arguments):
@@ -913,7 +912,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
         root = _root(root)
         with locked(root, timeout=5.0) if write else nullcontext(), (
                 team_writer_binding.claim_exclusion(root, validated_workspace=True) if verb == "claim" else nullcontext()):
-            state, original = _state(root, with_bytes=True)
+            state, original = _state(root, with_bytes=True) if verb == "claim" else (_state(root), None)
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
             if verb == "compact":
