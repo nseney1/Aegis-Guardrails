@@ -1059,9 +1059,20 @@ _MERGE_COMMANDS = (
 
 
 @pytest.fixture
+def oversized_launcher_environment():
+    entries = {f"AEGIS_TEST_LAUNCHER_{index}": "fixture" for index in range(513)}
+    with _temporary_environment(*entries):
+        os.environ.update(entries)
+        yield
+
+
+@pytest.fixture
 def merge_preflight(source, repo, monkeypatch):
     left, right, unrelated, bases = _merge_graph(repo)
     has_check_attr_source = _check_attr_source_supported(repo)
+    startup = {}
+    if os.name == "nt":
+        startup = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
     state = local()
     both_entered = Barrier(2, timeout=10)
     rows, oid = source._rows, source._OID
@@ -1110,8 +1121,11 @@ def merge_preflight(source, repo, monkeypatch):
         result = gitsafe.run(argv, checkout, timeout=timeout, stdin=stdin)
         return result.returncode, result.stdout
 
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ=startup)
+
     api = source.JobSource(run=run, object_read_argv=team_git.object_read_argv,
-                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
                            program=shutil.which("git"))
 
     def preflight(commit=left, merge=right, *, expire_at=None, cost=0, overrides=None,
@@ -1250,6 +1264,15 @@ def test_merge_preflight_times_out_at_git_read_and_retries(source, merge_preflig
     assert preflight.run() is None
 
 
+def test_merge_preflight_reaches_git_read_with_oversized_launcher_environment(
+        oversized_launcher_environment, source, merge_preflight):
+    preflight = merge_preflight
+    with refused(source, "git_timeout"):
+        preflight.run(expire_at="diff-tree")
+    assert preflight.state.calls[-1][0] == "diff-tree"
+    assert preflight.run() is None
+
+
 @pytest.mark.parametrize("phase,reason", [
     ("merge-base", "git_protocol"),
     ("ls-tree", "submodule"),
@@ -1345,8 +1368,11 @@ def distinct_merge_paths(source, tmp_path, monkeypatch):
         return 0, (b"a\0filter\0unspecified\0a\0merge\0text\0"
                    b"z\0filter\0unspecified\0z\0merge\0text\0")
 
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ={})
+
     api = source.JobSource(run=run, object_read_argv=lambda *args: args,
-                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
                            program=sys.executable)
 
     def preflight(first, second, *, expire=False, concurrent=False):
@@ -1376,6 +1402,16 @@ def test_merge_preflight_validates_each_distinct_path_once(
     with refused(source, reason):
         preflight.run(first, second, expire=expire)
     assert preflight.state.validations == validations
+    assert preflight.state.attributes == []
+    preflight.admit(b"z\0a\0")
+
+
+def test_distinct_merge_paths_reaches_second_diff_with_oversized_launcher_environment(
+        oversized_launcher_environment, source, distinct_merge_paths):
+    preflight = distinct_merge_paths
+    with refused(source, "git_timeout"):
+        preflight.run(b"z\0a\0", b"z\0", expire=True)
+    assert preflight.state.read_second_diff
     assert preflight.state.attributes == []
     preflight.admit(b"z\0a\0")
 
