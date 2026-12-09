@@ -284,20 +284,29 @@ def test_owner_report_retries_after_config_component_swap(config_component, monk
     _assert_reports(workspace)
 
 
-def test_concurrent_owner_reports_are_independent(owner_config):
+def test_concurrent_owner_reports_are_independent(owner_config, monkeypatch):
     _source, workspace, _home = owner_config
     def read():
         return config.load_report_config(str(workspace), _READER, _HOST)
 
     baseline = read()
+    mutable = read()
+    validating = Barrier(2, timeout=2)
+
+    def validate(document, *, vocabulary, hosts):
+        validating.wait()
+        return capability.capability_report(document, vocabulary=vocabulary, hosts=hosts)
+
+    monkeypatch.setattr(config, "team_isolation_capability",
+                        SimpleNamespace(capability_report=validate, REFUSALS=capability.REFUSALS))
     with ThreadPoolExecutor(max_workers=4) as pool:
         readings = [pool.submit(read) for _ in range(8)]
-        mutable = read()
         mutable.vocabulary["read_tools"].append("Private")
         mutable.vocabulary["decision_reads"]["team_status"].clear()
         mutable.hosts[_HOST]["file_tools"].clear()
         for result in readings:
-            assert result.result(timeout=10) == baseline
+            assert result.result(timeout=2) == baseline
+    monkeypatch.setattr(config, "team_isolation_capability", capability)
     assert read() == baseline
 
 
@@ -341,6 +350,224 @@ def owner_config(tmp_path, monkeypatch):
     source.write_text(raw, encoding="utf-8")
     monkeypatch.setattr(config, "_owner_home", lambda: home)
     return source, workspace, home
+
+
+def test_owner_declaration_refusals_offer_fixed_repairs(owner_config, monkeypatch):
+    source, workspace, home = owner_config
+    corrected = source.read_bytes()
+    version_action = (
+        "Repair the selected owner declaration using the documented v1 JSON object with "
+        "integer version 1 and a workspaces object."
+    )
+    denied_action = (
+        "In the selected role-host profile, add a capability list to prohibited_call_tools "
+        "for every call the role denies."
+    )
+
+    cases = [
+        (b'{"version":', "invalid_document", version_action),
+        (b'{"version": 2, "workspaces": {}}', "invalid_document", version_action),
+        (b'{"' + _MARKER.encode() + b'": 1, "' + _MARKER.encode() + b'": 2}', "ambiguous",
+         "Remove the duplicate key from the selected owner declaration."),
+        (b" " * 131073, "oversized", "Reduce the owner declaration file to at most 128 KiB."),
+        (b"[" * 9, "oversized", "Limit JSON nesting in the owner declaration to 8 levels."),
+        (b"0" * 65, "oversized", "Limit unquoted JSON tokens in the owner declaration to 64 characters."),
+        (b'"' + b"x" * 4097 + b'"', "oversized",
+         "Limit JSON strings in the owner declaration to 4096 units (each escape counts as one)."),
+        (b"[" + b"0," * 256 + b"0]", "oversized",
+         "Limit each JSON array or object in the owner declaration to 256 entries."),
+        (b"[" + (b"[" + b"0," * 255 + b"0],") * 32 + b"[]]", "oversized",
+         "Reduce the number of JSON nodes in the owner declaration to at most 8192."),
+    ]
+
+    def check_refusal(code, command):
+        with pytest.raises(config.ReportConfigRefusal, match="^" + code + "$") as error:
+            config.load_report_config(str(workspace), _READER, _HOST)
+        assert error.value.code == code
+        assert error.value.next_action == {"actor": "operator", "command": command}
+        for private in (_MARKER, str(home), str(workspace)):
+            assert private not in repr(error.value.next_action)
+
+    for raw, code, command in cases:
+        source.write_bytes(raw)
+        check_refusal(code, command)
+
+    declaration = json.loads(corrected)
+    profiles = declaration["workspaces"][str(workspace)]["profiles"]
+    denied = profiles[_READER][_HOST]["prohibited_call_tools"]
+    del denied["merge"]
+    denied["job:run"] = ["mcp:denied/" + _MARKER]
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+    validating = Barrier(2, timeout=2)
+
+    def validate(document, *, vocabulary, hosts):
+        validating.wait()
+        return capability.capability_report(document, vocabulary=vocabulary, hosts=hosts)
+
+    def read_reviewer():
+        check_refusal("uncovered_prohibited_calls", denied_action)
+
+    monkeypatch.setattr(config, "team_isolation_capability",
+                        SimpleNamespace(capability_report=validate, REFUSALS=capability.REFUSALS))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reviewer = pool.submit(read_reviewer)
+        writer = config.load_report_config(str(workspace), _WRITER, _HOST)
+        reviewer.result(timeout=2)
+    monkeypatch.setattr(config, "team_isolation_capability", capability)
+
+    source.write_bytes(corrected)
+    _assert_reports(workspace)
+    assert config.load_report_config(str(workspace), _WRITER, _HOST) == writer
+
+
+_MISSING = object()
+_DENIED_FIELD_ACTION = "Set prohibited_call_tools in the selected role-host profile to an object."
+
+
+@pytest.mark.parametrize("path,value,command", [
+    pytest.param(("profiles", _READER, _HOST, "prohibited_call_tools"), _MISSING, _DENIED_FIELD_ACTION,
+                 id="missing-denied-field"),
+    pytest.param(("profiles", _READER, _HOST, "prohibited_call_tools"), None, _DENIED_FIELD_ACTION,
+                 id="null-denied-field"),
+    pytest.param(("profiles", _READER, _HOST, "prohibited_call_tools"), [_MARKER], _DENIED_FIELD_ACTION,
+                 id="wrong-denied-field-type"),
+    pytest.param((), _MARKER, "Set the selected workspace record to an object with only hosts and profiles.",
+                 id="workspace-record"),
+    pytest.param((_MARKER,), True, "Set the selected workspace record to an object with only hosts and profiles.",
+                 id="workspace-extra-field"),
+    pytest.param(("hosts",), _MARKER, "Set hosts in the selected workspace record to an object.", id="hosts"),
+    pytest.param(("profiles",), _MARKER, "Set profiles in the selected workspace record to an object.", id="profiles"),
+    pytest.param(("profiles", _READER), _MARKER, "Set the selected role entry in profiles to an object keyed by host.",
+                 id="role-entry"),
+    pytest.param(("profiles", _READER, _HOST), _MARKER,
+                 "Set the selected role-host profile to an object with only mcp_tools, prohibited_call_tools, and file_tools.",
+                 id="profile-record"),
+    pytest.param(("profiles", _READER, _HOST, "mcp_tools"), _MARKER,
+                 "Set mcp_tools in the selected role-host profile to an array.", id="mcp-field"),
+    pytest.param(("profiles", _READER, _HOST, "file_tools"), _MARKER,
+                 "Set file_tools in the selected role-host profile to an array or null.", id="file-field"),
+])
+def test_owner_declaration_nested_refusals_point_to_the_failed_boundary(owner_config, path, value, command):
+    source, workspace, home = owner_config
+    corrected = source.read_bytes()
+    declaration = json.loads(corrected)
+    record = declaration["workspaces"]
+    keys = (str(workspace), *path)
+    for key in keys[:-1]:
+        record = record[key]
+    if value is _MISSING:
+        del record[keys[-1]]
+    else:
+        record[keys[-1]] = value
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+
+    with pytest.raises(config.ReportConfigRefusal, match="^invalid_document$") as error:
+        config.load_report_config(str(workspace), _READER, _HOST)
+    assert error.value.code == "invalid_document"
+    assert error.value.next_action == {"actor": "operator", "command": command}
+    for private in (_MARKER, str(home), str(workspace)):
+        assert private not in repr(error.value.next_action)
+
+    source.write_bytes(corrected)
+    _assert_reports(workspace)
+
+
+_PROJECTED_FIELDS = ("mcp_tools", "prohibited_call_tools", "file_tools")
+_UNICODE_FIELDS = {
+    "mcp-item": "mcp_tools",
+    "denied-key": "prohibited_call_tools",
+    "denied-value": "prohibited_call_tools",
+    "file-item": "file_tools",
+}
+_TOP_LEVEL_ACTIONS = {
+    "mcp_tools": "Set mcp_tools in the selected role-host profile to an array.",
+    "prohibited_call_tools": _DENIED_FIELD_ACTION,
+    "file_tools": "Set file_tools in the selected role-host profile to an array or null.",
+}
+_ELEMENT_ACTIONS = {
+    "mcp_tools": "Use strings for the tool labels in mcp_tools in the selected role-host profile.",
+    "prohibited_call_tools": (
+        "Set each prohibited_call_tools entry in the selected role-host profile to an array of capability strings."
+    ),
+    "file_tools": "Use strings for the tool names in file_tools in the selected role-host profile.",
+}
+
+
+def _invalid_profile_value(field, stage):
+    if stage == "type":
+        return _MARKER
+    if field == "prohibited_call_tools":
+        return {"merge": [False]}
+    return [False]
+
+
+def _assert_projected_repair(owner_config, changes, code, command, *, invalid_text=""):
+    source, workspace, home = owner_config
+    corrected = source.read_bytes()
+    declaration = json.loads(corrected)
+    profiles = declaration["workspaces"][str(workspace)]["profiles"][_READER]
+    original = profiles[_HOST]
+    profiles[_HOST] = {**changes, **{key: value for key, value in original.items() if key not in changes}}
+    source.write_text(json.dumps(declaration), encoding="utf-8")
+
+    with pytest.raises(config.ReportConfigRefusal, match="^" + code + "$") as error:
+        config.load_report_config(str(workspace), _READER, _HOST)
+    assert error.value.code == code
+    assert error.value.next_action == {"actor": "operator", "command": command}
+    for private in (_MARKER, str(home), str(workspace), invalid_text):
+        if private:
+            assert private not in error.value.next_action["command"]
+
+    source.write_bytes(corrected)
+    _assert_reports(workspace)
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param("\ud800", id="high"),
+    pytest.param("\udfff", id="low"),
+    pytest.param("\udfff\ud800", id="low-before-high"),
+])
+@pytest.mark.parametrize("location,sibling,stage", [
+    pytest.param(location, sibling, stage, id=f"{location}-{sibling}-{stage}")
+    for location, field in _UNICODE_FIELDS.items()
+    for sibling, stage in [("none", "none"), *(
+        (other, kind) for other in _PROJECTED_FIELDS if other != field for kind in ("type", "elements")
+    )]
+])
+def test_invalid_unicode_advice_names_its_field(owner_config, location, text, sibling, stage):
+    field = _UNICODE_FIELDS[location]
+    invalid = _MARKER + text
+    if location == "denied-key":
+        value = {invalid: ["read"]}
+    elif location == "denied-value":
+        value = {"merge": [invalid]}
+    else:
+        value = [invalid]
+    changes = {sibling: _invalid_profile_value(sibling, stage)} if stage != "none" else {}
+    changes[field] = value
+    command = f"Replace the invalid Unicode character in {field} in the selected role-host profile."
+    _assert_projected_repair(owner_config, changes, "invalid_document", command, invalid_text=text)
+
+
+@pytest.mark.parametrize("field", _PROJECTED_FIELDS)
+@pytest.mark.parametrize("stage", ["type", "elements"])
+def test_no_projected_refusal_gets_generic_advice(owner_config, field, stage):
+    changes = {field: _invalid_profile_value(field, stage)}
+    if stage == "type":
+        code, command = "invalid_document", _TOP_LEVEL_ACTIONS[field]
+    else:
+        code, command = f"invalid_{field}", _ELEMENT_ACTIONS[field]
+    _assert_projected_repair(owner_config, changes, code, command)
+
+
+@pytest.mark.parametrize("first_field,changes", [
+    pytest.param("mcp_tools", {"file_tools": True, "mcp_tools": ["\ud800"]}, id="unicode-before-sibling-type"),
+    pytest.param("file_tools", {"file_tools": ["\udfff"], "mcp_tools": ["\ud800"]}, id="projected-field-order"),
+    pytest.param("mcp_tools", {"mcp_tools": {_MARKER: ["\ud800"]}}, id="unicode-under-wrong-type"),
+])
+def test_projected_refusal_advice_follows_validator_stage_order(owner_config, first_field, changes):
+    command = f"Replace the invalid Unicode character in {first_field} in the selected role-host profile."
+    _assert_projected_repair(owner_config, changes, "invalid_document", command)
 
 
 def test_owner_report_ignores_workspace_config(owner_config):

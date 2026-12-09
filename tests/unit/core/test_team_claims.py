@@ -271,13 +271,13 @@ def test_binding_judgements_share_the_workspace_exclusion(make_store, binding_ho
     else:
         revision, _ = held(make_store)
     writer_root = linked_writer(make_store) if linked else make_store
-    original, attempts = binding.judge, []
+    original, attempts = binding.observe, []
     with ThreadPoolExecutor(max_workers=1) as pool:
         def checked(home, found, summary):
             attempt = pool.submit(binding.bind, binding_home, writer_root, "alpha", os.getpid())
             attempts.append(attempt.result(timeout=5))
             return original(home, found, summary)
-        monkeypatch.setattr(binding, "judge", checked)
+        monkeypatch.setattr(binding, "observe", checked)
         result = unclaim(make_store, revision)
     assert attempts and all((row["status"], row.get("code")) == ("refused", "state_locked") for row in attempts), attempts
     assert result["exit_code"] == 0, result
@@ -445,12 +445,13 @@ def test_binding_verdict_precedes_acknowledgement(make_store, binding_home, monk
     before = path.read_bytes()
     calls = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         calls.append((home, found))
-        return {"state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
-                "reason": verdict, "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
+            "reason": verdict, "leases": summary}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102,
                            caller="owner", writer_stopped=ack)
     expected = ("writer_live" if verdict == "writer_bound" else
@@ -471,16 +472,18 @@ def test_binding_live_refusal_retries_and_concurrent_callers(make_store, monkeyp
     revision, oid = held(make_store)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(unclaim, make_store, revision) for _ in range(2)]
         results = [future.result(timeout=15) for future in pending]
     results.append(unclaim(make_store, revision))
     assert all(row["reason"] == "writer_live" and row["exit_code"] == 1 for row in results), results
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -493,10 +496,11 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
     before = path.read_bytes()
     live = [False]
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         assert found.get("alpha").oid == oid
-        return {"state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
-                "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
+            "leases": summary}}
 
     def publish(root, state, **kwargs):
         if (phase == "before-release" and "unclaim" in state) or (
@@ -504,7 +508,7 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
             live[0] = True
         return original(root, state, **kwargs)
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     monkeypatch.setattr(queue, "_publish", publish)
     result = unclaim(make_store, revision)
     assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
@@ -538,15 +542,17 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
     monkeypatch.setattr(queue, "_publish", original)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     for _ in range(2):
         result = unclaim(make_store, revision)
         assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
         assert path.read_bytes() == before
     assert (team.read_leases(make_store).get("alpha") is None) is released
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -554,7 +560,7 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
 @pytest.mark.parametrize("verdict", [None, {}, {"reason": []}, {"reason": "private-value\ntrailer"}])
 def test_binding_malformed_verdict_is_typed_and_private(make_store, binding_home, monkeypatch, verdict):
     revision, oid = held(make_store)
-    monkeypatch.setattr(binding, "judge", lambda *args: verdict)
+    monkeypatch.setattr(binding, "observe", lambda *args: {"binding": "ready", "verdict": verdict})
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102, caller="owner")
     assert result["reason"] == "bindings_unavailable" and result["exit_code"] == 1, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)
@@ -1762,8 +1768,8 @@ def _refusal_reason(call):
     ("ready", "writer_bound", True, "writer_live"),
     ("ready", "writer_bound", False, "writer_live"),
 ])
-def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
-                                                     stopped, expected):
+def test_verdict_uses_the_paired_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
+                                                  stopped, expected):
     """Absence is remapped only from this call's observation. The lease is reused."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
     seen = []
@@ -1791,8 +1797,8 @@ def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind
     assert len(seen) == 2
 
 
-def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkeypatch):
-    """A replacement judge owns its reason, including a missing config directory."""
+def test_bare_observation_is_not_remapped_from_a_previous_observation(tmp_path, monkeypatch):
+    """A replacement returning a bare verdict supplies no evidence of config absence."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
 
     def observe(user_root, found, summary):
@@ -1801,12 +1807,12 @@ def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkey
 
     monkeypatch.setattr(binding, "observe", observe)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "writer_not_stopped"
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary: {
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary: {
         "state": "unknown", "reason": "bindings_unavailable", "leases": summary})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: {"reason": ("private-value", "trailer")})
+    monkeypatch.setattr(binding, "observe", lambda *args: {"reason": ("private-value", "trailer")})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: None)
+    monkeypatch.setattr(binding, "observe", lambda *args: None)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid, oid]
 
@@ -1824,6 +1830,31 @@ def test_non_string_verdict_is_not_joined_or_treated_as_absence(tmp_path, monkey
         "binding": "no_binding_config", "verdict": {"reason": "private-value\ntrailer"}})
     assert _refusal_reason(lambda: team_claims._check_writer(root, "alpha", oid, False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid]
+
+
+def test_unclaim_pairs_each_verdict_with_only_its_own_binding_evidence(tmp_path, monkeypatch):
+    root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
+    absence = {"binding": "no_binding_config", "verdict": {"reason": "bindings_unavailable"}}
+    outer_results = iter((
+        {"reason": "writer_bound"},
+        {"reason": "bindings_unavailable"},
+        {"binding": "no_binding_config", "verdict": None, "reason": "writer_bound"},
+        absence,
+    ))
+    seen = []
+
+    def observe(home, found, summary):
+        if not found.leases:
+            return absence
+        seen.append(found.leases[0].oid)
+        assert binding.judge(home, team.LeaseSet((), ()), {}) == absence["verdict"]
+        return next(outer_results)
+
+    monkeypatch.setattr(binding, "observe", observe)
+    for stopped, expected in ((True, "writer_live"), (False, "bindings_unavailable"),
+                              (False, "bindings_unavailable"), (False, "writer_not_stopped")):
+        assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", stopped)) == expected
+    assert seen == reads == [oid] * 4
 
 
 def test_unsupported_binding_probe_stays_unavailable(tmp_path, monkeypatch):
@@ -2256,13 +2287,13 @@ def test_repeated_malformed_verdicts_share_one_parsed_lease(make_store, binding_
     reads = _spy_covering_reads(monkeypatch)
     seen = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         seen.append(found.leases[0])
         if defect == "malformed":
-            return ["private-value", "trailer"]
-        return {"reason": ("private-value", "trailer")}
+            return {"binding": "ready", "verdict": ["private-value", "trailer"]}
+        return {"binding": "ready", "verdict": {"reason": ("private-value", "trailer")}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = unclaim(make_store, revision)
     assert result["exit_code"] == 0, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)

@@ -67,10 +67,8 @@ class _CoveringLeases:
 def _writer_verdict(root, lane, oid, covering):
     """Judge only the covering claim, even after its ref was released in recovery.
 
-    Absence is the binding observation ``no_binding_config`` published by the
-    real ``judge``. A storage failure is never treated as a missing config, a
-    replaced ``judge`` keeps the reason it returned, and the object is not read
-    again. A non-string reason is refused before that absence fact is read.
+    Only the verdict paired with ``no_binding_config`` can represent trusted
+    absence. A replacement returning a bare verdict supplies no binding evidence.
     """
     if oid is None:
         return "no_bound_liveness_source"
@@ -79,16 +77,18 @@ def _writer_verdict(root, lane, oid, covering):
         if not isinstance(lease, team.Lease):
             return "bindings_unavailable"
         home = _passwd_home()
-        token = team_writer_binding.observation_token()
-        verdict = team_writer_binding.judge(home, team.LeaseSet((lease,), ()), {})
+        observed = team_writer_binding.observe(home, team.LeaseSet((lease,), ()), {})
+        if type(observed) is not dict:
+            return "bindings_unavailable"
+        paired = "verdict" in observed or "binding" in observed
+        verdict = observed.get("verdict") if paired else observed
         if type(verdict) is not dict:
             return "bindings_unavailable"
         reason = verdict.get("reason")
         if type(reason) is not str:
             return "bindings_unavailable"
-        observed = team_writer_binding.observation_since(token)
-        if (reason == "bindings_unavailable" and type(observed) is dict
-                and observed.get("binding") == "no_binding_config"):
+        kind = observed.get("binding")
+        if reason == "bindings_unavailable" and type(kind) is str and kind == "no_binding_config":
             return "no_bound_liveness_source"
         if reason in _WRITER_REASONS or reason in ("writer_bound", "no_bound_liveness_source"):
             return reason
