@@ -2,6 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 import json
 import multiprocessing
 import os
@@ -1642,6 +1643,59 @@ def test_claim_refuses_publication_drift(make_store, phase, change):
         profile.unlink()
     assert claim(root, revision, "PAINT", branch=branch)["exit_code"] == 0
     assert claim(root, revision, "PAINT", branch=branch)["reason"] == "stale_revision"
+
+
+def test_unclaim_uses_one_locked_queue_read_for_refusal_and_rollback(make_store):
+    from aegis_core import gitsafe
+
+    root = make_store
+    expect = claim(root, add(root))["item"]["revision"]
+    path = storage.state_dir(root) / "team-queue.json"
+    before = (json.dumps(json.loads(path.read_bytes()), indent=2) + "\n").encode("utf-8")
+    path.write_bytes(before)
+    replacement = path.with_suffix(".replacement")
+    reads = []
+
+    @contextmanager
+    def observed_file(workspace, parts):
+        with storage.confined_file(workspace, parts) as handle:
+            yield handle
+        if parts == (".aegis", "state", path.name):
+            reads.append(parts)
+            if replacement.exists():
+                replacement.replace(path)
+
+    def fail_after_publication(workspace, **kwargs):
+        if "unclaim" in json.loads(path.read_bytes()):
+            raise gitsafe.GitError("injected after intent publication")
+        return team.read_leases(workspace, **kwargs)
+
+    def unclaim(identifier):
+        return queue.unclaim(root, identifier, expect=expect, lane="alpha",
+                             writer_stopped=True, caller="owner", now=102)
+
+    storage_proxy = SimpleNamespace(
+        confined_file=observed_file, confined_descriptor_supported=storage.confined_descriptor_supported,
+        ConfinedFileError=storage.ConfinedFileError, LockTimeoutError=storage.LockTimeoutError,
+        state_dir=storage.state_dir,
+    )
+    lease_proxy = SimpleNamespace(**{**vars(team), "read_leases": fail_after_publication})
+    with queue_patch.object(queue, "storage", storage_proxy):
+        missing = unclaim("MISSING")
+        missing_reads = len(reads)
+        assert missing["reason"] == "item_missing"
+        assert path.read_bytes() == before
+
+        reads.clear()
+        replacement.write_bytes(before + b"\n")
+        with queue_patch.object(queue_claims, "team", lease_proxy):
+            interrupted = unclaim("ONE")
+        assert interrupted["reason"] == "queue_io_unavailable"
+        assert path.read_bytes() == before
+        assert len(reads) == missing_reads == 1
+
+    assert not unclaim("ONE")["refused"]
+    assert queue.list(root, now=103)["items"][0]["state"] == "queued"
 
 
 def test_refused_claim_preserves_completed_unclaim_receipt(make_store):
