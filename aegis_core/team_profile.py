@@ -709,6 +709,9 @@ def _resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
         if layer == "flags" and live_run and any(key in document for key in ("preset", "model_settings", "run_config")):
             raise _context(ProfileError("frozen_at_run_start values cannot change on a live run"), layer)
         if layer == "user":
+            if document:
+                # A personal threshold must not repair an invalid repository window.
+                _capacity_complete(result["model_settings"])
             document, user_records = _user_layer(document, result)
         _merge(result, document, origins, layer)
     if "main" not in result["policy"]["landing"]["signature_required_for"]:

@@ -432,6 +432,73 @@ def test_window_threshold_order_refuses_at_the_window_and_user_conflicts_are_ign
     assert preference["reason"] == "threshold preferences conflict with repository"
 
 
+def test_user_capacity_preference_requires_valid_repository_windows():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    base = "model_settings.capacity.primary"
+    target = base + ".thresholds.hold_pct"
+    preference = "model_settings.capacity.codex-cli.thresholds.hold_pct"
+    window_error = (
+        "capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
+        base + ".window_thresholds.7d", "repo", "/".join(profile.REPO_PATH), 1,
+    )
+
+    def repository(hold):
+        return {"model_settings": {"capacity": {"primary": {
+            "thresholds": {"hold_pct": hold}, "window_thresholds": {"7d": {"route_pct": 90}},
+        }}}}
+
+    def user_preference(hold):
+        return {"model_settings": {"capacity": {"codex-cli": {"thresholds": {"hold_pct": hold}}}}}
+
+    def refusal(repo, user=None):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, user=user)
+        error = refused.value
+        return (str(error), error.path, error.layer, error.file, error.exit_code)
+
+    invalid, valid, user = repository(80), repository(92), user_preference(95)
+    before = json.dumps((invalid, valid, user))
+    assert refusal(invalid) == window_error
+    assert refusal(valid, user_preference(101)) == (
+        "value out of range: " + preference, preference, "user", "~/" + "/".join(profile.USER_PATH), 1,
+    )
+    ignored = profile.resolve(repo=valid, user=user_preference(80))["values"]
+    assert (ignored[target]["value"], ignored[target]["layer"]) == (92, "repo")
+    assert ignored["user." + preference]["status"] == "ignored"
+    assert ignored["user." + preference]["reason"] == "threshold preferences conflict with repository"
+
+    gate = Barrier(2, timeout=5)
+
+    def resolve_invalid():
+        gate.wait()
+        for _ in range(2):
+            assert refusal(invalid, user) == window_error
+
+    def resolve_valid():
+        gate.wait()
+        resolved = profile.resolve(repo=valid, user=user)
+        assert profile.resolve(repo=valid, user=user) == resolved
+        values = resolved["values"]
+        assert resolved["profile"]["model_settings"]["capacity"]["primary"]["thresholds"]["hold_pct"] == 95
+        assert values[target] == {
+            "value": 95, "layer": "user", "frozen_at_run_start": True, "path": target.split("."),
+        }
+        assert values["user." + preference] == {
+            "value": 95, "layer": "user", "frozen_at_run_start": True, "status": "applied",
+            "reason": "bound by registered host kind", "applied_to": [target],
+            "applied_paths": [target.split(".")], "path": ["user", *preference.split(".")],
+        }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        invalid_result = pool.submit(resolve_invalid)
+        valid_result = pool.submit(resolve_valid)
+        invalid_result.result(timeout=10)
+        valid_result.result(timeout=10)
+    assert json.dumps((invalid, valid, user)) == before
+
+
 def test_window_thresholds_refuse_an_oversized_map_first():
     path = "model_settings.capacity.primary.window_thresholds"
     with pytest.raises(profile.ProfileError, match="^profile object size limit exceeded$") as refused:
