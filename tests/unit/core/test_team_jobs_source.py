@@ -435,6 +435,91 @@ def test_invalid_status_and_timeout_refuse_then_retry(source, repo, service):
     assert api.source_digest(repo.path) == legacy.source_digest(str(repo.path))
 
 
+def test_submodule_scans_share_caller_deadline(source, tmp_path, monkeypatch):
+    checkout = make_store(tmp_path)
+    left, right, base = "1" * 40, "2" * 40, "3" * 40
+    normal = b"100644 normal\0"
+    gitlink = b"160000 blocked\0"
+    state = local()
+    both_at_index = Barrier(2, timeout=10)
+    rows = source._rows
+    budget = source._READ_SECONDS
+
+    def observe_rows(raw, *args):
+        index_scan = state.commands[-1:] == ["ls-files"] and not args
+        for row in rows(raw, *args):
+            if index_scan and state.expire == "row" and row.startswith(b"160000 "):
+                state.elapsed = budget
+            yield row
+        if index_scan and state.expire == "completion":
+            state.elapsed = budget
+
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=lambda: state.elapsed))
+    monkeypatch.setattr(source_module, "_rows", observe_rows)
+    monkeypatch.setattr(source_module, "apply_owner_policy", lambda env, *_args, **_options: env)
+
+    def run(_checkout, argv, _env, *, timeout, limit, stdin):
+        command = argv[0]
+        state.commands.append(command)
+        if command in ("status", "config"):
+            state.elapsed += 10
+            return int(command == "config"), b""
+        if command == "rev-parse":
+            return 0, right.encode("ascii") + b"\n"
+        if command == "merge-base":
+            return 0, base.encode("ascii") + b"\n"
+        if command == "ls-files":
+            assert timeout == budget - 10
+            if state.concurrent:
+                both_at_index.wait()
+            if state.expire == "reply":
+                state.elapsed = budget + 1
+            return 0, state.index
+        assert command in ("ls-tree", "diff-tree")
+        return 0, b""
+
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ={})
+
+    api = source.JobSource(run=run, object_read_argv=lambda *args: args,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
+                           program=sys.executable)
+
+    def scan(call, index=b"", *, expire=None, concurrent=False):
+        state.elapsed, state.expire = 0, expire
+        state.index, state.concurrent = index, concurrent
+        state.commands = []
+        return call()
+
+    def witness():
+        return api.uncommitted_content(checkout)
+
+    def preflight():
+        return api.merge_refusals(checkout, left, right)
+
+    clean = ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 0)
+    for call, success in ((witness, clean), (preflight, None)):
+        assert scan(call) == success
+        for phase, index in (("reply", b""), ("row", normal + gitlink), ("completion", normal)):
+            with refused(source, "git_timeout"):
+                scan(call, index, expire=phase)
+            assert state.commands[-1:] == ["ls-files"]
+            assert scan(call) == success
+        with refused(source, "submodule"):
+            scan(call, gitlink)
+
+    def late_witness():
+        with refused(source, "git_timeout"):
+            scan(witness, expire="reply", concurrent=True)
+        assert state.commands[-1:] == ["ls-files"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expired = pool.submit(late_witness)
+        timely = pool.submit(scan, preflight, concurrent=True)
+        expired.result(timeout=10)
+        assert timely.result(timeout=10) is None
+
+
 def test_lost_blob_after_listing_has_no_partial_export(source, repo, service):
     make_store(repo.path)
     api, reads = service
