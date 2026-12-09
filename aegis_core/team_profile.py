@@ -631,14 +631,15 @@ def _user_layer(document, repository):
 
 
 def resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
-    """Attribute intrinsic repository defects before evaluating the owner ceiling."""
+    """Check intrinsic repository policy before applying overlays or the owner ceiling."""
+    repository_checked_first = repo is not None and (user is not None or flags is not None)
+    if repository_checked_first:
+        _repository_intrinsic(preset, repo)
     try:
         return _resolve(preset=preset, repo=repo, user=user, flags=flags, live_run=live_run)
     except ProfileError as error:
-        try:
+        if not repository_checked_first:
             _repository_intrinsic(preset, repo)
-        except ProfileError as repository_error:
-            raise _context(repository_error, "repo") from None
         try:
             _resolve(preset=preset, repo=repo, user=user)
         except ProfileError as user_error:
@@ -709,9 +710,6 @@ def _resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
         if layer == "flags" and live_run and any(key in document for key in ("preset", "model_settings", "run_config")):
             raise _context(ProfileError("frozen_at_run_start values cannot change on a live run"), layer)
         if layer == "user":
-            if document:
-                # A personal threshold must not repair an invalid repository window.
-                _capacity_complete(result["model_settings"])
             document, user_records = _user_layer(document, result)
         _merge(result, document, origins, layer)
     if "main" not in result["policy"]["landing"]["signature_required_for"]:
