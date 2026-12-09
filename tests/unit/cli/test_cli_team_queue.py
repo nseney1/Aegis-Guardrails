@@ -2564,8 +2564,10 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         elif case in BOUND_WRITER_REFUSALS:
             reason = "writer_bound" if case == "writer_live" else case
             state = "dead" if case in ("writer_absent", "writer_replaced") else "unknown"
-            monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                                {"state": state, "reason": reason, "leases": summary})
+            kind = "storage_unsafe" if case == "bindings_unavailable" else "ready"
+            monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                                {"binding": kind, "verdict": {
+                                    "state": state, "reason": reason, "leases": summary}})
         elif case == "queue_lock_timeout":
             def refuse_lock(*args, **options):
                 raise storage.LockTimeoutError("boundary unavailable")
@@ -2623,7 +2625,15 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         elif case == "workspace":
             root = root.parent / "missing"
     if case == "no_bound_liveness_source":
-        binding_token = binding.observation_token()
+        observations = []
+        real_observe = binding.observe
+
+        def capture_observation(home, found, summary):
+            observed = real_observe(home, found, summary)
+            observations.append(observed)
+            return observed
+
+        monkeypatch.setattr(binding, "observe", capture_observation)
     capsys.readouterr()
     if family == "core-model":
         history = root / argv[argv.index("--history") + 1]
@@ -2672,7 +2682,7 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         assert code != 0, (family, verb, case, stdout, stderr)
     golden_case = case
     if case == "no_bound_liveness_source":
-        observed = binding.observation_since(binding_token)
+        observed = observations[-1] if observations else None
         assert observed is not None and observed["binding"] == "no_binding_config", observed
         golden_case = "writer_not_stopped"
     key = "/".join((family, verb, golden_case, mode))
