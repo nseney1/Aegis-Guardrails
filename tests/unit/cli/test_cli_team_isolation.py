@@ -1255,12 +1255,14 @@ def _display_matrix_case(case):
     if case == "safe-unicode":
         nfd = "/work/cafe\u0301\uff0crun"
         nfc = "/work/caf\u00e9"
+        decomposed = "/work/cafe\u0301"
         normalized = unicodedata.normalize("NFKC", nfd)
         payload = {
             "status": "ok", "mode": "container", "run": nfd, "isolation": base_isolation,
             "mounts": [
                 {"source": nfd, "destination": nfd, "rw": True},
                 {"source": nfc, "destination": nfc, "rw": False},
+                {"source": decomposed, "destination": decomposed, "rw": False},
                 {"source": normalized, "destination": normalized, "rw": False},
             ],
             "create_argv": [
@@ -1451,6 +1453,7 @@ def test_display_emit_matrix_reuses_per_render_and_matches_baseline(capsys, monk
         assert limit == max(4096, len(spelling))
     if case == "safe-unicode":
         assert seen_spellings.count("/work/caf\u00e9") == 1
+        assert seen_spellings.count("/work/cafe\u0301") == 1
         assert seen_spellings.count("/work/cafe\u0301\uff0crun") == 1
         assert seen_spellings.count("/work/caf\u00e9,run") == 1
     elif case == "repeated-keys-and-argv":
@@ -1593,7 +1596,7 @@ def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, 
     else:
         source_name = "\uff47\uff48\uff50_" + "a" * 36
     config, _ = container_inputs(store, source_name=source_name)
-    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301"]
+    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301-extra"]
     for folder in extras:
         folder.mkdir()
     body = json.loads(config.read_text(encoding="utf-8"))
@@ -1622,6 +1625,7 @@ def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, 
     for repeated in ("source", "destination", "rw", "--mount", "--env"):
         assert runs[0].count(repeated) == 1
     plan = json.loads(rendered[0]) if output == "--json" else json.loads(rendered[0].splitlines()[1])
+    assert {str(folder) for folder in extras} <= {row["source"] for row in plan["mounts"]}
     if kind == "safe-unicode":
         assert "create_argv_display_only" not in plan
         assert str(store / source_name) in [row["source"] for row in plan["mounts"]]
