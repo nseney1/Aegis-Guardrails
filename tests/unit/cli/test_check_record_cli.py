@@ -230,7 +230,61 @@ def test_record_with_incomplete_retry_history_suppresses_reporting(tmp_path, cap
     assert rc == 0 and doc["check"]["passed"] is True and doc["check"]["run_ordinal"] == 2
     assert doc["qualification"]["code"] == "evidence_unavailable"
     assert "aegis_report_outcome" not in doc["qualification"]["next_action"]
+    assert doc["qualification"]["next_action"] == (
+        "Inspect the witness ledger and its read diagnostics before retrying `aegis status`."
+    )
     assert len(hv.rows_of(repo.root, "check")) == 2
+
+
+@needs_git
+@pytest.mark.parametrize("defect, action", [
+    ("unreadable", "Inspect the witness ledger and its read diagnostics before retrying `aegis status`."),
+    ("torn", "Retry `aegis status` after the ledger append completes."),
+    ("metadata", "Ask the workspace owner to inspect the recorded check metadata."),
+], ids=["unreadable", "torn", "metadata"])
+def test_record_advises_read_only_recovery_for_unavailable_witness(tmp_path, capsys, monkeypatch, defect, action):
+    from aegis_core.telemetry_engine import ledger
+
+    repo = hv.make_project(tmp_path)
+    hv.use_stub_runner(repo.home.path)
+    repo.write("src/app.py", "def app():\n    return 2\n")
+    path = hv.ledger_path(repo.root)
+    marker = "private history fixture"
+    reads = []
+
+    def observe_unavailable(root):
+        reads.append(root)
+        if defect == "unreadable":
+            return ledger.LedgerView([], error=marker)
+        original = path.read_bytes()
+        if defect == "torn":
+            tail = b'{"v":2,'
+        else:
+            check = hv.rows_of(repo.root, "check")[-1]
+            tail = (json.dumps(dict(check, id="invalid-check-id", head=[marker])) + "\n").encode("ascii")
+        try:
+            with path.open("ab") as stream:
+                stream.write(tail)
+            return ledger.read(root)
+        finally:
+            path.write_bytes(original)
+
+    reader = SimpleNamespace(**vars(ledger))
+    reader.read = observe_unavailable
+    monkeypatch.setattr("aegis_core.witness_status.ledger", reader)
+    rc, output = _run(repo, capsys, "--tests", "--json")
+    assert rc == 0 and marker not in output.out and "invalid-check-id" not in output.out
+    document = json.loads(output.out)
+    check = document["check"]
+    assert document["qualification"] == {
+        "code": "evidence_unavailable", "next_action": action, "check": check["id"], "tree": check["tree"],
+    }
+    assert len(reads) == 1
+
+    assert cli.main(["status", "--workspace", str(repo.root), "--json"]) == 0
+    recovered = json.loads(capsys.readouterr().out)["qualification"]
+    assert recovered["code"] == "report_unknown" and recovered["check"] == check["id"]
+    assert len(hv.rows_of(repo.root, "check")) == 1
 
 
 @needs_git
