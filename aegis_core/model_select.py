@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 import hashlib
 import json
 import math
@@ -20,7 +20,7 @@ from aegis_core.storage_confined import ConfinedFileError, open_directory
 
 __all__ = ["MAX_LINE_BYTES", "MAX_INPUT_BYTES", "MAX_HISTORY_BYTES", "MAX_HISTORY_RECORDS",
            "ModelSelectionError", "validate_bindings", "select_model", "select_and_append",
-           "append_decision", "read_decisions", "DecisionHistory", "DecisionReplay", "ProbeIdentityConflict"]
+           "append_decision", "read_decisions", "DecisionHistory", "DecisionReplay", "ProbeIdentityConflict", "ReviewRoute"]
 
 MAX_LINE_BYTES = 4096
 MAX_INPUT_BYTES = 262144
@@ -65,6 +65,10 @@ _RECORD_KEYS = {"schema", "decision_id", "team_id", "task_kind", "role_kind", "i
 
 class ModelSelectionError(ValueError):
     """Stable refusal code, without reflecting untrusted input in diagnostics."""
+
+
+class ReviewRoute:
+    """A scheduler-owned binding lookup with atomic attempt consumption."""
 
 
 def _require(condition, error):
@@ -384,7 +388,7 @@ def _record(record, error):
     _keys(counts, shares, error)
     _require(all(type(v) is int and v >= 0 for v in counts.values()), error)
     expected = ("manager_family",) if task == "T1" else (("lane_family",) if task == "T3" else (
-        ("review_policy",) if role == "reviewer" else (
+        (("review_policy",) if extras else ("review_policy", "scheduled_route")) if role == "reviewer" else (
             ("family_split", "team_family") if task in _FLEXIBLE else ("team_family",))))
     _require(choice["reason"] in expected and
              record["split_eligible"] == (choice["reason"] == "family_split"), error)
@@ -568,7 +572,7 @@ class DecisionReplay:
         return previous, refusal
 
 
-def _counts(history, data, split_id, policy_id):
+def _counts(history, data, split_id, policy_id, route_subject):
     _require(isinstance(history, Iterable), "invalid_history")
     replay = DecisionReplay(data["team_id"], split_id, data["target_shares"], data["family_order"])
     size = 0
@@ -580,6 +584,8 @@ def _counts(history, data, split_id, policy_id):
             _require(size <= MAX_HISTORY_BYTES, _HISTORY_LIMIT)
             replay.add(previous)
             if previous["team_id"] == data["team_id"]:
+                _require(previous["subject"] != route_subject or previous["choice"]["reason"] != "scheduled_route",
+                         "route_already_consumed")
                 _policy_record(previous, data, policy_id, split_id)
     finally:
         close = getattr(history, "close", None)
@@ -620,13 +626,13 @@ def _policy_record(record, data, policy_id, split_id):
                                  record["author_family"], data["team_family"], record["review_stage"])
     except ModelSelectionError as exc:
         raise ModelSelectionError(error) from exc
-    _require(record["choice"]["reason"] == reason and record["split_eligible"] == (reason == "family_split") and
-             record["choice"]["family"] == family, error)
+    _require(record["choice"]["reason"] in (reason, "scheduled_route") and
+             record["split_eligible"] == (reason == "family_split") and record["choice"]["family"] == family, error)
     if "probe_id" in record and "counts_scope" in record:
         _require(record["choice"]["host"] == data["family_hosts"][family][0], error)
 
 
-def _role_binding(role, hosts, host, intent, *, probe=False):
+def _role_binding(role, hosts, host, intent, *, probe=False, route=None, family=None):
     band, model_class = role["band"], role["model_class"]
     _require(_member(intent, _INTENTS), "unknown_intent")
     _require(_INTENTS.index(band["floor"]) <= _INTENTS.index(intent) <=
@@ -638,9 +644,10 @@ def _role_binding(role, hosts, host, intent, *, probe=False):
     if binding["admission"][intent] not in (("admitted", "unprobed") if probe else ("admitted",)):
         raise ModelSelectionError(_admission_refusal(host, model_class, intent, role["kind"], band))
     model, level = binding["model"], binding["levels"][intent]
-    if binding.get("effort_encoding", "flag") == "model_suffix":
-        model += "-" + level
-    return {"host": host, "class": model_class, "model": model, "level": level}
+    encoding = binding.get("effort_encoding", "flag")
+    _require(route is None or (route["class"], route["model"], route["effort"], route["family"], route["effort_encoding"])
+             == (model_class, model, level, family, encoding), "route_binding_mismatch")
+    return {"host": host, "class": model_class, "model": model if encoding == "flag" else model + "-" + level, "level": level}
 
 
 def _probe_registry(source, *, probe=True):
@@ -652,15 +659,14 @@ def _probe_registry(source, *, probe=True):
 
 
 def select_model(bindings, policy, task_kind, role_kind, prior_decisions, *, host_kinds, subject=None, intent=None,
-                 author_family=None, lane_family=None, review_stage="primary", probe_attempt=False):
-    """Resolve a choice and record without publishing it. Probe choices start unqualified."""
+                 author_family=None, lane_family=None, review_stage="primary", probe_attempt=False, route=None, now=None):
+    """Resolve a choice and record. A scheduler route consumes its attempt before returning."""
     _require(_member(task_kind, _TASK_ROLES), "unknown_task_kind")
     _require(_member(role_kind, _ROLES), "unknown_role_kind")
     _require(role_kind in _TASK_ROLES[task_kind], "task_role_mismatch")
     _require(type(subject) is str and _SUBJECT.fullmatch(subject) is not None, "invalid_subject")
     _require(type(probe_attempt) is bool, "invalid_probe_attempt")
-    registry = _probe_registry((bindings, host_kinds), probe=probe_attempt)
-    roles, hosts, revision = registry
+    roles, hosts, revision = _probe_registry((bindings, host_kinds), probe=probe_attempt)
     data = _policy(policy, hosts)
     shares = data["target_shares"]
     _require(author_family is None or _member(author_family, shares), "invalid_author_family")
@@ -670,16 +676,19 @@ def select_model(bindings, policy, task_kind, role_kind, prior_decisions, *, hos
     _require(role_kind == "reviewer" or review_stage == "primary", "invalid_review_stage")
     policy_id = hashlib.sha256(_encoded(data, MAX_INPUT_BYTES, "invalid_policy")).hexdigest()
     split_id = _split_identity(shares, data["family_order"])
-    counts, previous_id, audit_differs = _counts(prior_decisions, data, split_id, policy_id)
+    _require(route is None or (isinstance(route, ReviewRoute) and callable(route) and not probe_attempt), "invalid_route")
+    selected, consume = route(task_kind, review_stage, subject, author_family, now) if route is not None else (None, None)
+    counts, previous_id, audit_differs = _counts(prior_decisions, data, split_id, policy_id, subject if selected else None)
     family, reason = _family(data, task_kind, counts, author_family, lane_family, review_stage)
-    if task_kind == "T7":
-        _require(author_family is None or author_family == family, "invalid_request:author_family")
-        author_family = family
-    band = roles[role_kind]["band"]
+    _require(task_kind != "T7" or author_family in (None, family), "invalid_request:author_family")
+    author_family = family if task_kind == "T7" else author_family
+    role, host = roles[role_kind], data["family_hosts"][family][0]
     chosen_intent = intent if intent is not None else data.get("task_intents", {}).get(
-        task_kind, {}).get(family, band["default"])
-    host = data["family_hosts"][family][0]
-    choice = {**_role_binding(roles[role_kind], hosts, host, chosen_intent, probe=probe_attempt),
+        task_kind, {}).get(family, role["band"]["default"])
+    if selected is not None:
+        host, chosen_intent, reason = selected["host"], selected["intent"], "scheduled_route"
+        _require(host in data["family_hosts"][family] and intent in (None, chosen_intent), "invalid_route")
+    choice = {**_role_binding(role, hosts, host, chosen_intent, probe=probe_attempt, route=selected, family=family),
               "family": family, "reason": reason, "admission": "unprobed" if probe_attempt else "admitted"}
     record = {"schema": "aegis.model-decision/v1", "team_id": data["team_id"],
               "task_kind": task_kind, "role_kind": role_kind, "intent": chosen_intent,
@@ -695,6 +704,8 @@ def select_model(bindings, policy, task_kind, role_kind, prior_decisions, *, hos
         record.update(probe_id=secrets.token_hex(32), registry_id=revision, outcome={"launch_status": "not_launched"})
     record["decision_id"] = _identity(record)
     _record(record, "invalid_history")
+    if consume is not None:
+        consume()
     return choice, record
 
 
@@ -973,15 +984,16 @@ def append_decision(path, record, *, known_decision=None, prepare=None, probe_bi
 
 
 def select_and_append(path, bindings, policy, task_kind, role_kind, *, host_kinds, subject=None, intent=None,
-                      author_family=None, lane_family=None, review_stage="primary", probe_attempt=False):
+                      author_family=None, lane_family=None, review_stage="primary", probe_attempt=False, route=None, now=None):
     """Select and publish under one anchored lock. Probe attempts start unlaunched."""
     _require(type(probe_attempt) is bool, "invalid_probe_attempt")
-    with _locked_log(path, probe_io=lambda: probe_attempt) as (target, directory):
+    route_lock = getattr(route, "lock", nullcontext()) if isinstance(route, ReviewRoute) else nullcontext()
+    with _locked_log(path, probe_io=lambda: probe_attempt) as (target, directory), route_lock:
         with closing(DecisionHistory(target, directory)) as history:
             choice, record = select_model(bindings, policy, task_kind, role_kind, history,
                                           host_kinds=host_kinds, subject=subject, intent=intent,
                                           author_family=author_family, lane_family=lane_family,
-                                          review_stage=review_stage, probe_attempt=probe_attempt)
+                                          review_stage=review_stage, probe_attempt=probe_attempt, route=route, now=now)
         if probe_attempt:
             history._replay.add(record, writing=True, stage_validated=True)
         _publish(target, _line(record), directory, history)
