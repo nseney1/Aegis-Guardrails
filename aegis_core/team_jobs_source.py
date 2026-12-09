@@ -831,19 +831,16 @@ class JobSource:
             record["git_stub"] = True
         return record
 
-    def _submodules(self, checkout, revisions, planned, deadline, *, preflight=False):
+    def _submodules(self, checkout, revisions, planned, deadline):
         reads = [("ls-files", "--stage", "-z")]
         reads.extend(("ls-tree", "-r", "-z", "--full-tree", revision) for revision in revisions)
         for args in reads:
-            if preflight:
-                code, raw = self._read(checkout, *args, planned=planned, deadline=deadline)
-            else:
-                code, raw = self._read(checkout, *args, planned=planned, timeout=_clock(deadline))
+            code, raw = self._read(checkout, *args, planned=planned, deadline=deadline)
             _require(code == 0, "git_failed")
             for row in _rows(raw):
-                if preflight:
-                    _clock(deadline)
+                _clock(deadline)
                 _require(not row.startswith(b"160000 "), "submodule")
+            _clock(deadline)
 
     def _status(self, checkout, view, planned, deadline, projection):
         _require(view is None or type(view) is dict and len(view) <= 64, "invalid_input")
@@ -963,7 +960,7 @@ class JobSource:
         bases = _merge_bases(code, raw, len(merge), deadline)
         _clock(deadline)
         _require(merge not in bases, "merge_contained")
-        self._submodules(checkout, (commit, merge), planned, deadline, preflight=True)
+        self._submodules(checkout, (commit, merge), planned, deadline)
         changed = set()
         # Deduplicate comparisons after validating all topology rows.
         sides = tuple(dict.fromkeys((commit, merge)))
