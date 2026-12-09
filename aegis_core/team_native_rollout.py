@@ -341,8 +341,8 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
                 pending = None
                 continue
             if event in _TERMINAL_CONTEXT:
-                running = False
                 if started_turn is None or payload.get("turn_id") in (None, started_turn):
+                    running = False
                     context_cause = _TERMINAL_CONTEXT[event]
                 continue
             if event == "thread_settings_applied":
