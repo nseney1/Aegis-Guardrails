@@ -47,6 +47,31 @@ _CI_ACTIONS = {
     ("awaiting_ci", "ci_unavailable"): "Restore access to the required CI run, then verify it with `aegis sync`.",
     ("voided", "ci_failed"): "Resolve the required CI failure, rerun the workflow, then verify it with `aegis sync`.",
 }
+_SUITE_NAMES = {"python": "Python", "go": "Go", "rust": "Rust", "ts": "TS/JS"}
+
+
+def _test_recovery(code: str, tests: object) -> Optional[str]:
+    if not isinstance(tests, Mapping):
+        return None
+    reason = "timeout" if code == "tests_incomplete" else "nonzero_exit"
+    if reason == "timeout" and "languages" not in tests and assess_test_run(tests).reason == "timeout":
+        return f"Investigate why the test runner timed out. {_RECORD}"
+    timeout_action = None
+    for suite in receipt_suites(tests):
+        if not isinstance(suite, Mapping):
+            continue
+        language = suite.get("language")
+        name = _SUITE_NAMES.get(language) if type(language) is str and len(language) <= len("python") else None
+        if name is None or assess_test_run(suite, suite=True).reason != reason:
+            continue
+        if reason == "nonzero_exit":
+            return f"Resolve the {name} test runner's nonzero exit (exit code {suite['exit']}). {_RECORD}"
+        errors = suite.get("incomplete_errors")
+        if isinstance(errors, list) and "deadline_exceeded" in errors:
+            return f"Investigate why the whole-check test deadline expired. {_RECORD}"
+        if timeout_action is None:
+            timeout_action = f"Investigate the {name} test suite timeout and review the runner's time budget. {_RECORD}"
+    return timeout_action
 
 
 def _hex(value: object, *lengths: int) -> bool:
@@ -56,6 +81,8 @@ def _hex(value: object, *lengths: int) -> bool:
 def _qualification(code: str, *, row: Optional[Mapping] = None, tree: Optional[str] = None,
                    credit: Any = None, incomplete_tests: bool = False) -> Dict[str, str]:
     action = _ACTIONS[code] if credit is None else _CI_ACTIONS.get((code, credit.reason), _ACTIONS[code])
+    if row is not None and code in ("tests_incomplete", "tests_runner_error"):
+        action = _test_recovery(code, row.get("tests")) or action
     if incomplete_tests:
         action += " Resolve the incomplete test evidence as well."
     result = {"code": code, "next_action": action}

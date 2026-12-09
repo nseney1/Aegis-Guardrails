@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from textwrap import indent
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 import pytest
 
 from aegis_cli import cli
+from aegis_core import testexec
+from aegis_core.verification import language_tests, snapshot_tests
 from tests import helpers_humangate as hg
 from tests import helpers_verified as hv
+from tests.conftest import symlink_or_skip
 
 needs_git = pytest.mark.skipif(not hg.git_ok(), reason="needs git")
 ENVELOPE = ("source", "aegis_version", "checked_at", "scope")
@@ -415,10 +421,21 @@ def test_record_classifies_exit_five_from_observed_cases(tmp_path, capsys, langu
     assert (tests["exit"], tests["passed"], tests["failed"], tests["complete"]) == (5, passed, failed, True)
     assert document["qualification"]["code"] == code
     assert document["qualification"]["check"] == document["check"]["id"]
+    action = document["qualification"]["next_action"]
+    if failed:
+        assert action.startswith("Fix the failing tests.")
+    elif language == "ts":
+        assert action.startswith("Resolve the TS/JS test runner's nonzero exit (exit code 5).")
+    else:
+        assert action.startswith("Resolve the test runner's nonzero exit.")
+
+    assert cli.main(["status", "--workspace", str(repo.root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["qualification"] == document["qualification"]
 
     rc, out = _run(repo, capsys, "--tests")
     assert rc == 1 and f"  {label}: {reason}\n" in out.out
     assert f"Rule witness [{code}]" in out.out
+    assert action in out.out
 
 
 @needs_git
@@ -437,3 +454,50 @@ def test_record_keeps_pytest_zero_collection_as_no_tests_passed(tmp_path, capsys
     rc, out = _run(repo, capsys, "--tests")
     assert rc == 1 and "  tests: no_tests_passed\n" in out.out
     assert "Rule witness [tests_incomplete]" in out.out
+
+
+@needs_git
+@pytest.mark.parametrize("stage", ["aggregate", "before-run", "during-run"])
+def test_record_and_status_keep_the_observed_timeout_cause(tmp_path, capsys, monkeypatch, stage):
+    repo = hv.make_project(tmp_path, runner=None)
+    repo.write("runner.py", "from time import sleep\nsleep(10)\n")
+    command = [sys.executable, "runner.py"]
+    if stage == "aggregate":
+        monkeypatch.setattr(testexec, "DEFAULT_TIMEOUT_S", 1.0)
+        hv.write_user_config(repo.home.path, tests={"command": command})
+        expected = "Investigate why the test runner timed out."
+    else:
+        repo.write("tests/app.test.ts", "// Native fixture\n")
+        dependencies = repo.root / "node_modules"
+        dependencies.mkdir()
+        if os.name != "nt":
+            symlink_or_skip(dependencies, tmp_path / "link-probe", target_is_directory=True)
+        hv.write_user_config(repo.home.path, tests={"languages": {"ts": {"command": command}}})
+        started = time.monotonic()
+        deadline = started + testexec.DEFAULT_TIMEOUT_S
+        ticks = iter((deadline - 2.0, deadline if stage == "before-run" else deadline - 1.0))
+        monkeypatch.setattr(snapshot_tests, "time", SimpleNamespace(monotonic=lambda: started))
+        monkeypatch.setattr(language_tests, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        expected = "Investigate why the whole-check test deadline expired."
+
+    rc, output = _run(repo, capsys, "--tests", "--json")
+    document = json.loads(output.out)
+    assert rc == 1 and document["status"] == "recorded"
+    tests = document["check"]["tests"]
+    assert tests["timed_out"] is True and tests["complete"] is False
+    if stage == "aggregate":
+        assert "languages" not in tests
+    else:
+        suite, = (suite for suite in tests["languages"] if suite["language"] == "ts")
+        assert suite["timed_out"] is True
+        expected_errors = ["deadline_exceeded"]
+        if stage == "during-run":
+            expected_errors.append("report_missing")
+        assert suite["incomplete_errors"] == expected_errors
+    qualification = document["qualification"]
+    assert qualification["code"] == "tests_incomplete"
+    assert cli.main(["status", "--workspace", str(repo.root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["qualification"] == qualification
+    assert qualification["next_action"] == (
+        f"{expected} Run `aegis check --record --tests --base <base-ref>` against the intended diff."
+    )

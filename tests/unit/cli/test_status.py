@@ -80,6 +80,73 @@ def test_status_requires_diagnostic_for_the_exact_receipt(witness_receipt, capsy
     assert hv.ledger_path(repo.root).read_bytes() == before
 
 
+@pytest.mark.parametrize("language,updates,code,action", [
+    pytest.param("go", {"timed_out": True, "complete": False, "exit": 124},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="timeout"),
+    pytest.param("go", {"complete": False, "reason": "timeout", "timeout_s": 91},
+                 "tests_incomplete", "Configure a runner that produces a complete test report", id="partial"),
+    pytest.param("go", {"complete": False, "incomplete_errors": ["deadline_exceeded"]},
+                 "tests_incomplete", "Configure a runner that produces a complete test report",
+                 id="deadline-marker-without-timeout"),
+    pytest.param("go", {"timed_out": True, "incomplete_errors": "deadline_exceeded"},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="scalar-deadline-marker"),
+    pytest.param("go", {"timed_out": True, "incomplete_errors": ["private-runner-detail:deadline_exceeded"]},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="embedded-deadline-marker"),
+    pytest.param("rust", {}, "tests_runner_error",
+                 "Resolve the Rust test runner's nonzero exit (exit code 2).", id="rust-exit"),
+    pytest.param("private-suite\nRust", {}, "tests_runner_error",
+                 "Resolve the test runner's nonzero exit.", id="unknown-label"),
+    pytest.param(["private-suite"], {"timed_out": True}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="malformed-label"),
+    pytest.param(None, {}, "tests_runner_error",
+                 "Resolve the test runner's nonzero exit.", id="legacy"),
+    pytest.param("ts", {"exit_code": 9}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="conflicting-exit"),
+    pytest.param("ts", {"exit": True}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="boolean-exit"),
+    pytest.param("ts", {"exit": 1 << 64}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="oversized-exit"),
+])
+def test_status_recovery_action_uses_only_validated_runner_context(
+    witness_receipt, capsys, language, updates, code, action
+):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = dict(_passing_suite(language), passed=2, exit=2, evidence=False,
+                 detail="private-runner-detail")
+    tests.update(updates)
+    if language is not None:
+        tests = dict(tests, languages=[tests])
+    check.update(passed=False, tests=tests)
+    ledger.append_rows(repo.root, [check])
+    before = hv.ledger_path(repo.root).read_bytes()
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == code and result["next_action"].startswith(action)
+    text = _witness_status(repo, capsys)
+    assert result["next_action"] in text
+    for private in ("private-suite", "private-runner-detail", "91"):
+        assert private not in result["next_action"]
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+def test_status_prefers_the_whole_check_deadline_over_an_earlier_suite_timeout(witness_receipt, capsys):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    expired = dict(_passing_suite("go"), exit=124, passed=0, timed_out=True, complete=False, evidence=False)
+    deadline = dict(expired, language="ts", incomplete_errors=["deadline_exceeded", "private-runner-detail"])
+    check.update(passed=False, tests=dict(expired, languages=[expired, deadline]))
+    ledger.append_rows(repo.root, [check])
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == "tests_incomplete"
+    assert result["next_action"].startswith("Investigate why the whole-check test deadline expired.")
+    assert "private-runner-detail" not in result["next_action"]
+    assert result["next_action"] in _witness_status(repo, capsys)
+
+
 def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, capsys):
     from aegis_core.telemetry_engine import ledger
 
@@ -93,27 +160,35 @@ def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, 
     assert json.loads(_witness_status(repo, capsys, "--json"))["qualification"]["code"] == "report_unknown"
 
 
-def test_status_uses_one_ledger_read_during_a_concurrent_report(witness_receipt, capsys, monkeypatch):
+@pytest.mark.parametrize("runner_retry", [False, True], ids=["report", "runner-retry"])
+def test_status_uses_one_ledger_read_during_a_concurrent_report(
+    witness_receipt, capsys, monkeypatch, runner_retry
+):
     from concurrent.futures import ThreadPoolExecutor
 
     from aegis_core.telemetry_engine import ledger
 
     repo, check = witness_receipt
+    appended = {"v": ledger.LEDGER_VERSION, "kind": "empty_join", "check": check["id"], "tree": check["tree"]}
+    if runner_retry:
+        timeout = dict(_passing_suite("go"), exit=124, passed=0, timed_out=True, complete=False, evidence=False)
+        check.update(passed=False, tests=dict(timeout, languages=[timeout]))
+        runner_error = dict(_passing_suite("rust"), exit=2, evidence=False)
+        appended = dict(check, id="b" * 16, tests=dict(runner_error, languages=[runner_error]))
     ledger.append_rows(repo.root, [check])
     read, classify = ledger.read, ledger.credit_event_rows
     snapshots = []
     classifications = []
 
-    def append_diagnostic():
-        ledger.append_rows(repo.root, [{"v": ledger.LEDGER_VERSION, "kind": "empty_join",
-                                       "check": check["id"], "tree": check["tree"]}])
+    def append_evidence():
+        ledger.append_rows(repo.root, [appended])
 
     def read_with_append(root):
         snapshot = read(root)
         snapshots.append(snapshot)
         if len(snapshots) == 1:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(append_diagnostic).result(timeout=10)
+                pool.submit(append_evidence).result(timeout=10)
         return snapshot
 
     def count_classifications(rows):
@@ -124,11 +199,21 @@ def test_status_uses_one_ledger_read_during_a_concurrent_report(witness_receipt,
     monkeypatch.setattr("aegis_core.telemetry_engine.ledger.read", read_with_append)
     monkeypatch.setattr("aegis_core.telemetry_engine.ledger.credit_event_rows", count_classifications)
     first = json.loads(_witness_status(repo, capsys, "--json"))
-    assert first["qualification"]["code"] == "report_unknown"
+    if runner_retry:
+        assert first["qualification"]["code"] == "tests_incomplete"
+        assert first["qualification"]["check"] == check["id"]
+        assert "Go test suite timeout" in first["qualification"]["next_action"]
+    else:
+        assert first["qualification"]["code"] == "report_unknown"
     assert [rule["triggers"] for rule in first["rules"]] == [0]
     assert len(snapshots) == 1
     second = json.loads(_witness_status(repo, capsys, "--json"))
-    assert second["qualification"]["code"] == "empty_join"
+    if runner_retry:
+        assert second["qualification"]["code"] == "tests_runner_error"
+        assert second["qualification"]["check"] == appended["id"]
+        assert "Rust test runner's nonzero exit (exit code 2)" in second["qualification"]["next_action"]
+    else:
+        assert second["qualification"]["code"] == "empty_join"
     assert [rule["triggers"] for rule in second["rules"]] == [0]
     assert len(snapshots) == 2
     assert len(hv.ledger_rows(repo.root)) == 2
