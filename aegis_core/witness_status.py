@@ -24,7 +24,7 @@ _ACTIONS = {
     "tree_unavailable": f"Resolve the work tree binding, then rerun the recorded check. {_RECORD}",
     "check_unavailable": f"Resolve the recorded check error. {_RECORD}",
     "wrong_tree": f"The current tree has no recorded check. {_SCAN} {_RECORD}",
-    "evidence_unavailable": "Resolve the incomplete ledger read and retry `aegis status`.",
+    "evidence_unavailable": "Inspect the witness ledger and its read diagnostics before retrying `aegis status`.",
     "tests_omitted": _RECORD,
     "tests_incomplete": f"Configure a runner that produces a complete test report with passing tests. {_RECORD}",
     "tests_failed": f"Fix the failing tests. {_RECORD}",
@@ -79,8 +79,9 @@ def _hex(value: object, *lengths: int) -> bool:
 
 
 def _qualification(code: str, *, row: Optional[Mapping] = None, tree: Optional[str] = None,
-                   credit: Any = None, incomplete_tests: bool = False) -> Dict[str, str]:
-    action = _ACTIONS[code] if credit is None else _CI_ACTIONS.get((code, credit.reason), _ACTIONS[code])
+                   credit: Any = None, incomplete_tests: bool = False, action: Optional[str] = None) -> Dict[str, str]:
+    if action is None:
+        action = _ACTIONS[code] if credit is None else _CI_ACTIONS.get((code, credit.reason), _ACTIONS[code])
     if row is not None and code in ("tests_incomplete", "tests_runner_error"):
         action = _test_recovery(code, row.get("tests")) or action
     if incomplete_tests:
@@ -154,7 +155,17 @@ class WitnessSnapshot(LedgerView):
 
     @property
     def witness_unavailable(self) -> bool:
-        return bool(self.raw_rows is None or self.incomplete or self.torn_tail or not self.checks_usable)
+        return self._unavailable_action is not None
+
+    @property
+    def _unavailable_action(self) -> Optional[str]:
+        if self.raw_rows is None or self.incomplete:
+            return _ACTIONS["evidence_unavailable"]
+        if not self.checks_usable:
+            return "Ask the workspace owner to inspect the recorded check metadata."
+        if self.torn_tail:
+            return "Retry `aegis status` after the ledger append completes."
+        return None
 
 
 def projection_checks_usable(rows: Sequence[Mapping]) -> bool:
@@ -173,8 +184,11 @@ def check_qualification(root: Path | str, status: str, row: Mapping, *,
     """Describe the next operation supported by an actual recorded-check receipt."""
     if status == "recorded" and _is_check(row):
         view = WitnessSnapshot.from_view(ledger.read(root))
-        if view.witness_unavailable or not any(_is_check(item) and item["id"] == row["id"]
-                                               and item["tree"] == row["tree"] for item in view.checks):
+        action = view._unavailable_action
+        if action is not None:
+            return _qualification("evidence_unavailable", row=row, action=action)
+        if not any(_is_check(item) and item["id"] == row["id"]
+                   and item["tree"] == row["tree"] for item in view.checks):
             return _qualification("evidence_unavailable", row=row)
         return _qualify_receipt(root, row, view, unlinked="report_same_session",
                                 project_snapshot=project_snapshot, approval_lookup=approval_lookup)
@@ -318,10 +332,11 @@ def status_qualification(root: Path, view: LedgerView, projection: Any, *,
                          approval_lookup, passing_check, landed) -> Optional[Dict[str, str]]:
     """Show the next step for the current tree from one read snapshot."""
     snapshot = WitnessSnapshot.from_view(view)
+    action = snapshot._unavailable_action
+    if action is not None or not projection.available:
+        return _qualification("evidence_unavailable", action=action)
     if not any(_is_check(row) for row in snapshot.checks):
         return None
-    if snapshot.witness_unavailable or not projection.available:
-        return _qualification("evidence_unavailable")
     binding = tree_of(root)
     if binding.status != "ok" or binding.tree is None:
         return _qualification("tree_unavailable")
