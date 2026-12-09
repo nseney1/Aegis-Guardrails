@@ -35,17 +35,24 @@ class SnapshotTests(testexec.TestsRun):
         return {**super().as_dict(), 'languages': list(self.languages)}
 
 
-def _python(workspace, snapshot, scratch, command, timeout):
-    scratch.mkdir()
-    junit, home, tmp = scratch / 'junit.xml', scratch / 'home', scratch / 'tmp'
-    home.mkdir(mode=0o700)
-    tmp.mkdir(mode=0o700)
-    argv, logical = testexec.plan_command(command, junit)
-    argv = rebase_snapshot_arguments(argv, workspace, snapshot)
-    run = (testexec.run_tests(argv, snapshot, testexec.hermetic_env(home, tmp), timeout, junit,
-                              scratch / 'output.txt') if timeout > 0 else
-           testexec.TestsRun(exit=124, timed_out=True, complete=False))
-    return run, logical
+def _python(workspace, snapshot, scratch, command, timeout, *, deadline=None):
+    logical = None
+    try:
+        scratch.mkdir()
+        junit, home, tmp = scratch / 'junit.xml', scratch / 'home', scratch / 'tmp'
+        home.mkdir(mode=0o700)
+        tmp.mkdir(mode=0o700)
+        argv, logical = testexec.plan_command(command, junit)
+        argv = rebase_snapshot_arguments(argv, workspace, snapshot)
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+        if timeout > 0:
+            return testexec.run_tests(argv, snapshot, testexec.hermetic_env(home, tmp), timeout, junit,
+                                      scratch / 'output.txt'), logical
+    except (OSError, ValueError):
+        if deadline is None or time.monotonic() < deadline:
+            raise
+    return testexec.TestsRun(exit=124, timed_out=True, complete=False), logical or list(testexec.DEFAULT_COMMAND)
 
 
 def _inventory(snapshot):
@@ -137,14 +144,17 @@ def run_snapshot_tests(workspace: Path, snapshot: Path, scratch: Path, *, timeou
         return _python(workspace, snapshot, scratch / 'python', None, limit)
     rows, recipes, pytest_missing = [], [], False
     if python:
-        run, logical = _python(workspace, snapshot, scratch / 'python', None, deadline - time.monotonic())
+        run, logical = _python(workspace, snapshot, scratch / 'python', None, limit, deadline=deadline)
         # Only actual complete discovery can establish that Python has no suite.
         # An empty run supplies no passing evidence; missing pytest or a bad report still fails.
         empty = (run.exit == 5 and run.complete and not run.timed_out and
                  not any((run.collected, run.passed, run.failed, run.skipped, run.deselected)))
         if not empty:
-            rows.append({'language': 'python', 'witness': 'aegis', **run.as_dict(), 'evidence': run.evidence,
-                         'reason': 'ok' if run.evidence else 'incomplete_report' if not run.complete else 'failed_tests'})
+            row = {'language': 'python', 'witness': 'aegis', **run.as_dict(), 'evidence': run.evidence,
+                   'reason': 'ok' if run.evidence else 'incomplete_report' if not run.complete else 'failed_tests'}
+            if run.timed_out:
+                row['incomplete_errors'] = ['deadline_exceeded']
+            rows.append(row)
         recipes.append({'language': 'python', 'command': logical})
         pytest_missing = run.pytest_missing
     from aegis_core.verification.language_tests import run_language_snapshot
