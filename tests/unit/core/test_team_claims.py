@@ -1,11 +1,14 @@
 """Recoverable unclaim transitions through the public queue service."""
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path, PureWindowsPath
 import shlex
 import shutil
+import signal
 import subprocess
 from threading import Barrier, Event, get_ident
 import time
@@ -18,6 +21,7 @@ from aegis_core import events, gitsafe, storage, team, team_claims, team_queue a
 from aegis_core import team_writer_binding as binding
 from aegis_core.workspace.binding import resolve_cli_root
 from tests.helpers_writer_binding import install_passwd_home, prepare_passwd_home, root_binding_case
+from tests.unit.core.test_team_queue import _PipeControls, _spawn_race
 
 
 @pytest.fixture
@@ -763,21 +767,62 @@ def race_unclaim(arguments):
         restore()
 
 
-def probe_unclaim_home(arguments):
-    """No-ack unclaim used to prove a spawned worker observed the installed home."""
-    root, revision, home = arguments
-    restore = install_passwd_home(home)
-    try:
-        return queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
-                             caller="owner", writer_stopped=False)
-    finally:
-        restore()
+def probe_unclaim_homes(arguments):
+    """Probe both homes sequentially in one spawned worker."""
+    root, revision, homes = arguments
+    results = []
+    for home in homes:
+        restore = install_passwd_home(home)
+        try:
+            results.append(queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
+                                         caller="owner", writer_stopped=False))
+        finally:
+            restore()
+    return results
+
+
+def _run_claim_race_job(job):
+    worker, arguments = job
+    return worker(arguments)
+
+
+def _spawn_claim_race(jobs, *, timeout=30, ready=None):
+    return _spawn_race(_run_claim_race_job, jobs, timeout=timeout, ready=ready)
+
+
+def _block_claim_race(arguments):
+    entered, release, returned = arguments
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    entered.set()
+    release.wait(8)  # Let a regressed shutdown fail without stranding this child.
+    returned.touch()
+
+
+def test_blocked_unclaim_race_worker_is_reaped_before_retry(make_store, passwd_home):
+    revision, _ = held(make_store)
+    children_before = set(multiprocessing.active_children())
+    returned = make_store.parent / "blocked-worker-returned"
+    with _PipeControls(multiprocessing.get_context("spawn")) as controls:
+        job = (_block_claim_race, (controls.entered, controls.worker_release, returned))
+        with pytest.raises(FutureTimeoutError):
+            _spawn_claim_race([job], timeout=1, ready=controls.entered)
+        assert controls.entered.is_set(), "the worker did not enter the blocked operation"
+        assert not returned.exists(), "shutdown waited for the blocked worker to return"
+        assert set(multiprocessing.active_children()) == children_before
+
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
+    assert sorted(row["refused"] for row in results) == [False, True]
+    assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
+    assert len(unclaim_metric_rows(make_store)) == 1
+    assert set(multiprocessing.active_children()) == children_before
 
 
 def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home):
     revision, _ = held(make_store)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
     assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
     assert len(unclaim_metric_rows(make_store)) == 1
@@ -2442,9 +2487,8 @@ def test_spawned_unclaim_observes_the_initialized_home(make_store, passwd_home, 
     """A worker installs and restores its home. A missing home is not the host passwd home."""
     revision, oid = held(make_store)
     missing = tmp_path / "no-such-passwd-home"
-    with ProcessPoolExecutor(max_workers=1) as pool:
-        absent = pool.submit(probe_unclaim_home, (make_store, revision, str(missing))).result(timeout=30)
-        ordinary = pool.submit(probe_unclaim_home, (make_store, revision, str(passwd_home))).result(timeout=30)
+    job = (probe_unclaim_homes, (make_store, revision, (str(missing), str(passwd_home))))
+    [(absent, ordinary)] = _spawn_claim_race([job])
     assert absent["reason"] == "bindings_unavailable" and absent["exit_code"] == 1, absent
     assert ordinary["reason"] == "writer_not_stopped" and ordinary["exit_code"] == 1, ordinary
     assert team.read_leases(make_store).get("alpha").oid == oid
@@ -2563,8 +2607,8 @@ def test_concurrent_recovery_retries_keep_one_lease_cause(make_store, passwd_hom
     before = path.read_bytes()
     team.release(make_store, "alpha", oid, caller="external")
     team.claim(make_store, "beta", ["src/**"], owner="someone-else", now=100)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -2662,8 +2706,8 @@ def test_concurrent_receipt_conflicts_keep_the_recovery_cause(make_store, passwd
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
     log, original = _write_correlated_receipt(make_store, pending, writer_stopped=False)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -3131,8 +3175,8 @@ def test_finalized_receipt_recovery_consumes_only_its_transaction(make_store, pa
         assert unclaim(make_store, revision)["reason"] == "stale_revision"
         assert len(unclaim_metric_rows(make_store)) == 1
         return
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
     recovered = next(row for row in results if not row["refused"])
     assert recovered["released_lease_ids"] == [oid]
@@ -3391,19 +3435,21 @@ def test_revision_reconciliation_refuses_bad_receipt_without_changing_queue(make
 
 
 def race_completed_claim(arguments):
-    root, token = arguments
-    return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    root, token, home = arguments
+    restore = install_passwd_home(home)
+    try:
+        return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    finally:
+        restore()
 
 
 @pytest.mark.parametrize("competitor", ["claim", "unclaim"])
 def test_revision_reconciliation_serializes_concurrent_mutations(make_store, passwd_home, monkeypatch, competitor):
     revision, _ = held(make_store)
     token, target = interrupt_final_publication(make_store, revision, monkeypatch)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(race_completed_claim, (make_store, token))
-        second = (pool.submit(race_completed_claim, (make_store, token)) if competitor == "claim"
-                  else pool.submit(race_unclaim, (make_store, revision, str(passwd_home))))
-        results = [first.result(timeout=30), second.result(timeout=30)]
+    claim_job = (race_completed_claim, (make_store, token, str(passwd_home)))
+    competitor_job = claim_job if competitor == "claim" else (race_unclaim, (make_store, revision, str(passwd_home)))
+    results = _spawn_claim_race([claim_job, competitor_job])
     if competitor == "claim":
         assert sorted(row["refused"] for row in results) == [False, True]
         assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
