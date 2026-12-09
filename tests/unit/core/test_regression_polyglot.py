@@ -6,10 +6,15 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
+from aegis_core import testplans
 from aegis_core.regression import check_ci_regressions
+from aegis_core.verification import language_tests as language_runner
+from aegis_core.verification import regression_identity as native_selection
+from aegis_core.verification import snapshot_tests
 from aegis_core.verification.language_tests import LanguageTestPlan
 from aegis_core.verification.test_outcomes import RunOutcome
 from tests import helpers_humangate as hg
@@ -452,6 +457,237 @@ def test_expired_selection_deadline_starts_no_metadata_process(project, tmp_path
                                          scratch=tmp_path / "selection", deadline=0.0)
     assert selection.plan.reason == "timeout"
     assert rust_metadata[1] == []
+
+
+@pytest.mark.parametrize("phase,limit,expected_calls,language,shared", [
+    ("python", 5.0, [("python", 5.0)], "python", True),
+    ("selection", 0.0, [], "rust", True),
+    ("runtime_preparation", 5.0, [], "rust", True),
+    ("runtime_refusal", 5.0, [], "rust", True),
+    ("metadata_preparation", 5.0, [], "rust", True),
+    ("metadata_shared", 5.0, [("metadata", 5.0)], "rust", True),
+    ("metadata_local", 20.0, [("metadata", 10.0)], "rust", False),
+    ("metadata_local_cleanup", 20.0, [("metadata", 10.0)], "rust", False),
+    ("suite_shared", 5.0, [("metadata", 5.0), ("test", 5.0)], "rust", True),
+    ("suite_local", 20.0, [("metadata", 10.0), ("test", 8.0)], "rust", False),
+])
+def test_whole_check_serializes_only_shared_deadline_expiry(
+        tmp_path, monkeypatch, phase, limit, expected_calls, language, shared):
+    from aegis_core import testexec
+    from aegis_core.language_runtime import LanguageRuntime, RuntimeUnavailable
+    from aegis_core.witness_receipt import assess_test_receipt
+
+    monkeypatch.setattr(testplans, "read_user_config", lambda _: {"tests": {"languages": {"rust": {"timeout_s": 8}}}})
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    scratch.mkdir()
+    source = snapshot / "tests" / "a.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text("#[test] fn works() {}\n", encoding="utf-8")
+    if phase == "python":
+        (snapshot / "test_a.py").write_text("def test_a(): pass\n", encoding="utf-8")
+
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    calls = []
+
+    def prepare_runtime(*args, **kwargs):
+        if phase in ("runtime_preparation", "runtime_refusal"):
+            clock.now += limit
+        if phase == "runtime_refusal":
+            raise RuntimeUnavailable("deps_unavailable", "metadata probe timed out")
+        return LanguageRuntime("rust", (sys.executable,), rust_toolchain="fixture",
+                               cargo_target=str(tmp_path / "cargo-target"))
+
+    def resolve_metadata(*args):
+        if phase == "metadata_preparation":
+            clock.now += limit
+        return sys.executable
+
+    def run(argv, cwd, env, timeout, junit, output, *, stderr_output=None):
+        step = "python" if output.name == "output.txt" else argv[1]
+        calls.append((step, timeout))
+        if step == "python" or (step == "metadata" and phase.startswith("metadata_")):
+            clock.now += limit if phase == "metadata_local_cleanup" else timeout
+            return testexec.TestsRun(exit=124, timed_out=True, complete=False)
+        if step == "metadata":
+            stderr_output.write_text("", encoding="utf-8")
+            output.write_text(json.dumps({"workspace_members": ["fixture"], "packages": [{"id": "fixture",
+                "name": "pkg", "manifest_path": str(snapshot / "Cargo.toml"), "targets": [
+                    {"kind": ["test"], "name": "a", "src_path": str(source)}]}]}), encoding="utf-8")
+            return testexec.TestsRun(exit=0)
+        assert step == "test"
+        clock.now += timeout
+        return testexec.TestsRun(exit=124, timed_out=True, complete=False)
+
+    monkeypatch.setattr(snapshot_tests, "time", clock)
+    monkeypatch.setattr(native_selection, "time", clock)
+    monkeypatch.setattr(language_runner, "time", clock)
+    monkeypatch.setattr(snapshot_tests, "testexec", SimpleNamespace(
+        run_tests=run, user_test_command=lambda _: None, plan_command=testexec.plan_command,
+        hermetic_env=testexec.hermetic_env))
+    monkeypatch.setattr(native_selection, "testexec", SimpleNamespace(run_tests=run))
+    monkeypatch.setattr(language_runner, "testexec", SimpleNamespace(run_tests=run))
+    monkeypatch.setattr(native_selection, "prepare_language_runtime", prepare_runtime)
+    monkeypatch.setattr(native_selection, "resolve_executable", resolve_metadata)
+
+    result, _ = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=limit)
+    receipt = result.as_dict()
+    suite = next(row for row in receipt["languages"] if row["language"] == language)
+    assert ("deadline_exceeded" in suite.get("incomplete_errors", ())) is shared
+    assert suite["timed_out"] is (not phase.startswith("metadata_local"))
+    assert calls == expected_calls
+    assert not result.evidence and not suite["evidence"] and assess_test_receipt(receipt).incomplete
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["within-budget", "expired"])
+@pytest.mark.parametrize("stage,ordinary_reason", [
+    ("configuration", "tests_runner_not_configured"),
+    ("runtime", "test_ids_unmapped"),
+    ("tool_resolution", "deps_unavailable"),
+    ("go_driver", "test_ids_unmapped"),
+    ("go_ast", "test_ids_unmapped"),
+    ("go_later_file", "test_ids_unmapped"),
+    ("rust_later_file", "test_ids_unmapped"),
+    ("rust_later_module", "test_ids_unmapped"),
+    ("rust_later_target", "test_ids_unmapped"),
+])
+def test_native_selection_attributes_refusals_to_the_elapsed_deadline(
+        tmp_path, monkeypatch, stage, ordinary_reason, expired):
+    from aegis_core import testexec
+    from aegis_core.ast.policy import ASTExtractionError
+    from aegis_core.language_runtime import LanguageRuntime, RuntimeUnavailable, read_runtime_report
+    from aegis_core.testplans import LanguageSettings
+
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    language = "go" if stage.startswith("go_") else "rust"
+    files = ["a_test.go", "b_test.go"] if language == "go" else ["a.rs", "b.rs"]
+    for file in files:
+        (snapshot / file).write_text("mod b;\n" if stage == "rust_later_module" and file == "a.rs" else "",
+                                     encoding="utf-8")
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    work = []
+
+    def finish_step():
+        clock.now = 105.0 if expired else 104.0
+
+    def settings(*args):
+        if stage == "configuration":
+            finish_step()
+            raise ValueError("invalid timeout setting")
+        return LanguageSettings(None, 20.0)
+
+    def prepare_runtime(*args, **kwargs):
+        if stage == "runtime":
+            finish_step()
+            raise OSError("runtime setup failed")
+        return LanguageRuntime(language, (sys.executable,), rust_toolchain="fixture",
+                               cargo_target=str(tmp_path / "cargo-target"))
+
+    def resolve_metadata(*args):
+        if stage == "tool_resolution":
+            finish_step()
+            return None
+        return sys.executable
+
+    def run_metadata(argv, cwd, env, timeout, junit, output, *, stderr_output):
+        assert timeout == 5.0
+        clock.now = 104.0
+        if stage == "go_driver":
+            finish_step()
+        if language == "go":
+            payload = {"Dir": str(snapshot), "ImportPath": "example/pkg", "TestGoFiles": [files[0]]}
+        else:
+            entries = {"rust_later_module": files[:1], "rust_later_target": files}.get(stage, ())
+            targets = [{"kind": ["test"], "name": Path(file).stem, "src_path": str(snapshot / file)}
+                       for file in entries]
+            payload = {"workspace_members": ["pkg"], "packages": [{"id": "pkg", "name": "pkg",
+                "manifest_path": str(snapshot / "Cargo.toml"), "targets": targets}]}
+        output.write_text(json.dumps(payload), encoding="utf-8")
+        stderr_output.write_text("", encoding="utf-8")
+        return testexec.TestsRun(exit=0)
+
+    class Driver:
+        def resolve_driver(self, *args, **kwargs):
+            return True
+
+        def __enter__(self):
+            work.append("driver")
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def extract(file, **kwargs):
+        work.append(file.name)
+        finish_step()
+        if stage != "go_later_file":
+            raise ASTExtractionError(file.name, "driver failed")
+        return SimpleNamespace(definitions=())
+
+    def read(file):
+        if file.parent == snapshot:
+            work.append(file.name)
+            if file.name == "b.rs":
+                raise RuntimeUnavailable("test_ids_unmapped", "later file refused")
+            finish_step()
+        return read_runtime_report(file)
+
+    monkeypatch.setattr(native_selection, "time", clock)
+    monkeypatch.setattr(native_selection, "language_settings", settings)
+    monkeypatch.setattr(native_selection, "prepare_language_runtime", prepare_runtime)
+    monkeypatch.setattr(native_selection, "resolve_executable", resolve_metadata)
+    monkeypatch.setattr(native_selection, "testexec", SimpleNamespace(run_tests=run_metadata))
+    monkeypatch.setattr(native_selection, "ASTDriverRunner", Driver)
+    monkeypatch.setattr(native_selection, "extract_normalized_ast", extract)
+    monkeypatch.setattr(native_selection, "read_runtime_report", read)
+
+    selection = native_selection.prepare_native_selection(workspace, snapshot, language, files,
+                                                          scratch=scratch, deadline=105.0)
+    assert (selection.plan.reason, selection.plan.shared_deadline_exceeded) == (
+        ("timeout", True) if expired else (ordinary_reason, False))
+    assert not selection.plan.available
+    if language == "go":
+        assert work == ([] if expired and stage == "go_driver" else ["driver", "a_test.go"])
+    elif stage.startswith("rust_"):
+        assert work == (["a.rs"] if expired else ["a.rs", "b.rs"])
+    else:
+        assert work == []
+
+
+def test_polyglot_python_setup_refusal_keeps_the_elapsed_deadline(tmp_path, monkeypatch):
+    from aegis_core import testexec
+    from aegis_core.witness_receipt import assess_test_receipt
+
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    scratch.mkdir()
+    (snapshot / "test_a.py").touch()
+    (snapshot / "a.rs").touch()
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+
+    def refuse(*args):
+        clock.now = 105.0
+        raise OSError("Python setup failed")
+
+    monkeypatch.setattr(snapshot_tests, "time", clock)
+    monkeypatch.setattr(native_selection, "time", clock)
+    monkeypatch.setattr(snapshot_tests, "testexec", SimpleNamespace(
+        TestsRun=testexec.TestsRun, DEFAULT_COMMAND=testexec.DEFAULT_COMMAND,
+        user_test_command=lambda _: None, plan_command=testexec.plan_command))
+    monkeypatch.setattr(snapshot_tests, "rebase_snapshot_arguments", refuse)
+
+    result, _ = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=5.0)
+    receipt = result.as_dict()
+    python, _ = receipt["languages"]
+    assert (python["language"], python["timed_out"], python["incomplete_errors"]) == (
+        "python", True, ["deadline_exceeded"])
+    assert not result.evidence and assess_test_receipt(receipt).incomplete
 
 
 def test_go_without_native_driver_is_explicit_and_starts_no_process(project, tmp_path, monkeypatch):
