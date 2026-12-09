@@ -2000,22 +2000,31 @@ def test_unclaim_early_exit_preserves_state_and_retry_reads_again(make_store, mo
     def read(root, parts, limit=queue.MAX_BYTES):
         if parts[-1] == "team-queue.json":
             queue_reads.append(parts)
-            if len(queue_reads) == 2 and exit_at == "snapshot":
+            if len(queue_reads) == 1 and exit_at == "snapshot":
                 raise OSError("private-value")
         return read_file(root, parts, limit)
 
     monkeypatch.setattr(queue, "_read", read)
     first = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", caller="owner", now=102,
                           writer_stopped=exit_at != "ack", reason="private-value\ntrailer" if exit_at == "input" else "")
-    monkeypatch.setattr(queue, "_read", read_file)
+    if exit_at != "snapshot":
+        monkeypatch.setattr(queue, "_read", read_file)
     assert first["reason"] == reason and first["refused"], first
     assert "private-value" not in json.dumps(first)
-    assert reads == [oid]
+    if exit_at == "snapshot":
+        assert reads == []
+        assert len(queue_reads) == 1
+    else:
+        assert reads == [oid]
     assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
     assert gitsafe.read_ref(make_store, ref) == oid
     retried = unclaim(make_store, revision)
     assert retried["exit_code"] == 0 and retried["released_lease_ids"] == [oid], retried
-    assert reads == [oid, oid]
+    if exit_at == "snapshot":
+        assert reads == [oid]
+        assert len(queue_reads) == 2
+    else:
+        assert reads == [oid, oid]
     assert gitsafe.read_ref(make_store, ref) is None and len(unclaim_metric_rows(make_store)) == 1
 
 
