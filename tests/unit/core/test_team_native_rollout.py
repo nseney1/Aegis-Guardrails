@@ -109,6 +109,52 @@ def test_turn_and_settings_order_parity(make_store, tail):
     assert core.inspect_codex(path, CID) == legacy.inspect_codex(path, CID)
 
 
+def test_late_named_terminal_keeps_current_turn_settings(make_store):
+    rows = [
+        {"type": "session_meta", "payload": {"id": CID}},
+        event("task_started", turn_id="prior"),
+        context(turn_id="prior"),
+        event("task_started", turn_id="current"),
+        event("turn_aborted", turn_id="prior"),
+        event("task_complete", turn_id="prior"),
+        event("thread_settings_applied", turn_id="current", thread_settings={"service_tier": "ultrafast"}),
+    ]
+    path = write_rollout(make_store, rows)
+    before = path.read_bytes()
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        core.inspect_codex(path, CID)
+    assert caught.value.next_action == "Wait for the current turn context to be recorded, then retry."
+    assert path.read_bytes() == before
+
+    current = context(turn_id="current", service_tier="default")
+    with path.open("ab") as stream:
+        stream.write(json.dumps(current).encode() + b"\n")
+
+    overlap = Barrier(2, timeout=10)
+
+    def inspect_current():
+        overlap.wait()
+        return core.inspect_codex(path, CID)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reads = [pool.submit(inspect_current) for _ in range(2)]
+        for read in reads:
+            observed = read.result(timeout=10)
+            assert observed["served_tier"] == "ultrafast"
+            assert observed["served_tier_source"] == "thread_settings_applied"
+            assert observed["settings_record"]["line"] == len(rows)
+
+    successor = write_rollout(make_store, [
+        *rows, current, event("task_complete", turn_id="current"),
+        event("task_started", turn_id="next"), context(turn_id="next", model="next-model", service_tier="default"),
+    ])
+    observed = core.inspect_codex(successor, CID)
+    assert observed["served_tier"] == "default"
+    assert observed["served_tier_source"] == "turn_context"
+    assert observed["profile"]["model"] == "next-model"
+    assert "settings_record" not in observed
+
+
 @pytest.mark.parametrize("tail", [
     [event("task_started", turn_id="resumed")],
     [event("task_started", turn_id="resumed"), context(turn_id="old")],
