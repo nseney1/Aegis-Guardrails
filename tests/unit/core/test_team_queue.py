@@ -1361,6 +1361,71 @@ def claim(root, revision, identifier="ONE", lane="alpha", now=101, ttl_s=10, bra
                        capabilities=["core"], ttl_s=ttl_s, now=now, branch=branch)
 
 
+def test_full_list_registry_blocker_uses_fingerprint_policy_snapshot(make_store):
+    from aegis_core import events, team_profile
+
+    root = make_store
+    source = add(root, "SOURCE")
+    docs = add(root, "DOCS", paths=["docs/**"])
+    queue_path = storage.state_dir(root) / "team-queue.json"
+    event_path = events.events_path(root)
+    before = queue_path.read_bytes(), event_path.read_bytes()
+    profile = root.joinpath(*team_profile.REPO_PATH)
+    profile.parent.mkdir(exist_ok=True)
+
+    def set_registries(*paths):
+        registries = [{"path": path, "encoding": "line_table", "key": "name", "separator": "|"} for path in paths]
+        profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": registries}}}),
+                           encoding="utf-8")
+
+    set_registries("src/first.txt", "src/second.txt")
+    compact = queue.list(root, view="fingerprint", include_done=True, now=101)
+    assert compact["refused"] is False and compact["view"] == "fingerprint"
+    assert compact["omitted"] == ["items", "completed_ids"]
+    assert "items" not in compact and "completed_ids" not in compact
+    refused = claim(root, source, "SOURCE")
+    advice = "Exclude shared registry files from the write scope and submit reviewed rows separately."
+    assert (refused["reason"], refused["next_action"]) == ("registry_conflict", advice)
+    assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+    expected = [{"refused": True, "reason": "registry_conflict", "next_action": advice}]
+
+    profile_read, resume = threading.Event(), threading.Event()
+
+    def pause_after_load(path):
+        snapshot = team_profile.load(path)
+        profile_read.set()
+        assert resume.wait(10), "list did not resume after reading the profile"
+        return snapshot
+
+    profile_reader = SimpleNamespace(load=pause_after_load, ProfileError=team_profile.ProfileError)
+    with queue_patch.object(queue, "team_profile", profile_reader), ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(queue.list, root, now=101)
+        try:
+            assert profile_read.wait(10), "list did not read the profile"
+            set_registries("docs/index.txt")
+        finally:
+            resume.set()
+        full = pending.result(timeout=10)
+
+    def assert_rows(result, blocked, ready):
+        assert result["refused"] is False
+        rows = {row["id"]: row for row in result["items"]}
+        assert rows[blocked]["conditions_met"] is False
+        assert rows[blocked]["blockers"] == expected
+        assert rows[ready]["conditions_met"] is True
+        assert rows[ready]["blockers"] == []
+
+    assert full["claimable_fingerprint"] == compact["claimable_fingerprint"]
+    assert_rows(full, "SOURCE", "DOCS")
+    fresh = queue.list(root, now=101)
+    assert_rows(fresh, "DOCS", "SOURCE")
+    assert fresh["claimable_fingerprint"] != compact["claimable_fingerprint"]
+    assert fresh["claimable_fingerprint"] == queue.list(root, view="fingerprint", now=101)["claimable_fingerprint"]
+    assert claim(root, docs, "DOCS", lane="beta")["reason"] == "registry_conflict"
+    assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+    assert claim(root, source, "SOURCE")["refused"] is False
+
+
 def test_scope_comparisons_reuse_only_the_current_observation(make_store, monkeypatch):
     from aegis_core import team_profile
 
