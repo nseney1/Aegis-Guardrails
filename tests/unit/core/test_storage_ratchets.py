@@ -151,16 +151,18 @@ AUDIT_WRITERS = {
     ("aegis_core/team_jobs_source.py", "_seal_export"): "TA-5b descriptor chmod to seal the owned staged export directories.",
     ("aegis_core/team_jobs_source.py", "_staged_export"): "TA-5b exclusive stage and target reservation, descriptor-relative publish and own-name rollback in the held owner export parent.",
     ("aegis_core/team_jobs_source.py", "_write_file"): "TA-5b exclusive staged file open and bounded descriptor writes for committed bytes or fixed Git stub.",
+    ("aegis_core/team_landing.py", "_publish"): "BL-16-L5 publishes the private 0o600 landing document by descriptor-relative no-follow replacement under team_queue.locked and appends immutable checkpoints from the held state directory.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
-    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a: descriptor-relative private directory creation and rollback of only directories created by this context",
+    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a / MAILBOX-INIT-ONE-WALK: create private directories under held descriptors and roll back only owned entries. The selected-parent board root claim refuses a competing mkdir.",
     ("aegis_core/team_mailbox_store.py", "Store.lock"): "TA-1a: exclusive private lock creation and cleanup under a held directory; typed BusyError",
     ("aegis_core/team_mailbox_store.py", "Store.publish"): "TA-1a: bounded private temporary write, no-replace publication and temporary cleanup under a held parent",
-    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a: exclusive new root and private manifest/folders, with descriptor-relative rollback of owned entries",
+    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a / MAILBOX-INIT-ONE-WALK: claim the mailbox root exclusively under Store.from_parent and publish private manifest and folders with descriptor-relative rollback.",
     ("aegis_core/team_native_bridge.py", "_evidence_child"): "TA-3h round 1d: descriptor-relative 0700 mkdir of missing evidence ancestors and exclusive per-call UUID directories, with descriptor-relative rmdir rollback of directories created by this attempt under held private parents.",
     ("aegis_core/team_native_bridge.py", "_file"): "TA-3h: bounded evidence-only request/stdout/stderr/result leaves beneath the held no-follow per-call directory; exclusive private creation and descriptor closure on every path",
     ("aegis_core/team_queue.py", "_publish"): "Publishes bounded owner-managed team-queue.json through the reviewed atomic storage writer; callers hold the workspace lock.",
+    ("aegis_core/team_queue.py", "_publish_claim"): "Restores the bounded private unclaim receipt by exclusive descriptor-confined publication during claim rollback.",
     ("aegis_core/team_review_copy.py", "_create_file"): "TA-5g exclusive no-follow file creation inside a held review staging directory",
     ("aegis_core/team_review_copy.py", "_discard"): "TA-5g bounded-name cleanup of the private review staging directory relative to the held output parent",
     ("aegis_core/team_review_copy.py", "_export_side"): "TA-5g create a fixed side directory under the held review staging descriptor",
@@ -515,6 +517,8 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/verification/runner.py", "_identical_work_file", "os.open"): "read-only working file comparison; this approved call requests read-only inspection",
     ("aegis_core/verification/scanners.py", "_SarifLineCache.fill", "os.open"): "read-only SARIF root directory descriptor; this approved call requests read-only inspection",
     ("aegis_core/verification/scanners.py", "_sarif_open_artifact", "os.open"): "read-only confined SARIF artifact directory walk and file inspection; this approved call requests read-only inspection",
+    ("aegis_core/verification/snapshot_tests.py", "_has_pytest_settings", "aegis_core.rule_inventory.read_rule_file"): "Bounded read-only pytest settings capture rooted at the exported snapshot before decoding.",
+    ("aegis_core/verification/snapshot_tests.py", "_inventory_directory", "os.open"): "Read-only no-follow directory open for snapshot inventory from the admitted root or its held parent.",
     ("aegis_core/workspace/confinement.py", "read_confined_bytes", "os.open"): "read-only bounded confined file inspection; this approved call requests read-only inspection",
     ("aegis_core/yaml_engine/frontmatter.py", "_read_rule_text", "aegis_core.rule_inventory.read_rule_file"): "FRONTMATTER-BOUNDED-READ: one bounded read-only rule snapshot before text decoding/parsing.",
     ("aegis_mcp/queue_role.py", "Grant.claim", "aegis_mcp.queue_role.authority"): "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock",
@@ -750,7 +754,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_mailbox_store.py", "Store.publish", "os.open"): (1, "TA-1a: exclusive 0600 temporary beneath held parent; bounded write; always closed."),
     ("aegis_core/team_mailbox_store.py", "Store.read", "os.open"): (1, "TA-1a: nonblocking no-follow regular single-link leaf; fstat size before read; always closed."),
     ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): (2, "TA-1a: read-only no-follow root/ancestor walk; all descriptors closed."),
-    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a: no-follow created root, relative child directories and exclusive private manifest; descriptors close on success/failure."),
+    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a / MAILBOX-INIT-ONE-WALK: three no-follow opens for the claimed root under Store.from_parent, its child directories and the exclusive private manifest. All descriptors close on success and failure."),
     ("aegis_core/team_meter.py", "_opened", "os.open"): (3, "TA-4e: O_RDONLY no-follow anchor, parent-component and regular-leaf opens under retained descriptors; no create or mutation; every fd closed in finally or parent turnover."),
     ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): (2, "TA-3c round 1b: fixed root and descriptor-relative directory opens use O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC. The ExitStack closes the held chain."),
     ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): (2, "TA-3c round 1b: O_PATH metadata inspection and O_RDONLY|O_NONBLOCK bounded regular-byte reads, both with O_NOFOLLOW|O_CLOEXEC relative to a held parent. The ExitStack closes the leaf."),
@@ -806,6 +810,8 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/verification/scanners.py", "_SarifLineCache.fill", "aegis_core.verification.scanners._sarif_open_artifact"): (1, "read-only descriptor-confined SARIF artifact inspection"),
     ("aegis_core/verification/scanners.py", "_sarif_open_by_path", "aegis_core.atomicio.open_regular"): (1, "read-only regular-file descriptor for bounded ledger or SARIF inspection"),
     ("aegis_core/verification/scanners.py", "ingest_sarif", "aegis_core.verification.scanners._SarifLineCache.fill"): (1, "read-only batched source excerpts for SARIF findings"),
+    ("aegis_core/verification/snapshot_tests.py", "_has_pytest_settings", "aegis_core.rule_inventory.read_rule_file"): (1, "Bounded read-only pytest settings capture rooted at the exported snapshot before decoding."),
+    ("aegis_core/verification/snapshot_tests.py", "_inventory_directory", "os.open"): (1, "Read-only no-follow directory open for snapshot inventory from the admitted root or its held parent."),
     ("aegis_core/workspace/confinement.py", "finish_file_move", "path.rename"): (1, "normalize directory case for the same existing source and target directory during file migration"),
     ("aegis_mcp/handlers/msg.py", "_store", "aegis_core.storage.message_store"): (1, "use the required storage boundary for a workspace-bound message store"),
     ("aegis_cli/language_capabilities.py", "_package", "os.open"): (1, "read-only package metadata inspection"),
@@ -1817,6 +1823,22 @@ def test_every_descriptor_approval_has_runtime_classification():
     assert not missing, 'descriptor approvals lack runtime classification: ' + repr(missing)
     assert not (set(readers) | set(forwarded)) - set(REVIEWED_DESCRIPTOR_OPERATIONS)
     assert all(readers.values()), 'read-only classifications need explicit reasons'
+
+
+@pytest.mark.parametrize("rel, initializer", [
+    ("aegis_core/team_mailbox_store.py", "initialize_store"),
+    ("aegis_core/team_board.py", "initialize"),
+])
+def test_store_initializers_use_the_reviewed_parent_walk(rel, initializer):
+    tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == initializer)
+    calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+    assert any(isinstance(call.func, ast.Attribute) and call.func.attr == "from_parent"
+               and isinstance(call.func.value, ast.Name) and call.func.value.id == "Store" for call in calls)
+    for call in calls:
+        assert not (isinstance(call.func, ast.Name) and call.func.id == "_open_absolute")
+        if _Writes._descriptor_operation(call.func) == "os.open":
+            assert any(keyword.arg == "dir_fd" for keyword in call.keywords)
 
 
 _PATH_LITERAL = re.compile(r"^[~/\\]*\.aegis(?:[/\\][^\s]*)?$")

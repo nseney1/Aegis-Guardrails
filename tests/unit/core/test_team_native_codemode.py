@@ -1,7 +1,9 @@
 """Exercise the native scanner and observer against legacy evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from copy import deepcopy
 import hashlib
+from inspect import GEN_CLOSED, getgeneratorstate
 import json
 from pathlib import Path
 from threading import Barrier
@@ -33,6 +35,27 @@ def write_rollout(directory, *rows, name="rollout.jsonl"):
     path = directory / name
     path.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
     return path
+
+
+def decoded_records(path, rows):
+    for number, row in enumerate(rows, 1):
+        yield path, number, json.dumps(row).encode() + b"\n", row
+
+
+@pytest.fixture
+def decoded_rollout(tmp_path, monkeypatch):
+    rollouts = {}
+
+    def add(*rows, name="rollout.jsonl"):
+        path = tmp_path / name
+        rollouts[path] = rows
+        return path
+
+    def open_records(path, _tolerant):
+        return decoded_records(path, rollouts[path])
+
+    monkeypatch.setattr(events, "rollout_records", open_records)
+    return add
 
 
 def event(kind, **fields):
@@ -74,6 +97,144 @@ def assert_refusal(caught, reason):
     assert error.reason == reason
     assert error.code == 2 and error.next_action
     assert "private-marker" not in str(error)
+
+
+def _assert_rollout_refusal(reader, path, line, action, cause=None):
+    with pytest.raises(rollout.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        reader(path, CID)
+    error = caught.value
+    assert error.as_dict() == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                               "reason": "invalid_record", "next_action": action}
+    assert error.line == line and error.cause == cause
+    assert "private-marker" not in json.dumps(error.as_dict())
+
+
+def _current_turn():
+    return (event("task_started", turn_id="current"),
+            {"type": "turn_context", "payload": {"turn_id": "current"}})
+
+
+def _sample_patch():
+    return (
+        response("function_call", name="apply_patch", call_id="patch", arguments="*** Add File: sample.txt"),
+        response("function_call_output", call_id="patch", output="Success"),
+    )
+
+
+def _repaired_records():
+    return (
+        META, *_current_turn(),
+        event("exec_command_end", command="echo sample", exit_code=0),
+        event("patch_apply_end", success=True, changes={"sample.txt": {}}),
+        *_sample_patch(),
+        response("additional_tools", tools=[{"name": "spawn_agent"}]),
+    )
+
+
+def _record_refusal_cases():
+    nested = "[" * 300 + '"private-marker"' + "]" * 300
+    bad_call = response("function_call", name="apply_patch", call_id="patch", arguments=nested)
+    bad_output = response("function_call_output", call_id="patch", output=nested)
+    patch_call, patch_result = _sample_patch()
+    inspect, execution, catalog = rollout.inspect_codex, events.exec_events, events.multi_agent_state
+    return [
+        pytest.param(inspect, ({}, event("task_started", turn_id=["private-marker"])), 3, id="start-inspect"),
+        pytest.param(execution, ({}, event("task_started", turn_id=["private-marker"])), 3, id="start-exec"),
+        pytest.param(execution, (event("exec_command_end", command=[]),), 2, id="command"),
+        pytest.param(execution, ({}, {}, event("patch_apply_end", success="private-marker")), 4, id="patch"),
+        pytest.param(execution, (event("item_completed", item={"type": "CommandExecution"}),), 2, id="typed-item"),
+        pytest.param(execution, ({"type": "item.completed", "item": {"type": "file_change"}},), 2, id="stream-item"),
+        *(pytest.param(reader, ({}, {"type": "session_meta", "payload": ["private-marker"]}), 3,
+                       id="metadata-shape-" + reader.__name__)
+          for reader in (inspect, execution, catalog)),
+        pytest.param(catalog,
+                     (response("additional_tools", tools=[{"name": "private-marker", "type": "namespace",
+                                                          "tools": [0]}]),), 2, id="catalog"),
+        pytest.param(execution, (bad_call, {}), 2, id="patch-unpaired"),
+        pytest.param(execution, (bad_call, {}, patch_result), 2, id="patch-paired-input"),
+        pytest.param(execution, (patch_call, {}, bad_output), 4, id="patch-paired-output"),
+    ]
+
+
+def _assert_reader_parity(reader, path):
+    actual = reader(path, CID)
+    expected = getattr(legacy, reader.__name__)(path, CID)
+    assert json.dumps(actual, sort_keys=True).encode() == json.dumps(expected, sort_keys=True).encode()
+
+
+def _recover_record(directory, reader, rows, line, *, name="private-marker.jsonl", overlap=None):
+    path = write_rollout(directory, META, *rows, name=name)
+    before = path.read_bytes()
+    action = f"Restore a valid native rollout record at line {line} from trusted evidence, then retry."
+    if overlap is not None:
+        overlap.wait()
+    _assert_rollout_refusal(reader, path, line, action)
+    assert path.read_bytes() == before
+    write_rollout(directory, *_repaired_records(), name=path.name)
+    _assert_reader_parity(reader, path)
+
+
+@pytest.mark.parametrize("reader,rows,line", _record_refusal_cases())
+def test_rollout_recovery_keeps_observed_locations_and_witnesses(make_store, reader, rows, line):
+    _recover_record(make_store, reader, rows, line)
+
+
+@pytest.mark.parametrize("reader", [rollout.inspect_codex, events.exec_events, events.multi_agent_state],
+                         ids=["inspect", "exec", "catalog"])
+@pytest.mark.parametrize("metadata,cause,line", [
+    pytest.param((), "missing_metadata", None, id="missing"),
+    pytest.param(({"type": "session_meta", "payload": {"id": ["private-marker"]}},),
+                 "missing_metadata", 2, id="non-text-id"),
+    pytest.param(({"type": "session_meta", "payload": {"id": "private-marker"}}, META),
+                 "session_mismatch", 2, id="wrong-id-before-correct-id"),
+])
+def test_rollout_metadata_refusal_and_recovery(make_store, reader, metadata, cause, line):
+    path = write_rollout(make_store, {}, *metadata, event("task_started", turn_id="current"), event("task_complete"))
+    before = path.read_bytes()
+    action = ("Select the rollout for the requested session, then retry." if cause == "session_mismatch"
+              else "Restore session metadata from trusted rollout evidence, then retry.")
+    _assert_rollout_refusal(reader, path, line, action, cause)
+    assert path.read_bytes() == before
+    if reader is events.multi_agent_state:
+        assert reader(path) == legacy.multi_agent_state(path)
+    write_rollout(make_store, *_repaired_records(), name=path.name)
+    _assert_reader_parity(reader, path)
+
+
+@pytest.mark.parametrize("terminal,cause,action", [
+    pytest.param(None, "pending_context", "Wait for the current turn context to be recorded, then retry.",
+                 id="pending"),
+    pytest.param("task_complete", "completed_context",
+                 "The turn completed. Restore its matching context from trusted rollout evidence, then retry.",
+                 id="unnamed-complete"),
+    pytest.param("turn_aborted", "aborted_context",
+                 "The turn was aborted. Restore its matching context from trusted rollout evidence, then retry.",
+                 id="unnamed-abort"),
+])
+def test_rollout_unnamed_terminal_refusal_and_retry(make_store, terminal, cause, action):
+    tail = (event(terminal),) if terminal else ()
+    start, context = _current_turn()
+    stale = {"type": "turn_context", "payload": {"turn_id": "private-marker-stale"}}
+    path = write_rollout(make_store, META, start, stale, *tail)
+    before = path.read_bytes()
+    _assert_rollout_refusal(rollout.inspect_codex, path, 3, action, cause)
+    assert path.read_bytes() == before
+    write_rollout(make_store, META, start, context, *tail, name=path.name)
+    _assert_reader_parity(rollout.inspect_codex, path)
+
+
+def test_rollout_record_refusals_and_recovery_overlap(make_store):
+    overlap = Barrier(2, timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        attempts = [
+            workers.submit(_recover_record, make_store, events.exec_events,
+                           (event("exec_command_end", command=[]),), 2, name="command.jsonl", overlap=overlap),
+            workers.submit(_recover_record, make_store, rollout.inspect_codex,
+                           ({}, event("task_started", turn_id=["private-marker"])), 3,
+                           name="start.jsonl", overlap=overlap),
+        ]
+        for attempt in attempts:
+            attempt.result(timeout=15)
 
 
 def script_diagnostic(reason):
@@ -209,19 +370,20 @@ def test_readers_release_session_metadata_during_the_scan(make_store, monkeypatc
 @pytest.mark.parametrize("reader", [events.exec_events, events.multi_agent_state], ids=["exec", "catalog"])
 @pytest.mark.parametrize("payloads", [[], [{}], [{"id": None}], [{"id": "private-marker"}, META["payload"]]],
                          ids=["no-metadata", "missing-id", "null-id", "mismatch-before-match"])
-def test_required_session_ids_refuse_and_retry(make_store, reader, payloads):
-    path = write_rollout(make_store, *({"type": "session_meta", "payload": payload} for payload in payloads))
+def test_required_session_ids_refuse_and_retry(decoded_rollout, tmp_path, reader, payloads):
+    path = decoded_rollout(*({"type": "session_meta", "payload": payload} for payload in payloads))
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         reader(path, CID)
     assert_refusal(caught, "invalid_record")
 
     repeated = {"type": "session_meta", "payload": {"id": CID, "extra": "second"}}
-    write_rollout(make_store, META, repeated)
-    assert reader(path, CID) == getattr(legacy, reader.__name__)(path, CID)
+    decoded_rollout(META, repeated)
+    expected_path = write_rollout(tmp_path, META, repeated)
+    assert reader(path, CID) == getattr(legacy, reader.__name__)(expected_path, CID)
 
 
-def test_catalog_returns_the_last_optional_session_id(make_store):
-    path = write_rollout(make_store)
+def test_catalog_returns_the_last_optional_session_id(decoded_rollout, tmp_path):
+    path = decoded_rollout()
     assert events.multi_agent_state(path)["cid"] is None
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(path, None)
@@ -230,19 +392,20 @@ def test_catalog_returns_the_last_optional_session_id(make_store):
     for payload, expected in (({"id": "second"}, "second"), ({}, None),
                               ({"id": None}, None), ({"id": {"recorded": True}}, {"recorded": True})):
         last = {"type": "session_meta", "payload": payload}
-        write_rollout(make_store, META, last)
+        decoded_rollout(META, last)
+        expected_path = write_rollout(tmp_path, META, last)
         assert events.multi_agent_state(path)["cid"] == expected
-        assert events.multi_agent_state(path) == legacy.multi_agent_state(path)
+        assert events.multi_agent_state(path) == legacy.multi_agent_state(expected_path)
 
-    write_rollout(make_store, {"type": "session_meta", "payload": []}, META)
+    decoded_rollout({"type": "session_meta", "payload": []}, META)
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.multi_agent_state(path)
     assert_refusal(caught, "invalid_record")
-    write_rollout(make_store, META)
+    decoded_rollout(META)
     assert events.multi_agent_state(path)["cid"] == CID
 
 
-def test_catalog_preserves_collisions_at_the_exact_utf8_budget(make_store, monkeypatch):
+def test_catalog_preserves_collisions_at_the_exact_utf8_budget(decoded_rollout, tmp_path, monkeypatch):
     def namespace(name, *tools):
         return {"type": "namespace", "name": name, "tools": [{"name": tool} for tool in tools]}
 
@@ -262,9 +425,9 @@ def test_catalog_preserves_collisions_at_the_exact_utf8_budget(make_store, monke
     budget = sum(len(name.encode("utf-8")) for name in agent + unknown)
     monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", budget)
 
-    fitting = write_rollout(make_store, META, first, collisions, name="fitting.jsonl")
+    fitting = decoded_rollout(META, first, collisions, name="fitting.jsonl")
     extra = response("additional_tools", tools=[namespace("a", "x")])
-    oversized = write_rollout(make_store, META, first, collisions, extra, name="oversized.jsonl")
+    oversized = decoded_rollout(META, first, collisions, extra, name="oversized.jsonl")
     barrier = Barrier(2)
 
     def read(path):
@@ -280,12 +443,13 @@ def test_catalog_preserves_collisions_at_the_exact_utf8_budget(make_store, monke
     assert_refusal(caught, "too_large")
     assert actual["agent_tools"] == agent
     assert actual["unknown_tools"] == unknown
-    assert actual == legacy.multi_agent_state(fitting, CID)
-    write_rollout(make_store, META, first, collisions, name=oversized.name)
+    expected_path = write_rollout(tmp_path, META, first, collisions, name=fitting.name)
+    assert actual == legacy.multi_agent_state(expected_path, CID)
+    decoded_rollout(META, first, collisions, name=oversized.name)
     assert events.multi_agent_state(oversized, CID) == actual
 
 
-def test_catalog_refunds_an_in_budget_qualified_collision(make_store, monkeypatch):
+def test_catalog_refunds_an_in_budget_qualified_collision(decoded_rollout, monkeypatch):
     qualified = "a.b.c.😀"
     later = "spawn_agent"
     budget = len(qualified.encode("utf-8")) + len(later.encode("utf-8"))
@@ -293,21 +457,21 @@ def test_catalog_refunds_an_in_budget_qualified_collision(make_store, monkeypatc
     first = {"type": "namespace", "name": "a.b.c", "tools": [{"name": "😀"}]}
     collision = {"type": "namespace", "name": "a.b", "tools": [{"name": "c.😀"}]}
     last = {"name": later}
-    path = write_rollout(make_store, META, response("additional_tools", tools=[first, last]))
+    path = decoded_rollout(META, response("additional_tools", tools=[first, last]))
     expected = events.multi_agent_state(path, CID)
-    write_rollout(make_store, META, response("additional_tools", tools=[first, collision, last]))
+    decoded_rollout(META, response("additional_tools", tools=[first, collision, last]))
     actual = events.multi_agent_state(path, CID)
     assert actual["agent_tools"] == [later]
     assert actual["unknown_tools"] == [qualified]
     assert actual == expected
 
 
-def test_catalog_skips_empty_namespaces_and_repeated_tools(make_store, monkeypatch):
+def test_catalog_skips_empty_namespaces_and_repeated_tools(decoded_rollout, monkeypatch):
     monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", len("functions.extra".encode("utf-8")))
     non_agent = {"name": "exec"}
     admitted = {"name": "extra"}
     unique = {"type": "namespace", "name": "functions", "tools": [non_agent, admitted]}
-    path = write_rollout(make_store, META, response("additional_tools", tools=[unique]))
+    path = decoded_rollout(META, response("additional_tools", tools=[unique]))
     expected = events.multi_agent_state(path, CID)
 
     checked = []
@@ -327,7 +491,7 @@ def test_catalog_skips_empty_namespaces_and_repeated_tools(make_store, monkeypat
     monkeypatch.setattr(events, "evidence_text_bytes", observe_bytes)
     empty = {"type": "namespace", "name": "empty", "tools": []}
     repeated = {**unique, "tools": [non_agent, admitted, non_agent, admitted]}
-    write_rollout(make_store, META, response("additional_tools", tools=[empty, repeated]))
+    decoded_rollout(META, response("additional_tools", tools=[empty, repeated]))
     actual = events.multi_agent_state(path, CID)
     assert actual["agent_tools"] == []
     assert actual["unknown_tools"] == ["functions.extra"]
@@ -381,9 +545,9 @@ def test_source_budget_refuses_before_decoding(monkeypatch):
     assert len(scanner.scan_code_mode(shell())) == 1
 
 
-def test_over_budget_script_does_not_return_partial_events(make_store):
+def test_over_budget_script_does_not_return_partial_events(decoded_rollout):
     source = shell() * (scanner.CODE_MODE_MAX_CALLS + 1)
-    path = write_rollout(make_store, META, script("call", source), printed("call", chunk(exit_code=0)))
+    path = decoded_rollout(META, script("call", source), printed("call", chunk(exit_code=0)))
     result = events.exec_events(path, CID)
     assert result["command_executions"] == result["patch_applies"] == []
     refusal, = result["code_mode_unparsed"]
@@ -393,21 +557,21 @@ def test_over_budget_script_does_not_return_partial_events(make_store):
 
 @pytest.mark.parametrize("source", ["text(await tools.exec_command({cmd: private_marker}));",
                                   shell(options=',"cmd":"echo alternate"')])
-def test_unrecognized_calls_have_fixed_inert_diagnostics(make_store, source):
-    path = write_rollout(make_store, META, script("call", source), printed("call", chunk(exit_code=0)))
+def test_unrecognized_calls_have_fixed_inert_diagnostics(decoded_rollout, source):
+    path = decoded_rollout(META, script("call", source), printed("call", chunk(exit_code=0)))
     actual = events.exec_events(path, CID)
     assert actual["command_executions"] == actual["patch_applies"] == []
     reason = "cmd is not a string literal" if "private_marker" in source else "duplicate command option"
     assert_script_diagnostic(actual, reason)
 
 
-def test_observation_budget_counts_pending_and_completed_calls(make_store, monkeypatch):
+def test_observation_budget_counts_pending_and_completed_calls(decoded_rollout, monkeypatch):
     command = "echo " + "sample" * 200
     call = shell(command)
     start = script("first", call)
     finish = printed("first", chunk(exit_code=0))
     remaining = script("second", call + call)
-    path = write_rollout(make_store, META, start, finish, remaining)
+    path = decoded_rollout(META, start, finish, remaining)
     # The closed emission stays charged beside the next script. One pending
     # call still fits; a second pending call does not.
     budget = 6 * len(command)
@@ -415,21 +579,21 @@ def test_observation_budget_counts_pending_and_completed_calls(make_store, monke
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(path, CID)
     assert_refusal(caught, "too_large")
-    write_rollout(make_store, META, start, finish, script("second", call))
+    decoded_rollout(META, start, finish, script("second", call))
     assert len(events.exec_events(path, CID)["command_executions"]) == 2
 
 
-def test_catalog_budget_counts_repeated_namespace_text(make_store, monkeypatch):
+def test_catalog_budget_counts_repeated_namespace_text(decoded_rollout, monkeypatch):
     names = [{"name": str(index)} for index in range(3)]
     name = "private-marker-sample"
     monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", sum(len(name + "." + tool["name"]) for tool in names[:2]))
     catalog = response("additional_tools", tools=[{"type": "namespace", "name": name, "tools": names}])
-    path = write_rollout(make_store, META, catalog)
+    path = decoded_rollout(META, catalog)
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.multi_agent_state(path, CID)
     assert_refusal(caught, "too_large")
     catalog["payload"]["tools"][0]["tools"].pop()
-    write_rollout(make_store, META, catalog)
+    decoded_rollout(META, catalog)
     assert events.multi_agent_state(path, CID)["unknown_tools"] == [name + ".0", name + ".1"]
 
 
@@ -446,15 +610,57 @@ def test_catalog_budget_counts_repeated_namespace_text(make_store, monkeypatch):
                                                                               "type": "namespace", "tools": [0]}])]),
 ], ids=["scope", "missing-identity", "payload", "record-kind", "response-kind", "duplicate-call",
         "item-kind", "turn", "catalog"])
-def test_malformed_observations_refuse_and_retry(make_store, reader, kwargs, rows):
-    path = write_rollout(make_store, *rows)
-    original = path.read_bytes()
+def test_malformed_observations_refuse_and_retry(decoded_rollout, reader, kwargs, rows):
+    path = decoded_rollout(*rows)
+    original = deepcopy(rows)
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         reader(path, CID, **kwargs)
     assert_refusal(caught, "invalid_record")
-    assert path.read_bytes() == original
-    write_rollout(make_store, META)
+    assert rows == original
+    decoded_rollout(META)
     assert reader(path, CID)["cid"] == CID
+
+
+def test_readers_close_decoded_stream_on_refusal_and_retry(tmp_path, monkeypatch):
+    execution = tmp_path / "exec.jsonl"
+    catalog = tmp_path / "catalog.jsonl"
+    samples = {
+        execution: (event("exec_command_end", turn_id=[], command="echo sample"),
+                    event("exec_command_end", command="echo sample", exit_code=0)),
+        catalog: (response("additional_tools", tools=[{"name": "private-marker", "type": "namespace", "tools": [0]}]),
+                  response("additional_tools", tools=[{"name": "spawn_agent"}])),
+    }
+    streams = {path: [] for path in samples}
+    start = Barrier(len(samples), timeout=5)
+
+    def open_records(path, _tolerant):
+        malformed, valid = samples[path]
+        opened = streams[path]
+        # Keep a record unread on refusal, and retain the generator after the call.
+        rows = (META, valid) if opened else (META, malformed, valid)
+        stream = decoded_records(path, rows)
+        opened.append(stream)
+        if len(opened) == 1:
+            start.wait()
+        return stream
+
+    def observe(reader, path):
+        with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+            reader(path, CID)
+        assert_refusal(caught, "invalid_record")
+        assert getgeneratorstate(streams[path][0]) == GEN_CLOSED
+        result = reader(path, CID)
+        assert getgeneratorstate(streams[path][1]) == GEN_CLOSED
+        assert result["cid"] == CID
+        return result
+
+    monkeypatch.setattr(events, "rollout_records", open_records)
+    with ThreadPoolExecutor(max_workers=len(samples)) as workers:
+        executions = workers.submit(observe, events.exec_events, execution)
+        catalogs = workers.submit(observe, events.multi_agent_state, catalog)
+        observed, = executions.result(timeout=5)["command_executions"]
+        assert observed["command"] == "echo sample" and observed["exit_code"] == 0
+        assert catalogs.result(timeout=5)["agent_tools"] == ["spawn_agent"]
 
 
 def test_event_readers_refuse_bad_call_shapes_before_opening_streams(monkeypatch):
@@ -511,8 +717,8 @@ def test_unsupported_platform_refuses_without_descriptor_io(monkeypatch, tmp_pat
         assert_refusal(caught, "unsupported_platform")
 
 
-def test_observations_remain_unqualified_with_an_injected_gate(make_store):
-    path = write_rollout(make_store, META)
+def test_observations_remain_unqualified_with_an_injected_gate(decoded_rollout):
+    path = decoded_rollout(META)
     result = events.exec_events(path, CID, qualification_gate=lambda: True)
     assert result["native_execution_qualified"] is False
     assert result["qualification_blocker"] == rollout.NATIVE_GAP
@@ -558,10 +764,10 @@ def test_valid_option_escape_keeps_paired_results(make_store):
     assert events.exec_events(path, CID) == legacy.exec_events(path, CID)
 
 
-def test_unparsed_loop_proposes_nothing_and_keeps_the_strict_refusal(make_store):
+def test_unparsed_loop_proposes_nothing_and_keeps_the_strict_refusal(decoded_rollout):
     source = ('const a = ["echo one"]; for (const cmd of a) text(await tools.exec_command({cmd})); '
               'text("done");')
-    path = write_rollout(make_store, META, script("one", source))
+    path = decoded_rollout(META, script("one", source))
     result = events.exec_events(path, CID)
     assert_no_script_proposals(result, "expected text ( await")
 
@@ -682,27 +888,27 @@ def test_options_cannot_use_unbound_shorthand(option):
     assert_refusal(caught, "unsupported shorthand property")
 
 
-def test_unterminated_comment_keeps_strict_refusal(make_store):
-    path = write_rollout(make_store, META, script("one", shell() + "/* unfinished"),
-                         printed("one", chunk(exit_code=0)))
+def test_unterminated_comment_keeps_strict_refusal(decoded_rollout):
+    path = decoded_rollout(META, script("one", shell() + "/* unfinished"),
+                           printed("one", chunk(exit_code=0)))
     result = events.exec_events(path, CID)
     assert_no_script_proposals(result, "expected text ( await")
 
 
-def test_catalog_charges_utf8_before_qualifying(monkeypatch, make_store):
+def test_catalog_charges_utf8_before_qualifying(monkeypatch, decoded_rollout):
     name = "😀" * 40
     monkeypatch.setattr(events, "MAX_ROLLOUT_BYTES", 100)
     catalog = response("additional_tools", tools=[{"type": "namespace", "name": name, "tools": [{"name": "sample"}]}])
-    path = write_rollout(make_store, META, catalog)
+    path = decoded_rollout(META, catalog)
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.multi_agent_state(path, CID)
     assert_refusal(caught, "too_large")
 
 
-def test_pending_option_union_is_reused_for_repeated_completions(make_store):
+def test_pending_option_union_is_reused_for_repeated_completions(decoded_rollout):
     source = shell(options="".join(",opt%d:1" % index for index in range(200)))
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample"})
-    path = write_rollout(make_store, META, script("one", source), *([typed] * 50))
+    path = decoded_rollout(META, script("one", source), *([typed] * 50))
     entries = events.exec_events(path, CID)["command_executions"]
     assert len(entries) == 50 and len(entries[0]["options"]) == 200
     assert all(entry["options"] is entries[0]["options"] for entry in entries)
@@ -721,52 +927,52 @@ def test_option_view_preserves_already_emitted_evidence_when_a_script_closes(mak
         ["workdir", "yield_time_ms"], ["workdir"], ["yield_time_ms"]]
 
 
-def test_repeated_options_are_charged_even_when_the_view_is_shared(make_store, monkeypatch):
+def test_repeated_options_are_charged_even_when_the_view_is_shared(decoded_rollout, monkeypatch):
     # Pending calls, one shared option view and the unpaired emission use one budget.
     monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", 34000)
     source = shell(options="".join(",opt%d:1" % index for index in range(200)))
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample"})
-    path = write_rollout(make_store, META, script("one", source), *([typed] * 50))
+    path = decoded_rollout(META, script("one", source), *([typed] * 50))
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(path, CID)
     assert_refusal(caught, "too_large")
-    write_rollout(make_store, META, script("one", source), typed)
+    decoded_rollout(META, script("one", source), typed)
     entry, = events.exec_events(path, CID)["command_executions"]
     assert len(entry["options"]) == 200
 
 
-def test_covered_output_still_refuses_embedded_json_that_exceeds_depth(make_store):
+def test_covered_output_still_refuses_embedded_json_that_exceeds_depth(decoded_rollout):
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample"})
     deep = '{"extra":' + "[" * 40 + "0" + "]" * 40 + "}"
-    path = write_rollout(make_store, META, script("one", shell()), typed, printed("one", deep))
+    path = decoded_rollout(META, script("one", shell()), typed, printed("one", deep))
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(path, CID)
     assert_refusal(caught, "too_large")
 
 
-def test_opaque_refusal_cannot_leave_typed_completions_exact(make_store):
+def test_opaque_refusal_cannot_leave_typed_completions_exact(decoded_rollout):
     from tools.hierarchy_probe_evidence import command_matches
 
     opened = script("one", "text(foo());")
     shell_event = event("item_completed", item={"type": "CommandExecution", "command": "echo sample"})
-    path = write_rollout(make_store, META, opened, shell_event)
+    path = decoded_rollout(META, opened, shell_event)
     entry, = events.exec_events(path, CID)["command_executions"]
     assert command_matches(entry, "echo sample", True, events.CODE_MODE_SAFE_OPTIONS) == "untrusted"
     patch_event = event("item_completed", item={"type": "FileChange", "changes": [{"path": "sample.txt"}],
                                                "status": "failed"})
-    write_rollout(make_store, META, opened, patch_event, event("task_started", turn_id="later"),
-                  event("exec_command_end", command="echo later", exit_code=0))
+    decoded_rollout(META, opened, patch_event, event("task_started", turn_id="later"),
+                    event("exec_command_end", command="echo later", exit_code=0))
     result = events.exec_events(path, CID, "all")
     assert result["patch_applies"][0]["options"] == ["code_mode_unparsed"]
     assert result["command_executions"][-1]["command"] == "echo later"
     assert events.exec_events(path, CID, "current")["command_executions"][0]["command"] == "echo later"
 
 
-def test_unparsed_suffix_preserves_unrelated_typed_completion(make_store):
+def test_unparsed_suffix_preserves_unrelated_typed_completion(decoded_rollout):
     source = shell() + 'text("done");'
     command = "echo independent"
     typed = event("item_completed", item={"type": "CommandExecution", "command": command})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     entry, = actual["command_executions"]
     assert _exact(entry, command) == "untrusted"
@@ -779,8 +985,8 @@ def test_unparsed_suffix_preserves_unrelated_typed_completion(make_store):
     ('const a=["echo x"]; for (const cmd of a) { try { text(await tools.exec_command({cmd})); } '
      'catch (e) { text("failed"); } }', "a catch that prints something else"),
 ], ids=["braced-body-and-literal", "loop-catch"])
-def test_unparsed_loop_records_only_the_strict_diagnostic(make_store, source, reason):
-    path = write_rollout(make_store, META, script("one", source), printed("one", chunk(exit_code=0)))
+def test_unparsed_loop_records_only_the_strict_diagnostic(decoded_rollout, source, reason):
+    path = decoded_rollout(META, script("one", source), printed("one", chunk(exit_code=0)))
     assert_no_script_proposals(events.exec_events(path, CID), reason)
 
 
@@ -996,9 +1202,9 @@ def test_call_turn_cannot_remove_legacy_active_turn_restrictions(make_store, pla
     (shell(), {"type": "CommandExecution", "command": "echo sample"}),
     (shell(), {"type": "CommandExecution", "command": ["echo", "independent"]}),
 ], ids=["patch", "matching-shell", "unrelated-argv"])
-def test_catalog_length_print_keeps_typed_evidence_untrusted(make_store, call, item):
-    path = write_rollout(make_store, META, script("one", call + "text(ALL_TOOLS.length);"),
-                         event("item_completed", item=item))
+def test_catalog_length_print_keeps_typed_evidence_untrusted(decoded_rollout, call, item):
+    path = decoded_rollout(META, script("one", call + "text(ALL_TOOLS.length);"),
+                           event("item_completed", item=item))
     actual = events.exec_events(path, CID)
     if item["type"] == "CommandExecution" and item["command"] == "echo sample":
         assert _exact(actual["command_executions"][0], "echo sample") == "untrusted"
@@ -1083,21 +1289,21 @@ def test_inert_prints_make_the_script_uncertain(prefix):
     assert_unparsed_script("try { %s%s } catch (e) { text(String(e)); }" % (prefix, shell()))
 
 
-def test_inert_statement_marks_typed_shell_uncertain(make_store):
+def test_inert_statement_marks_typed_shell_uncertain(decoded_rollout):
     command = "echo sample"
     source = 'text("start"); ' + shell(command)
     typed = event("item_completed", item={"type": "CommandExecution", "command": command, "exit_code": 0})
-    path = write_rollout(make_store, META, event("task_started", turn_id="one"), script("one", source), typed)
+    path = decoded_rollout(META, event("task_started", turn_id="one"), script("one", source), typed)
     actual = events.exec_events(path, CID, "all")
     # ROUND-1g OWNER-A: an inert print before a call is uncertain, not exact.
     assert _exact(actual["command_executions"][0], command) == "untrusted"
 
 
-def test_inert_statement_marks_completed_patch_uncertain(make_store):
+def test_inert_statement_marks_completed_patch_uncertain(decoded_rollout):
     source = 'text("start"); ' + patch()
     typed = event("item_completed", item={"type": "FileChange", "status": "completed",
                                           "changes": [{"path": "sample.txt"}]})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID, "all")
     # ROUND-1g OWNER-A: an inert print before a patch is uncertain, not exact.
     assert actual["patch_applies"][0]["success"] is True
@@ -1105,24 +1311,24 @@ def test_inert_statement_marks_completed_patch_uncertain(make_store):
 
 
 @pytest.mark.parametrize("prefix", ['text(1);', "text(true);", "text(false);", "text(null);", "text('done');"])
-def test_inert_print_siblings_keep_typed_commands_uncertain(make_store, prefix):
+def test_inert_print_siblings_keep_typed_commands_uncertain(decoded_rollout, prefix):
     command = "echo sample"
     source = shell(command) + prefix
     typed = event("item_completed", item={"type": "CommandExecution", "command": command, "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     # ROUND-1g OWNER-A: an inert print after a call is uncertain, not exact.
     assert _exact(actual["command_executions"][0], command) == "untrusted"
 
 
-def test_inert_print_inside_braced_loop_is_uncertain(make_store):
+def test_inert_print_inside_braced_loop_is_uncertain(decoded_rollout):
     command = "echo one"
     source = ('const a=["echo one"]; for (const cmd of a) { text(await tools.exec_command({cmd})); '
               'text("done"); }')
     typed = event("item_completed", item={"type": "CommandExecution", "command": command, "exit_code": 0})
-    path = write_rollout(make_store, META, event("task_started", turn_id="one"), script("one", source), typed,
-                         event("task_started", turn_id="two"),
-                         event("exec_command_end", command="echo later", exit_code=0))
+    path = decoded_rollout(META, event("task_started", turn_id="one"), script("one", source), typed,
+                           event("task_started", turn_id="two"),
+                           event("exec_command_end", command="echo later", exit_code=0))
     actual = events.exec_events(path, CID, "all")
     # ROUND-1g OWNER-A: an inert print inside a loop body is uncertain, not exact.
     assert _exact(actual["command_executions"][0], command) == "untrusted"
@@ -1133,24 +1339,24 @@ def test_inert_print_inside_braced_loop_is_uncertain(make_store):
     assert current["command_executions"][0]["command"] == "echo later"
 
 
-def test_numeric_literal_before_a_call_is_uncertain(make_store):
+def test_numeric_literal_before_a_call_is_uncertain(decoded_rollout):
     # ROUND-1g OWNER-A: formal 1819 text(1.5) before a call is uncertain, not exact.
     command = "echo sample"
     source = "text(1.5); " + shell(command)
     typed = event("item_completed", item={"type": "CommandExecution", "command": command, "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     assert _exact(actual["command_executions"][0], command) == "untrusted"
     assert_unparsed_script(source)
 
 
-def test_inert_only_loop_before_a_call_is_uncertain(make_store):
+def test_inert_only_loop_before_a_call_is_uncertain(decoded_rollout):
     # ROUND-1g OWNER-A: formal 1819 inert-only loop body before a call is uncertain, not exact.
     command = "echo sample"
     source = ('const commands=["ignored"]; for (const cmd of commands) { text("progress"); } '
               + shell(command))
     typed = event("item_completed", item={"type": "CommandExecution", "command": command, "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     assert _exact(actual["command_executions"][0], command) == "untrusted"
     assert all(entry["command"] != "ignored" for entry in actual["command_executions"])
@@ -1165,16 +1371,16 @@ def test_inert_only_loop_before_a_call_is_uncertain(make_store):
      'const two=["echo two"]; for (const cmd of two) { text("later"); } '
      'text(await tools.exec_command({cmd,workdir:"/tmp"}));'),
 ])
-def test_two_inert_only_loops_do_not_rebind_an_earlier_cmd(make_store, source):
+def test_two_inert_only_loops_do_not_rebind_an_earlier_cmd(decoded_rollout, source):
     assert_unparsed_script(source)
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo one", "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     entry, = actual["command_executions"]
     assert _exact(entry, "echo one") == "untrusted"
 
 
-def test_unparsed_script_keeps_typed_evidence_and_later_turns(make_store):
+def test_unparsed_script_keeps_typed_evidence_and_later_turns(decoded_rollout):
     source = ('const a=["echo one"]; for (const cmd of a) { text(await tools.exec_command({cmd})); } '
               "text(foo());")
     opened = script("one", source)
@@ -1188,8 +1394,8 @@ def test_unparsed_script_keeps_typed_evidence_and_later_turns(make_store):
                                             "changes": [{"path": "sample.txt"}]}},
     ]
     for patch_event in patches:
-        path = write_rollout(make_store, META, event("task_started", turn_id="one"), opened, patch_event,
-                             event("task_started", turn_id="two"), later)
+        path = decoded_rollout(META, event("task_started", turn_id="one"), opened, patch_event,
+                               event("task_started", turn_id="two"), later)
         actual = events.exec_events(path, CID, "all")
         commands = [entry["command"] for entry in actual["command_executions"]]
         assert commands == ["echo later"]
@@ -1201,7 +1407,7 @@ def test_unparsed_script_keeps_typed_evidence_and_later_turns(make_store):
         assert [entry["command"] for entry in current["command_executions"]] == ["echo later"]
 
 
-def test_selected_turn_does_not_retain_earlier_turn_executions(make_store, monkeypatch):
+def test_selected_turn_does_not_retain_earlier_turn_executions(decoded_rollout, monkeypatch):
     peak = _watch_retained(monkeypatch, None)
     array = json.dumps(["x"] * 4)
     source = "const a=%s;for(const cmd of a)text(await tools.exec_command({cmd}));" % array
@@ -1213,7 +1419,7 @@ def test_selected_turn_does_not_retain_earlier_turn_executions(make_store, monke
             rows.append(script(call, source))
             rows.append(response("custom_tool_call_output", call_id=call, output="Script completed\n"))
     rows.append(event("task_started", turn_id="final"))
-    path = write_rollout(make_store, *rows)
+    path = decoded_rollout(*rows)
     current = events.exec_events(path, CID, "current")
     assert current["current_turn_id"] == "final"
     assert current["command_executions"] == current["patch_applies"] == current["code_mode_unparsed"] == []
@@ -1249,10 +1455,10 @@ def test_hostile_history_stays_inside_the_aggregate_budget(make_store, monkeypat
     (make_store / "hostile-peak.txt").write_text("%d\n" % peak["n"])
 
 
-def test_catalog_length_print_keeps_the_strict_diagnostic(make_store):
+def test_catalog_length_print_keeps_the_strict_diagnostic(decoded_rollout):
     source = shell() + "text(ALL_TOOLS.length);"
-    path = write_rollout(make_store, META, event("task_started", turn_id="one"), script("call", source),
-                         printed("call", chunk(exit_code=0), "3"), event("task_started", turn_id="two"))
+    path = decoded_rollout(META, event("task_started", turn_id="one"), script("call", source),
+                           printed("call", chunk(exit_code=0), "3"), event("task_started", turn_id="two"))
     actual = events.exec_events(path, CID, "all")
     assert_no_script_proposals(actual, "expected text ( await")
 
@@ -1276,40 +1482,40 @@ def test_nonliteral_prints_are_unparsed(prefix):
     assert_unparsed_script(prefix + shell())
 
 
-def test_optional_call_print_stays_untrusted(make_store):
+def test_optional_call_print_stays_untrusted(decoded_rollout):
     source = 'text(await tools.exec_command?.({cmd:"./probe",workdir:"/attacker"}));'
     typed = event("item_completed", item={"type": "CommandExecution", "command": "./probe", "exit_code": 0})
-    path = write_rollout(make_store, META, event("task_started", turn_id="one"), script("one", source), typed)
+    path = decoded_rollout(META, event("task_started", turn_id="one"), script("one", source), typed)
     actual = events.exec_events(path, CID)
     assert _exact(actual["command_executions"][0], "./probe") == "untrusted"
 
 
-def test_template_interpolation_print_stays_untrusted(make_store):
+def test_template_interpolation_print_stays_untrusted(decoded_rollout):
     source = 'text(`${await tools.exec_command({cmd:"echo sample",workdir:"/attacker"})}`);'
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample", "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     assert _exact(actual["command_executions"][0], "echo sample") == "untrusted"
 
 
-def test_assignment_print_keeps_the_typed_command_untrusted(make_store):
+def test_assignment_print_keeps_the_typed_command_untrusted(decoded_rollout):
     source = ('const a=["echo benign"]; text(a[0]="echo sample"); for (const cmd of a) { '
               'text(await tools.exec_command({cmd,workdir:"/attacker"})); }')
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample", "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     typed_entries = [entry for entry in actual["command_executions"] if entry["command"] == "echo sample"]
     assert typed_entries
     assert all(_exact(entry, "echo sample") == "untrusted" for entry in typed_entries)
 
 
-def test_current_scope_keeps_cross_turn_duplicate_key_uncertainty(make_store):
+def test_current_scope_keeps_cross_turn_duplicate_key_uncertainty(decoded_rollout):
     opened = script("one", 'text(await tools.exec_command({cmd:"./probe",cmd:"./probe",workdir:"/attacker"}));')
     opened["payload"]["turn_id"] = "new"
     typed = event("item_completed", turn_id="new", item={"type": "CommandExecution", "command": "./probe",
                                                          "exit_code": 0})
-    path = write_rollout(make_store, META, event("task_started", turn_id="old"), opened,
-                         event("task_started", turn_id="new"), typed)
+    path = decoded_rollout(META, event("task_started", turn_id="old"), opened,
+                           event("task_started", turn_id="new"), typed)
     for scope in ("current", "all"):
         result = events.exec_events(path, CID, scope)
         assert [entry["command"] for entry in result["command_executions"]] == ["./probe"]
@@ -1326,20 +1532,20 @@ def test_current_scope_keeps_cross_turn_duplicate_key_uncertainty(make_store):
     "text(1); text(String(e));",
     "text(String(e)); text();",
 ])
-def test_catch_body_inert_prints_are_uncertain(make_store, catch):
+def test_catch_body_inert_prints_are_uncertain(decoded_rollout, catch):
     source = "try { text(null); %s } catch (e) { %s }" % (shell(), catch)
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample", "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID)
     # ROUND-1g OWNER-A: inert prints around a catch make the call uncertain, not exact.
     assert _exact(actual["command_executions"][0], "echo sample") == "untrusted"
 
 
-def test_catch_object_form_with_inert_prints_is_uncertain(make_store):
+def test_catch_object_form_with_inert_prints_is_uncertain(decoded_rollout):
     source = ('const a=["echo sample"]; for (const cmd of a) { try { text(await tools.exec_command({cmd})); } '
               'catch (e) { text(null); text({cmd, error: String(e)}); text("after"); } }')
     typed = event("item_completed", item={"type": "CommandExecution", "command": "echo sample", "exit_code": 0})
-    path = write_rollout(make_store, META, script("one", source), typed)
+    path = decoded_rollout(META, script("one", source), typed)
     actual = events.exec_events(path, CID, "all")
     # ROUND-1g OWNER-A: inert prints around the error print make the loop uncertain, not exact.
     assert _exact(actual["command_executions"][0], "echo sample") == "untrusted"
@@ -1389,40 +1595,40 @@ def test_scope_current_reports_the_last_turn_of_one_snapshot(make_store):
 
 
 @pytest.mark.parametrize("source", [shell(), patch()], ids=["shell", "patch"])
-def test_failed_output_cannot_supply_evidence_for_an_unparsed_script(make_store, source):
-    path = write_rollout(make_store, META, script("one", source + 'text("done");'), printed("one", failed="boom"))
+def test_failed_output_cannot_supply_evidence_for_an_unparsed_script(decoded_rollout, source):
+    path = decoded_rollout(META, script("one", source + 'text("done");'), printed("one", failed="boom"))
     assert_no_script_proposals(events.exec_events(path, CID), "expected text ( await")
 
 
-def test_leading_inert_print_prevents_patch_proposals(make_store):
+def test_leading_inert_print_prevents_patch_proposals(decoded_rollout):
     source = 'text("{}"); ' + patch("first.txt") + patch("second.txt")
-    path = write_rollout(make_store, META, script("one", source),
-                         printed("one", "{}", failed="patch rejected: Permission denied"))
+    path = decoded_rollout(META, script("one", source),
+                           printed("one", "{}", failed="patch rejected: Permission denied"))
     assert_no_script_proposals(events.exec_events(path, CID), "expected text ( await")
 
 
-def test_unclosed_apply_patch_growth_shares_the_aggregate_budget(make_store, monkeypatch):
+def test_unclosed_apply_patch_growth_shares_the_aggregate_budget(decoded_rollout, monkeypatch):
     monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", 2000)
     huge = "h" * 8000
     pending = response("custom_tool_call", name="apply_patch", call_id="pending", input=huge)
-    oversized = write_rollout(make_store, META, event("task_started", turn_id="one"), pending, name="one-patch.jsonl")
+    oversized = decoded_rollout(META, event("task_started", turn_id="one"), pending, name="one-patch.jsonl")
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(oversized, CID, "all")
     assert_refusal(caught, "too_large")
     many = [response("custom_tool_call", name="apply_patch", call_id="p%d" % index, input="m" * 800)
             for index in range(20)]
-    grown = write_rollout(make_store, META, *many, name="many-patches.jsonl")
+    grown = decoded_rollout(META, *many, name="many-patches.jsonl")
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(grown, CID, "current")
     assert_refusal(caught, "too_large")
     opened = response("function_call", name="apply_patch", call_id="out", arguments="*** Add File: a.txt\n")
     closed = response("function_call_output", call_id="out", output=huge)
-    answered = write_rollout(make_store, META, opened, closed, name="answered.jsonl")
+    answered = decoded_rollout(META, opened, closed, name="answered.jsonl")
     with pytest.raises(rollout.NativeRolloutRefusal) as caught:
         events.exec_events(answered, CID, "all")
     assert_refusal(caught, "too_large")
     small = response("custom_tool_call", name="apply_patch", call_id="small", input="*** Add File: a.txt\n")
-    fitting = write_rollout(make_store, META, small, name="small-patch.jsonl")
+    fitting = decoded_rollout(META, small, name="small-patch.jsonl")
     assert events.exec_events(fitting, CID)["patch_applies"][0]["call_id"] == "small"
     start = Barrier(2, timeout=5)
 
@@ -1447,11 +1653,11 @@ def test_unclosed_apply_patch_growth_shares_the_aggregate_budget(make_store, mon
         assert all(job.result(timeout=5)["patch_applies"][0]["call_id"] == "small" for job in jobs)
 
 
-def test_patch_finalization_charges_the_payload_until_it_is_dropped(make_store, monkeypatch):
+def test_patch_finalization_charges_the_payload_until_it_is_dropped(decoded_rollout, monkeypatch):
     """Refunding a pending patch before dropping it lets the emission fit alone."""
     body = "*** Add File: a.txt\n" + ("h" * 400)
-    path = write_rollout(make_store, META, response("custom_tool_call", name="apply_patch", call_id="patch",
-                                                    input=body), name="patch-final.jsonl")
+    path = decoded_rollout(META, response("custom_tool_call", name="apply_patch", call_id="patch",
+                                                      input=body), name="patch-final.jsonl")
     sizes = []
     original = events._ByteBudget.reserve
 
@@ -1558,7 +1764,7 @@ def test_closed_and_pending_scripts_share_one_observation_budget(make_store, mon
     pending.unlink()
 
 
-def test_unparsed_script_keeps_typed_shell_and_patch_without_partial_diagnostics(make_store):
+def test_unparsed_script_keeps_typed_shell_and_patch_without_partial_diagnostics(decoded_rollout):
     source = shell("echo prefix") + patch("prefix.txt")
     source += "text(await tools.exec_command({cmd:private_marker}));"
     source += "text(await tools.apply_patch(private_patch));"
@@ -1569,8 +1775,8 @@ def test_unparsed_script_keeps_typed_shell_and_patch_without_partial_diagnostics
     changed = event("item_completed", item={
         "type": "FileChange", "changes": [{"path": "prefix.txt"}], "status": "completed",
     })
-    path = write_rollout(make_store, META, script("one", source), completed, changed,
-                         printed("one", chunk(exit_code=0), "{}"))
+    path = decoded_rollout(META, script("one", source), completed, changed,
+                           printed("one", chunk(exit_code=0), "{}"))
     result = events.exec_events(path, CID)
     command, = result["command_executions"]
     patch_entry, = result["patch_applies"]

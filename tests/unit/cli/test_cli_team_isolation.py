@@ -10,12 +10,13 @@ import stat
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 
 import pytest
 
 from aegis_cli import team_isolation as adapter
 from aegis_cli.cli import main
-from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS
+from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS, plan_response, plan_text
 from aegis_core.team_isolation_verify import container_name
 from conftest import symlink_or_skip
 
@@ -574,6 +575,33 @@ def test_invalid_cli_inspection_does_not_observe_or_spawn(store, capsys, monkeyp
     monkeypatch.setattr(adapter, "inspect_image", unexpected)
     assert invoke(store, capsys, "--config", str(config), "--inspect", str(actual)) == (
         1, {"status": "mismatch", "mismatches": ["inspect"]})
+
+
+def test_cli_wrong_shape_inspection_can_be_repaired(mount_inputs, capsys, monkeypatch):
+    store = mount_inputs
+    config, image = container_inputs(store)
+    matching = _matching_container_document(store, config, capsys)
+    actual = store / "inspect.json"
+    actual.write_bytes(b"[]")
+    arguments = ("--config", str(config), "--inspect", str(actual))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("wrong inspection shape reached observation or image inspection")
+
+    observer = adapter.observe
+    monkeypatch.setattr(adapter, "observe", unexpected)
+    monkeypatch.setattr(adapter, "inspect_image", unexpected)
+    assert invoke(store, capsys, *arguments) == (1, {"status": "mismatch", "mismatches": ["inspect"]})
+
+    monkeypatch.setattr(adapter, "observe", observer)
+    actual.write_bytes(matching)
+
+    def inspector(argv, *, workspace):
+        assert argv == ["docker", "image", "inspect", image]
+        return _image_document(image)
+
+    monkeypatch.setattr(adapter, "inspect_image", inspector)
+    _assert_verified(store, capsys, arguments)
 
 
 def test_engine_lookup_refuses_shared_writable_path(engine_store):
@@ -1218,3 +1246,527 @@ def _run_isolation_with_pin(pin, *argv):
 
     return run([sys.executable, "-B", "-m", "aegis_cli", *argv], timeout=15,
                env={"AEGIS_WORKSPACE": str(pin), "PYTHONIOENCODING": "utf-8"})
+
+
+def _display_matrix_case(case):
+    """Build (payload, expected_displayed, expect_display_only) for each display-reuse matrix case."""
+    base_isolation = {"mode": "container", "engine": "docker", "image": _IMAGE,
+                      "cpus": 1, "memory": "1g", "pids": 64, "allow_unqualified": True}
+    if case == "safe-unicode":
+        nfd = "/work/cafe\u0301\uff0crun"
+        nfc = "/work/caf\u00e9"
+        decomposed = "/work/cafe\u0301"
+        normalized = unicodedata.normalize("NFKC", nfd)
+        payload = {
+            "status": "ok", "mode": "container", "run": nfd, "isolation": base_isolation,
+            "mounts": [
+                {"source": nfd, "destination": nfd, "rw": True},
+                {"source": nfc, "destination": nfc, "rw": False},
+                {"source": decomposed, "destination": decomposed, "rw": False},
+                {"source": normalized, "destination": normalized, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", f"type=bind,src={nfd},dst={nfd}",
+                "--mount", f"type=bind,src={nfc},dst={nfc},readonly",
+                "--env", f"HOME={nfd}", "--env", f"NFC={nfc}",
+            ],
+            "labels": {nfd: nfc, nfc: nfd},
+        }
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "sensitive-original":
+        token = "AK" + "IA" + "A" * 16
+        bad = token + "\u0301"
+        composed = unicodedata.normalize("NFKC", bad)
+        payload = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": bad, "destination": bad, "rw": False},
+                {"source": composed, "destination": composed, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", f"type=bind,src={bad},dst={bad},readonly",
+                "--mount", f"type=bind,src={composed},dst={composed},readonly",
+                "--env", "KEY=" + bad, "--env", "SAFE=" + composed,
+            ],
+            "labels": {bad: composed, composed: bad},
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+                {"source": composed, "destination": composed, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--mount", "[REDACTED]",
+                "--mount", f"type=bind,src={composed},dst={composed},readonly",
+                "--env", "[REDACTED]", "--env", "SAFE=" + composed,
+            ],
+            "labels": {"[REDACTED]": composed, composed: "[REDACTED]"},
+        }
+        return payload, expected, True
+    if case == "sensitive-normalized":
+        fullwidth = "\uff47\uff48\uff50_" + "a" * 36
+        plain = "ghp_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": fullwidth, "destination": fullwidth, "rw": False},
+                {"source": plain, "destination": plain, "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--env", "A=" + fullwidth, "--env", "B=" + plain, "--env", "A=" + fullwidth,
+            ],
+            "labels": {fullwidth: "safe"},
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "/work/run", "isolation": base_isolation,
+            "mounts": [
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+                {"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False},
+            ],
+            "create_argv": [
+                "docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]", "--env", "[REDACTED]",
+            ],
+            "labels": {"[REDACTED]": "safe"},
+        }
+        return payload, expected, True
+    if case == "repeated-keys-and-argv":
+        paths = [f"/work/item-{index}" for index in range(10)]
+        mounts = [{"source": path, "destination": path, "rw": index == 0} for index, path in enumerate(paths)]
+        argv = ["docker", "run", "--tmpfs", "/tmp:rw,nosuid,nodev", "--tmpfs", "/dev/shm:rw,nosuid,nodev"]
+        for row in mounts:
+            argv += ["--mount", f"type=bind,src={row['source']},dst={row['destination']}"]
+        for key in ("HOME", "TMPDIR", "XDG_CACHE_HOME"):
+            argv += ["--env", f"{key}={paths[0]}"]
+        payload = {
+            "status": "ok", "mode": "container", "run": paths[0], "isolation": base_isolation,
+            "mounts": mounts, "create_argv": argv,
+        }
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "overlong-safe":
+        long_path = "/" + "a" * 4199
+        payload = {
+            "status": "ok", "mode": "container", "run": long_path, "isolation": base_isolation,
+            "mounts": [{"source": long_path, "destination": long_path, "rw": False}],
+            "create_argv": ["docker", "run", "--env", long_path, "--env", long_path],
+        }
+        clipped = long_path[:4096]
+        expected = {
+            "status": "ok", "mode": "container", "run": clipped, "isolation": base_isolation,
+            "mounts": [{"source": clipped, "destination": clipped, "rw": False}],
+            "create_argv": ["docker", "run", "--env", clipped, "--env", clipped],
+        }
+        return payload, expected, True
+    if case == "overlong-sensitive-original":
+        tail_secret = "/" + "x" * 4100 + "/ghp_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": tail_secret, "isolation": base_isolation,
+            "mounts": [{"source": tail_secret, "destination": tail_secret, "rw": False}],
+            "create_argv": ["docker", "run", "--env", tail_secret, "--env", tail_secret],
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "[REDACTED]", "isolation": base_isolation,
+            "mounts": [{"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False}],
+            "create_argv": ["docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]"],
+        }
+        return payload, expected, True
+    if case == "overlong-sensitive-normalized":
+        tail_fw = "/" + "x" * 4100 + "/\uff47\uff48\uff50_" + "a" * 36
+        payload = {
+            "status": "ok", "mode": "container", "run": tail_fw, "isolation": base_isolation,
+            "mounts": [{"source": tail_fw, "destination": tail_fw, "rw": False}],
+            "create_argv": ["docker", "run", "--env", tail_fw, "--env", tail_fw],
+        }
+        expected = {
+            "status": "ok", "mode": "container", "run": "[REDACTED]", "isolation": base_isolation,
+            "mounts": [{"source": "[REDACTED]", "destination": "[REDACTED]", "rw": False}],
+            "create_argv": ["docker", "run", "--env", "[REDACTED]", "--env", "[REDACTED]"],
+        }
+        return payload, expected, True
+    if case == "refusal":
+        payload = plan_response(IsolationRefusal("document_invalid", stage="config"))
+        return payload, json.loads(json.dumps(payload)), False
+    if case == "mismatches":
+        payload = {"status": "mismatch", "mismatches": ["env", "env", "mounts"]}
+        return payload, json.loads(json.dumps(payload)), False
+    raise AssertionError(f"unknown matrix case: {case}")
+
+
+def _expected_emit_streams(output, expected_body, expect_display_only):
+    body = json.loads(json.dumps(expected_body))
+    if expect_display_only:
+        body["create_argv_display_only"] = True
+    encoded = json.dumps(body, sort_keys=True, ensure_ascii=True) + "\n"
+    if output == "--json":
+        return encoded, ""
+    if body["status"] == "refused":
+        return "", plan_text(body) + "\n"
+    if "mismatches" in body:
+        line = ("Isolation verified\n" if not body["mismatches"]
+                else "Isolation mismatches: " + ", ".join(body["mismatches"]) + "\n")
+        return line, ""
+    header = "Isolation plan (" + body["mode"] + ")\n"
+    return (header + encoded if body["create_argv"] is not None else header), ""
+
+
+@pytest.mark.parametrize("case", [
+    "safe-unicode",
+    "sensitive-original",
+    "sensitive-normalized",
+    "repeated-keys-and-argv",
+    "overlong-safe",
+    "overlong-sensitive-original",
+    "overlong-sensitive-normalized",
+    "refusal",
+    "mismatches",
+])
+@pytest.mark.parametrize("output", ["--json", "--plain"])
+def test_display_emit_matrix_reuses_per_render_and_matches_baseline(capsys, monkeypatch, case, output):
+    """Invariant: screen each distinct spelling once per render and keep exact receipts and markers."""
+    payload, expected_body, expect_display_only = _display_matrix_case(case)
+    real_receipt_value = adapter.receipt_value
+    runs = []
+
+    def spy(value, limit=120, *, identifier=False, canonicalize=None):
+        runs[-1].append((value, limit, identifier))
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", spy)
+    args = SimpleNamespace(json=(output == "--json"))
+    expected_out, expected_err = _expected_emit_streams(output, expected_body, expect_display_only)
+
+    outputs = []
+    for _ in range(2):
+        runs.append([])
+        adapter._emit(args, payload)
+        captured = capsys.readouterr()
+        outputs.append((captured.out, captured.err))
+
+    assert outputs[0] == (expected_out, expected_err)
+    assert outputs[1] == outputs[0]
+    assert runs[0] == runs[1]
+    assert len(runs[0]) > 0
+    seen_spellings = [entry[0] for entry in runs[0]]
+    assert len(seen_spellings) == len(set(seen_spellings))
+    for spelling, limit, identifier in runs[0]:
+        assert identifier is True
+        assert limit == max(4096, len(spelling))
+    if case == "safe-unicode":
+        assert seen_spellings.count("/work/caf\u00e9") == 1
+        assert seen_spellings.count("/work/cafe\u0301") == 1
+        assert seen_spellings.count("/work/cafe\u0301\uff0crun") == 1
+        assert seen_spellings.count("/work/caf\u00e9,run") == 1
+    elif case == "repeated-keys-and-argv":
+        for repeated in ("source", "destination", "rw", "--mount", "--env", "--tmpfs"):
+            assert seen_spellings.count(repeated) == 1
+    elif case == "overlong-safe":
+        assert seen_spellings.count("/" + "a" * 4199) == 1
+
+
+def test_display_memo_does_not_persist_across_failure_retry_or_policy_change(capsys, monkeypatch):
+    """A mid-render failure or policy change never leaks memo state into a subsequent render."""
+    payload, expected_body, expect_display_only = _display_matrix_case("repeated-keys-and-argv")
+    real_receipt_value = adapter.receipt_value
+    state = {"fail": True, "calls": []}
+
+    def flaky_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        state["calls"].append(value)
+        if state["fail"] and len(state["calls"]) == 3:
+            raise RuntimeError("synthetic-screening-failure")
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", flaky_spy)
+    args = SimpleNamespace(json=True)
+    with pytest.raises(RuntimeError, match="^synthetic-screening-failure$"):
+        adapter._emit(args, payload)
+    failed_capture = capsys.readouterr()
+    assert (failed_capture.out, failed_capture.err) == ("", "")
+
+    state["fail"] = False
+    state["calls"] = []
+    adapter._emit(args, payload)
+    retried = capsys.readouterr()
+    assert (retried.out, retried.err) == _expected_emit_streams("--json", expected_body, expect_display_only)
+    assert len(state["calls"]) == len(set(state["calls"]))
+    assert state["calls"].count("source") == 1 and state["calls"].count("--mount") == 1
+
+    # Consecutive renders do not share memo entries when screening policy changes between renders.
+    toggle_payload = {
+        "status": "ok", "mode": "container", "run": "/work/run",
+        "mounts": [{"source": "toggle-field", "destination": "toggle-field", "rw": False}],
+        "create_argv": ["docker", "run", "--env", "toggle-field", "--env", "toggle-field"],
+    }
+    policy = {"block": True, "calls": []}
+
+    def policy_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        policy["calls"].append(value)
+        if policy["block"] and value == "toggle-field":
+            return "[REDACTED]"
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", policy_spy)
+    adapter._emit(args, toggle_payload)
+    first = json.loads(capsys.readouterr().out)
+    assert first["mounts"][0]["source"] == "[REDACTED]"
+    assert first["create_argv_display_only"] is True
+    assert policy["calls"].count("toggle-field") == 1
+
+    policy["block"] = False
+    policy["calls"] = []
+    adapter._emit(args, toggle_payload)
+    second = json.loads(capsys.readouterr().out)
+    assert second["mounts"][0]["source"] == "toggle-field"
+    assert "create_argv_display_only" not in second
+    assert policy["calls"].count("toggle-field") == 1
+
+
+def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
+    """Concurrent renders keep independent per-render memos with zero cross-thread leakage."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    cases = [
+        "safe-unicode",
+        "sensitive-original",
+        "sensitive-normalized",
+        "repeated-keys-and-argv",
+        "overlong-safe",
+        "overlong-sensitive-normalized",
+    ]
+    real_receipt_value = adapter.receipt_value
+    local = threading.local()
+
+    def thread_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        if not local.calls:
+            local.rendezvous()
+        local.calls.append(value)
+        return local.screen(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", thread_spy)
+
+    def render_pair(payload, *, screen=real_receipt_value, second=adapter._display, timeout=10):
+        barrier = threading.Barrier(2)
+
+        def rendezvous():
+            barrier.wait(timeout=timeout)
+
+        def worker(display):
+            local.calls = []
+            local.rendezvous = rendezvous
+            local.screen = screen
+            shown = display(payload)
+            return shown, local.calls
+
+        # Executor shutdown drains both workers before fixture teardown, even on error.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker, display) for display in (adapter._display, second)]
+            return [future.result() for future in as_completed(futures)]
+
+    payload, _, _ = _display_matrix_case(cases[0])
+    failed_workers = []
+
+    def fail_screening(*args, **kwargs):
+        failed_workers.append(threading.current_thread())
+        raise RuntimeError("synthetic-concurrent-screening-failure")
+
+    with pytest.raises(RuntimeError, match="^synthetic-concurrent-screening-failure$"):
+        render_pair(payload, screen=fail_screening)
+    assert len(failed_workers) == 2 and all(not worker.is_alive() for worker in failed_workers)
+
+    with pytest.raises(threading.BrokenBarrierError):
+        render_pair(payload, second=lambda _payload: None, timeout=0)
+
+    for name in cases:
+        payload, expected_body, _ = _display_matrix_case(name)
+        first, second = render_pair(payload)
+        for shown, seen in (first, second):
+            assert shown == expected_body
+            assert len(seen) > 0 and len(seen) == len(set(seen))
+        assert first[1] == second[1]
+
+
+@pytest.mark.parametrize("kind", ["safe-unicode", "sensitive-original", "sensitive-normalized"])
+@pytest.mark.parametrize("output", ["--json", "--plain"])
+def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, capsys, monkeypatch, kind, output):
+    """End-to-end CLI container plans screen each distinct spelling once per render across consecutive runs."""
+    store = mount_inputs
+    if kind == "safe-unicode":
+        source_name = "cafe\u0301\uff0csource"
+    elif kind == "sensitive-original":
+        source_name = "AK" + "IA" + "A" * 16 + "\u0301"
+    else:
+        source_name = "\uff47\uff48\uff50_" + "a" * 36
+    config, _ = container_inputs(store, source_name=source_name)
+    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301-extra"]
+    for folder in extras:
+        folder.mkdir()
+    body = json.loads(config.read_text(encoding="utf-8"))
+    body["live_checkouts"] = [str(folder) for folder in extras]
+    config.write_text(json.dumps(body), encoding="utf-8")
+
+    real_receipt_value = adapter.receipt_value
+    runs = []
+
+    def spy(value, limit=120, *, identifier=False, canonicalize=None):
+        runs[-1].append(value)
+        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+
+    monkeypatch.setattr(adapter, "receipt_value", spy)
+    rendered = []
+    for _ in range(2):
+        runs.append([])
+        code = main(["--workspace", str(store), "team", "isolation", "check", "--config", str(config), output])
+        captured = capsys.readouterr()
+        assert code == 0 and captured.err == ""
+        rendered.append(captured.out)
+
+    assert rendered[0] == rendered[1]
+    assert runs[0] == runs[1]
+    assert len(runs[0]) > 0 and len(runs[0]) == len(set(runs[0]))
+    for repeated in ("source", "destination", "rw", "--mount", "--env"):
+        assert runs[0].count(repeated) == 1
+    plan = json.loads(rendered[0]) if output == "--json" else json.loads(rendered[0].splitlines()[1])
+    assert {str(folder) for folder in extras} <= {row["source"] for row in plan["mounts"]}
+    if kind == "safe-unicode":
+        assert "create_argv_display_only" not in plan
+        assert str(store / source_name) in [row["source"] for row in plan["mounts"]]
+    else:
+        assert plan["create_argv_display_only"] is True
+        assert "[REDACTED]" in plan["create_argv"]
+
+
+def _assert_isolation_usage_refusal(stderr):
+    reason = "Use aegis team isolation check --help for the required options."
+    assert stderr == json.dumps({
+        "status": "refused",
+        "code": "invalid_arguments",
+        "reason": reason,
+        "next_action": {"actor": "operator", "command": reason},
+    }, sort_keys=True) + "\n"
+
+
+def test_isolation_parent_usage_stays_on_stderr(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["team", "isolation", "--workspace", "--json", "check", "--config", "team-run.json"])
+    captured = capsys.readouterr()
+    assert (error.value.code, captured.out) == (2, "")
+    _assert_isolation_usage_refusal(captured.err)
+
+
+@pytest.mark.parametrize("output", ["--plain", "--json"], ids=["text", "json"])
+@pytest.mark.parametrize("arguments", [
+    ("check", "--workspace", "model", "--config", "team-run.json", "--unknown", "untrusted-argument"),
+    ("check", "--workspace", "model"),
+    ("check", "--workspace", "model", "--config"),
+    ("--workspace", "model", "--unknown", "untrusted-argument", "check", "--config", "team-run.json"),
+], ids=["unknown-option", "missing-config", "missing-value", "parent"])
+def test_isolation_model_policy_usage_streams(capsys, arguments, output):
+    code = main(["team", "isolation", output, *arguments])
+    captured = capsys.readouterr()
+    assert (code, captured.out) == (2, '{\n  "error": "invalid_model_arguments"\n}\n')
+    _assert_isolation_usage_refusal(captured.err)
+
+
+def test_isolation_model_token_refuses_valid_syntax(capsys):
+    code = main(["team", "isolation", "check", "--workspace", "model", "--config", "team-run.json", "--json"])
+    captured = capsys.readouterr()
+    assert (code, captured.out, captured.err) == (2, '{\n  "error": "invalid_model_arguments"\n}\n', "")
+
+
+@pytest.mark.parametrize(("arguments", "parser_error"), [
+    (("check", "--workspace", "..", "--config", "queue"), False),
+    (("check", "--config", "queue", "--unknown", "untrusted-argument"), True),
+    (("--workspace", "queue", "--unknown", "untrusted-argument", "check", "--config", "team-run.json"), True),
+], ids=["workspace-spelling", "check-usage", "parent-usage"])
+def test_isolation_queue_token_refusal_streams(capsys, arguments, parser_error):
+    from aegis_core import __version__
+
+    code = main(["team", "isolation", "--json", *arguments])
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.out)
+    time.strptime(payload.pop("checked_at"), "%Y-%m-%dT%H:%M:%SZ")
+    assert payload == {
+        "schema": "aegis.team.queue.usage/v1",
+        "source": "aegis team queue usage",
+        "aegis_version": __version__,
+        "scope": {},
+        "refused": True,
+        "status": "refused",
+        "reason": "invalid_arguments",
+        "next_action": "Use the documented queue arguments and the revision returned by list.",
+        "exit_code": 2,
+    }
+    if parser_error:
+        _assert_isolation_usage_refusal(captured.err)
+    else:
+        assert captured.err == ""
+
+
+def test_isolation_documented_raw_token_retry(store, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from conftest import REPO_ROOT
+
+    workspace = store / "model"
+    (workspace / ".aegis").mkdir(parents=True)
+    config = store / "queue"
+    config.write_text("{}", encoding="utf-8")
+    check = ["team", "isolation", "check"]
+
+    assert main([*check, "--workspace", workspace.name, "--config", str(config)]) == 2
+    captured = capsys.readouterr()
+    assert (json.loads(captured.out), captured.err) == ({"error": "invalid_model_arguments"}, "")
+
+    assert main([*check, "--workspace", "..", "--config", config.name]) == 2
+    captured = capsys.readouterr()
+    refusal = json.loads(captured.out)
+    assert (refusal["schema"], refusal["reason"], captured.err) == (
+        "aegis.team.queue.usage/v1", "invalid_arguments", "")
+
+    guide = (Path(REPO_ROOT) / "docs" / "teams-container-isolation.md").read_text(encoding="utf-8")
+    retry = guide.partition("### Retry with absolute paths\n")[2].partition("\n## ")[0]
+    commands = [shlex.split(line) for line in retry.splitlines() if line.startswith("/opt/aegis-cli/bin/aegis ")]
+    assert len(commands) == 1, "the guide must include the isolation retry command"
+    example_workspace = "/srv/aegis-workspaces/model"
+    example_config = "/srv/aegis-operator/demo/queue"
+    assert commands[0][1:] == [*check, "--workspace", example_workspace, "--config", example_config]
+    paths = {example_workspace: str(workspace), example_config: str(config)}
+    argv = [paths.get(argument, argument) for argument in commands[0][1:]]
+
+    # Run both output modes with the same pinned workspace and config in independent processes.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        text_run = executor.submit(_run_isolation_with_pin, workspace, *argv)
+        json_run = executor.submit(_run_isolation_with_pin, workspace, *argv, "--json")
+        plain = text_run.result()
+        structured = json_run.result()
+    assert (plain.returncode, plain.stdout, plain.stderr) == (0, "Isolation plan (host)\n", "")
+    assert (structured.returncode, structured.stderr) == (0, "")
+    assert json.loads(structured.stdout) == {
+        "create_argv": None, "isolation": None, "mode": "host", "mounts": [], "status": "ok",
+    }
+
+
+@pytest.mark.parametrize("root", ["home", "filesystem"])
+@pytest.mark.parametrize("source", ["explicit", "cwd"])
+def test_isolation_denied_workspace_root_with_json(fake_home, root, source):
+    import sys
+
+    from conftest import REPO_ROOT, run
+
+    home = fake_home.resolve()
+    if root == "home":
+        target, spelling = home, "~"
+        detail = f"{target} is the home directory; ~/.aegis is the user rule layer"
+    else:
+        target = Path(home.anchor)
+        spelling = str(target)
+        detail = f"{target} is the filesystem root"
+
+    argv = ["team", "isolation", "check", "--config", "team-run.json", "--json"]
+    if source == "explicit":
+        argv.extend(("--workspace", spelling))
+    result = run([sys.executable, "-B", "-m", "aegis_cli", *argv], timeout=15,
+                 cwd=target if source == "cwd" else REPO_ROOT,
+                 env={"HOME": str(home), "PYTHONPATH": REPO_ROOT, "PYTHONIOENCODING": "utf-8"})
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, "", f"Error: not an Aegis workspace ({detail}); run aegis init in a project\n")

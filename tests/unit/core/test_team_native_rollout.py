@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -108,6 +109,52 @@ def test_turn_and_settings_order_parity(make_store, tail):
     assert core.inspect_codex(path, CID) == legacy.inspect_codex(path, CID)
 
 
+def test_late_named_terminal_keeps_current_turn_settings(make_store):
+    rows = [
+        {"type": "session_meta", "payload": {"id": CID}},
+        event("task_started", turn_id="prior"),
+        context(turn_id="prior"),
+        event("task_started", turn_id="current"),
+        event("turn_aborted", turn_id="prior"),
+        event("task_complete", turn_id="prior"),
+        event("thread_settings_applied", turn_id="current", thread_settings={"service_tier": "ultrafast"}),
+    ]
+    path = write_rollout(make_store, rows)
+    before = path.read_bytes()
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        core.inspect_codex(path, CID)
+    assert caught.value.next_action == "Wait for the current turn context to be recorded, then retry."
+    assert path.read_bytes() == before
+
+    current = context(turn_id="current", service_tier="default")
+    with path.open("ab") as stream:
+        stream.write(json.dumps(current).encode() + b"\n")
+
+    overlap = Barrier(2, timeout=10)
+
+    def inspect_current():
+        overlap.wait()
+        return core.inspect_codex(path, CID)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reads = [pool.submit(inspect_current) for _ in range(2)]
+        for read in reads:
+            observed = read.result(timeout=10)
+            assert observed["served_tier"] == "ultrafast"
+            assert observed["served_tier_source"] == "thread_settings_applied"
+            assert observed["settings_record"]["line"] == len(rows)
+
+    successor = write_rollout(make_store, [
+        *rows, current, event("task_complete", turn_id="current"),
+        event("task_started", turn_id="next"), context(turn_id="next", model="next-model", service_tier="default"),
+    ])
+    observed = core.inspect_codex(successor, CID)
+    assert observed["served_tier"] == "default"
+    assert observed["served_tier_source"] == "turn_context"
+    assert observed["profile"]["model"] == "next-model"
+    assert "settings_record" not in observed
+
+
 @pytest.mark.parametrize("tail", [
     [event("task_started", turn_id="resumed")],
     [event("task_started", turn_id="resumed"), context(turn_id="old")],
@@ -146,7 +193,7 @@ def test_malformed_refusals_are_fixed_and_leave_bytes_unchanged(make_store, raw)
     ("no-context", "Wait for the current turn context to be recorded, then retry."),
     ("resumed", "Wait for the current turn context to be recorded, then retry."),
     ("stale-context", "Wait for the current turn context to be recorded, then retry."),
-])
+], ids=["wrong-session", "no-metadata", "no-session-id", "no-context", "resumed", "stale-context"])
 def test_inspection_refusal_explains_how_to_recover(make_store, case, action):
     metadata = {"type": "session_meta", "payload": {"id": CID}}
     start = event("task_started", turn_id="private-marker-current-turn")
@@ -177,32 +224,132 @@ def test_inspection_refusal_explains_how_to_recover(make_store, case, action):
     assert core.inspect_codex(private_path, CID) == legacy.inspect_codex(private_path, CID)
 
 
-def test_malformed_rollout_line_is_safe_and_local_to_each_read(make_store):
+def _recover_malformed_line(directory, line, raw, reader, *, overlap=None):
     metadata = {"type": "session_meta", "payload": {"id": CID}}
-    broken = [b'{private-marker}\n', b'[]\n', b'{"a":1,"a":2}\n']
-    cases = []
-    for line, raw in enumerate(broken, 2):
-        path = make_store / f"private-marker-{line}.jsonl"
-        prefix = json.dumps(metadata).encode() + b"\n" + b"{}\n" * (line - 2)
-        path.write_bytes(prefix + raw)
-        cases.append((path, line, prefix, raw))
+    path = directory / f"private-marker-{line}.jsonl"
+    prefix = json.dumps(metadata).encode() + b"\n" + b"{}\n" * (line - 2)
+    path.write_bytes(prefix + raw)
+    if overlap is not None:
+        overlap.wait()
 
-    def check(case):
-        path, line, prefix, raw = case
-        for read in (lambda: records(path, tolerant=True), lambda: core.inspect_codex(path, CID)):
-            with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
-                read()
-            envelope = caught.value.as_dict()
-            action = f"Restore a valid native rollout record at line {line} from trusted evidence, then retry."
-            assert envelope == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
-                                "reason": "invalid_record", "next_action": action}
-            assert "private-marker" not in json.dumps(envelope) and CID not in json.dumps(envelope)
-        assert path.read_bytes() == prefix + raw
-        path.write_bytes(prefix + json.dumps(context()).encode() + b"\n")
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        if reader == "records":
+            records(path, tolerant=True)
+        else:
+            core.inspect_codex(path, CID)
+    envelope = caught.value.as_dict()
+    action = f"Restore a valid native rollout record at line {line} from trusted evidence, then retry."
+    assert envelope == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                        "reason": "invalid_record", "next_action": action}
+    assert "private-marker" not in json.dumps(envelope) and CID not in json.dumps(envelope)
+    assert path.read_bytes() == prefix + raw
+    path.write_bytes(prefix + json.dumps(context()).encode() + b"\n")
+    if reader == "records":
+        assert records(path, tolerant=True) == list(legacy.rollout_records(path, tolerant=True))
+    else:
         assert core.inspect_codex(path, CID) == legacy.inspect_codex(path, CID)
 
+
+@pytest.mark.parametrize("reader", ["records", "inspect"])
+@pytest.mark.parametrize("line,raw", [
+    pytest.param(2, b'{private-marker}\n', id="syntax"),
+    pytest.param(3, b'[]\n', id="non-object"),
+    pytest.param(4, b'{"a":1,"a":2}\n', id="duplicate-key"),
+])
+def test_malformed_rollout_line_is_safe_and_local_to_each_read(make_store, line, raw, reader):
+    _recover_malformed_line(make_store, line, raw, reader)
+
+
+def test_records_recover_when_inspector_is_unavailable(make_store, monkeypatch):
+    inspect_codex = core.inspect_codex
+
+    def unavailable(*_args, **_kwargs):
+        pytest.fail("records recovery called the inspector")
+
+    monkeypatch.setattr(core, "inspect_codex", unavailable, raising=True)
+    try:
+        _recover_malformed_line(make_store, 2, b"{private-marker}\n", "records")
+    finally:
+        monkeypatch.setattr(core, "inspect_codex", inspect_codex, raising=True)
+
+
+def test_malformed_rollout_line_numbers_are_independent_across_threads(make_store):
+    overlap = Barrier(3, timeout=10)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(check, cases, timeout=10))
+        attempts = [
+            pool.submit(_recover_malformed_line, make_store, 2, b'{private-marker}\n', "records", overlap=overlap),
+            pool.submit(_recover_malformed_line, make_store, 3, b'[]\n', "inspect", overlap=overlap),
+            pool.submit(_recover_malformed_line, make_store, 4, b'{"a":1,"a":2}\n', "inspect", overlap=overlap),
+        ]
+        for attempt in attempts:
+            attempt.result(timeout=10)
+
+
+@pytest.mark.parametrize("mismatch", [False, True], ids=["missing", "mismatched"])
+@pytest.mark.parametrize("terminal,action", [
+    (None, "Wait for the current turn context to be recorded, then retry."),
+    ("task_complete", "The turn completed. Restore its matching context from trusted rollout evidence, then retry."),
+    ("turn_aborted", "The turn was aborted. Restore its matching context from trusted rollout evidence, then retry."),
+], ids=["pending", "named-complete", "named-abort"])
+def test_missing_context_recovers_according_to_the_current_turn(make_store, mismatch, terminal, action):
+    metadata = {"type": "session_meta", "payload": {"id": CID}}
+    turn = "private-marker-current"
+    # A previously completed turn and its context must not supply the current advice.
+    rows = [metadata, event("task_started", turn_id="prior"), context(turn_id="prior"),
+            event("task_complete", turn_id="prior"), event("task_started", turn_id=turn),
+            event("turn_aborted", turn_id="prior")]
+    if mismatch:
+        rows.append(context(turn_id="private-marker-stale"))
+    line = len(rows) if mismatch else None
+    if terminal:
+        rows.append(event(terminal, turn_id=turn))
+    path = write_rollout(make_store, rows)
+    original = path.read_bytes()
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        core.inspect_codex(path, CID)
+    assert caught.value.line == line
+    assert caught.value.as_dict() == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                                     "reason": "invalid_record", "next_action": action}
+    assert "private-marker" not in json.dumps(caught.value.as_dict())
+    assert path.read_bytes() == original
+    path = write_rollout(make_store, [*rows, context(turn_id=turn)])
+    assert json.dumps(core.inspect_codex(path, CID)).encode() == json.dumps(legacy.inspect_codex(path, CID)).encode()
+
+
+# Past every supported decoder ceiling: CPython 3.9's recursion limit and the
+# 3.12 Windows C recursion limit both exhaust before this depth. The string is
+# only brackets plus one marker, so the refusal must not echo it.
+_EXHAUSTING_DEPTH = 10000
+
+
+def _exhausting_value(shape):
+    if shape == "array":
+        return "[" * _EXHAUSTING_DEPTH + '"private-marker"' + "]" * _EXHAUSTING_DEPTH
+    return '{"k":' * _EXHAUSTING_DEPTH + '"private-marker"' + "}" * _EXHAUSTING_DEPTH
+
+
+@pytest.mark.parametrize("read,args", [
+    (core.turn_start, ({"turn_id": " "},)),
+    (core.command_execution, ({"command": []}, None, "exec_command_end", {"line": 19})),
+    (core.patch_apply, ({}, None, "patch_apply_end", {"line": 19})),
+    (core.response_patch, ({"type": "function_call", "arguments": _exhausting_value("array")},
+                           None, None, {"line": 19})),
+    (core.recorded_response_patch, ({}, None, None, [])),
+    (core.rollout_session_id, ({"id": CID},)),
+], ids=["turn-start", "command", "patch", "deep-response", "recorded-patch", "session-id"])
+def test_standalone_helpers_do_not_treat_caller_witnesses_as_observed_lines(read, args):
+    with pytest.raises(core.NativeRolloutRefusal, match="^native rollout refused: invalid_record$") as caught:
+        read(*args)
+    assert caught.value.line is None
+    assert caught.value.next_action == "Restore complete native records with recognized bounded shapes, then retry."
+
+
+@pytest.mark.parametrize("line", [True, "private-marker", 0, -1, core.MAX_ROLLOUT_BYTES + 1],
+                         ids=["boolean", "text", "zero", "negative", "out-of-range"])
+def test_invalid_refusal_witness_line_is_ignored(line):
+    error = core.NativeRolloutRefusal("invalid_record", line=line)
+    assert error.line is None
+    assert error.as_dict() == core.NativeRolloutRefusal("invalid_record").as_dict()
 
 
 @pytest.mark.parametrize("malformed", [
@@ -882,18 +1029,6 @@ def test_round1d_preflight_substitution_never_changes_parsed_keys_or_syntax():
         legacy.strict_json(malformed_bytes.decode("utf-8"))
     with pytest.raises(MailboxRefusal, match="^mailbox refused: invalid_record$"):
         strict_json(malformed_bytes, source_bytes=True)
-
-
-# Past every supported decoder ceiling: CPython 3.9's recursion limit and the
-# 3.12 Windows C recursion limit both exhaust before this depth. The string is
-# only brackets plus one marker, so the refusal must not echo it.
-_EXHAUSTING_DEPTH = 10000
-
-
-def _exhausting_value(shape):
-    if shape == "array":
-        return "[" * _EXHAUSTING_DEPTH + '"private-marker"' + "]" * _EXHAUSTING_DEPTH
-    return '{"k":' * _EXHAUSTING_DEPTH + '"private-marker"' + "}" * _EXHAUSTING_DEPTH
 
 
 def _retry_embedded(name, key):

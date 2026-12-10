@@ -23,7 +23,7 @@ __all__ = [
     "SOURCE_VIEW_TOOLS", "WORKSPACE_TOOLS", "READ_TOOLS", "WRITE_TOOLS",
     "require", "fields", "text", "load_registry", "registry", "git_capabilities", "role_tables", "role_name",
     "actions", "lifecycle_connection", "decision_connection", "validate_role", "validate",
-    "role", "session_roles", "fixed_model_profile", "reader_shell_roles", "writer", "file_tools",
+    "role", "session_roles", "fixed_model_profile", "reader_shell_roles", "writer", "file_tools", "capability_vocabulary",
     "require_file_tools", "workspace_tools", "lifecycle_tools", "decision_tools", "takes_board",
     "require_board", "source_views", "require_source_views", "require_independent_session", "team_kinds",
 ]
@@ -377,7 +377,7 @@ def _connection(name, role, allowed):
     _budget(role)
     provision = _provision(role)
     require('adapter' in provision, repair="missing_field")
-    _member(provision['adapter'], {'mailbox', 'decision'})
+    _member(provision['adapter'], _ADAPTERS)
     require(type(allowed) is dict, repair="field_type")
     require(set(VOCABULARY) <= allowed.keys(), repair="missing_field")
     for group in VOCABULARY:
@@ -545,6 +545,8 @@ M1_USE = {"loop", "hat", "later", "m6", "legacy"}
 INDEPENDENCE = {"none", "not-author", "not-requester"}
 LIFECYCLE_ROLES = {"root", "router", "coordinator", "operator", "reviewer", "decider"}
 ASSISTANTS = {"builder", "front-door", "orchestrator", "reviewer"}
+_ADAPTERS = frozenset({"mailbox", "decision"})
+_PROFILE_SOURCES = frozenset({"team", "fixed", "none"})
 # In the order the adapter offers them, which the generated profiles keep.
 WORKSPACE_TOOLS = ("workspace_capacity", "workspace_initiative", "workspace_path_overlap")
 READ_TOOLS = ["Read", "Glob", "Grep"]
@@ -638,7 +640,7 @@ def _validate_role(name, role):
     profile = role['model_profile']
     require(type(profile) is dict, repair="field_type")
     require('source' in profile, repair="missing_field")
-    _member(profile['source'], {'team', 'fixed', 'none'})
+    _member(profile['source'], _PROFILE_SOURCES)
     fields(profile, {'source'}, {'effort', 'tier'} if profile['source'] == 'fixed' else set())
     endpoint = role['endpoint']
     provision = role['provision']
@@ -655,7 +657,7 @@ def _validate_role(name, role):
         if 'lane_kind' in endpoint:
             text(endpoint['lane_kind'], 'lane kind', 64)
         fields(provision, {'adapter', 'reader_shell', 'assistants', 'team_kind', 'lifecycle_tools'}, {'decision_tools'})
-        _member(provision['adapter'], {'mailbox', 'decision'})
+        _member(provision['adapter'], _ADAPTERS)
         require(type(provision['reader_shell']) is bool, repair="field_type")
         require(type(provision['team_kind']) is bool, repair="field_type")
         _member(provision['assistants'], ASSISTANTS, nullable=True)
@@ -732,6 +734,28 @@ def role(endpoint, kind=None):
 def session_roles():
     """Registry roles that have a session endpoint, in a stable order."""
     return _session_roles(_snapshot())
+
+
+@_operation()
+def capability_vocabulary():
+    """Return an owned projection of the installed role validator's vocabulary."""
+    return {
+        **{group: set(names) for group, names in VOCABULARY.items()},
+        "assistants": set(ASSISTANTS),
+        "endpoint_roles": set(ENDPOINT_ROLES),
+        "lane_kinds": set(LANE_KINDS),
+        "kinds": set(KINDS),
+        "m1_uses": set(M1_USE),
+        "independence_rules": set(INDEPENDENCE),
+        "lifecycle_roles": set(LIFECYCLE_ROLES),
+        "adapters": set(_ADAPTERS),
+        "profile_sources": set(_PROFILE_SOURCES),
+        "lifecycle_tools": set(LIFECYCLE_TOOLS),
+        "decision_tools": set(DECISION_READ_TOOLS),
+        "decision_reads": {tool: set(reads) for tool, reads in DECISION_TOOL_READS.items()},
+        "read_tools": list(READ_TOOLS),
+        "write_tools": list(WRITE_TOOLS),
+    }
 
 
 @_operation(budget=True)
