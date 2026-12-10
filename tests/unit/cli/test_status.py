@@ -44,6 +44,47 @@ def _witness_status(repo, capsys, *flags):
     return capsys.readouterr().out
 
 
+def test_status_distinguishes_unavailable_witness_snapshots(witness_receipt, capsys):
+    repo, check = witness_receipt
+
+    def qualification():
+        return json.loads(_witness_status(repo, capsys, "--json")).get("qualification")
+
+    assert qualification() is None
+    assert "Rule witness" not in _witness_status(repo, capsys)
+    path = hv.ledger_path(repo.root)
+    path.mkdir(parents=True)
+    inspection = "Inspect the witness ledger and its read diagnostics before retrying `aegis status`."
+    assert qualification() == {"code": "evidence_unavailable", "next_action": inspection}
+    assert f"Rule witness [evidence_unavailable]. {inspection}" in _witness_status(repo, capsys)
+    path.rmdir()
+
+    # Status can observe an append before its first check is complete.
+    record = (json.dumps(check) + "\n").encode("ascii")
+    prefix, suffix = record[:8], record[8:]
+    path.write_bytes(prefix)
+    retry = "Retry `aegis status` after the ledger append completes."
+    assert qualification() == {"code": "evidence_unavailable", "next_action": retry}
+    assert f"Rule witness [evidence_unavailable]. {retry}" in _witness_status(repo, capsys)
+    assert path.read_bytes() == prefix
+    with path.open("ab") as stream:
+        stream.write(suffix)
+    assert qualification()["code"] == "report_unknown"
+
+    marker = "private metadata fixture"
+    malformed = dict(check, id="invalid-check-id", head=[marker])
+    path.write_text(json.dumps(malformed) + "\n", encoding="utf-8")
+    owner = "Ask the workspace owner to inspect the recorded check metadata."
+    output = _witness_status(repo, capsys, "--json")
+    assert json.loads(output)["qualification"] == {"code": "evidence_unavailable", "next_action": owner}
+    assert marker not in output and malformed["id"] not in output
+    output = _witness_status(repo, capsys)
+    assert f"Rule witness [evidence_unavailable]. {owner}" in output
+    assert marker not in output and malformed["id"] not in output
+    path.write_bytes(record)
+    assert qualification()["code"] == "report_unknown"
+
+
 @pytest.mark.parametrize("diagnostic,code", [
     ("absent", "report_unknown"),
     ("exact", "empty_join"),
@@ -291,7 +332,10 @@ def test_status_keeps_failed_ledger_read_as_its_only_read(witness_receipt, capsy
     status = json.loads(_witness_status(repo, capsys, "--json"))
     assert reads == [repo.root]
     assert status["ledger"]["error"] == failure
-    assert "qualification" not in status
+    assert status["qualification"] == {
+        "code": "evidence_unavailable",
+        "next_action": "Inspect the witness ledger and its read diagnostics before retrying `aegis status`.",
+    }
     (fit,) = status["rules"]
     assert fit["evidence_available"] is False
     assert fit["evidence_error"] == failure
@@ -2022,6 +2066,8 @@ class TestStatusPins:
         lines = capsys.readouterr().out.splitlines()
         start = lines.index("  Last sync:      never (run aegis sync)")
         assert lines[start + 1:] == [
+            "",
+            "  Rule witness [evidence_unavailable]. Inspect the witness ledger and its read diagnostics before retrying `aegis status`.",
             "",
             "  ⚠️  The ledger is incomplete (1 unreadable line(s)): fitness counts only the rows that could be read, "
             "so moves that rely on it (sync --apply, rule archive, tier changes) are refused",
