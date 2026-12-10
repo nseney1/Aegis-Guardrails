@@ -561,7 +561,6 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
     if not leases_checked or not policy["valid"]:
         return result
     index = _claim_index(state, found, moment)
-    registries = _registry_paths(policy)
     eligible = {lane for lane in (lanes or {})
                 if lane not in index["busy"] and _capacity(index, lane, policy)}
     for identifier, row in sorted(state["items"].items()):
@@ -569,8 +568,7 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
             continue
         constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
                                          item_blockers[identifier])
-        if (constraints["blockers"] or constraints["overlaps"] or found.unreadable
-                or comparisons.matches_any(queue_paths[identifier], registries)):
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
             continue
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
@@ -734,10 +732,13 @@ def _lease_findings(state, found, moment):
 
 def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons):
     rows, findings, item_blockers = [], [], {}
-    for identifier in sorted(state["items"]):
-        row = state["items"][identifier]
+    policy = _claim_policy(root) if verb == "list" else {}
+    registries = _registry_paths(policy)
+    for identifier, row in sorted(state["items"].items()):
         blockers = (_blockers(row["item"], state, lanes, found, moment, queue_paths, overlap=comparisons.overlap,
                              leases_checked=leases_checked) if row["state"] != "done" else [])
+        if registries and row["state"] != "done" and comparisons.matches_any(queue_paths[identifier], registries):
+            blockers.append(_block("registry_conflict", _NEXT["registry_conflict"]))
         item_blockers[identifier] = blockers
         if row["state"] == "done" and not include_done:
             continue
@@ -745,7 +746,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
             continue
         if view == "full":
             rows.append(_view(row, moment, blockers))
-        if row["state"] == "done" or _live(row, moment):
+        if verb != "audit" or row["state"] == "done" or _live(row, moment):
             continue
         if blockers and all(block["reason"] == "coordinator" for block in blockers):
             findings.append({"item_id": identifier, "code": "WAITING_ONLY_COORDINATOR", **_block("coordinator", "Ask the coordinator to resolve the listed conditions.")})
@@ -767,7 +768,6 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
                         "affected_items": len(identifiers)}, omitted=["items"],
                 next_action="Run aegis team queue list --include-done --view full --json and read full constraints before changing holds or work.")
     if verb == "list":
-        policy = _claim_policy(root)
         claimable = _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons)
         result["claimable_fingerprint"] = team_claims.fingerprint(
             state, found, moment, claimable, dict(lanes) if lanes is not None else None, policy, leases_checked)
