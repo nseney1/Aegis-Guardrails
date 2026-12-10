@@ -1693,6 +1693,15 @@ def test_claim_drift_and_registry_refusals_match_cli(owner_factory, capsys, monk
     monkeypatch.setattr(team_queue, "team_profile", team_profile)
 
     advice = "Exclude shared registry files from the write scope and submit reviewed rows separately."
+    response = rpc("tools/call", {}, name="aegis_team_queue")
+    assert "error" not in response and response["result"]["isError"] is False
+    listed = json.loads(response["result"]["content"][0]["text"])
+    core_list = team_queue.list(workspace)
+    expected = [{"refused": True, "reason": "registry_conflict", "next_action": advice}]
+    assert listed["items"] == core_list["items"]
+    assert listed["claimable_fingerprint"] == core_list["claimable_fingerprint"]
+    assert listed["items"][0]["blockers"] == expected
+    assert listed["items"][0]["conditions_met"] is False
     refused = assert_refusal("registry_conflict", advice)
     code = main(["--workspace", str(workspace), "team", "queue", "claim", "ONE",
                  "--expect", revision, "--lane", "alpha", "--capability", "core", "--branch", "lane/alpha", "--json"])
