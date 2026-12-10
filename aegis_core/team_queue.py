@@ -22,7 +22,7 @@ from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
 from aegis_core.team_claims import valid_revision
-from aegis_core.team_queue_next import NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_next import CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -87,9 +87,9 @@ def _shown(value, memo=None):
     return [_shown(item, memo) for item in value] if type(value) in (array, tuple) else value
 
 
-def _require(condition, reason="invalid_item"):
+def _require(condition, reason="invalid_item", *, next_action=None):
     if not condition:
-        raise QueueRefusal(reason)
+        raise QueueRefusal(reason, next_action=next_action)
 
 
 def valid_key(value):
@@ -561,7 +561,6 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
     if not leases_checked or not policy["valid"]:
         return result
     index = _claim_index(state, found, moment)
-    registries = _registry_paths(policy)
     eligible = {lane for lane in (lanes or {})
                 if lane not in index["busy"] and _capacity(index, lane, policy)}
     for identifier, row in sorted(state["items"].items()):
@@ -569,8 +568,7 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
             continue
         constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
                                          item_blockers[identifier])
-        if (constraints["blockers"] or constraints["overlaps"] or found.unreadable
-                or comparisons.matches_any(queue_paths[identifier], registries)):
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
             continue
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
@@ -620,11 +618,12 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
     write_started = False
 
     def verify(expected):
-        _require(_queue_bytes(root) == expected and _lanes(root) == lanes and _claim_policy(root) == policy,
-                 "claim_inputs_changed")
+        _require(_queue_bytes(root) == expected, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["queue"])
+        _require(_lanes(root) == lanes, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["lanes"])
+        _require(_claim_policy(root) == policy, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["policy"])
         with gitsafe.custody(scratch=Path(root.anchor), stdout_limit=MAX_BYTES):
-            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed")
-        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed")
+            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["leases"])
+        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["branch"])
 
     def before_publish():
         nonlocal saved_receipt, write_started
@@ -733,10 +732,13 @@ def _lease_findings(state, found, moment):
 
 def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons):
     rows, findings, item_blockers = [], [], {}
-    for identifier in sorted(state["items"]):
-        row = state["items"][identifier]
+    policy = _claim_policy(root) if verb == "list" else {}
+    registries = _registry_paths(policy)
+    for identifier, row in sorted(state["items"].items()):
         blockers = (_blockers(row["item"], state, lanes, found, moment, queue_paths, overlap=comparisons.overlap,
                              leases_checked=leases_checked) if row["state"] != "done" else [])
+        if registries and row["state"] != "done" and comparisons.matches_any(queue_paths[identifier], registries):
+            blockers.append(_block("registry_conflict", _NEXT["registry_conflict"]))
         item_blockers[identifier] = blockers
         if row["state"] == "done" and not include_done:
             continue
@@ -744,7 +746,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
             continue
         if view == "full":
             rows.append(_view(row, moment, blockers))
-        if row["state"] == "done" or _live(row, moment):
+        if verb != "audit" or row["state"] == "done" or _live(row, moment):
             continue
         if blockers and all(block["reason"] == "coordinator" for block in blockers):
             findings.append({"item_id": identifier, "code": "WAITING_ONLY_COORDINATOR", **_block("coordinator", "Ask the coordinator to resolve the listed conditions.")})
@@ -766,7 +768,6 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
                         "affected_items": len(identifiers)}, omitted=["items"],
                 next_action="Run aegis team queue list --include-done --view full --json and read full constraints before changing holds or work.")
     if verb == "list":
-        policy = _claim_policy(root)
         claimable = _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons)
         result["claimable_fingerprint"] = team_claims.fingerprint(
             state, found, moment, claimable, dict(lanes) if lanes is not None else None, policy, leases_checked)
@@ -877,16 +878,16 @@ def _arguments(verb, valid_clock, caller, arguments):
 
 def _project(payload, error=None):
     """Render the fixed envelope after an operation or its documented refusal."""
-    memo = {}
     if isinstance(error, (QueueRefusal, team_claims.ClaimRefusal)):
-        payload.update(refused=True, status="refused", reason=error.reason, next_action=_NEXT[error.reason],
+        payload.update(refused=True, status="refused", reason=error.reason,
+                       next_action=error.next_action if error.reason == "claim_inputs_changed" else _NEXT[error.reason],
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
         if error.blockers is not None:
             payload["blockers"] = error.blockers
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
             # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload, memo), "next_action": error.next_action}
+            return {**_shown(payload, {}), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (
@@ -894,7 +895,7 @@ def _project(payload, error=None):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:
         payload.update(refused=True, status="refused", reason="queue_io_unavailable", next_action=_NEXT["queue_io_unavailable"], exit_code=1)
-    return _shown(payload, memo)
+    return _shown(payload, {})
 
 
 def _run(root, verb, now=None, caller=None, **arguments):

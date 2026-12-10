@@ -1164,6 +1164,36 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
         reject_command = True
 
 
+def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, monkeypatch):
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    changed = queue_file.read_bytes() + b" "
+    advice = "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+    seen = []
+    redact = team_queue.redact_command_secrets
+
+    def load_with_drift(root):
+        profile = team_profile.load(root)
+        queue_file.write_bytes(changed)
+        return profile
+
+    def screen(value):
+        if value == advice:
+            seen.append(value)
+        return redact(value)
+
+    monkeypatch.setattr(team_queue, "team_profile", SimpleNamespace(
+        load=load_with_drift, ProfileError=team_profile.ProfileError))
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
+    code, result = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
+    assert code == 1 and result["reason"] == "claim_inputs_changed"
+    assert result["next_action"] == advice
+    assert seen == [advice]
+    assert queue_file.read_bytes() == changed
+
+
 def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
     root = workspace
     scope = "tiles/ridge.txt"
@@ -1529,6 +1559,10 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'cli-queue/claim/capacity_full/json': 'f2624cccec766f0096839c390a31f9caf1aa6a6c64bc458c1131f01241a94d58',
  'cli-queue/claim/item_done/text': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
  'cli-queue/claim/item_done/json': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
+ 'cli-queue/claim/claim_inputs_changed/text': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'cli-queue/claim/claim_inputs_changed/json': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'cli-queue/claim/registry_conflict/text': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
+ 'cli-queue/claim/registry_conflict/json': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
  'cli-queue/claim/malformed_identifier/text': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'cli-queue/claim/malformed_identifier/json': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'cli-queue/claim/malformed_revision/text': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
@@ -1722,6 +1756,8 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'core-queue/claim/profile_unavailable/dict': 'f3be0382a02825f69514c9f0bd12fa9a1659e4d79f7c43ac8a5115dbf0f47f1a',
  'core-queue/claim/capacity_full/dict': 'f2624cccec766f0096839c390a31f9caf1aa6a6c64bc458c1131f01241a94d58',
  'core-queue/claim/item_done/dict': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
+ 'core-queue/claim/claim_inputs_changed/dict': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'core-queue/claim/registry_conflict/dict': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
  'core-queue/claim/malformed_identifier/dict': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'core-queue/claim/malformed_revision/dict': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'core-queue/release/valid/dict': 'a332c486d97e886e7c2318c7ab19583d42db77078c82ff2fee81c55a773b7a0b',
@@ -2073,7 +2109,8 @@ BOUND_WRITER_REFUSALS = (
 QUEUE_REFUSALS = {
     "add": ("invalid_item", "credential_like_text", "brief_outside_scope", "item_exists", "queue_live_limit"),
     "claim": ("item_missing", "stale_revision", "already_claimed", "lane_busy",
-              "capability_mismatch", "blocked", "profile_unavailable", "capacity_full", "item_done"),
+              "capability_mismatch", "blocked", "profile_unavailable", "capacity_full", "item_done",
+              "claim_inputs_changed", "registry_conflict"),
     "release": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "item_done"),
     "done": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "lease_expired", "item_done"),
     "unclaim": (
@@ -2170,6 +2207,8 @@ def test_operation_matrix_covers_refusal_siblings():
             for case in ("item_done", "malformed_identifier", "malformed_revision"):
                 required.update((family, verb, case, mode) for mode in modes)
         required.update((family, "list", "malformed_capability", mode) for mode in modes)
+        for case in ("claim_inputs_changed", "registry_conflict"):
+            required.update((family, "claim", case, mode) for mode in modes)
         for case in ("writer_not_stopped",) + BOUND_WRITER_REFUSALS:
             required.update((family, "unclaim", case, mode) for mode in modes)
     for case in ("invalid_log_path", "unsafe_decision_path", "unsafe_decision_directory", "anchored_io_unavailable"):
@@ -2277,6 +2316,12 @@ def _compat_queue_refusal(root, verb, case, value, row, arguments):
         target = root / ".aegis/team/profile.json"
         target.parent.mkdir(exist_ok=True)
         target.write_text('{"version":1,"run_config":{"limits":{"writers_max":0}}}', encoding="utf-8")
+    elif case == "registry_conflict":
+        target = root.joinpath(*team_profile.REPO_PATH)
+        target.parent.mkdir(exist_ok=True)
+        target.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
+            {"path": "src/private-registry.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+        ]}}}), encoding="utf-8")
     elif case == "not_claimed":
         state["items"]["ONE"].update(state="queued", lane=None, expires_at=None)
     elif case in ("lane_required", "lane_mismatch"):
@@ -2572,6 +2617,16 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
             def refuse_lock(*args, **options):
                 raise storage.LockTimeoutError("boundary unavailable")
             monkeypatch.setattr(team_queue, "locked", refuse_lock)
+        elif case == "claim_inputs_changed":
+            queue_path = root / ".aegis/state/team-queue.json"
+
+            def load_with_queue_change(path):
+                snapshot = team_profile.load(path)
+                queue_path.write_bytes(queue_path.read_bytes() + b" ")
+                return snapshot
+
+            monkeypatch.setattr(team_queue, "team_profile", SimpleNamespace(
+                load=load_with_queue_change, ProfileError=team_profile.ProfileError))
         if case == "invalid_arguments":
             if family == "core-queue":
                 arguments["now"] = -1
@@ -2661,6 +2716,14 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         stdout, stderr = captured.out, captured.err
     if expected_reason:
         assert json.loads(stdout)["reason"] == expected_reason, (family, verb, case, stdout, stderr)
+        if case in ("claim_inputs_changed", "registry_conflict"):
+            assert code == 1 and stderr == ""
+            expected_advice = (
+                "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+                if case == "claim_inputs_changed"
+                else "Exclude shared registry files from the write scope and submit reviewed rows separately."
+            )
+            assert json.loads(stdout)["next_action"] == expected_advice
         if expected_reason in ("unclaim_event_unavailable", "unclaim_recovery_required"):
             remedy = json.loads(stdout)["next_action"]
             assert ".aegis/state/unclaim-receipts" in remedy
