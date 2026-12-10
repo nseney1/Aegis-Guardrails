@@ -13,6 +13,7 @@ import select
 import threading
 from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -1083,14 +1084,29 @@ class _SearchBuffer(bytearray):
         return bytearray.find(self, needle, start, end)
 
 
-def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatch):
+class _FragmentedReader:
+    """Return a short prefix, interrupt once, then read the requested size."""
+
+    def __init__(self, wrap_chunk=bytes):
+        self.requested = []
+        self.wrap_chunk = wrap_chunk
+
+    def read(self, fd, size):
+        self.requested.append(size)
+        if len(self.requested) == 1:
+            size = 4
+        elif len(self.requested) == 2:
+            raise InterruptedError
+        return self.wrap_chunk(os.read(fd, size))
+
+
+def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames():
     _posix()
     maximum = 512
     first, second, exact = call(7, "first"), call(8, "second"), call(9, "exact")
     exact["params"]["arguments"] = ""
     exact["params"]["arguments"] = "x" * (maximum - len(frame(exact)))
     incoming = frame(first) + frame(second)
-    requested = []
     recopied = []
 
     class TrackedChunk(bytes):
@@ -1100,22 +1116,14 @@ def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatc
                 recopied.append(len(prefix))
             return prefix + bytes(self)
 
-    class FragmentedReader:
-        @staticmethod
-        def read(fd, size):
-            requested.append(size)
-            if len(requested) == 1:
-                size = 4
-            elif len(requested) == 2:
-                raise InterruptedError
-            return TrackedChunk(os.read(fd, size))
-
-    with closing(Link(maximum=maximum)) as item:
+    reader = _FragmentedReader(TrackedChunk)
+    requested = reader.requested
+    with closing(Link(maximum=maximum)) as item, ExitStack() as patches:
         item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
         item.client.initialize()
         observed = _SearchBuffer()
         item.client._buffer = observed
-        monkeypatch.setattr(wire, "os", FragmentedReader)
+        patches.enter_context(patch.object(wire, "os", reader))
         item.to_client.write(incoming)
         assert item.client.receive_call() == first
         during_fragments = list(observed.spans)
@@ -1139,7 +1147,6 @@ def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames(monkeypatc
         assert item.client.closed
         assert item._client_reader.closed and item._client_writer.closed
     assert recopied == []
-    monkeypatch.setattr(wire, "os", os)
     with closing(Link()) as revoked:
         revoked.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
         revoked.client.initialize()
@@ -1177,7 +1184,7 @@ class _ExpireOnDecode:
         return json.dumps(*args, **kwargs)
 
 
-def test_protocol_client_keeps_interrupted_coalesced_reads_and_the_cursor_bound(monkeypatch):
+def test_protocol_client_keeps_interrupted_coalesced_reads_and_the_cursor_bound():
     """Ordinary ProtocolClient I/O stays on the shared transport.
 
     Handshake and correlation stay on ProtocolClient. An interrupted read
@@ -1189,37 +1196,20 @@ def test_protocol_client_keeps_interrupted_coalesced_reads_and_the_cursor_bound(
                    for name in ("initialize", "receive_call", "reply"))
     clock = _FrozenClock(0)
     parser = _ExpireOnDecode(clock)
-    monkeypatch.setattr(wire, "time", clock)
-    monkeypatch.setattr(wire, "json", parser)
     maximum = 512
     first, second, third = call(7, "first"), call(8, "second"), call(9, "third")
     incoming = frame(first) + frame(second) + frame(third)
-    requested = []
+    reader = _FragmentedReader()
+    requested = reader.requested
 
-    class Fragmented:
-        @staticmethod
-        def read(fd, size):
-            requested.append(size)
-            if len(requested) == 1:
-                return os.read(fd, 4)
-            if len(requested) == 2:
-                raise InterruptedError
-            return os.read(fd, size)
-
-        @staticmethod
-        def write(fd, data):
-            return os.write(fd, data)
-
-        @staticmethod
-        def set_blocking(fd, blocking):
-            return os.set_blocking(fd, blocking)
-
-    with closing(Link(timeout=3, maximum=maximum)) as item:
+    with closing(Link(timeout=3, maximum=maximum)) as item, ExitStack() as patches:
+        patches.enter_context(patch.object(wire, "time", clock))
+        patches.enter_context(patch.object(wire, "json", parser))
         item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
         item.client.initialize()
         observed = _SearchBuffer()
         item.client._buffer = observed
-        monkeypatch.setattr(wire, "os", Fragmented)
+        patches.enter_context(patch.object(wire, "os", reader))
         item.to_client.write(incoming)
         assert item.client.receive_call() == first
         during = list(observed.spans)

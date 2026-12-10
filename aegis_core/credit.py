@@ -689,14 +689,13 @@ def derive(
     verified_ci: Optional[Mapping[str, str]] = None,
 ) -> List[Credit]:
     snapshot = rows if isinstance(rows, WitnessSnapshot) else None
-    if snapshot is not None:
-        rows = snapshot.credit_events
+    rows = snapshot.credit_events if snapshot is not None else rows
     voids = {str(r.get("check")): str(r.get("reason") or "voided") for r in _of(rows, "void")}
     ci_rows = {str(r.get("commit")): r for r in _of(rows, "ci") if r.get("commit")}
     c_root = getattr(landed, "_aegis_root", None)
     flaky = snapshot.flakes if snapshot is not None else flaky_keys(rows)
     reports = snapshot.joined_reports if snapshot is not None else ledger.checked_reports(rows)
-    credits = []
+    credits, tested = [], {}
     for identity, report, check in reports:
         tree = str(check.get("tree"))
         head = check.get("head")
@@ -728,7 +727,9 @@ def derive(
         is_flaky = (check.get("tree"), check.get("cmd_digest"), check.get("env_class")) in flaky
         categories = tuple(check.get("protected") or ())
         counts = state == "confirmed" and not is_flaky
-        if counts and not _tested(check):
+        if counts and identity[0] not in tested:
+            tested[identity[0]] = _tested(check)
+        if counts and not tested[identity[0]]:
             counts, reason = False, "no_tests"
         elif counts and check.get("protected_changed") and not (approved and approved(identity[0], categories)):
             counts, reason = False, "protected_changed"

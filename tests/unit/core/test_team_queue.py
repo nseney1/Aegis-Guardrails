@@ -2,6 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 import json
 import multiprocessing
 import os
@@ -1513,9 +1514,25 @@ def test_claim_admission_snapshot(make_store):
     with queue_patch.object(queue, "team_profile", change_after_read(lambda: state.write_bytes(hold_bytes))):
         changed = claim(root, revision, "PAINT", branch=branch)
     assert changed["reason"] == "claim_inputs_changed"
+    queue_advice = "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+    assert changed["next_action"] == queue_advice
     assert claim(root, revision, "PAINT", branch=branch)["reason"] == "blocked"
     assert state.read_bytes() == hold_bytes and receipt.read_bytes() == events_before
 
+    lane_path = root / ".aegis" / "team.json"
+    original_lanes = lane_path.read_bytes()
+
+    def change_queue_and_lanes():
+        state.write_bytes(hold_bytes)
+        lane_path.write_text(json.dumps({"v": 1, "lanes": {"alpha": ["private-scope/**"]}}), encoding="utf-8")
+
+    state.write_bytes(before)
+    with queue_patch.object(queue, "team_profile", change_after_read(change_queue_and_lanes)):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed" and changed["exit_code"] == 1
+    assert changed["next_action"] == queue_advice
+    assert state.read_bytes() == hold_bytes and receipt.read_bytes() == events_before
+    lane_path.write_bytes(original_lanes)
     state.write_bytes(before)
     lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100)
     moved = []
@@ -1578,8 +1595,17 @@ def race_claim(arguments):
 
 
 @pytest.mark.parametrize("phase", ["reconcile", "write"])
-@pytest.mark.parametrize("change", ["lease", "transfer", "registry", "branch"])
-def test_claim_refuses_publication_drift(make_store, phase, change):
+@pytest.mark.parametrize("change, advice", [
+    ("lease", "Lease refs changed. Reconcile Git custody before retrying."),
+    ("transfer", "Lease refs changed. Reconcile Git custody before retrying."),
+    ("registry", "Claim policy changed. Inspect the team profile before retrying."),
+    ("branch", "Branch tip changed. Reconcile Git custody before retrying."),
+    ("lanes", "Lane configuration changed. Inspect the team lanes before retrying."),
+    ("lanes-and-registry", "Lane configuration changed. Inspect the team lanes before retrying."),
+    ("registry-and-lease", "Claim policy changed. Inspect the team profile before retrying."),
+    ("lease-and-branch", "Lease refs changed. Reconcile Git custody before retrying."),
+], ids=["lease", "transfer", "registry", "branch", "lanes", "lanes-and-registry", "registry-and-lease", "lease-and-branch"])
+def test_claim_refuses_publication_drift(make_store, phase, change, advice):
     from aegis_core import events, gitsafe, team_claims, team_profile
     from helpers_team_git import commit, git
 
@@ -1596,22 +1622,26 @@ def test_claim_refuses_publication_drift(make_store, phase, change):
     lease = (team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100)
              if change == "transfer" else None)
     profile = root.joinpath(*team_profile.REPO_PATH)
+    changes = change.split("-and-")
     applied = []
 
     def apply_change():
         if applied:
             return
-        if change == "lease":
+        if "lease" in changes:
             team.claim(root, "beta", ["/art/paint.txt"], owner="peer", now=100)
-        elif change == "transfer":
+        if change == "transfer":
             team.transfer(root, "alpha", lease.oid, owner="recipient", now=101)
-        elif change == "registry":
+        if "registry" in changes:
             profile.parent.mkdir(exist_ok=True)
             profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
                 {"path": "art/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}
             ]}}}), encoding="utf-8")
-        else:
+        if "branch" in changes:
             git(root, "branch", "-f", branch, second)
+        if "lanes" in changes:
+            (root / ".aegis" / "team.json").write_text(
+                json.dumps({"v": 1, "lanes": {"alpha": ["private-scope/**"]}}), encoding="utf-8")
         applied.append((gitsafe.list_refs(root, team.LANES_REF), events.events_path(root).read_bytes()))
 
     def after_reconcile(workspace, row, decode):
@@ -1633,15 +1663,70 @@ def test_claim_refuses_publication_drift(make_store, phase, change):
             result = claim(root, revision, "PAINT", branch=branch)
     assert result.get("reason") == "claim_inputs_changed", result
     assert result["exit_code"] == 1 and result["next_action"]
+    assert result["next_action"] == advice
+    assert "private-scope" not in json.dumps(result) and "art/index.txt" not in json.dumps(result)
     assert path.read_bytes() == before
     assert (gitsafe.list_refs(root, team.LANES_REF), events.events_path(root).read_bytes()) == applied[0]
 
-    if change == "lease":
+    if "lease" in changes:
         team.release(root, "beta", applied[0][0][0][1], caller="peer")
-    elif change == "registry":
+    if "registry" in changes:
         profile.unlink()
     assert claim(root, revision, "PAINT", branch=branch)["exit_code"] == 0
     assert claim(root, revision, "PAINT", branch=branch)["reason"] == "stale_revision"
+
+
+def test_unclaim_uses_one_locked_queue_read_for_refusal_and_rollback(make_store):
+    from aegis_core import gitsafe
+
+    root = make_store
+    expect = claim(root, add(root))["item"]["revision"]
+    path = storage.state_dir(root) / "team-queue.json"
+    before = (json.dumps(json.loads(path.read_bytes()), indent=2) + "\n").encode("utf-8")
+    path.write_bytes(before)
+    replacement = path.with_suffix(".replacement")
+    reads = []
+
+    @contextmanager
+    def observed_file(workspace, parts):
+        with storage.confined_file(workspace, parts) as handle:
+            yield handle
+        if parts == (".aegis", "state", path.name):
+            reads.append(parts)
+            if replacement.exists():
+                replacement.replace(path)
+
+    def fail_after_publication(workspace, **kwargs):
+        if "unclaim" in json.loads(path.read_bytes()):
+            raise gitsafe.GitError("injected after intent publication")
+        return team.read_leases(workspace, **kwargs)
+
+    def unclaim(identifier):
+        return queue.unclaim(root, identifier, expect=expect, lane="alpha",
+                             writer_stopped=True, caller="owner", now=102)
+
+    storage_proxy = SimpleNamespace(
+        confined_file=observed_file, confined_descriptor_supported=storage.confined_descriptor_supported,
+        ConfinedFileError=storage.ConfinedFileError, LockTimeoutError=storage.LockTimeoutError,
+        state_dir=storage.state_dir,
+    )
+    lease_proxy = SimpleNamespace(**{**vars(team), "read_leases": fail_after_publication})
+    with queue_patch.object(queue, "storage", storage_proxy):
+        missing = unclaim("MISSING")
+        missing_reads = len(reads)
+        assert missing["reason"] == "item_missing"
+        assert path.read_bytes() == before
+
+        reads.clear()
+        replacement.write_bytes(before + b"\n")
+        with queue_patch.object(queue_claims, "team", lease_proxy):
+            interrupted = unclaim("ONE")
+        assert interrupted["reason"] == "queue_io_unavailable"
+        assert path.read_bytes() == before
+        assert len(reads) == missing_reads == 1
+
+    assert not unclaim("ONE")["refused"]
+    assert queue.list(root, now=103)["items"][0]["state"] == "queued"
 
 
 def test_refused_claim_preserves_completed_unclaim_receipt(make_store):

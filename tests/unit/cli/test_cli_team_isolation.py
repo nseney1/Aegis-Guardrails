@@ -1255,12 +1255,14 @@ def _display_matrix_case(case):
     if case == "safe-unicode":
         nfd = "/work/cafe\u0301\uff0crun"
         nfc = "/work/caf\u00e9"
+        decomposed = "/work/cafe\u0301"
         normalized = unicodedata.normalize("NFKC", nfd)
         payload = {
             "status": "ok", "mode": "container", "run": nfd, "isolation": base_isolation,
             "mounts": [
                 {"source": nfd, "destination": nfd, "rw": True},
                 {"source": nfc, "destination": nfc, "rw": False},
+                {"source": decomposed, "destination": decomposed, "rw": False},
                 {"source": normalized, "destination": normalized, "rw": False},
             ],
             "create_argv": [
@@ -1451,6 +1453,7 @@ def test_display_emit_matrix_reuses_per_render_and_matches_baseline(capsys, monk
         assert limit == max(4096, len(spelling))
     if case == "safe-unicode":
         assert seen_spellings.count("/work/caf\u00e9") == 1
+        assert seen_spellings.count("/work/cafe\u0301") == 1
         assert seen_spellings.count("/work/cafe\u0301\uff0crun") == 1
         assert seen_spellings.count("/work/caf\u00e9,run") == 1
     elif case == "repeated-keys-and-argv":
@@ -1519,6 +1522,8 @@ def test_display_memo_does_not_persist_across_failure_retry_or_policy_change(cap
 
 def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
     """Concurrent renders keep independent per-render memos with zero cross-thread leakage."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     cases = [
         "safe-unicode",
         "sensitive-original",
@@ -1531,35 +1536,52 @@ def test_display_memo_is_isolated_across_concurrent_renders(monkeypatch):
     local = threading.local()
 
     def thread_spy(value, limit=120, *, identifier=False, canonicalize=None):
+        if not local.calls:
+            local.rendezvous()
         local.calls.append(value)
-        return real_receipt_value(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
+        return local.screen(value, limit=limit, identifier=identifier, canonicalize=canonicalize)
 
     monkeypatch.setattr(adapter, "receipt_value", thread_spy)
-    barrier = threading.Barrier(len(cases))
-    results = {}
 
-    def worker(case_name):
-        payload, expected_body, _ = _display_matrix_case(case_name)
-        local.calls = []
-        try:
-            barrier.wait(timeout=10)
-            shown = adapter._display(payload)
-            results[case_name] = (shown, expected_body, list(local.calls))
-        except BaseException as exc:
-            results[case_name] = exc
+    def render_pair(payload, *, screen=real_receipt_value, second=adapter._display, timeout=10):
+        barrier = threading.Barrier(2)
 
-    threads = [threading.Thread(target=worker, args=(name,), name=name) for name in cases]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-    assert [thread.is_alive() for thread in threads] == [False] * len(cases)
+        def rendezvous():
+            barrier.wait(timeout=timeout)
+
+        def worker(display):
+            local.calls = []
+            local.rendezvous = rendezvous
+            local.screen = screen
+            shown = display(payload)
+            return shown, local.calls
+
+        # Executor shutdown drains both workers before fixture teardown, even on error.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker, display) for display in (adapter._display, second)]
+            return [future.result() for future in as_completed(futures)]
+
+    payload, _, _ = _display_matrix_case(cases[0])
+    failed_workers = []
+
+    def fail_screening(*args, **kwargs):
+        failed_workers.append(threading.current_thread())
+        raise RuntimeError("synthetic-concurrent-screening-failure")
+
+    with pytest.raises(RuntimeError, match="^synthetic-concurrent-screening-failure$"):
+        render_pair(payload, screen=fail_screening)
+    assert len(failed_workers) == 2 and all(not worker.is_alive() for worker in failed_workers)
+
+    with pytest.raises(threading.BrokenBarrierError):
+        render_pair(payload, second=lambda _payload: None, timeout=0)
+
     for name in cases:
-        outcome = results[name]
-        assert not isinstance(outcome, BaseException), outcome
-        shown, expected_body, seen = outcome
-        assert shown == expected_body
-        assert len(seen) > 0 and len(seen) == len(set(seen))
+        payload, expected_body, _ = _display_matrix_case(name)
+        first, second = render_pair(payload)
+        for shown, seen in (first, second):
+            assert shown == expected_body
+            assert len(seen) > 0 and len(seen) == len(set(seen))
+        assert first[1] == second[1]
 
 
 @pytest.mark.parametrize("kind", ["safe-unicode", "sensitive-original", "sensitive-normalized"])
@@ -1574,7 +1596,7 @@ def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, 
     else:
         source_name = "\uff47\uff48\uff50_" + "a" * 36
     config, _ = container_inputs(store, source_name=source_name)
-    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301"]
+    extras = [store / "live-alpha", store / "live-caf\u00e9", store / "live-cafe\u0301-extra"]
     for folder in extras:
         folder.mkdir()
     body = json.loads(config.read_text(encoding="utf-8"))
@@ -1603,6 +1625,7 @@ def test_cli_container_plan_screens_each_spelling_once_per_render(mount_inputs, 
     for repeated in ("source", "destination", "rw", "--mount", "--env"):
         assert runs[0].count(repeated) == 1
     plan = json.loads(rendered[0]) if output == "--json" else json.loads(rendered[0].splitlines()[1])
+    assert {str(folder) for folder in extras} <= {row["source"] for row in plan["mounts"]}
     if kind == "safe-unicode":
         assert "create_argv_display_only" not in plan
         assert str(store / source_name) in [row["source"] for row in plan["mounts"]]

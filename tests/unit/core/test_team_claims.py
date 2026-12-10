@@ -1,11 +1,14 @@
 """Recoverable unclaim transitions through the public queue service."""
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path, PureWindowsPath
 import shlex
 import shutil
+import signal
 import subprocess
 from threading import Barrier, Event, get_ident
 import time
@@ -18,6 +21,7 @@ from aegis_core import events, gitsafe, storage, team, team_claims, team_queue a
 from aegis_core import team_writer_binding as binding
 from aegis_core.workspace.binding import resolve_cli_root
 from tests.helpers_writer_binding import install_passwd_home, prepare_passwd_home, root_binding_case
+from tests.unit.core.test_team_queue import _PipeControls, _spawn_race
 
 
 @pytest.fixture
@@ -271,13 +275,13 @@ def test_binding_judgements_share_the_workspace_exclusion(make_store, binding_ho
     else:
         revision, _ = held(make_store)
     writer_root = linked_writer(make_store) if linked else make_store
-    original, attempts = binding.judge, []
+    original, attempts = binding.observe, []
     with ThreadPoolExecutor(max_workers=1) as pool:
         def checked(home, found, summary):
             attempt = pool.submit(binding.bind, binding_home, writer_root, "alpha", os.getpid())
             attempts.append(attempt.result(timeout=5))
             return original(home, found, summary)
-        monkeypatch.setattr(binding, "judge", checked)
+        monkeypatch.setattr(binding, "observe", checked)
         result = unclaim(make_store, revision)
     assert attempts and all((row["status"], row.get("code")) == ("refused", "state_locked") for row in attempts), attempts
     assert result["exit_code"] == 0, result
@@ -445,12 +449,13 @@ def test_binding_verdict_precedes_acknowledgement(make_store, binding_home, monk
     before = path.read_bytes()
     calls = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         calls.append((home, found))
-        return {"state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
-                "reason": verdict, "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
+            "reason": verdict, "leases": summary}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102,
                            caller="owner", writer_stopped=ack)
     expected = ("writer_live" if verdict == "writer_bound" else
@@ -471,16 +476,18 @@ def test_binding_live_refusal_retries_and_concurrent_callers(make_store, monkeyp
     revision, oid = held(make_store)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(unclaim, make_store, revision) for _ in range(2)]
         results = [future.result(timeout=15) for future in pending]
     results.append(unclaim(make_store, revision))
     assert all(row["reason"] == "writer_live" and row["exit_code"] == 1 for row in results), results
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -493,10 +500,11 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
     before = path.read_bytes()
     live = [False]
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         assert found.get("alpha").oid == oid
-        return {"state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
-                "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
+            "leases": summary}}
 
     def publish(root, state, **kwargs):
         if (phase == "before-release" and "unclaim" in state) or (
@@ -504,7 +512,7 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
             live[0] = True
         return original(root, state, **kwargs)
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     monkeypatch.setattr(queue, "_publish", publish)
     result = unclaim(make_store, revision)
     assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
@@ -538,15 +546,17 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
     monkeypatch.setattr(queue, "_publish", original)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     for _ in range(2):
         result = unclaim(make_store, revision)
         assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
         assert path.read_bytes() == before
     assert (team.read_leases(make_store).get("alpha") is None) is released
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -554,7 +564,7 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
 @pytest.mark.parametrize("verdict", [None, {}, {"reason": []}, {"reason": "private-value\ntrailer"}])
 def test_binding_malformed_verdict_is_typed_and_private(make_store, binding_home, monkeypatch, verdict):
     revision, oid = held(make_store)
-    monkeypatch.setattr(binding, "judge", lambda *args: verdict)
+    monkeypatch.setattr(binding, "observe", lambda *args: {"binding": "ready", "verdict": verdict})
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102, caller="owner")
     assert result["reason"] == "bindings_unavailable" and result["exit_code"] == 1, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)
@@ -757,21 +767,62 @@ def race_unclaim(arguments):
         restore()
 
 
-def probe_unclaim_home(arguments):
-    """No-ack unclaim used to prove a spawned worker observed the installed home."""
-    root, revision, home = arguments
-    restore = install_passwd_home(home)
-    try:
-        return queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
-                             caller="owner", writer_stopped=False)
-    finally:
-        restore()
+def probe_unclaim_homes(arguments):
+    """Probe both homes sequentially in one spawned worker."""
+    root, revision, homes = arguments
+    results = []
+    for home in homes:
+        restore = install_passwd_home(home)
+        try:
+            results.append(queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
+                                         caller="owner", writer_stopped=False))
+        finally:
+            restore()
+    return results
+
+
+def _run_claim_race_job(job):
+    worker, arguments = job
+    return worker(arguments)
+
+
+def _spawn_claim_race(jobs, *, timeout=30, ready=None):
+    return _spawn_race(_run_claim_race_job, jobs, timeout=timeout, ready=ready)
+
+
+def _block_claim_race(arguments):
+    entered, release, returned = arguments
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    entered.set()
+    release.wait(8)  # Let a regressed shutdown fail without stranding this child.
+    returned.touch()
+
+
+def test_blocked_unclaim_race_worker_is_reaped_before_retry(make_store, passwd_home):
+    revision, _ = held(make_store)
+    children_before = set(multiprocessing.active_children())
+    returned = make_store.parent / "blocked-worker-returned"
+    with _PipeControls(multiprocessing.get_context("spawn")) as controls:
+        job = (_block_claim_race, (controls.entered, controls.worker_release, returned))
+        with pytest.raises(FutureTimeoutError):
+            _spawn_claim_race([job], timeout=1, ready=controls.entered)
+        assert controls.entered.is_set(), "the worker did not enter the blocked operation"
+        assert not returned.exists(), "shutdown waited for the blocked worker to return"
+        assert set(multiprocessing.active_children()) == children_before
+
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
+    assert sorted(row["refused"] for row in results) == [False, True]
+    assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
+    assert len(unclaim_metric_rows(make_store)) == 1
+    assert set(multiprocessing.active_children()) == children_before
 
 
 def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home):
     revision, _ = held(make_store)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
     assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
     assert len(unclaim_metric_rows(make_store)) == 1
@@ -1762,8 +1813,8 @@ def _refusal_reason(call):
     ("ready", "writer_bound", True, "writer_live"),
     ("ready", "writer_bound", False, "writer_live"),
 ])
-def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
-                                                     stopped, expected):
+def test_verdict_uses_the_paired_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
+                                                  stopped, expected):
     """Absence is remapped only from this call's observation. The lease is reused."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
     seen = []
@@ -1791,8 +1842,8 @@ def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind
     assert len(seen) == 2
 
 
-def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkeypatch):
-    """A replacement judge owns its reason, including a missing config directory."""
+def test_bare_observation_is_not_remapped_from_a_previous_observation(tmp_path, monkeypatch):
+    """A replacement returning a bare verdict supplies no evidence of config absence."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
 
     def observe(user_root, found, summary):
@@ -1801,12 +1852,12 @@ def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkey
 
     monkeypatch.setattr(binding, "observe", observe)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "writer_not_stopped"
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary: {
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary: {
         "state": "unknown", "reason": "bindings_unavailable", "leases": summary})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: {"reason": ("private-value", "trailer")})
+    monkeypatch.setattr(binding, "observe", lambda *args: {"reason": ("private-value", "trailer")})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: None)
+    monkeypatch.setattr(binding, "observe", lambda *args: None)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid, oid]
 
@@ -1824,6 +1875,31 @@ def test_non_string_verdict_is_not_joined_or_treated_as_absence(tmp_path, monkey
         "binding": "no_binding_config", "verdict": {"reason": "private-value\ntrailer"}})
     assert _refusal_reason(lambda: team_claims._check_writer(root, "alpha", oid, False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid]
+
+
+def test_unclaim_pairs_each_verdict_with_only_its_own_binding_evidence(tmp_path, monkeypatch):
+    root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
+    absence = {"binding": "no_binding_config", "verdict": {"reason": "bindings_unavailable"}}
+    outer_results = iter((
+        {"reason": "writer_bound"},
+        {"reason": "bindings_unavailable"},
+        {"binding": "no_binding_config", "verdict": None, "reason": "writer_bound"},
+        absence,
+    ))
+    seen = []
+
+    def observe(home, found, summary):
+        if not found.leases:
+            return absence
+        seen.append(found.leases[0].oid)
+        assert binding.judge(home, team.LeaseSet((), ()), {}) == absence["verdict"]
+        return next(outer_results)
+
+    monkeypatch.setattr(binding, "observe", observe)
+    for stopped, expected in ((True, "writer_live"), (False, "bindings_unavailable"),
+                              (False, "bindings_unavailable"), (False, "writer_not_stopped")):
+        assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", stopped)) == expected
+    assert seen == reads == [oid] * 4
 
 
 def test_unsupported_binding_probe_stays_unavailable(tmp_path, monkeypatch):
@@ -1969,22 +2045,31 @@ def test_unclaim_early_exit_preserves_state_and_retry_reads_again(make_store, mo
     def read(root, parts, limit=queue.MAX_BYTES):
         if parts[-1] == "team-queue.json":
             queue_reads.append(parts)
-            if len(queue_reads) == 2 and exit_at == "snapshot":
+            if len(queue_reads) == 1 and exit_at == "snapshot":
                 raise OSError("private-value")
         return read_file(root, parts, limit)
 
     monkeypatch.setattr(queue, "_read", read)
     first = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", caller="owner", now=102,
                           writer_stopped=exit_at != "ack", reason="private-value\ntrailer" if exit_at == "input" else "")
-    monkeypatch.setattr(queue, "_read", read_file)
+    if exit_at != "snapshot":
+        monkeypatch.setattr(queue, "_read", read_file)
     assert first["reason"] == reason and first["refused"], first
     assert "private-value" not in json.dumps(first)
-    assert reads == [oid]
+    if exit_at == "snapshot":
+        assert reads == []
+        assert len(queue_reads) == 1
+    else:
+        assert reads == [oid]
     assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
     assert gitsafe.read_ref(make_store, ref) == oid
     retried = unclaim(make_store, revision)
     assert retried["exit_code"] == 0 and retried["released_lease_ids"] == [oid], retried
-    assert reads == [oid, oid]
+    if exit_at == "snapshot":
+        assert reads == [oid]
+        assert len(queue_reads) == 2
+    else:
+        assert reads == [oid, oid]
     assert gitsafe.read_ref(make_store, ref) is None and len(unclaim_metric_rows(make_store)) == 1
 
 
@@ -2256,13 +2341,13 @@ def test_repeated_malformed_verdicts_share_one_parsed_lease(make_store, binding_
     reads = _spy_covering_reads(monkeypatch)
     seen = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         seen.append(found.leases[0])
         if defect == "malformed":
-            return ["private-value", "trailer"]
-        return {"reason": ("private-value", "trailer")}
+            return {"binding": "ready", "verdict": ["private-value", "trailer"]}
+        return {"binding": "ready", "verdict": {"reason": ("private-value", "trailer")}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = unclaim(make_store, revision)
     assert result["exit_code"] == 0, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)
@@ -2402,9 +2487,8 @@ def test_spawned_unclaim_observes_the_initialized_home(make_store, passwd_home, 
     """A worker installs and restores its home. A missing home is not the host passwd home."""
     revision, oid = held(make_store)
     missing = tmp_path / "no-such-passwd-home"
-    with ProcessPoolExecutor(max_workers=1) as pool:
-        absent = pool.submit(probe_unclaim_home, (make_store, revision, str(missing))).result(timeout=30)
-        ordinary = pool.submit(probe_unclaim_home, (make_store, revision, str(passwd_home))).result(timeout=30)
+    job = (probe_unclaim_homes, (make_store, revision, (str(missing), str(passwd_home))))
+    [(absent, ordinary)] = _spawn_claim_race([job])
     assert absent["reason"] == "bindings_unavailable" and absent["exit_code"] == 1, absent
     assert ordinary["reason"] == "writer_not_stopped" and ordinary["exit_code"] == 1, ordinary
     assert team.read_leases(make_store).get("alpha").oid == oid
@@ -2523,8 +2607,8 @@ def test_concurrent_recovery_retries_keep_one_lease_cause(make_store, passwd_hom
     before = path.read_bytes()
     team.release(make_store, "alpha", oid, caller="external")
     team.claim(make_store, "beta", ["src/**"], owner="someone-else", now=100)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -2622,8 +2706,8 @@ def test_concurrent_receipt_conflicts_keep_the_recovery_cause(make_store, passwd
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
     log, original = _write_correlated_receipt(make_store, pending, writer_stopped=False)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -3091,8 +3175,8 @@ def test_finalized_receipt_recovery_consumes_only_its_transaction(make_store, pa
         assert unclaim(make_store, revision)["reason"] == "stale_revision"
         assert len(unclaim_metric_rows(make_store)) == 1
         return
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
     recovered = next(row for row in results if not row["refused"])
     assert recovered["released_lease_ids"] == [oid]
@@ -3351,19 +3435,21 @@ def test_revision_reconciliation_refuses_bad_receipt_without_changing_queue(make
 
 
 def race_completed_claim(arguments):
-    root, token = arguments
-    return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    root, token, home = arguments
+    restore = install_passwd_home(home)
+    try:
+        return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    finally:
+        restore()
 
 
 @pytest.mark.parametrize("competitor", ["claim", "unclaim"])
 def test_revision_reconciliation_serializes_concurrent_mutations(make_store, passwd_home, monkeypatch, competitor):
     revision, _ = held(make_store)
     token, target = interrupt_final_publication(make_store, revision, monkeypatch)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(race_completed_claim, (make_store, token))
-        second = (pool.submit(race_completed_claim, (make_store, token)) if competitor == "claim"
-                  else pool.submit(race_unclaim, (make_store, revision, str(passwd_home))))
-        results = [first.result(timeout=30), second.result(timeout=30)]
+    claim_job = (race_completed_claim, (make_store, token, str(passwd_home)))
+    competitor_job = claim_job if competitor == "claim" else (race_unclaim, (make_store, revision, str(passwd_home)))
+    results = _spawn_claim_race([claim_job, competitor_job])
     if competitor == "claim":
         assert sorted(row["refused"] for row in results) == [False, True]
         assert next(row for row in results if row["refused"])["reason"] == "stale_revision"

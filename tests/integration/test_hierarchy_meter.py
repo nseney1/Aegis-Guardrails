@@ -31,8 +31,8 @@ def write_lines(path, rows):
     return path
 
 
-def codex_event(seconds, kind):
-    return {"timestamp": stamp(seconds), "type": "event_msg", "payload": {"type": kind}}
+def codex_event(seconds, kind, **payload):
+    return {"timestamp": stamp(seconds), "type": "event_msg", "payload": {"type": kind, **payload}}
 
 
 def claude_prompt(seconds, text="Do the work."):
@@ -71,6 +71,21 @@ def test_codex_time_is_the_sum_of_finished_turns_and_idle_time_does_not_count(tm
 def test_an_aborted_codex_turn_ends_where_it_was_aborted(tmp_path):
     result = run_codex(tmp_path, [codex_event(0, "task_started"), codex_event(50, "turn_aborted")])
     assert result["active_seconds"] == 50 and result["unknown_intervals"] == []
+
+
+def test_codex_meter_cli_counts_only_the_terminal_for_the_open_turn(tmp_path):
+    rows = [codex_event(0, "task_started", turn_id="prior"),
+            codex_event(10, "task_started", turn_id="current"),
+            codex_event(20, "turn_aborted", turn_id="prior")]
+    result = run_codex(tmp_path, rows)
+    prior = {"started_at": stamp(0), "last_record_at": stamp(0)}
+    assert (result["active_seconds"], result["turns"], result["open_turn"]) == (0, 0, True)
+    assert result["unknown_intervals"] == [prior, {"started_at": stamp(10), "last_record_at": stamp(20)}]
+
+    result = run_codex(tmp_path, [*rows, codex_event(40, "task_complete", turn_id="current"),
+                                 codex_event(50, "task_complete", turn_id="current")])
+    assert (result["active_seconds"], result["turns"], result["open_turn"]) == (30, 1, False)
+    assert result["unknown_intervals"] == [prior]
 
 
 def test_a_codex_turn_with_no_end_stays_unknown(tmp_path):

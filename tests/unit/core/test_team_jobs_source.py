@@ -435,6 +435,91 @@ def test_invalid_status_and_timeout_refuse_then_retry(source, repo, service):
     assert api.source_digest(repo.path) == legacy.source_digest(str(repo.path))
 
 
+def test_submodule_scans_share_caller_deadline(source, tmp_path, monkeypatch):
+    checkout = make_store(tmp_path)
+    left, right, base = "1" * 40, "2" * 40, "3" * 40
+    normal = b"100644 normal\0"
+    gitlink = b"160000 blocked\0"
+    state = local()
+    both_at_index = Barrier(2, timeout=10)
+    rows = source._rows
+    budget = source._READ_SECONDS
+
+    def observe_rows(raw, *args):
+        index_scan = state.commands[-1:] == ["ls-files"] and not args
+        for row in rows(raw, *args):
+            if index_scan and state.expire == "row" and row.startswith(b"160000 "):
+                state.elapsed = budget
+            yield row
+        if index_scan and state.expire == "completion":
+            state.elapsed = budget
+
+    monkeypatch.setattr(source_module, "time", SimpleNamespace(monotonic=lambda: state.elapsed))
+    monkeypatch.setattr(source_module, "_rows", observe_rows)
+    monkeypatch.setattr(source_module, "apply_owner_policy", lambda env, *_args, **_options: env)
+
+    def run(_checkout, argv, _env, *, timeout, limit, stdin):
+        command = argv[0]
+        state.commands.append(command)
+        if command in ("status", "config"):
+            state.elapsed += 10
+            return int(command == "config"), b""
+        if command == "rev-parse":
+            return 0, right.encode("ascii") + b"\n"
+        if command == "merge-base":
+            return 0, base.encode("ascii") + b"\n"
+        if command == "ls-files":
+            assert timeout == budget - 10
+            if state.concurrent:
+                both_at_index.wait()
+            if state.expire == "reply":
+                state.elapsed = budget + 1
+            return 0, state.index
+        assert command in ("ls-tree", "diff-tree")
+        return 0, b""
+
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ={})
+
+    api = source.JobSource(run=run, object_read_argv=lambda *args: args,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
+                           program=sys.executable)
+
+    def scan(call, index=b"", *, expire=None, concurrent=False):
+        state.elapsed, state.expire = 0, expire
+        state.index, state.concurrent = index, concurrent
+        state.commands = []
+        return call()
+
+    def witness():
+        return api.uncommitted_content(checkout)
+
+    def preflight():
+        return api.merge_refusals(checkout, left, right)
+
+    clean = ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 0)
+    for call, success in ((witness, clean), (preflight, None)):
+        assert scan(call) == success
+        for phase, index in (("reply", b""), ("row", normal + gitlink), ("completion", normal)):
+            with refused(source, "git_timeout"):
+                scan(call, index, expire=phase)
+            assert state.commands[-1:] == ["ls-files"]
+            assert scan(call) == success
+        with refused(source, "submodule"):
+            scan(call, gitlink)
+
+    def late_witness():
+        with refused(source, "git_timeout"):
+            scan(witness, expire="reply", concurrent=True)
+        assert state.commands[-1:] == ["ls-files"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expired = pool.submit(late_witness)
+        timely = pool.submit(scan, preflight, concurrent=True)
+        expired.result(timeout=10)
+        assert timely.result(timeout=10) is None
+
+
 def test_lost_blob_after_listing_has_no_partial_export(source, repo, service):
     make_store(repo.path)
     api, reads = service
@@ -974,9 +1059,20 @@ _MERGE_COMMANDS = (
 
 
 @pytest.fixture
+def oversized_launcher_environment():
+    entries = {f"AEGIS_TEST_LAUNCHER_{index}": "fixture" for index in range(513)}
+    with _temporary_environment(*entries):
+        os.environ.update(entries)
+        yield
+
+
+@pytest.fixture
 def merge_preflight(source, repo, monkeypatch):
     left, right, unrelated, bases = _merge_graph(repo)
     has_check_attr_source = _check_attr_source_supported(repo)
+    startup = {}
+    if os.name == "nt":
+        startup = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
     state = local()
     both_entered = Barrier(2, timeout=10)
     rows, oid = source._rows, source._OID
@@ -1025,8 +1121,11 @@ def merge_preflight(source, repo, monkeypatch):
         result = gitsafe.run(argv, checkout, timeout=timeout, stdin=stdin)
         return result.returncode, result.stdout
 
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ=startup)
+
     api = source.JobSource(run=run, object_read_argv=team_git.object_read_argv,
-                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
                            program=shutil.which("git"))
 
     def preflight(commit=left, merge=right, *, expire_at=None, cost=0, overrides=None,
@@ -1051,6 +1150,49 @@ def test_merge_preflight_shares_budget_and_uses_validated_bases(merge_preflight)
         [(a, preflight.left), (a, preflight.right), (b, preflight.left), (b, preflight.right)]
         for a, b in (sorted(preflight.bases), sorted(preflight.bases, reverse=True))
     )
+
+
+def test_merge_preflight_compares_distinct_nonidentity_pairs(source, merge_preflight):
+    preflight = merge_preflight
+    first, second = sorted(preflight.bases, reverse=True)
+    repeated = (first + "\n") * 2
+    topology = {"merge-base": (0, (repeated + second + "\n").encode("ascii"))}
+    expected_pairs = [(base, side) for base in (first, second) for side in (preflight.left, preflight.right)]
+
+    def pairs():
+        return [args[-2:] for args in preflight.state.calls if args[0] == "diff-tree"]
+
+    assert preflight.run(overrides=topology) is None
+    assert pairs() == expected_pairs
+
+    identity = {"merge-base": (0, repeated.encode("ascii"))}
+    with refused(source, "submodule"):
+        preflight.run(first, overrides={**identity, "ls-tree": (0, b"160000 blocked\0")})
+    assert pairs() == []
+    assert preflight.run(first, overrides=identity) is None
+    assert tuple(args[0] for args in preflight.state.calls) == (*_MERGE_COMMANDS[:7], "check-attr", "check-attr")
+    assert pairs() == [(first, preflight.right)]
+
+    for tail, reason in (("invalid\n", "git_protocol"), (preflight.right + "\n", "merge_contained")):
+        with refused(source, reason):
+            preflight.run(overrides={"merge-base": (0, (repeated + tail).encode("ascii"))})
+        assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:3]
+    with refused(source, "git_timeout"):
+        preflight.run(overrides=topology, reduction="merge-base")
+    assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:3]
+
+    def attempt(expire_at):
+        if expire_at:
+            with refused(source, "git_timeout"):
+                preflight.run(overrides=topology, expire_at=expire_at, concurrent=True)
+        else:
+            assert preflight.run(overrides=topology, cost=9, concurrent=True) is None
+        return pairs()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(attempt, ("diff-tree", None), timeout=20)) == [expected_pairs[:1], expected_pairs]
+    assert preflight.run(overrides=topology) is None
+    assert pairs() == expected_pairs
 
 
 @pytest.mark.parametrize("case,reason", [
@@ -1119,6 +1261,15 @@ def test_merge_preflight_times_out_at_git_read_and_retries(source, merge_preflig
     with refused(source, "git_timeout"):
         preflight.run(expire_at=command)
     assert tuple(args[0] for args in preflight.state.calls) == _MERGE_COMMANDS[:_MERGE_COMMANDS.index(command) + 1]
+    assert preflight.run() is None
+
+
+def test_merge_preflight_reaches_git_read_with_oversized_launcher_environment(
+        oversized_launcher_environment, source, merge_preflight):
+    preflight = merge_preflight
+    with refused(source, "git_timeout"):
+        preflight.run(expire_at="diff-tree")
+    assert preflight.state.calls[-1][0] == "diff-tree"
     assert preflight.run() is None
 
 
@@ -1217,8 +1368,11 @@ def distinct_merge_paths(source, tmp_path, monkeypatch):
         return 0, (b"a\0filter\0unspecified\0a\0merge\0text\0"
                    b"z\0filter\0unspecified\0z\0merge\0text\0")
 
+    def read_env(overrides, *, inherit_config):
+        return team_git.object_read_env(overrides, inherit_config=inherit_config, environ={})
+
     api = source.JobSource(run=run, object_read_argv=lambda *args: args,
-                           object_read_env=team_git.object_read_env, child_environment=lambda env, _: env,
+                           object_read_env=read_env, child_environment=lambda env, _: env,
                            program=sys.executable)
 
     def preflight(first, second, *, expire=False, concurrent=False):
@@ -1248,6 +1402,16 @@ def test_merge_preflight_validates_each_distinct_path_once(
     with refused(source, reason):
         preflight.run(first, second, expire=expire)
     assert preflight.state.validations == validations
+    assert preflight.state.attributes == []
+    preflight.admit(b"z\0a\0")
+
+
+def test_distinct_merge_paths_reaches_second_diff_with_oversized_launcher_environment(
+        oversized_launcher_environment, source, distinct_merge_paths):
+    preflight = distinct_merge_paths
+    with refused(source, "git_timeout"):
+        preflight.run(b"z\0a\0", b"z\0", expire=True)
+    assert preflight.state.read_second_diff
     assert preflight.state.attributes == []
     preflight.admit(b"z\0a\0")
 

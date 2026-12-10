@@ -22,7 +22,7 @@ from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
 from aegis_core.team_claims import valid_revision
-from aegis_core.team_queue_next import NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_next import CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -68,29 +68,28 @@ def descriptor_supported():
     return storage.confined_descriptor_supported()
 
 
-def _shown(value):
-    if type(value) is _QueueLabel:
-        # Redact each source field before adding the label's punctuation. The
-        # generated colon must not turn an ordinary id such as BL-AUTH into a
-        # credential assignment and redact its separately validated title.
-        label = _shown(value.identifier) + ": " + _shown(value.title)
-        lane = _shown(value.lane)
-        if lane is not None:
-            label = lane + " [" + label + "]"
-        return primitives.sanitize_display(label, max_len=MAX_TEXT)
+def _shown(value, memo=None):
     if type(value) is str:
+        if memo is not None and value in memo:
+            return memo[value]
         clean = primitives.sanitize_display(value, max_len=None)
-        return primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        shown = primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        if memo is not None and len(memo) < MAX_JSON_NODES:
+            memo[value] = shown
+        return shown
+    if type(value) is _QueueLabel:
+        # Screen fields before adding punctuation that could look like credentials.
+        label = f"{_shown(value.identifier, memo)}: {_shown(value.title, memo)}"
+        lane = _shown(value.lane, memo)
+        return primitives.sanitize_display(f"{lane} [{label}]" if lane is not None else label, max_len=MAX_TEXT)
     if type(value) is dict:
-        return {_shown(key): _shown(item) for key, item in value.items()}
-    if type(value) in (array, tuple):
-        return [_shown(item) for item in value]
-    return value
+        return {_shown(key, memo): _shown(item, memo) for key, item in value.items()}
+    return [_shown(item, memo) for item in value] if type(value) in (array, tuple) else value
 
 
-def _require(condition, reason="invalid_item"):
+def _require(condition, reason="invalid_item", *, next_action=None):
     if not condition:
-        raise QueueRefusal(reason)
+        raise QueueRefusal(reason, next_action=next_action)
 
 
 def valid_key(value):
@@ -621,11 +620,12 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
     write_started = False
 
     def verify(expected):
-        _require(_queue_bytes(root) == expected and _lanes(root) == lanes and _claim_policy(root) == policy,
-                 "claim_inputs_changed")
+        _require(_queue_bytes(root) == expected, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["queue"])
+        _require(_lanes(root) == lanes, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["lanes"])
+        _require(_claim_policy(root) == policy, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["policy"])
         with gitsafe.custody(scratch=Path(root.anchor), stdout_limit=MAX_BYTES):
-            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed")
-        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed")
+            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["leases"])
+        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["branch"])
 
     def before_publish():
         nonlocal saved_receipt, write_started
@@ -777,8 +777,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     return result
 
 
-def _unclaim(root, state, moment, caller, arguments, covering, warn_metrics):
-    original = _queue_bytes(root)
+def _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics):
     def restore():
         _publish(root, state, raw=original)
     try:
@@ -824,7 +823,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             root = _root(root)
             stack.enter_context(locked(root, timeout=5.0))
             stack.enter_context(team_writer_binding.claim_exclusion(root, validated_workspace=True))
-            state = _state(root)
+            state, original = _state(root, with_bytes=True)
             covering = team_claims.check_writer(root, state, arguments["identifier"],
                                                 arguments["lane"], arguments["writer_stopped"])
         except team_claims.ClaimRefusal:
@@ -835,7 +834,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             raise
         if input_error is not None:
             raise input_error
-        return _unclaim(root, state, moment, caller, arguments, covering, warn_metrics)
+        return _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics)
 
 
 def _arguments(verb, valid_clock, caller, arguments):
@@ -880,14 +879,15 @@ def _arguments(verb, valid_clock, caller, arguments):
 def _project(payload, error=None):
     """Render the fixed envelope after an operation or its documented refusal."""
     if isinstance(error, (QueueRefusal, team_claims.ClaimRefusal)):
-        payload.update(refused=True, status="refused", reason=error.reason, next_action=_NEXT[error.reason],
+        payload.update(refused=True, status="refused", reason=error.reason,
+                       next_action=error.next_action if error.reason == "claim_inputs_changed" else _NEXT[error.reason],
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
         if error.blockers is not None:
             payload["blockers"] = error.blockers
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
             # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload), "next_action": error.next_action}
+            return {**_shown(payload, {}), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (
@@ -895,7 +895,7 @@ def _project(payload, error=None):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:
         payload.update(refused=True, status="refused", reason="queue_io_unavailable", next_action=_NEXT["queue_io_unavailable"], exit_code=1)
-    return _shown(payload)
+    return _shown(payload, {})
 
 
 def _run(root, verb, now=None, caller=None, **arguments):
@@ -913,7 +913,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
         root = _root(root)
         with locked(root, timeout=5.0) if write else nullcontext(), (
                 team_writer_binding.claim_exclusion(root, validated_workspace=True) if verb == "claim" else nullcontext()):
-            state, original = _state(root, with_bytes=True)
+            state, original = _state(root, with_bytes=True) if verb == "claim" else (_state(root), None)
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
             if verb == "compact":
