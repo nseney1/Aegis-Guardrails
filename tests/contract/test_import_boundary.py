@@ -71,9 +71,11 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.gitsafe_policy": 0,
     "aegis_core.gitsafe_run": 0,
     "aegis_core.team_board": 1,
+    "aegis_core.team_capacity_policy": 0,
     "aegis_core.team_claims": 2,
     "aegis_core.team_custody": 1,
     "aegis_core.team_custody_checks": 1,
+    "aegis_core.team_decision_envelope": 0,
     "aegis_core.team_gate": 0,
     "aegis_core.team_git": 0,
     "aegis_core.atomicio": 0,
@@ -137,9 +139,10 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_lane": 3,
     "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
+    "aegis_core.team_lease_lock": 0,
     "aegis_core.team_lifecycle": 1,
     "aegis_core.team_lifecycle_refusal_advice": 0,
-    "aegis_core.team_lifecycle_schema": 0,
+    "aegis_core.team_lifecycle_schema": 1,
     "aegis_core.team_lifecycle_writers": 1,
     "aegis_core.team_mailbox": 1,
     "aegis_core.team_mailbox_delivery": 1,
@@ -153,6 +156,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_mailbox_service": 1,
     "aegis_core.team_mailbox_store": 0,
     "aegis_core.team_meter": 0,
+    "aegis_core.team_meter_reducers": 0,
     "aegis_core.team_metrics": 1,
     "aegis_core.team_native_authority": 1,
     "aegis_core.team_native_bridge": 1,
@@ -203,6 +207,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.human_gate": 1,
     "aegis_core.approval_policy": 1,
     "aegis_core.approval_shape": 0,
+    "aegis_core.witness_receipt": 0,
     "aegis_core.witness_status": 1,
     # Literal workflow parsing (text in, verdicts out; stdlib only).
     "aegis_core.workflow_jobs": 0,
@@ -253,6 +258,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_schedule": 2,
     "aegis_core.team_review_verify": 0,
     "aegis_core.team_roles": 0,
+    "aegis_core.team_route_policy": 0,
     "aegis_core.team_session_census": 1,
     "aegis_core.team_session_custody": 1,
     "aegis_core.team_session_stop": 1,
@@ -479,6 +485,15 @@ def test_the_checker_rejects(source, target):
 )
 def test_the_checker_accepts(source, target):
     assert boundary_violations([Edge(source, target, "x.py:1")]) == []
+
+
+def test_lifecycle_schema_is_domain_policy():
+    schema = "aegis_core.team_lifecycle_schema"
+    primitive_edge = Edge("aegis_core.storage", schema, "aegis_core/storage.py:1")
+    lifecycle_edge = Edge("aegis_core.team_lifecycle", schema, "aegis_core/team_lifecycle.py:19")
+    assert boundary_violations([primitive_edge, lifecycle_edge]) == [
+        f"{primitive_edge}: L0 imports L1",
+    ]
 
 
 def test_the_checker_flags_third_party_imports():

@@ -96,6 +96,24 @@ def test_card_separates_coverage_from_findings_in_a_mixed_workspace(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(('number', 'terminator', 'number_valid', 'detail_valid'), [
+    ('9' * 52, '', True, True),
+    ('9' * 52, '; legacy action', True, True),
+    ('9' * 52, 'x', True, False),
+    ('9' * 53, '', False, False),
+    ('0.5', '\n', True, False),
+    ('1E-05', '', False, False),
+])
+def test_size_limit_producer_and_recognizer_share_the_bounded_grammar(number, terminator, number_valid, detail_valid):
+    from aegis_core.verification.ast_checks import is_size_coverage_reason, size_limit_reason
+
+    size = f'exceeds {number} MiB'
+    reason = f'size limit (too_large; {size})'
+    detail = f'unverified too_large: bundle.ts {size}{terminator}'
+    assert size_limit_reason('bundle.ts', detail) == (reason if detail_valid else 'size limit (too_large)')
+    assert is_size_coverage_reason(reason) is number_valid
+
+
 @pytest.mark.parametrize('limit_mib', [1, 2])
 def test_card_size_reason_tracks_the_native_source_limit(tmp_path, monkeypatch, limit_mib):
     from aegis_core.ast import runner as ast_runner

@@ -12,7 +12,6 @@ An injected home is trusted caller policy; None resolves the registry home at ea
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
 import errno
 from functools import wraps
 import json
@@ -21,6 +20,7 @@ from pathlib import Path
 import stat
 
 from aegis_core import team_host_registry as hosts
+from aegis_core import team_meter_reducers as reducers
 from aegis_core.primitives import json_preflight
 from aegis_core.storage import confined_descriptor_supported as descriptor_supported
 from aegis_core.team_host_plan import absolute_path
@@ -34,6 +34,7 @@ WARN_FRACTION = 0.8
 MAX_TRANSCRIPT_BYTES = 128 * 1024 * 1024
 MAX_LINE_BYTES = hosts.MAX_EVENT_BYTES
 MAX_RECORDS = hosts.MAX_EVENTS_PER_STREAM
+_REDUCERS = {"codex": reducers.codex_turns, "claude": reducers.claude_turns}
 _NEXT = {
     "unknown_host": "Choose a declared transcript-capable host kind.",
     "invalid_session": "Supply a bounded session identifier without glob characters.",
@@ -44,6 +45,18 @@ _NEXT = {
     "transcript_limit": "Reduce the transcript to the documented byte, record and JSON limits.",
     "invalid_timestamp": "Use consistently timezone-aware or consistently naive turn timestamps.",
     "invalid_record": "Use scalar event kind values in transcript records.",
+}
+_TRANSCRIPT_CEILINGS = {
+    "file_size": "the transcript file-size limit",
+    "decoded_bytes": "the cumulative decoded transcript byte limit",
+    "line_size": "the transcript line-size limit",
+    "records": "the transcript record-count limit",
+    "json_size": "the transcript JSON byte-size limit",
+    "json_nesting": "the transcript JSON nesting limit",
+    "json_nodes": "the transcript JSON node-count limit",
+    "json_container": "the transcript JSON container item-count limit",
+    "json_string": "the transcript JSON string-length limit",
+    "json_atom": "the transcript JSON atom-length limit",
 }
 
 
@@ -77,6 +90,8 @@ def _guarded(function):
         except OSError as error:
             reason = "unsafe_path" if error.errno in (errno.ELOOP, errno.ENOTDIR) else "transcript_unavailable"
             raise MeterRefusal(reason) from None
+        except reducers.InvalidRecord:
+            raise MeterRefusal("invalid_record") from None
         except (ValueError, OverflowError, RecursionError):
             raise MeterRefusal("invalid_timestamp") from None
         except RuntimeError:
@@ -88,8 +103,10 @@ def _valid_session(session):
     return type(session) is str and len(session) <= 128 and hosts.SESSION.fullmatch(session) is not None
 
 
-def _valid_host(host):
-    return type(host) is str and host in hosts.HOST_KINDS and hosts.family(host) in ("codex", "claude")
+def _reducer_for_host(host):
+    if type(host) is not str or host not in hosts.HOST_KINDS:
+        return None
+    return _REDUCERS.get(hosts.family(host))
 
 
 def _home(host):
@@ -128,25 +145,33 @@ def _opened(home, path):
         os.close(parent)
 
 
-def _moment(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _transcript_limit(ceiling):
+    refusal = MeterRefusal("transcript_limit")
+    refusal.next_action = (
+        "Metering is unavailable. Keep the original transcript and retry with complete eligible evidence that fits "
+        + _TRANSCRIPT_CEILINGS[ceiling] + "."
+    )
+    return refusal
 
 
 def _line_size(text):
     """Check UTF-8 replacement-decoded bytes without an encoded allocation."""
-    _require(len(text) <= MAX_LINE_BYTES, "transcript_limit")
+    if len(text) > MAX_LINE_BYTES:
+        raise _transcript_limit("line_size")
     size = 0
     for char in text:
         code = ord(char)
         size += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
-        _require(size <= MAX_LINE_BYTES, "transcript_limit")
+        if size > MAX_LINE_BYTES:
+            raise _transcript_limit("line_size")
     return size
 
 
 def _read_records(home, path):
     records, malformed, total, count = [], 0, 0, 0
     with _opened(home, path) as fd:
-        _require(os.fstat(fd).st_size <= MAX_TRANSCRIPT_BYTES, "transcript_limit")
+        if os.fstat(fd).st_size > MAX_TRANSCRIPT_BYTES:
+            raise _transcript_limit("file_size")
         # The enclosing descriptor context owns fd even if fdopen raises.
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline=None, closefd=False) as stream:
             while True:
@@ -154,8 +179,10 @@ def _read_records(home, path):
                 if not line:
                     break
                 total, count = total + _line_size(line), count + 1
-                _require(total <= MAX_TRANSCRIPT_BYTES and count <= MAX_RECORDS,
-                         "transcript_limit")
+                if total > MAX_TRANSCRIPT_BYTES:
+                    raise _transcript_limit("decoded_bytes")
+                if count > MAX_RECORDS:
+                    raise _transcript_limit("records")
                 if not line.strip():
                     continue
                 text = line
@@ -163,8 +190,9 @@ def _read_records(home, path):
                     json_preflight(text, max_bytes=MAX_LINE_BYTES, max_depth=128,
                                    max_nodes=10000, max_items=10000, max_string=MAX_LINE_BYTES, max_atom=128)
                 except ValueError as error:
-                    if str(error) in ("size", "nesting", "nodes", "container", "string", "atom"):
-                        raise MeterRefusal("transcript_limit") from None
+                    ceiling = "json_" + str(error)
+                    if ceiling in _TRANSCRIPT_CEILINGS:
+                        raise _transcript_limit(ceiling) from None
                     malformed += 1
                     continue
                 try:
@@ -174,72 +202,12 @@ def _read_records(home, path):
                     continue
                 if isinstance(record, dict) and isinstance(record.get("timestamp"), str):
                     try:
-                        _moment(record["timestamp"])
+                        reducers.moment(record["timestamp"])
                     except ValueError:
                         malformed += 1
                         continue
                     records.append(record)
     return records, malformed
-
-
-def _span(start, end):
-    start, end = _moment(start), _moment(end)
-    _require((start.tzinfo is None) == (end.tzinfo is None), "invalid_timestamp")
-    return max(0.0, (end - start).total_seconds())
-
-
-def _codex_turns(records):
-    active, turns, unknown = 0.0, 0, []
-    started = last = None
-    for record in records:
-        payload = record.get("payload") if record.get("type") == "event_msg" else None
-        kind = payload.get("type") if isinstance(payload, dict) else None
-        _require(type(kind) not in (list, dict), "invalid_record")
-        if kind == "task_started":
-            if started is not None:
-                unknown.append({"started_at": started, "last_record_at": last})
-            started = record["timestamp"]
-        elif kind in ("task_complete", "turn_aborted") and started is not None:
-            active += _span(started, record["timestamp"])
-            turns += 1
-            started = None
-        last = record["timestamp"]
-    open_turn = started is not None
-    if open_turn:
-        unknown.append({"started_at": started, "last_record_at": last})
-    return active, turns, unknown, open_turn
-
-
-def _claude_prompt(record):
-    if record.get("type") != "user" or record.get("isMeta"):
-        return False
-    message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if isinstance(content, str):
-        return True
-    return isinstance(content, list) and any(isinstance(part, dict) and part.get("type") == "text" for part in content)
-
-
-def _claude_turns(records):
-    active, turns, unknown = 0.0, 0, []
-    started = last = None
-    replied = open_turn = False
-    for record in records + [None]:
-        if record is None or _claude_prompt(record):
-            if started is not None:
-                if replied:
-                    active += _span(started, last)
-                    turns += 1
-                else:
-                    unknown.append({"started_at": started, "last_record_at": last})
-                    open_turn = record is None
-            if record is not None:
-                started, last, replied = record["timestamp"], record["timestamp"], False
-            continue
-        if started is not None and record.get("type") in ("assistant", "user"):
-            last = record["timestamp"]
-            replied = replied or record.get("type") == "assistant"
-    return active, turns, unknown, open_turn
 
 
 def _find_transcript(host, session, home):
@@ -256,7 +224,7 @@ def _find_transcript(host, session, home):
 @_guarded
 def find_transcript(host, session, *, home=None):
     """Preserve positional calls; an owner may inject the trusted host home."""
-    if not _valid_host(host) or not _valid_session(session):
+    if _reducer_for_host(host) is None or not _valid_session(session):
         return None
     _require(descriptor_supported(), "unsupported_platform")
     selected_home = _home(host) if home is None else absolute_path(home, limit=4096)
@@ -265,7 +233,8 @@ def find_transcript(host, session, *, home=None):
 
 @_guarded
 def measure(host, session, transcript=None, limit=SESSION_LIMIT_SECONDS, *, home=None):
-    _require(_valid_host(host), "unknown_host")
+    reduce_turns = _reducer_for_host(host)
+    _require(reduce_turns is not None, "unknown_host")
     _require(_valid_session(session), "invalid_session")
     _require(type(limit) is int and 0 < limit <= 86400, "invalid_limit")
     answer = {"host": host, "session": session, "limit": limit, "active_seconds": None, "turns": 0, "open_turn": False,
@@ -276,8 +245,8 @@ def measure(host, session, transcript=None, limit=SESSION_LIMIT_SECONDS, *, home
     if path is None:
         return answer
     records, malformed = _read_records(home, path)
-    active, turns, unknown, open_turn = (_claude_turns if hosts.family(host) == "claude" else _codex_turns)(records)
-    possible = active + sum(_span(row["started_at"], row["last_record_at"]) for row in unknown)
+    active, turns, unknown, open_turn = reduce_turns(records)
+    possible = active + sum(reducers.span(row["started_at"], row["last_record_at"]) for row in unknown)
     if active >= limit:
         state = "rotate_now"
     elif active >= limit * WARN_FRACTION or possible >= limit:

@@ -44,6 +44,47 @@ def _witness_status(repo, capsys, *flags):
     return capsys.readouterr().out
 
 
+def test_status_distinguishes_unavailable_witness_snapshots(witness_receipt, capsys):
+    repo, check = witness_receipt
+
+    def qualification():
+        return json.loads(_witness_status(repo, capsys, "--json")).get("qualification")
+
+    assert qualification() is None
+    assert "Rule witness" not in _witness_status(repo, capsys)
+    path = hv.ledger_path(repo.root)
+    path.mkdir(parents=True)
+    inspection = "Inspect the witness ledger and its read diagnostics before retrying `aegis status`."
+    assert qualification() == {"code": "evidence_unavailable", "next_action": inspection}
+    assert f"Rule witness [evidence_unavailable]. {inspection}" in _witness_status(repo, capsys)
+    path.rmdir()
+
+    # Status can observe an append before its first check is complete.
+    record = (json.dumps(check) + "\n").encode("ascii")
+    prefix, suffix = record[:8], record[8:]
+    path.write_bytes(prefix)
+    retry = "Retry `aegis status` after the ledger append completes."
+    assert qualification() == {"code": "evidence_unavailable", "next_action": retry}
+    assert f"Rule witness [evidence_unavailable]. {retry}" in _witness_status(repo, capsys)
+    assert path.read_bytes() == prefix
+    with path.open("ab") as stream:
+        stream.write(suffix)
+    assert qualification()["code"] == "report_unknown"
+
+    marker = "private metadata fixture"
+    malformed = dict(check, id="invalid-check-id", head=[marker])
+    path.write_text(json.dumps(malformed) + "\n", encoding="utf-8")
+    owner = "Ask the workspace owner to inspect the recorded check metadata."
+    output = _witness_status(repo, capsys, "--json")
+    assert json.loads(output)["qualification"] == {"code": "evidence_unavailable", "next_action": owner}
+    assert marker not in output and malformed["id"] not in output
+    output = _witness_status(repo, capsys)
+    assert f"Rule witness [evidence_unavailable]. {owner}" in output
+    assert marker not in output and malformed["id"] not in output
+    path.write_bytes(record)
+    assert qualification()["code"] == "report_unknown"
+
+
 @pytest.mark.parametrize("diagnostic,code", [
     ("absent", "report_unknown"),
     ("exact", "empty_join"),
@@ -80,6 +121,73 @@ def test_status_requires_diagnostic_for_the_exact_receipt(witness_receipt, capsy
     assert hv.ledger_path(repo.root).read_bytes() == before
 
 
+@pytest.mark.parametrize("language,updates,code,action", [
+    pytest.param("go", {"timed_out": True, "complete": False, "exit": 124},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="timeout"),
+    pytest.param("go", {"complete": False, "reason": "timeout", "timeout_s": 91},
+                 "tests_incomplete", "Configure a runner that produces a complete test report", id="partial"),
+    pytest.param("go", {"complete": False, "incomplete_errors": ["deadline_exceeded"]},
+                 "tests_incomplete", "Configure a runner that produces a complete test report",
+                 id="deadline-marker-without-timeout"),
+    pytest.param("go", {"timed_out": True, "incomplete_errors": "deadline_exceeded"},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="scalar-deadline-marker"),
+    pytest.param("go", {"timed_out": True, "incomplete_errors": ["private-runner-detail:deadline_exceeded"]},
+                 "tests_incomplete", "Investigate the Go test suite timeout", id="embedded-deadline-marker"),
+    pytest.param("rust", {}, "tests_runner_error",
+                 "Resolve the Rust test runner's nonzero exit (exit code 2).", id="rust-exit"),
+    pytest.param("private-suite\nRust", {}, "tests_runner_error",
+                 "Resolve the test runner's nonzero exit.", id="unknown-label"),
+    pytest.param(["private-suite"], {"timed_out": True}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="malformed-label"),
+    pytest.param(None, {}, "tests_runner_error",
+                 "Resolve the test runner's nonzero exit.", id="legacy"),
+    pytest.param("ts", {"exit_code": 9}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="conflicting-exit"),
+    pytest.param("ts", {"exit": True}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="boolean-exit"),
+    pytest.param("ts", {"exit": 1 << 64}, "tests_incomplete",
+                 "Configure a runner that produces a complete test report", id="oversized-exit"),
+])
+def test_status_recovery_action_uses_only_validated_runner_context(
+    witness_receipt, capsys, language, updates, code, action
+):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    tests = dict(_passing_suite(language), passed=2, exit=2, evidence=False,
+                 detail="private-runner-detail")
+    tests.update(updates)
+    if language is not None:
+        tests = dict(tests, languages=[tests])
+    check.update(passed=False, tests=tests)
+    ledger.append_rows(repo.root, [check])
+    before = hv.ledger_path(repo.root).read_bytes()
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == code and result["next_action"].startswith(action)
+    text = _witness_status(repo, capsys)
+    assert result["next_action"] in text
+    for private in ("private-suite", "private-runner-detail", "91"):
+        assert private not in result["next_action"]
+    assert hv.ledger_path(repo.root).read_bytes() == before
+
+
+def test_status_prefers_the_whole_check_deadline_over_an_earlier_suite_timeout(witness_receipt, capsys):
+    from aegis_core.telemetry_engine import ledger
+
+    repo, check = witness_receipt
+    expired = dict(_passing_suite("go"), exit=124, passed=0, timed_out=True, complete=False, evidence=False)
+    deadline = dict(expired, language="ts", incomplete_errors=["deadline_exceeded", "private-runner-detail"])
+    check.update(passed=False, tests=dict(expired, languages=[expired, deadline]))
+    ledger.append_rows(repo.root, [check])
+
+    result = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+    assert result["code"] == "tests_incomplete"
+    assert result["next_action"].startswith("Investigate why the whole-check test deadline expired.")
+    assert "private-runner-detail" not in result["next_action"]
+    assert result["next_action"] in _witness_status(repo, capsys)
+
+
 def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, capsys):
     from aegis_core.telemetry_engine import ledger
 
@@ -93,32 +201,144 @@ def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, 
     assert json.loads(_witness_status(repo, capsys, "--json"))["qualification"]["code"] == "report_unknown"
 
 
-def test_status_uses_one_ledger_read_during_a_concurrent_report(witness_receipt, capsys):
+@pytest.mark.parametrize("runner_retry", [False, True], ids=["report", "runner-retry"])
+def test_status_uses_one_ledger_read_during_a_concurrent_report(
+    witness_receipt, capsys, monkeypatch, runner_retry
+):
     from concurrent.futures import ThreadPoolExecutor
 
-    from aegis_core import credit, witness_status
     from aegis_core.telemetry_engine import ledger
 
     repo, check = witness_receipt
+    appended = {"v": ledger.LEDGER_VERSION, "kind": "empty_join", "check": check["id"], "tree": check["tree"]}
+    if runner_retry:
+        timeout = dict(_passing_suite("go"), exit=124, passed=0, timed_out=True, complete=False, evidence=False)
+        check.update(passed=False, tests=dict(timeout, languages=[timeout]))
+        runner_error = dict(_passing_suite("rust"), exit=2, evidence=False)
+        appended = dict(check, id="b" * 16, tests=dict(runner_error, languages=[runner_error]))
     ledger.append_rows(repo.root, [check])
-    snapshot = ledger.read(repo.root)
+    read, classify = ledger.read, ledger.credit_event_rows
+    snapshots = []
+    classifications = []
 
-    def append_diagnostic():
-        ledger.append_rows(repo.root, [{"v": ledger.LEDGER_VERSION, "kind": "empty_join",
-                                       "check": check["id"], "tree": check["tree"]}])
+    def append_evidence():
+        ledger.append_rows(repo.root, [appended])
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(append_diagnostic).result(timeout=10)
-    landed = credit.landed_lookup(repo.root)
-    projection = credit.project_credits(repo.root, view=snapshot, landed=landed)
-    first = witness_status.status_qualification(repo.root, snapshot, projection, landed=landed,
-                                                approval_lookup=credit.approval_lookup,
-                                                passing_check=credit.passing_check)
-    assert first["code"] == "report_unknown" and projection.outcome_rows == ()
+    def read_with_append(root):
+        snapshot = read(root)
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(append_evidence).result(timeout=10)
+        return snapshot
+
+    def count_classifications(rows):
+        if any(rows is snapshot.raw_rows for snapshot in snapshots):
+            classifications.append(rows)
+        return classify(rows)
+
+    monkeypatch.setattr("aegis_core.telemetry_engine.ledger.read", read_with_append)
+    monkeypatch.setattr("aegis_core.telemetry_engine.ledger.credit_event_rows", count_classifications)
+    first = json.loads(_witness_status(repo, capsys, "--json"))
+    if runner_retry:
+        assert first["qualification"]["code"] == "tests_incomplete"
+        assert first["qualification"]["check"] == check["id"]
+        assert "Go test suite timeout" in first["qualification"]["next_action"]
+    else:
+        assert first["qualification"]["code"] == "report_unknown"
+    assert [rule["triggers"] for rule in first["rules"]] == [0]
+    assert len(snapshots) == 1
     second = json.loads(_witness_status(repo, capsys, "--json"))
-    assert second["qualification"]["code"] == "empty_join"
+    if runner_retry:
+        assert second["qualification"]["code"] == "tests_runner_error"
+        assert second["qualification"]["check"] == appended["id"]
+        assert "Rust test runner's nonzero exit (exit code 2)" in second["qualification"]["next_action"]
+    else:
+        assert second["qualification"]["code"] == "empty_join"
     assert [rule["triggers"] for rule in second["rules"]] == [0]
+    assert len(snapshots) == 2
     assert len(hv.ledger_rows(repo.root)) == 2
+    assert classifications == [snapshot.raw_rows for snapshot in snapshots]
+
+
+@pytest.mark.parametrize("snapshot_input", [False, True], ids=["ledger-view", "witness-snapshot"])
+def test_unpopulated_view_reads_credit_from_root(witness_receipt, snapshot_input):
+    from aegis_core import credit, fitness, rules
+    from aegis_core.telemetry_engine import ledger
+    from aegis_core.witness_status import WitnessSnapshot
+
+    repo, check = witness_receipt
+    claim = {"v": check["v"], "event": "claimed", "tree": check["tree"], "host": "fixture", "session": "writer"}
+    ledger.append_rows(repo.root, [check, _reviewed_report(check), claim])
+    commit = repo.commit("land the witnessed tree")
+    repo.git("branch", "-f", "main", commit)
+    credit.confirm(repo.root, client=hv.FakeCI([hv.ci_run(commit)]))
+
+    unpopulated = WitnessSnapshot(rows=[]) if snapshot_input else ledger.LedgerView(rows=[])
+    snapshot = WitnessSnapshot.from_view(unpopulated)
+    projection = credit.project_credits(repo.root, view=snapshot)
+    (observed,) = projection.credits
+    assert projection.available and observed.counts
+    assert (observed.check, observed.tree) == (check["id"], check["tree"])
+    assert credit.claimed_summary(repo.root, view=snapshot)["claimed"] == 1
+    fits = fitness.for_rules(repo.root, rules.load_rules(repo.root).rules, view=snapshot)
+    assert fits["reviewed"].triggers == 1
+    assert snapshot.raw_rows is None
+    assert snapshot.witness_unavailable
+
+
+def test_direct_unpopulated_snapshot_has_no_witness_evidence(witness_receipt, monkeypatch):
+    from aegis_core import credit, witness_status
+
+    repo, check = witness_receipt
+    snapshot = witness_status.WitnessSnapshot(rows=[])
+    assert snapshot.credit_events == ()
+    assert snapshot.witness_unavailable
+    monkeypatch.setattr("aegis_core.telemetry_engine.ledger.read", lambda root: snapshot)
+    qualification = witness_status.check_qualification(
+        repo.root, "recorded", check, project_snapshot=None, approval_lookup=credit.approval_lookup,
+    )
+    assert qualification["code"] == "evidence_unavailable"
+    assert qualification["check"] == check["id"]
+
+
+@pytest.mark.parametrize("snapshot_input", [False, True], ids=["ledger-view", "witness-snapshot"])
+def test_status_keeps_failed_ledger_read_as_its_only_read(witness_receipt, capsys, monkeypatch, snapshot_input):
+    from aegis_core import storage
+    from aegis_core.telemetry_engine import ledger
+    from aegis_core.witness_status import WitnessSnapshot
+
+    repo, check = witness_receipt
+    ledger.append_rows(repo.root, [check, _reviewed_report(check)])
+    path = hv.ledger_path(repo.root)
+    failure = "fixture ledger read refused"
+    view_type = WitnessSnapshot if snapshot_input else ledger.LedgerView
+    failed_read = view_type(rows=[], error=failure)
+    reads = []
+    read_jsonl = storage.read_jsonl
+
+    def read_failed(root):
+        reads.append(Path(root))
+        return failed_read
+
+    def watch_fallback(target, *args, **kwargs):
+        if Path(target) == path:
+            reads.append(path)
+        return read_jsonl(target, *args, **kwargs)
+
+    monkeypatch.setattr("aegis_core.telemetry_engine.ledger.read", read_failed)
+    monkeypatch.setattr("aegis_core.credit.read_jsonl", watch_fallback)
+    monkeypatch.setattr("aegis_core.storage.read_jsonl", watch_fallback)
+    status = json.loads(_witness_status(repo, capsys, "--json"))
+    assert reads == [repo.root]
+    assert status["ledger"]["error"] == failure
+    assert status["qualification"] == {
+        "code": "evidence_unavailable",
+        "next_action": "Inspect the witness ledger and its read diagnostics before retrying `aegis status`.",
+    }
+    (fit,) = status["rules"]
+    assert fit["evidence_available"] is False
+    assert fit["evidence_error"] == failure
 
 
 @pytest.mark.parametrize("disposition,expected", [
@@ -183,6 +403,106 @@ def _reviewed_report(check):
 
 def _empty_join_observation(check):
     return {"v": check["v"], "kind": "empty_join", "check": check["id"], "tree": check["tree"]}
+
+
+def test_status_preserves_first_eligible_report_and_current_tree(witness_receipt, capsys):
+    from aegis_core import credit
+    from aegis_core.storage import append_jsonl
+    from aegis_core.telemetry_engine import ledger
+    from aegis_core.witness_status import WitnessSnapshot
+
+    repo, check = witness_receipt
+    repo.write("src/app.py", "def app():\n    return 3\n")
+    other = dict(check, id="b" * 16, tree=hv.tree_now(repo.root))
+    ledger.append_rows(repo.root, [check, other])
+    # Historical duplicates must reach the reader. The current writer deduplicates them.
+    append_jsonl(hv.ledger_path(repo.root), [
+        dict(_reviewed_report(check), tree=other["tree"], result="trigger"),
+        _reviewed_report(other),
+        _reviewed_report(check),
+        dict(_reviewed_report(check), result="trigger"),
+    ])
+
+    projection = credit.project_credits(repo.root, view=WitnessSnapshot.from_view(ledger.read(repo.root)))
+    assert [(item.check, item.tree, item.result) for item in projection.credits] == [
+        (other["id"], other["tree"], "tp"),
+        (check["id"], check["tree"], "tp"),
+    ]
+    for current, value in ((other, 3), (check, 2)):
+        repo.write("src/app.py", f"def app():\n    return {value}\n")
+        qualification = json.loads(_witness_status(repo, capsys, "--json"))["qualification"]
+        assert qualification["code"] == "awaiting_landing"
+        assert (qualification["check"], qualification["tree"]) == (current["id"], current["tree"])
+
+
+def test_status_preserves_legacy_report_and_refuses_torn_snapshot(witness_receipt, capsys):
+    from aegis_core import credit
+    from aegis_core.storage import append_jsonl
+    from aegis_core.telemetry_engine import ledger
+    from aegis_core.witness_status import WitnessSnapshot
+
+    repo, check = witness_receipt
+    legacy = {"v": check["v"], "event": "report", "check": check["id"], "for_rule": "reviewed", "result": "tp"}
+    ledger.append_rows(repo.root, [check])
+    append_jsonl(hv.ledger_path(repo.root), [legacy, dict(_reviewed_report(check), result="trigger")])
+    projection = credit.project_credits(repo.root, view=WitnessSnapshot.from_view(ledger.read(repo.root)))
+    (item,) = projection.credits
+    assert (item.check, item.tree, item.rule, item.result) == (check["id"], check["tree"], "reviewed", "tp")
+    assert json.loads(_witness_status(repo, capsys, "--json"))["qualification"]["code"] == "report_unknown"
+
+    with hv.ledger_path(repo.root).open("ab") as stream:
+        stream.write(b'{"v":2,')
+    result = json.loads(_witness_status(repo, capsys, "--json"))
+    assert result["ledger"]["torn_tail"] is True
+    assert result["qualification"]["code"] == "evidence_unavailable"
+    assert "check" not in result["qualification"]
+
+
+def test_recorded_check_reads_post_append_links_and_only_lands_relevant_checks(
+    status_policy_repo, capsys, monkeypatch,
+):
+    from aegis_cli.cli import main
+    from aegis_core import checkrun, gitevidence
+    from aegis_core.telemetry_engine import ledger
+
+    repo, _ = status_policy_repo
+    repo.write(".gitignore", ".aegis/state/\n")
+    repo.write("run_checks.py", hv.PASSING)
+    repo.commit("prepare the recorded check fixture")
+    repo.branch("witness")
+    repo.write("src/app.py", "def app():\n    return 2\n")
+    hv.use_stub_runner(repo.home.path)
+    commits = gitevidence.commits
+    searches = []
+
+    def count_history(*args, **kwargs):
+        searches.append(None)
+        return commits(*args, **kwargs)
+
+    def run_record():
+        assert main(["check", "--record", "--tests", "--workspace", str(repo.root),
+                     "--base", "main", "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.setattr("aegis_core.gitevidence.commits", count_history)
+    first = run_record()
+    assert first["qualification"]["code"] == "report_same_session"
+    ledger.append_rows(repo.root, [_reviewed_report(first["check"])])
+    repo.write("src/app.py", "def app():\n    return 3\n")
+    assert run_record()["qualification"]["code"] == "report_same_session"
+    assert searches == []
+    record = checkrun.record
+
+    def record_then_link(*args, **kwargs):
+        outcome = record(*args, **kwargs)
+        ledger.append_rows(repo.root, [_reviewed_report(outcome.row)])
+        return outcome
+
+    monkeypatch.setattr("aegis_core.checkrun.record", record_then_link)
+    linked = run_record()
+    assert linked["qualification"]["code"] == "awaiting_landing"
+    assert linked["qualification"]["check"] == linked["check"]["id"]
+    assert len(searches) == 1
 
 
 @pytest.mark.parametrize("passing_first", [True, False], ids=["pass-first", "fail-first"])
@@ -1746,6 +2066,8 @@ class TestStatusPins:
         lines = capsys.readouterr().out.splitlines()
         start = lines.index("  Last sync:      never (run aegis sync)")
         assert lines[start + 1:] == [
+            "",
+            "  Rule witness [evidence_unavailable]. Inspect the witness ledger and its read diagnostics before retrying `aegis status`.",
             "",
             "  ⚠️  The ledger is incomplete (1 unreadable line(s)): fitness counts only the rows that could be read, "
             "so moves that rely on it (sync --apply, rule archive, tier changes) are refused",

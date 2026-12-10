@@ -1,18 +1,87 @@
 """Owner policy and identity through the public witness methods."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
+import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
 from aegis_core import gitsafe, team_git
 from aegis_core import team_jobs_source as source_module
+from aegis_core.team_jobs_witness_config import apply_owner_policy
 from tests.helpers_team_git import git
 from tests.unit.core.test_team_jobs_source import (
     GitReads, _build_commit, _temporary_environment, make_store, refused,
 )
 from tests.unit.core.test_team_jobs_source import repo, service, source  # noqa: F401
 from tools import hierarchy_jobs as legacy
+
+
+def test_named_object_read_pins_survive_transport_reordering(source, tmp_path, monkeypatch):
+    mandatory = {"GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+    additional = {"GIT_PROTOCOL_FROM_USER": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    checkout = tmp_path.resolve()
+    ref = "refs/heads/example"
+
+    def reader(settings, synchronize=None):
+        calls = []
+
+        def environment(_overrides, *, inherit_config):
+            assert not inherit_config
+            if synchronize is not None:
+                synchronize.wait(timeout=5)
+            return settings.copy()
+
+        def run(root, argv, env, **_options):
+            assert root == checkout and argv == ("symbolic-ref", "-q", "HEAD")
+            calls.append(env)
+            return 0, ref.encode("ascii") + b"\n"
+
+        api = source.JobSource(run=run, object_read_argv=lambda *args: args, object_read_env=environment,
+                               child_environment=lambda env, _: env, program=sys.executable)
+        return api, calls
+
+    orders = (source_module._TRANSPORT_PINS, tuple(reversed(source_module._TRANSPORT_PINS)))
+    for pins in orders:
+        monkeypatch.setattr(source_module, "_TRANSPORT_PINS", pins)
+        settings = mandatory.copy()
+        api, calls = reader(settings)
+        assert api.head_ref(checkout) == ref
+        for name, value in mandatory.items():
+            del settings[name]
+            with refused(source, "invalid_input"):
+                api.head_ref(checkout)
+            settings[name] = "wrong-value"
+            with refused(source, "invalid_input"):
+                api.head_ref(checkout, planned=False)
+            assert calls == [mandatory]
+            settings[name] = value
+        assert api.head_ref(checkout, planned=False) == ref
+        assert calls == [mandatory, mandatory]
+
+    start = Barrier(2)
+    good, accepted = reader(mandatory, start)
+    bad, rejected = reader({**mandatory, "GIT_NO_REPLACE_OBJECTS": "wrong-value"}, start)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        admit = pool.submit(good.head_ref, checkout)
+        reject = pool.submit(bad.head_ref, checkout)
+        assert admit.result(timeout=5) == ref
+        with refused(source, "invalid_input"):
+            reject.result(timeout=5)
+    assert accepted == [mandatory]
+    assert rejected == []
+
+    full_projection = {**mandatory, **additional}
+
+    def require(condition, reason):
+        assert condition, reason
+
+    owner_view = {name: "wrong-value" for name in full_projection}
+    owner_view.update(GIT_CONFIG_COUNT="0", GIT_CONFIG_PARAMETERS="")
+    projected = apply_owner_policy(owner_view, {}, require=require, read_rows=lambda *_: iter(()))
+    assert {name: projected[name] for name in full_projection} == full_projection
 
 
 def test_witness_uses_recorded_commit_after_head_moves(repo, service):
