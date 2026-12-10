@@ -18,6 +18,7 @@ from aegis_core import gitsafe, kernel_identity, storage, storage_confined, team
 from aegis_core.storage_confined import open_directory
 from aegis_core.primitives import json_preflight, sanitize_display
 from aegis_core.redaction import redact_command_secrets
+from aegis_core.team_lease_lock import common_exclusion
 from aegis_core.team_supervisor import read_owned_leaf
 from aegis_core.workspace.layout import WorkspaceLayout
 
@@ -29,7 +30,6 @@ __all__ = [
 NAME = "writer-bindings.json"
 MAX_BYTES = 68379
 _ANCHOR = ("writer-binding-workspace",)
-_CLAIM_LOCK = "aegis-writer.lock"
 _RECORD_KEYS = {"boot_id", "claim_id", "gen", "pid", "pid_namespace", "start_ticks"}
 _BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CLAIM = re.compile(r"[0-9a-f]{16}")
@@ -96,22 +96,15 @@ def claim_exclusion(workspace, *, validated_workspace=False):
         try:
             if not validated_workspace:
                 workspace = _root(workspace)
-            common = gitsafe.common_dir(workspace)
+            common = gitsafe.common_dir(Path(workspace).resolve())
             if common is None and _git_marker_above(workspace):
                 # Layout discovery also returns None on some Git failures. A
                 # marked repository must never bypass its shared exclusion.
                 raise _Refusal("lease_unavailable")
             if common is not None:
-                spelling = str(common)
-                if (len(spelling) > (32768 if validated_workspace else 32740) or
-                        (not validated_workspace and spelling.count("/") + spelling.count("\\") > 128)):
-                    raise _Refusal("lease_unavailable")
-                # common_dir can include a lexical '..' from a Git subdirectory;
-                # normalize it without following any filesystem link.
-                normalized = os.path.abspath(spelling)
-                common = Path(normalized) if validated_workspace else _root(normalized)
-                handle = stack.enter_context(storage_confined.confined_file(common, (_CLAIM_LOCK,)))
-                stack.enter_context(storage.file_lock(common / _CLAIM_LOCK, timeout=0, dir_fd=handle.parent_fd))
+                stack.enter_context(common_exclusion(
+                    common, strict_root=None if validated_workspace else _root,
+                    confined_file=storage_confined.confined_file, file_lock=storage.file_lock))
         except storage.LockTimeoutError:
             raise BindingLockRefused("state_locked") from None
         except Exception:

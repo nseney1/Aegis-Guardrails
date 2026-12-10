@@ -1645,6 +1645,78 @@ def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypat
     assert claim(arguments)["reason"] == "stale_revision"
 
 
+def test_claim_drift_and_registry_refusals_match_cli(owner_factory, capsys, monkeypatch):
+    from aegis_cli.cli import main
+    from aegis_core import events, gitsafe, team_profile
+
+    if shutil.which("git") is None:
+        pytest.skip("requires git")
+    _, _, _, workspace, _ = owner_factory()
+    gitsafe.run_checked(["init", "-q"], workspace, timeout=10)
+    added = team_queue.add(workspace, {
+        "id": "ONE", "title": "Queue work", "paths": ["src/**"], "capabilities": ["core"],
+    }, caller="owner")
+    assert added["exit_code"] == 0
+    revision = added["item"]["revision"]
+    arguments = {"id": "ONE", "expect": revision, "lane": "alpha"}
+    queue_path = workspace / ".aegis/state/team-queue.json"
+    event_path = events.events_path(workspace)
+    before = queue_path.read_bytes(), event_path.read_bytes()
+    profile = workspace.joinpath(*team_profile.REPO_PATH)
+    profile.parent.mkdir()
+    registry = json.dumps({"version": 1, "policy": {"landing": {"registries": [
+        {"path": "src/private-registry.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+    ]}}})
+    start_owner()
+
+    def load_with_profile_change(path):
+        snapshot = team_profile.load(path)
+        profile.write_text(registry, encoding="utf-8")
+        return snapshot
+
+    def assert_refusal(reason, advice):
+        response = rpc("tools/call", arguments)
+        assert "error" not in response and response["result"]["isError"] is True
+        refused = json.loads(response["result"]["content"][0]["text"])
+        assert refused.pop("checked_at")
+        assert refused == {
+            "schema": "aegis.team.queue.claim/v1", "source": "aegis team queue claim",
+            "aegis_version": __version__, "scope": {}, "refused": True, "status": "refused",
+            "reason": reason, "error": reason, "exit_code": 1, "next_action": advice,
+        }
+        assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+        return refused
+
+    monkeypatch.setattr(team_queue, "team_profile", SimpleNamespace(
+        load=load_with_profile_change, ProfileError=team_profile.ProfileError))
+    assert_refusal("claim_inputs_changed", "Claim policy changed. Inspect the team profile before retrying.")
+    monkeypatch.setattr(team_queue, "team_profile", team_profile)
+
+    advice = "Exclude shared registry files from the write scope and submit reviewed rows separately."
+    response = rpc("tools/call", {}, name="aegis_team_queue")
+    assert "error" not in response and response["result"]["isError"] is False
+    listed = json.loads(response["result"]["content"][0]["text"])
+    core_list = team_queue.list(workspace)
+    expected = [{"refused": True, "reason": "registry_conflict", "next_action": advice}]
+    assert listed["items"] == core_list["items"]
+    assert listed["claimable_fingerprint"] == core_list["claimable_fingerprint"]
+    assert listed["items"][0]["blockers"] == expected
+    assert listed["items"][0]["conditions_met"] is False
+    refused = assert_refusal("registry_conflict", advice)
+    code = main(["--workspace", str(workspace), "team", "queue", "claim", "ONE",
+                 "--expect", revision, "--lane", "alpha", "--capability", "core", "--branch", "lane/alpha", "--json"])
+    captured = capsys.readouterr()
+    assert code == 1 and captured.err == ""
+    cli = json.loads(captured.out)
+    assert cli.pop("checked_at")
+    assert cli == {key: value for key, value in refused.items() if key != "error"}
+    assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+
+    profile.unlink()
+    assert claim(arguments)["exit_code"] == 0
+    assert claim(arguments)["reason"] == "stale_revision"
+
+
 def test_queue_list_responses_screen_under_their_own_policy(owner_factory, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
