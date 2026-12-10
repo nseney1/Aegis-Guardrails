@@ -205,6 +205,9 @@ SHA-256 digest of scheduling state: claimable item IDs and revisions, item and
 typed-hold state, milestones, completion history and live lease OIDs (including
 unreadable lease evidence), configured lane eligibility and effective profile
 validity/capacity. The claimable set uses the same eligibility checks as claim.
+The full list shows one `registry_conflict` blocker and sets `conditions_met`
+to `false` when an unfinished item's write scope overlaps a shared registry.
+Both the full list and its fingerprint use the same registry policy snapshot.
 Git errors and timeouts refuse observation; they never mean an empty lease set.
 In a non-Git workspace, `lease_free` holds stay unmet because lease evidence is
 unavailable. The digest is independent of display filters and observation
