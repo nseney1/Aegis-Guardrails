@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import team_meter as meter
+from aegis_core import team_meter_reducers as reducers
 from tests.conftest import symlink_or_skip
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
@@ -54,6 +55,30 @@ def test_codex_parity(tmp_path, rows):
     path = transcript(tmp_path, rows)
     assert meter.measure("codex-cli", SESSION, path, home=tmp_path) == legacy.measure("codex-cli", SESSION, path)
     assert meter.find_transcript("codex-cli", SESSION, home=tmp_path) == path
+
+
+def test_codex_reducers_keep_unnamed_starts_and_track_each_read_independently():
+    named_start = event(0, "task_started")
+    named_start["payload"]["turn_id"] = "current"
+    unnamed_start = event(0, "task_started")
+    end = event(10, "task_complete")
+    end["payload"]["turn_id"] = "prior"
+    unknown = [{"started_at": named_start["timestamp"], "last_record_at": end["timestamp"]}]
+    for reduce_turns in (reducers.codex_turns, legacy.codex_turns):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            named = pool.submit(reduce_turns, [named_start, end])
+            unnamed = pool.submit(reduce_turns, [unnamed_start, end])
+            assert named.result(timeout=5) == (0.0, 0, unknown, True)
+            assert unnamed.result(timeout=5) == (10.0, 1, [], False)
+
+
+def test_codex_reducers_treat_structured_start_ids_as_unnamed():
+    start = event(0, "task_started")
+    start["payload"]["turn_id"] = {"value": "prior"}
+    end = event(10, "task_complete")
+    end["payload"]["turn_id"] = "current"
+    for reduce_turns in (reducers.codex_turns, legacy.codex_turns):
+        assert reduce_turns([start, end]) == (10.0, 1, [], False)
 
 
 @pytest.mark.parametrize("limit", [90, 100, 5400])
@@ -233,6 +258,82 @@ def test_limits_refuse_before_parsing_and_retry(tmp_path, monkeypatch, kind):
     path.write_text(json.dumps(event(0, "task_started")) + "\n" + json.dumps(event(90, "task_complete")) + "\n",
                     encoding="utf-8")
     assert meter.measure("codex-cli", SESSION, path, home=tmp_path)["active_seconds"] == 90
+
+
+def test_transcript_limit_recovery(tmp_path, monkeypatch):
+    eligible = transcript(tmp_path / "eligible")
+    monkeypatch.setattr(meter, "MAX_TRANSCRIPT_BYTES", 1024)
+    monkeypatch.setattr(meter, "MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(meter, "MAX_RECORDS", 4)
+    retry = "Metering is unavailable. Keep the original transcript and retry with complete eligible evidence that fits "
+    cases = [
+        ("file", b"x" * 1025, "the transcript file-size limit"),
+        ("decoded_file", (b'"' + b"\xff" * 150 + b'"\n') * 4, "the cumulative decoded transcript byte limit"),
+        ("long_line", b"x" * 513, "the transcript line-size limit"),
+        ("multibyte_line", "é".encode("utf-8") * 257, "the transcript line-size limit"),
+        ("records", b" \n" * 5, "the transcript record-count limit"),
+        ("json", b"[" * 129 + b"0" + b"]" * 129 + b"\n", "the transcript JSON nesting limit"),
+    ]
+    inputs = []
+    for name, evidence, ceiling in cases:
+        home = tmp_path / name
+        path = transcript(home)
+        path.write_bytes(evidence)
+        inputs.append((home, path, retry + ceiling + "."))
+
+    discovery = tmp_path / "discovery"
+    deep = (discovery / "sessions").joinpath(*(["d"] * meter.hosts.MAX_TRANSCRIPT_DEPTH))
+    deep.mkdir(parents=True)
+    inputs.append((discovery, None, "Reduce the transcript to the documented byte, record and JSON limits."))
+
+    def refuse_then_retry(source):
+        home, path, next_action = source
+        with pytest.raises(meter.MeterRefusal) as caught:
+            meter.measure("codex-cli", SESSION, path, home=home)
+        assert str(caught.value) == "meter refused: transcript_limit"
+        assert caught.value.as_dict() == {"status": "refused", "reason": "transcript_limit", "code": 1,
+                                          "next_action": next_action}
+        return meter.measure("codex-cli", SESSION, eligible, home=eligible.parent.parent)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(refuse_then_retry, inputs))
+
+    assert all(result["active_seconds"] == 90 and result["turns"] == 1 for result in results)
+    for (_, path, _), (_, evidence, _) in zip(inputs, cases):
+        assert path.read_bytes() == evidence
+
+
+def test_reachable_json_ceilings_have_distinct_recovery(tmp_path):
+    eligible_home = tmp_path / "eligible"
+    eligible = transcript(eligible_home)
+    cases = {
+        "nesting": b"[" * 129 + b"0" + b"]" * 129 + b"\n",
+        "node-count": b"[" + b"0," * 9999 + b"0]\n",
+        # Preflight counts comma-separated slots before the JSON parser checks syntax.
+        "container item-count": b"[" + b"," * 10001 + b"]\n",
+        "atom-length": b"1" * 129 + b"\n",
+    }
+
+    def refuse_then_retry(case):
+        ceiling, evidence = case
+        home = tmp_path / ceiling
+        path = transcript(home)
+        path.write_bytes(evidence)
+        with pytest.raises(meter.MeterRefusal) as caught:
+            meter.measure("codex-cli", SESSION, path, home=home)
+        return (ceiling, caught.value.as_dict(), path.read_bytes(),
+                meter.measure("codex-cli", SESSION, eligible, home=eligible_home)["active_seconds"])
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(refuse_then_retry, cases.items()))
+
+    retry = "Metering is unavailable. Keep the original transcript and retry with complete eligible evidence that fits "
+    assert {ceiling: refusal for ceiling, refusal, _, _ in results} == {
+        ceiling: {"status": "refused", "reason": "transcript_limit", "code": 1,
+                  "next_action": retry + "the transcript JSON " + ceiling + " limit."}
+        for ceiling in cases
+    }
+    assert all(evidence == cases[ceiling] and seconds == 90 for ceiling, _, evidence, seconds in results)
 
 
 def test_universal_newline_parity(tmp_path):

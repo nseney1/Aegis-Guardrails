@@ -65,7 +65,7 @@ def span(start, end):
 
 def codex_turns(records):
     active, turns, unknown = 0.0, 0, []
-    started = None
+    started = started_turn = None
     last = None
     for record in records:
         payload = record.get("payload") if record.get("type") == "event_msg" else None
@@ -74,10 +74,13 @@ def codex_turns(records):
             if started is not None:
                 unknown.append({"started_at": started, "last_record_at": last})
             started = record["timestamp"]
-        elif kind in CODEX_ENDS and started is not None:
+            turn_id = payload.get("turn_id")
+            started_turn = turn_id if type(turn_id) is str else None
+        elif (kind in CODEX_ENDS and started is not None
+              and (started_turn is None or payload.get("turn_id") in (None, started_turn))):
             active += span(started, record["timestamp"])
             turns += 1
-            started = None
+            started = started_turn = None
         last = record["timestamp"]
     open_turn = started is not None
     if open_turn:

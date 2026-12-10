@@ -10,7 +10,9 @@ through the claim path. Every test runs real git in temp repositories.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
 import json
 import multiprocessing
 import os
@@ -22,13 +24,15 @@ import socket
 import stat
 import subprocess
 import sys
+from threading import Event
 import time
+from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 import pytest
 
-from aegis_core import events, gitsafe, lane_gate, match, storage_confined, team, team_paths, team_queue, team_status
-from aegis_core import team_lease_custody
+from aegis_core import events, gitsafe, lane_gate, match, storage, storage_confined, team, team_paths, team_queue, team_status
+from aegis_core import team_lease_custody, team_lease_lock, team_writer_binding
 from tests import helpers_teamrace
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -1383,6 +1387,209 @@ def test_transfer_validates_the_new_labels(repo: Path):
     with pytest.raises(team.TeamUsageError, match=r"\Arole must be"):
         team.transfer(repo, "docs", old.oid, owner="b@h", role="\t", now=NOW)
     assert _ref(repo, "docs") == old.oid
+
+
+def test_transfer_excludes_a_queue_claim_in_a_linked_worktree(repo, tmp_path, monkeypatch):
+    root = _queue_workspace(repo, tmp_path)
+    linked, independent = tmp_path / "linked", tmp_path / "independent"
+    _git(root, "worktree", "add", "--detach", str(linked), "HEAD")
+    _git(root, "clone", "--no-hardlinks", str(root), str(independent))
+    _git(root, "branch", "lease-tip")
+    _git(root, "commit", "--allow-empty", "-qm", "Advance main")
+    original_tip = gitsafe.read_ref(root, "refs/heads/lease-tip")
+    old = team.claim(root, "docs", ["docs/**"], owner="owner", branch="lease-tip", now=NOW)
+    other = team.claim(independent, "docs", ["docs/**"], owner="owner", now=NOW)
+    revision = _add_queue_item(root)
+    queue_path = root / ".aegis" / "state" / "team-queue.json"
+    queued = queue_path.read_bytes()
+    before = _events(linked, "lease_claimed")
+
+    publishing, resume = Event(), Event()
+    write = team_queue.atomic_write_bytes
+
+    def pause_publish(path, data, **kwargs):
+        publishing.set()
+        assert resume.wait(15), "queue claim was not released"
+        return write(path, data, **kwargs)
+
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", pause_publish)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        claim = workers.submit(team_queue.claim, root, "ONE", expect=revision, lane="docs",
+                               capabilities=["core"], branch="lease-tip", now=NOW + 1, caller="owner")
+        try:
+            assert publishing.wait(10), claim.result(timeout=1)
+            with pytest.raises(team.LeaseRefused, match=r"\Alease_unavailable\Z") as caught:
+                team.transfer(linked, "docs", old.oid, "new", now=NOW + 2)
+            assert (caught.value.code, caught.value.reason) == ("LEASE_REFUSED", "lease_unavailable")
+            assert _refs(linked) == {"refs/aegis/lanes/docs": old.oid}
+            assert _events(linked, "lease_claimed") == before
+            assert queue_path.read_bytes() == queued
+            moved = team.transfer(independent, "docs", other.oid, "other", now=NOW + 2)
+            assert _ref(independent, "docs") == moved.oid
+        finally:
+            resume.set()
+        result = claim.result(timeout=10)
+    assert result["refused"] is False, result
+
+    # Move the real branch after the ref CAS. Rollback must restore its expected OID.
+    branch_tip = team.branch_tip
+
+    def drift_after_ref_update(workspace, branch):
+        if _ref(linked, "docs") != old.oid:
+            _git(root, "branch", "-f", "lease-tip", "HEAD")
+        return branch_tip(workspace, branch)
+
+    claimed = queue_path.read_bytes()
+    before_retry = _events(linked, "lease_claimed")
+    monkeypatch.setattr(team, "branch_tip", drift_after_ref_update)
+    with pytest.raises(team.LeaseRefused, match=r"\Abranch_changed\Z") as caught:
+        team.transfer(linked, "docs", old.oid, "new", now=NOW + 2)
+    monkeypatch.setattr(team, "branch_tip", branch_tip)
+    assert caught.value.reason == "branch_changed"
+    assert _refs(linked) == {"refs/aegis/lanes/docs": old.oid}
+    assert _events(linked, "lease_claimed") == before_retry
+    assert queue_path.read_bytes() == claimed
+
+    _git(root, "branch", "-f", "lease-tip", original_tip)
+    moved = team.transfer(linked, "docs", old.oid, "new", now=NOW + 2)
+    assert _ref(root, "docs") == moved.oid != old.oid
+    receipts = _events(linked, "lease_claimed")
+    assert receipts[:-1] == before_retry
+    assert receipts[-1]["result"] == "transferred"
+    assert receipts[-1]["detail"]["previous"] == old.oid
+    assert receipts[-1]["detail"]["oid"] == moved.oid
+
+
+def _disable_transfer_lock_descriptors(monkeypatch):
+    monkeypatch.setattr(team_lease_lock, "storage", SimpleNamespace(
+        confined_descriptor_supported=lambda: False, file_lock=storage.file_lock, locked=storage.locked))
+
+
+def test_transfer_takes_free_common_lock_without_descriptor_support(repo, monkeypatch):
+    old = team.claim(repo, "docs", ["docs/**"], owner="owner", now=NOW)
+    _disable_transfer_lock_descriptors(monkeypatch)
+    moved = team.transfer(repo, "docs", old.oid, "new", now=NOW + 1)
+    assert _ref(repo, "docs") == moved.oid != old.oid
+    assert (repo / ".git" / "aegis-writer.lock").is_file()
+    assert [row["result"] for row in _events(repo, "lease_claimed")] == ["claimed", "transferred"]
+
+
+def test_transfer_refuses_held_common_lock_without_descriptor_support(repo, tmp_path, monkeypatch):
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "--detach", str(linked), "HEAD")
+    old = team.claim(repo, "docs", ["docs/**"], owner="owner", now=NOW)
+    before = _events(repo, "lease_claimed")
+    _disable_transfer_lock_descriptors(monkeypatch)
+    held, release = Event(), Event()
+    lock_path = repo / ".git" / "aegis-writer.lock"
+
+    def hold_common_lock():
+        lock = (team_writer_binding.claim_exclusion(repo, validated_workspace=True)
+                if storage.confined_descriptor_supported() else storage.file_lock(lock_path, timeout=0))
+        with storage.locked(repo), lock:
+            held.set()
+            assert release.wait(15), "common lease lock was not released"
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        holder = workers.submit(hold_common_lock)
+        try:
+            assert held.wait(10), holder.result(timeout=1)
+            with pytest.raises(team.LeaseRefused, match=r"\Alease_unavailable\Z") as caught:
+                team.transfer(linked, "docs", old.oid, "new", now=NOW + 1)
+            assert caught.value.reason == "lease_unavailable"
+            assert _refs(linked) == {"refs/aegis/lanes/docs": old.oid}
+            assert _events(linked, "lease_claimed") == before
+        finally:
+            release.set()
+        holder.result(timeout=5)
+    moved = team.transfer(linked, "docs", old.oid, "new", now=NOW + 1)
+    assert _ref(repo, "docs") == moved.oid
+    assert [row["result"] for row in _events(repo, "lease_claimed")] == ["claimed", "transferred"]
+
+
+def test_transfer_refuses_unopenable_common_lock_without_descriptor_support(repo, monkeypatch):
+    old = team.claim(repo, "docs", ["docs/**"], owner="owner", now=NOW)
+    before = _events(repo, "lease_claimed")
+    lock_path = repo / ".git" / "aegis-writer.lock"
+    lock_path.mkdir()
+    _disable_transfer_lock_descriptors(monkeypatch)
+    with pytest.raises(team.LeaseRefused, match=r"\Alease_unavailable\Z") as caught:
+        team.transfer(repo, "docs", old.oid, "new", now=NOW + 1)
+    assert caught.value.reason == "lease_unavailable"
+    assert _refs(repo) == {"refs/aegis/lanes/docs": old.oid}
+    assert _events(repo, "lease_claimed") == before
+    assert lock_path.is_dir()
+    lock_path.rmdir()
+    moved = team.transfer(repo, "docs", old.oid, "new", now=NOW + 1)
+    assert _ref(repo, "docs") == moved.oid
+    assert [row["result"] for row in _events(repo, "lease_claimed")] == ["claimed", "transferred"]
+
+
+@pytest.mark.parametrize("lock_parts", [(".git", "aegis-writer.lock"), (".aegis", "state", "lock")],
+                         ids=["common", "workspace"])
+def test_transfer_reports_committed_change_if_lock_close_fails(repo, monkeypatch, lock_parts):
+    from tests.unit.core.test_storage_confined import ModuleOS, make_store
+
+    repo = make_store(repo)
+    old = team.claim(repo, "docs", ["docs/**"], owner="owner", now=NOW)
+    target = repo.joinpath(*lock_parts)
+    failed = []
+
+    def close(fd):
+        is_target = target.exists() and os.path.samestat(os.fstat(fd), target.stat())
+        os.close(fd)
+        if is_target:
+            failed.append(fd)
+            raise OSError(errno.EIO, "private lock diagnostic")
+
+    monkeypatch.setattr(storage, "os", ModuleOS(close=close))
+    moved = team.transfer(repo, "docs", old.oid, "new", now=NOW + 1)
+    monkeypatch.setattr(storage, "os", os)
+    assert len(failed) == 1
+    assert (moved.action, moved.previous, moved.warnings) == (
+        "transferred", old.oid, ("lease transfer lock cleanup failed",))
+    assert _ref(repo, "docs") == moved.oid != old.oid
+    receipt = _events(repo, "lease_claimed")
+    assert [row["result"] for row in receipt] == ["claimed", "transferred"]
+    assert receipt[-1]["detail"]["oid"] == moved.oid
+
+
+def test_lease_transfer_and_claim_exclusion_refuse_a_symlinked_subdirectory(repo, tmp_path):
+    from conftest import symlink_or_skip
+    from tests.unit.core.test_storage_confined import make_store
+
+    repo = make_store(repo)
+    other = tmp_path / "other"
+    _git(repo, "clone", "--no-hardlinks", str(repo), str(other))
+    (other / "subdir" / "child").mkdir(parents=True)
+    alias = repo / "alias"
+    symlink_or_skip(Path("../other/subdir"), alias, target_is_directory=True)
+    old = team.claim(other, "docs", ["docs/**"], owner="owner", now=NOW)
+    before = _events(other, "lease_claimed")
+
+    def check_transfer(alias_root):
+        with pytest.raises((team.LeaseRefused, team.TeamUsageError)) as caught:
+            team.transfer(alias_root, "docs", old.oid, "new", now=NOW + 1)
+        if isinstance(caught.value, team.TeamUsageError):
+            assert str(caught.value).startswith("not in a git repository:")
+        else:
+            assert caught.value.reason == "lease_unavailable"
+
+    def check_claim(alias_root):
+        with pytest.raises(team_writer_binding.BindingLockRefused, match=r"\Awriter binding is locked\Z") as caught:
+            with team_writer_binding.claim_exclusion(str(alias_root), validated_workspace=True):
+                pytest.fail("claim bypassed the physical repository's common lock")
+        assert caught.value.code == "state_locked"
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with storage.locked(other), team_writer_binding.claim_exclusion(other, validated_workspace=True):
+            for alias_root in (alias, alias / "child"):
+                workers.submit(check_transfer, alias_root).result(timeout=10)
+                workers.submit(check_claim, alias_root).result(timeout=10)
+    assert _refs(other) == {"refs/aegis/lanes/docs": old.oid}
+    assert _events(other, "lease_claimed") == before
+    assert not (repo / ".git" / "aegis-writer.lock").exists()
+    assert (other / ".git" / "aegis-writer.lock").is_file()
 
 
 # ── release ──────────────────────────────────────────────────────────────────
