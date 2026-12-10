@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import hashlib
 import io
@@ -1505,6 +1506,24 @@ def assert_direct_connection(client: StdioClient) -> None:
     assert client.registration_fingerprint is None
 
 
+def assert_projected_decision(status, decision, action, started, *, outcome_state):
+    row = status["decisions"][decision["decision_ref"]]
+    assert row["action"] == action
+    assert row["context"] == SUBJECT
+    assert row["legacy"] is False
+    assert row["needs_reconciliation"] is False
+    served = datetime.fromisoformat(row["served_at"])
+    assert served.tzinfo == timezone.utc
+    assert started <= served <= datetime.now(timezone.utc)
+    assert row["outcome_state"] == outcome_state
+    if outcome_state == "pending":
+        assert row["reported_at"] is None
+    else:
+        reported = datetime.fromisoformat(row["reported_at"])
+        assert reported.tzinfo == timezone.utc
+        assert served <= reported <= datetime.now(timezone.utc)
+
+
 def first_report(client: StdioClient, action: str, decision: dict, request: dict, revisions: dict):
     assert re.fullmatch("[0-9a-f]{64}", decision["decision_ref"])
     provenance = decision["provenance"]
@@ -1548,11 +1567,14 @@ def serve_compound(host: ManagerHost, cli: WorkspaceCLI, rules: list[dict], dige
         assert listed["workspace_id"] == WORKSPACE
         assert listed["control_commit"] == revision
         assert {rule["id"] for rule in listed["rules"]} >= {rule["id"] for rule in rules}
+        started = datetime.now(timezone.utc)
         decisions = [scan(client, rule["actions"][0]) for rule in rules]
         decision_refs = [item["decision_ref"] for item in decisions]
         assert len(set(decision_refs)) == len(decisions)
-        assert cli.status()["pending_decisions"] == sorted(decision_refs)
+        pending = cli.status()
+        assert pending["pending_decisions"] == sorted(decision_refs)
         for rule, decision in zip(rules, decisions):
+            assert_projected_decision(pending, decision, rule["actions"][0], started, outcome_state="pending")
             served = dict(rule, revision=digest(rule))
             assert served in listed["rules"]
             assert decision["rules"] == [served]
@@ -1571,14 +1593,19 @@ def serve_compound(host: ManagerHost, cli: WorkspaceCLI, rules: list[dict], dige
                 request,
                 {rule["id"]: served["revision"]},
             )
-        assert cli.status()["pending_decisions"] == []
+        completed = cli.status()
+        assert completed["pending_decisions"] == []
+        for rule, decision in zip(rules, decisions):
+            assert_projected_decision(completed, decision, rule["actions"][0], started, outcome_state="reported")
     return request, decision, acknowledgement
 
 
 def replay_historical_cli_report(host: ManagerHost, cli: WorkspaceCLI, rule: dict) -> str:
     action = rule["actions"][0]
+    started = datetime.now(timezone.utc)
     historical = cli.call("scan", "--action", action, "--context", json.dumps(SUBJECT))
     assert historical["provenance"] == {"transport": "cli", "native_identity": None}
+    assert_projected_decision(cli.status(), historical, action, started, outcome_state="pending")
     previous = cli.call(
         "report",
         "--decision",
@@ -1604,6 +1631,7 @@ def replay_historical_cli_report(host: ManagerHost, cli: WorkspaceCLI, rule: dic
     assert is_registered_observation(cli_row) is False
     print(json.dumps(cli_row, sort_keys=True))
     before = cli.status()
+    assert_projected_decision(before, historical, action, started, outcome_state="reported")
     request = {
         "decision_ref": historical["decision_ref"],
         "rules_used": [rule["id"]],
@@ -1674,6 +1702,10 @@ def test_direct_manager_serves_each_action_and_replays_matching_report(direct_ma
     status = cli.status()
     assert status == after_first
     assert status["pending_decisions"] == []
+    lock = cli.config.parent / "cutover-audit" / "audit.lock"
+    lock.unlink()
+    assert cli.status() == status
+    assert not lock.exists()
 
 
 def test_direct_manager_review_paths_never_record_an_outcome(direct_manager):
