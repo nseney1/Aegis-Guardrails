@@ -42,9 +42,14 @@ def test_manager_contract_keeps_authority_and_scope_out_of_tool_arguments():
     tools = {tool["name"]: tool for tool in live_tools_list()["tools"]}
     assert set(tools) == {"aegis_scan", "aegis_list_rules", "aegis_report_outcome"}
     scan = tools["aegis_scan"]["inputSchema"]
-    assert set(scan["properties"]) == {"action", "context"}
+    assert set(scan["properties"]) == {"action", "context", "serve"}
     assert set(scan["required"]) == {"action", "context"}
     assert scan["additionalProperties"] is False
+    assert "serve" not in scan["required"]
+    serve = scan["properties"]["serve"]
+    assert serve["additionalProperties"] is False
+    assert set(serve["properties"]) == {"why", "known_policy_digest"}
+    assert serve["required"] == []
     context = scan["properties"]["context"]
     assert context["additionalProperties"] is False
     assert set(context["required"]) == {"member_id", "worktree_id"}
