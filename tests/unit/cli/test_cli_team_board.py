@@ -1,4 +1,5 @@
 """Owner CLI board verbs retain legacy read/configuration outcomes."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from aegis_cli import team_mail
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_profile
 from aegis_core import team_board
-from aegis_core.team_mailbox_primitives import RoleTables
+from aegis_core.team_mailbox_primitives import MAX_BYTES, RoleTables
 from tools import hierarchy_board as legacy
 
 
@@ -220,3 +221,121 @@ def test_board_options_expose_no_observation_ports(board, port_name):
             "observe_readiness": getattr(host, "observe_readiness", None),
         }
         assert not callable(ports[port_name])
+
+
+def legacy_outcome(function, capsys, argv):
+    """Run one pinned parser and return its code, captured streams, and JSON object."""
+    try:
+        code = function(argv)
+    except SystemExit as error:
+        return error.code, capsys.readouterr(), None
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out) if captured.out.strip() else None
+    return code, captured, payload
+
+
+def board_files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def assert_fixed_usage(capsys, argv):
+    with pytest.raises(SystemExit) as caught:
+        main(argv)
+    assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert len(captured.out.splitlines()) == 1
+    assert json.loads(captured.out) == {
+        "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
+        "next_action": "Use aegis team mail or board --help and supply the required options.",
+    }
+    return captured
+
+
+def test_read_integer_spellings_match_legacy_parser(board, capsys, monkeypatch):
+    """In-range board read integers follow legacy type=int inside the argument budget.
+
+    The board declaration stays type=int. Semantic limits and the fixed usage
+    envelope stay. A unique option prefix remains the recorded full-name refusal.
+    Reads do not write, and a refusal retries as a canonical read.
+    """
+    monkeypatch.setattr(legacy, "now_utc", lambda: NOW)
+    assert invoke(board, capsys, "init")[0] == 0
+    assert configure(board, capsys, "add-channel", {"channel": "alpha", "orchestrator": "a/orchestrator",
+                                                 "source": "owner"})[0] == 0
+    assert configure(board, capsys, "grant", {"channel": "alpha", "endpoint": "a/lane/one", "access": "post",
+                                           "source": "owner"})[0] == 0
+    with team_board.Board(board, clock=lambda: NOW, hosts={"primary": object()}, caller_role="owner",
+                          roles=RoleTables(writes={"owner": {"publish"}})) as service:
+        for index in range(3):
+            service.publish("a/lane/one", {"channel": "alpha", "key": "seed-%d" % index, "kind": "note",
+                                           "body": "hello"})
+    before = board_files(board)
+    root = str(board)
+    padded = "0" * 32 + "1"
+    over = "0" * MAX_BYTES + "1"
+
+    def legacy_limit(spelling):
+        return legacy_outcome(legacy.main, capsys, ["--board", root, "read", "--channel", "alpha",
+                                                    "--limit", spelling])
+
+    def core_argv(*options):
+        return ["--workspace", str(board.parent), "team", "board", "read", "--board", root, "--json",
+                "--channel", "alpha", *options]
+
+    code, captured, canonical = legacy_limit("1")
+    assert code == 0 and captured.err == "" and len(canonical["posts"]) == 1
+    assert invoke(board, capsys, "read", "--channel", "alpha", "--limit", "1") == (0, canonical)
+    for spelling in ("000000001", padded):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 0 and captured.err == "" and page == canonical
+        assert invoke(board, capsys, "read", "--channel", "alpha", "--limit", spelling) == (0, canonical)
+    wide_code, wide_captured, wide = legacy_limit("000000050")
+    assert wide_code == 0 and wide_captured.err == "" and len(wide["posts"]) == 3
+    assert invoke(board, capsys, "read", "--channel", "alpha", "--limit", "000000050") == (0, wide)
+    assert board_files(board) == before
+
+    for spelling in ("51", "0", "-1", "000000051"):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 2 and captured.err == "" and page == {"error": "invalid limit"}
+        code, result = invoke(board, capsys, "read", "--channel", "alpha", "--limit", spelling)
+        assert code == 1 and result["status"] == "refused" and result["reason"] == "invalid_record"
+        assert result["next_action"] and board_files(board) == before
+    assert invoke(board, capsys, "read", "--channel", "alpha", "--limit", "1") == (0, canonical)
+
+    for spelling in ("NOT_AN_INT", "1\n2"):
+        code, _captured, page = legacy_limit(spelling)
+        assert code == 2 and page is None
+        captured = assert_fixed_usage(capsys, core_argv("--limit", spelling))
+        assert spelling not in captured.out + captured.err and board_files(board) == before
+    # Past MAX_BYTES the read budget refuses before conversion. type=int may
+    # still accept this padded 1 where the interpreter has no digit cap.
+    code, _captured, page = legacy_limit(over)
+    if code == 0:
+        assert page == canonical
+    else:
+        assert code == 2 and page is None
+    captured = assert_fixed_usage(capsys, core_argv("--limit", over))
+    assert over not in captured.out + captured.err and board_files(board) == before
+    assert invoke(board, capsys, "read", "--channel", "alpha", "--limit", "1") == (0, canonical)
+
+    code, captured, page = legacy_outcome(
+        legacy.main, capsys, ["--board", root, "read", "--channel", "alpha", "--lim", "1"])
+    assert code == 0 and captured.err == "" and page == canonical
+    prefix = assert_fixed_usage(capsys, core_argv("--lim", "1"))
+    assert "--lim" not in prefix.out + prefix.err and board_files(board) == before
+
+    def read_padded(_index):
+        try:
+            return main(core_argv("--limit", padded))
+        except SystemExit as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(read_padded, (0, 1), timeout=10))
+    assert codes == [0, 0]
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = [line for line in captured.out.splitlines() if line]
+    assert len(lines) == 2 and all(json.loads(line) == canonical for line in lines)
+    assert board_files(board) == before
