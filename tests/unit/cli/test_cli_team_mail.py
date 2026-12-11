@@ -614,3 +614,111 @@ def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monke
     code, result = invoke(mailbox, capsys, "send", "--request", str(path))
     assert code == 1 and result["reason"] == "host_unavailable" and result["next_action"]
     assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def legacy_outcome(function, capsys, argv):
+    """Run one pinned parser and return its code, captured streams, and JSON object."""
+    try:
+        code = function(argv)
+    except SystemExit as error:
+        return error.code, capsys.readouterr(), None
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out) if captured.out.strip() else None
+    return code, captured, payload
+
+
+def assert_fixed_usage(capsys, argv):
+    with pytest.raises(SystemExit) as caught:
+        main(argv)
+    assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert_mail_board_usage(captured)
+    return captured
+
+
+def test_read_integer_spellings_match_legacy_parser(mailbox, capsys):
+    """In-range read integers follow legacy type=int inside the argument budget.
+
+    Semantic limits and the fixed usage envelope stay. A unique option prefix
+    remains the recorded full-name refusal. Reads do not write, and a refusal
+    retries as a canonical read.
+    """
+    box = legacy.Mailbox(mailbox)
+    for index in range(3):
+        box.publish(request(**{"message_id": "m%d" % index}))
+    before = snapshot(mailbox)
+    endpoint = "a/orchestrator"
+    root = str(mailbox)
+    padded = "0" * 32 + "1"
+    over = "0" * MAX_BYTES + "1"
+
+    def legacy_limit(spelling, *extra):
+        return legacy_outcome(legacy.main, capsys, ["--root", root, "inbox", "--endpoint", endpoint,
+                                                    "--limit", spelling, *extra])
+
+    def core_argv(*options):
+        return ["--workspace", str(mailbox.parent), "team", "mail", "read", "--root", root, "--json",
+                "--endpoint", endpoint, *options]
+
+    code, captured, canonical = legacy_limit("1")
+    assert code == 0 and captured.err == "" and len(canonical["messages"]) == 1
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+    for spelling in ("000000001", padded):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 0 and captured.err == "" and page == canonical
+        assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", spelling) == (0, canonical)
+    assert snapshot(mailbox) == before
+
+    for spelling in ("101", "0", "-1", "000000101"):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 2 and captured.err == "" and page == {"error": "invalid inbox limit"}
+        code, result = invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", spelling)
+        assert code == 1 and result["status"] == "refused" and result["reason"] == "invalid_record"
+        assert result["next_action"] and snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    for spelling in ("NOT_AN_INT", "1\n2"):
+        code, _captured, page = legacy_limit(spelling)
+        assert code == 2 and page is None
+        captured = assert_fixed_usage(capsys, core_argv("--limit", spelling))
+        assert spelling not in captured.out + captured.err and snapshot(mailbox) == before
+    # Past MAX_BYTES the read budget refuses before conversion. type=int may
+    # still accept this padded 1 where the interpreter has no digit cap.
+    code, _captured, page = legacy_limit(over)
+    if code == 0:
+        assert page == canonical
+    else:
+        assert code == 2 and page is None
+    captured = assert_fixed_usage(capsys, core_argv("--limit", over))
+    assert over not in captured.out + captured.err and snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    code, captured, page = legacy_outcome(
+        legacy.main, capsys, ["--root", root, "inbox", "--endpoint", endpoint, "--lim", "1"])
+    assert code == 0 and captured.err == "" and page == canonical
+    prefix = assert_fixed_usage(capsys, core_argv("--lim", "1"))
+    assert "--lim" not in prefix.out + prefix.err and snapshot(mailbox) == before
+
+    code, captured, page = legacy_outcome(
+        legacy.main, capsys, ["--root", root, "inbox", "--endpoint", "a/root", "--generation", "000000001"])
+    assert code == 2 and captured.err == "" and page == {
+        "error": "--host, --session and --generation go only with --mark-read"}
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/root", "--generation", "000000001")
+    assert code == 1 and result["reason"] == "invalid_record" and result["next_action"]
+    assert snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    def read_padded(_index):
+        try:
+            return main(core_argv("--limit", padded))
+        except SystemExit as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(read_padded, (0, 1), timeout=10))
+    assert codes == [0, 0]
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = [line for line in captured.out.splitlines() if line]
+    assert len(lines) == 2 and all(json.loads(line) == canonical for line in lines)
+    assert snapshot(mailbox) == before
