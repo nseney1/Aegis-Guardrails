@@ -5,12 +5,15 @@ why-aegis is excluded; its version guard runs independently of command validatio
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
 import re
 import shlex
 import subprocess
+from threading import Barrier
+from types import ModuleType
 
 import pytest
 
@@ -23,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCS = ("README.md", "SECURITY.md", "PRIVACY.md", "CONTRIBUTING.md")
 PLANNED = "## Planned, not shipped"
 TEAMS_GUIDE = ROOT / "docs/teams.md"
-UNCLAIM_TESTS = ROOT / "tests/unit/core/test_team_claims.py"
 CLI_QUEUE_TESTS = ROOT / "tests/unit/cli/test_cli_team_queue.py"
 CLI_RETRY = "test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace"
 
@@ -140,7 +142,7 @@ def test_documented_commands_and_flags_exist():
 
 
 def render_unclaim_regressions(regressions):
-    return render_unclaim_refusals(TEAMS_GUIDE, UNCLAIM_TESTS, regressions, CLI_QUEUE_TESTS, CLI_RETRY)
+    return render_unclaim_refusals(TEAMS_GUIDE, unclaim_tests, regressions, CLI_QUEUE_TESTS, CLI_RETRY)
 
 
 def render_teams_unclaim_reference():
@@ -215,6 +217,101 @@ def test_unclaim_reference_rejects_a_replaced_case_record():
     with pytest.raises(ValueError, match="^expected an ordered tuple of unclaim regressions$"):
         render_unclaim_regressions({regression: {**cases, "after-release": changed}})
     assert regression_cases(regression)["after-release"] is original
+
+
+def test_unclaim_reference_rejects_a_second_binding_with_the_same_cases():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    rebound = unclaim_regression(regression_cases(regression), "phase")(regression.__wrapped__)
+    start = Barrier(2, timeout=5)
+
+    def render(regressions):
+        start.wait()
+        return render_unclaim_regressions(regressions)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        refused = executor.submit(render, (rebound,))
+        canonical = executor.submit(render, unclaim_tests.UNCLAIM_REFUSAL_REGRESSIONS)
+        with pytest.raises(ValueError, match="^unclaim regression is not the collected binding$"):
+            refused.result(timeout=10)
+        assert canonical.result(timeout=10) == committed_unclaim_reference()
+
+
+def test_unclaim_reference_rejects_a_second_binding_with_changed_cases():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    cases = regression_cases(regression)
+    changed_state = replace(unclaim_tests.HELD_CLAIM, unchanged=unclaim_tests.PRESERVED)
+    changed = replace(cases["after-release"], state_after=changed_state)
+    rebound = unclaim_regression({**cases, "after-release": changed}, "phase")(regression.__wrapped__)
+    regressions = tuple(rebound if entry is regression else entry for entry in unclaim_tests.UNCLAIM_REFUSAL_REGRESSIONS)
+    with pytest.raises(ValueError, match="^unclaim regression case metadata differs from the collected binding$"):
+        render_unclaim_regressions(regressions)
+    assert render_teams_unclaim_reference() == committed_unclaim_reference()
+
+
+def test_unclaim_reference_requires_a_collected_module_binding():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    without_binding = ModuleType("unclaim_tests_without_binding")
+    without_binding.__file__ = unclaim_tests.__file__
+    with pytest.raises(ValueError, match="^missing collected unclaim regression binding$"):
+        render_unclaim_refusals(TEAMS_GUIDE, without_binding, (regression,), CLI_QUEUE_TESTS, CLI_RETRY)
+
+
+@pytest.fixture
+def unclaim_binding():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    rebound = unclaim_regression(regression_cases(regression), "phase")(regression.__wrapped__)
+    module = ModuleType("unclaim_tests_stand_in")
+    module.__file__ = unclaim_tests.__file__
+    module.test_crash_recovery_blocks_other_transitions_and_records_once = rebound
+    return module, rebound
+
+
+@pytest.mark.parametrize("owner", ("module", "regression"))
+@pytest.mark.parametrize("opt_out", ("__test__", "skip", "skipif", "xfail"))
+def test_unclaim_reference_rejects_pytest_opt_out(unclaim_binding, owner, opt_out):
+    module, regression = unclaim_binding
+    target = module if owner == "module" else regression
+    label = f"unclaim {owner} {target.__name__}"
+    if opt_out == "__test__":
+        target.__test__ = False
+        message = f"{label} opts out of pytest via __test__"
+    else:
+        mark = {
+            "skip": pytest.mark.skip(reason="example"),
+            "skipif": pytest.mark.skipif(True, reason="example"),
+            "xfail": pytest.mark.xfail(run=False, reason="example"),
+        }[opt_out]
+        if owner == "module":
+            module.pytestmark = mark if opt_out == "skip" else [mark]
+        else:
+            mark(regression)
+        message = f"{label} opts out of pytest via {opt_out}"
+
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        render_unclaim_refusals(TEAMS_GUIDE, module, (regression,), CLI_QUEUE_TESTS, CLI_RETRY)
+    assert render_teams_unclaim_reference() == committed_unclaim_reference()
+
+
+@pytest.mark.parametrize("owner", ("module", "regression"))
+@pytest.mark.parametrize("shape", ("marked", "empty", "iterator"))
+def test_unclaim_reference_rejects_pytest_parameter_opt_out(unclaim_binding, owner, shape):
+    module, regression = unclaim_binding
+    target = module if owner == "module" else regression
+    values, detail = {
+        "marked": ([pytest.param(None, marks=pytest.mark.skip)], "opts out of pytest via parameter skip"),
+        "empty": ([], "has an empty pytest parameter set"),
+        "iterator": (iter([None]), "has pytest parameters outside a list or tuple"),
+    }[shape]
+    mark = pytest.mark.parametrize("make_store", argvalues=values, indirect=True)
+    if owner == "module":
+        module.pytestmark = mark
+    else:
+        mark(regression)
+
+    message = f"unclaim {owner} {target.__name__} {detail}"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        render_unclaim_refusals(TEAMS_GUIDE, module, (regression,), CLI_QUEUE_TESTS, CLI_RETRY)
+    assert render_teams_unclaim_reference() == committed_unclaim_reference()
 
 
 def test_unclaim_reference_rejects_a_record_the_regression_does_not_execute():
