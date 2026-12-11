@@ -14,9 +14,17 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 import aegis_core.redaction_patterns as redaction_patterns
+from aegis_cli import cli
 from aegis_cli.hooks import pretool, runtime
 from aegis_cli.hooks.safety import log_gate_event, run_safety_gate
-from tests.unit.cli.test_hook_run import RecordingHookStdin, STDIN_DECODE_CASES, stdin_reader_variants
+from tests.unit.cli.test_hook_run import (
+    HOOK_STDIN_CONTROLS,
+    HOOK_STDIN_EDGES,
+    RecordingHookStdin,
+    assert_hook_stdin_read,
+    hook_stdin_edge,
+    hook_stdin_reader_control,
+)
 
 
 _KEY_PREFIX = "AK" + "IA"
@@ -405,78 +413,78 @@ def test_safety_gate_logs_an_empty_command_for_non_string_payload(tmp_path: Path
     assert (row["command"], row["decision"], row["reason"]) == ("", "BLOCKED", reason)
 
 
-@STDIN_DECODE_CASES
-def test_stdin_size_guard_precedes_every_decode_spelling(tmp_path, capsys, monkeypatch, decode, suffix):
-    (tmp_path / ".aegis").mkdir()
-    args = SimpleNamespace(hook_action="safety-gate", workspace=str(tmp_path), cmd=None)
-    body = json.dumps({"toolCall": {"args": {"CommandLine": "echo boundary"}}}).encode("utf-8")
-    limit = len(body)
-    data = body + suffix
-    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
-    product, early_decode, decoded_stdin = stdin_reader_variants(runtime, decode)
-    reason = "Unable to parse command — requesting confirmation"
-    if suffix:
-        decision = {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}
-        record = {"command": "", "decision": "BLOCKED", "reason": reason}
-    else:
-        decision = {"decision": "allow"}
-        record = {"command": "echo boundary", "decision": "ALLOWED"}
-
-    for calls, reader in enumerate((product, early_decode), start=1):
-        monkeypatch.setattr(pretool, "read_hook_payload", reader)
-        with RecordingHookStdin(data) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
-            monkeypatch.setattr(runtime, "sys", SimpleNamespace(stdin=stdin))
-            assert runtime.run_hook(args) == 0
-            assert stream.read_sizes == [limit + 1]
-        out, err = capsys.readouterr()
-        assert (json.loads(out), err) == (decision, "")
-        rows = _rows(tmp_path)
-        assert len(rows) == calls
-        assert rows[-1] == dict(record, timestamp=rows[-1]["timestamp"])
-        assert decoded_stdin == ([] if calls == 1 else [data.decode("utf-8", "replace")])
+_UNPARSEABLE_STDIN_REASON = "Unable to parse command — requesting confirmation"
+_DESTRUCTIVE_STDIN_REASON = "Force push detected — destructive-ops mandate requires confirmation"
 
 
-def test_manual_gate_bounds_stdin_and_preserves_its_decision_and_log(tmp_path, capsys, monkeypatch):
-    (tmp_path / ".aegis").mkdir()
-    args = SimpleNamespace(hook_action="safety-gate", workspace=str(tmp_path), cmd=None)
-    limit = 128
-    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
-    reason = "Unable to parse command — requesting confirmation"
-    refusal = {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}
+@pytest.fixture
+def check_safety_gate_stdin(entry, tmp_path, capsys, monkeypatch):
+    (tmp_path / ".aegis" / "rules").mkdir(parents=True)
     expected_row_count = count(1)
 
-    def check(stdin, command, decision):
-        monkeypatch.setattr(runtime, "sys", SimpleNamespace(stdin=stdin))
-        assert runtime.run_hook(args) == 0
+    def check(stdin, command, reason=None, *, explicit=None, budget=None):
+        streams = SimpleNamespace(stdin=stdin, stdout=sys.stdout, stderr=sys.stderr)
+        monkeypatch.setattr(runtime, "sys", streams)
+        if entry == "registered":
+            monkeypatch.setattr(cli, "sys", streams)
+            argv = ["--workspace", str(tmp_path), "hook", "safety-gate"]
+            if explicit is not None:
+                argv.extend(["--cmd", explicit])
+            code = cli.main(argv)
+        else:
+            args = SimpleNamespace(hook_action="safety-gate", workspace=str(tmp_path), cmd=explicit)
+            code = runtime.run_hook(args)
+
+        if budget is not None:
+            assert_hook_stdin_read(stdin.buffer, *budget)
+        decision = {"decision": "allow"}
+        if reason is not None:
+            decision = {"decision": "force_ask", "reason": f"🛡️ Safety Gate: {reason}"}
         out, err = capsys.readouterr()
-        assert (json.loads(out), err) == (decision, "")
+        assert (code, out, err) == (0, json.dumps(decision) + "\n", ""), "unexpected stdin decision"
         rows = _rows(tmp_path)
         assert len(rows) == next(expected_row_count), "every invocation must append one audit row"
         row = rows[-1]
         expected = {"timestamp": row["timestamp"], "command": command, "decision": "ALLOWED"}
-        if decision == refusal:
+        if reason is not None:
             expected.update(decision="BLOCKED", reason=reason)
         assert row == expected
 
-    def body(command):
-        return json.dumps({"toolCall": {"args": {"CommandLine": command}}}, ensure_ascii=False).encode("utf-8")
+    return check
 
-    ascii_json = body("echo ascii")
+
+def _safety_gate_stdin_body(command):
+    return json.dumps({"toolCall": {"args": {"CommandLine": command}}}, ensure_ascii=False).encode("utf-8")
+
+
+def _check_safety_gate_payload(check, data, limit, command, reason=None):
+    with RecordingHookStdin(data) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
+        check(stdin, command, reason, budget=(limit, len(data)))
+        if not data:
+            assert stream.decode_calls == []
+
+
+@pytest.mark.parametrize("entry", ["direct", "registered"])
+def test_manual_gate_bounds_stdin_and_preserves_its_decision_and_log(check_safety_gate_stdin, monkeypatch):
+    check = check_safety_gate_stdin
+    refusal = _UNPARSEABLE_STDIN_REASON
+    limit = 128
+    ascii_json = _safety_gate_stdin_body("echo ascii")
     cases = [
-        (ascii_json, "echo ascii"),
-        (body("echo café"), "echo café"),
-        (ascii_json[:-1], ""),
-        (ascii_json.replace(b"ascii", b"\xff"), ""),
+        (ascii_json, "echo ascii", None),
+        (_safety_gate_stdin_body("echo café"), "echo café", None),
+        (ascii_json[:-1], "", refusal),
+        (ascii_json.replace(b"ascii", b"\xff"), "", refusal),
+        (_safety_gate_stdin_body("git push --force"), "git push --force", _DESTRUCTIVE_STDIN_REASON),
     ]
-    allow = {"decision": "allow"}
+    _check_safety_gate_payload(check, b"", pretool.MAX_PAYLOAD_BYTES, "", refusal)
+
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
     for size in (limit + 1, limit - 1, limit, limit + 100):
-        for data, command in cases:
-            with RecordingHookStdin(data.ljust(size)) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
-                valid = size <= limit and bool(command)
-                check(stdin, command if valid else "", allow if valid else refusal)
-                assert stdin.buffer.tell() == min(size, limit + 1)
-                if size > limit:
-                    assert stream.read_sizes == [limit + 1], "oversized stdin must use one bounded read"
+        for data, command, reason in cases:
+            if size > limit:
+                command, reason = "", refusal
+            _check_safety_gate_payload(check, data.ljust(size), limit, command, reason)
 
     unreadable = io.BytesIO()
     unreadable.close()
@@ -492,16 +500,40 @@ def test_manual_gate_bounds_stdin_and_preserves_its_decision_and_log(tmp_path, c
     check(pending, "", refusal)
     check(SimpleNamespace(isatty=lambda: False), "", refusal)
     with io.TextIOWrapper(io.BytesIO(ascii_json), encoding="utf-8") as stdin:
-        check(stdin, "echo ascii", allow)
+        check(stdin, "echo ascii")
         stdin.seek(0)
-        args.cmd = "echo explicit"
-        check(stdin, args.cmd, allow)
+        check(stdin, "echo explicit", explicit="echo explicit")
         assert stdin.buffer.tell() == 0
 
     def unexpected_stdin_access():
         pytest.fail("an explicit command must skip stdin")
 
-    check(SimpleNamespace(isatty=unexpected_stdin_access, buffer=unreadable), args.cmd, allow)
+    check(SimpleNamespace(isatty=unexpected_stdin_access, buffer=unreadable), "echo explicit", explicit="echo explicit")
+
+
+@pytest.mark.parametrize("case", HOOK_STDIN_EDGES)
+@pytest.mark.parametrize("entry", ["direct", "registered"])
+def test_safety_gate_stdin_uses_original_byte_budget(check_safety_gate_stdin, monkeypatch, case):
+    body = _safety_gate_stdin_body("echo marker")
+    data, limit, accepted = hook_stdin_edge(case, body)
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    # The manual gate decodes strict UTF-8, so a BOM also fails at the exact cap.
+    if accepted and case != "bom-exact":
+        _check_safety_gate_payload(check_safety_gate_stdin, data, limit, "echo marker")
+    else:
+        _check_safety_gate_payload(check_safety_gate_stdin, data, limit, "", _UNPARSEABLE_STDIN_REASON)
+
+
+@pytest.mark.parametrize("control, failure", HOOK_STDIN_CONTROLS)
+@pytest.mark.parametrize("entry", ["direct", "registered"])
+def test_safety_gate_stdin_witness_rejects_decorated_reader(check_safety_gate_stdin, monkeypatch, control, failure):
+    data, limit, _ = hook_stdin_edge("bom-over", _safety_gate_stdin_body("echo marker"))
+    if control in ("unbounded", "iterate"):
+        data += b" extra bytes"
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    monkeypatch.setattr(pretool, "read_hook_payload", hook_stdin_reader_control(pretool.read_hook_payload, control))
+    with pytest.raises(AssertionError, match=failure):
+        _check_safety_gate_payload(check_safety_gate_stdin, data, limit, "", _UNPARSEABLE_STDIN_REASON)
 
 
 @pytest.mark.parametrize("kwargs", [

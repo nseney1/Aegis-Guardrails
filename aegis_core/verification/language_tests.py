@@ -37,6 +37,7 @@ from aegis_core.verification.test_outcomes import (
 
 _DEFAULTS = {"go": ("go", "test", "-json", "-count=1", "-run", "{filters}", "{packages}"),
              "rust": ("cargo", "test", "--offline", "--locked", "--no-fail-fast", "--color", "never")}
+_DEADLINE_ERRORS = frozenset({"deadline_exceeded"})
 
 
 _Unavailable = RuntimeUnavailable
@@ -62,6 +63,7 @@ class LanguageTestPlan:
     cargo_target: str | None = None
     reason: str | None = None
     detail: str = ""
+    shared_deadline_exceeded: bool = False
 
     @property
     def available(self) -> bool:
@@ -216,6 +218,11 @@ def _unavailable(plan: LanguageTestPlan, reason: str, detail: str = "", outcome:
     return replace(result, **{field: getattr(result, field) | {message}})
 
 
+def _expired(plan: LanguageTestPlan) -> RunOutcome:
+    return RunOutcome(plan.language, "repo-runner" if plan.language == "ts" else "aegis", 124, timed_out=True,
+                      incomplete_errors=_DEADLINE_ERRORS)
+
+
 def run_language_snapshot(plan: LanguageTestPlan, snapshot: Path, workspace: Path, scratch: Path,
                           *, deadline: float | None = None) -> RunOutcome:
     """Execute at most one test command, retaining full output and every parser error.
@@ -224,21 +231,22 @@ def run_language_snapshot(plan: LanguageTestPlan, snapshot: Path, workspace: Pat
     monotonic deadline. No snapshot retry or per-test subprocess is started.
     TS dependencies use POSIX symlinks or Windows junctions; link failures are explicit.
     """
+    if plan.shared_deadline_exceeded:
+        return _expired(plan)
     if not plan.available:
         return _unavailable(plan, plan.reason, plan.detail)
-    snapshot, workspace, scratch = Path(snapshot).resolve(), Path(workspace).resolve(), Path(scratch).resolve()
-    if (str(workspace) != plan.workspace or not _outside(snapshot, workspace) or not _outside(scratch, workspace)
-            or not _outside(workspace, snapshot) or not _outside(scratch, snapshot) or not _outside(snapshot, scratch)):
-        return _unavailable(plan, "test_ids_unmapped", "snapshot, scratch or plan workspace mismatch")
-    if any(not is_within(snapshot / file, snapshot, unresolvable=False) or not (snapshot / file).is_file()
-           for file in plan.files):
-        return _unavailable(plan, "test_ids_unmapped", "selected test file missing or outside snapshot")
-    timeout = min(plan.timeout_s, deadline - time.monotonic()) if deadline is not None else plan.timeout_s
-    if timeout <= 0:
-        return RunOutcome(plan.language, "repo-runner" if plan.language == "ts" else "aegis", 124, timed_out=True,
-                          incomplete_errors=frozenset({"deadline_exceeded"}))
     outcome = None
     try:
+        snapshot, workspace, scratch = Path(snapshot).resolve(), Path(workspace).resolve(), Path(scratch).resolve()
+        if (str(workspace) != plan.workspace or not _outside(snapshot, workspace) or not _outside(scratch, workspace)
+                or not _outside(workspace, snapshot) or not _outside(scratch, snapshot) or not _outside(snapshot, scratch)):
+            raise _Unavailable("test_ids_unmapped", "snapshot, scratch or plan workspace mismatch")
+        if any(not is_within(snapshot / file, snapshot, unresolvable=False) or not (snapshot / file).is_file()
+               for file in plan.files):
+            raise _Unavailable("test_ids_unmapped", "selected test file missing or outside snapshot")
+        timeout = min(plan.timeout_s, deadline - time.monotonic()) if deadline is not None else plan.timeout_s
+        if timeout <= 0:
+            return _expired(plan)
         _fresh(scratch)
         env = language_runtime_environment(LanguageRuntime(plan.language, plan.command, plan.parent_caches,
             plan.rust_toolchain, plan.cargo_target), scratch)
@@ -250,11 +258,10 @@ def run_language_snapshot(plan: LanguageTestPlan, snapshot: Path, workspace: Pat
         with _dependencies(snapshot, workspace, plan.language == "ts"):
             timeout = min(plan.timeout_s, deadline - time.monotonic()) if deadline is not None else plan.timeout_s
             if timeout <= 0:
-                return RunOutcome(plan.language, "repo-runner" if plan.language == "ts" else "aegis", 124, timed_out=True,
-                                  incomplete_errors=frozenset({"deadline_exceeded"}))
+                return _expired(plan)
             status = testexec.run_tests(command, snapshot, env, timeout, scratch / "unused-pytest.xml", output)
-            deadline_errors = frozenset({"deadline_exceeded"} if status.timed_out and deadline is not None
-                                        and timeout < plan.timeout_s else ())
+            deadline_errors = (_DEADLINE_ERRORS if status.timed_out and deadline is not None
+                               and timeout < plan.timeout_s else frozenset())
             outcome = RunOutcome(plan.language, "repo-runner" if plan.language == "ts" else "aegis",
                                  status.exit, status.timed_out, incomplete_errors=deadline_errors)
             text = _read(output)
@@ -281,9 +288,10 @@ def run_language_snapshot(plan: LanguageTestPlan, snapshot: Path, workspace: Pat
             if deadline_errors:
                 outcome = replace(outcome, incomplete_errors=outcome.incomplete_errors | deadline_errors)
         return outcome
-    except _Unavailable as exc:
-        return _unavailable(plan, exc.reason, exc.detail, outcome)
-    except OSError as exc:
-        return _unavailable(plan, "execution_failed", str(exc), outcome)
-    except ValueError as exc:
-        return _unavailable(plan, "tests_runner_not_configured", str(exc), outcome)
+    except (_Unavailable, OSError, ValueError) as exc:
+        if outcome is None and deadline is not None and deadline <= time.monotonic():
+            return _expired(plan)
+        if isinstance(exc, _Unavailable):
+            return _unavailable(plan, exc.reason, exc.detail, outcome)
+        reason = "execution_failed" if isinstance(exc, OSError) else "tests_runner_not_configured"
+        return _unavailable(plan, reason, str(exc), outcome)
