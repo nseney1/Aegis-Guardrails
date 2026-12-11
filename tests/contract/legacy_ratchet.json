@@ -1159,7 +1159,7 @@
     "aegis_cli/cli.py": {
       "reason": "STRIP-LEGACY-2 (f6 lease): remove retained layout constant and _migratable checks, then remove dead refuse_unmigrated_v3 and unconverted_rule_files calls, including their doctor_base.py setup/fix callers; keep the v4 maintenance command.",
       "counts": {
-        "soma": 6,
+        "soma": 0,
         "cell": 0,
         "genome": 0,
         "enzyme": 0,
@@ -1207,7 +1207,7 @@
         "telomere": 0,
         "chloroplast": 0,
         "plasmodesmata": 0,
-        "immune": 1,
+        "immune": 0,
         "phylogeny": 0,
         "mitosis": 0,
         "apoptosis": 0,
@@ -1339,8 +1339,8 @@
     "docs/reference.md": {
       "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
       "counts": {
-        "soma": 3,
-        "cell": 1,
+        "soma": 0,
+        "cell": 0,
         "genome": 0,
         "enzyme": 0,
         "wall": 0,
@@ -1351,7 +1351,7 @@
         "telomere": 0,
         "chloroplast": 0,
         "plasmodesmata": 0,
-        "immune": 1,
+        "immune": 0,
         "phylogeny": 0,
         "mitosis": 0,
         "apoptosis": 0,
@@ -1411,8 +1411,8 @@
     "tests/contract/cli_tree.json": {
       "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
       "counts": {
-        "soma": 3,
-        "cell": 1,
+        "soma": 0,
+        "cell": 0,
         "genome": 0,
         "enzyme": 0,
         "wall": 0,
@@ -1423,7 +1423,7 @@
         "telomere": 0,
         "chloroplast": 0,
         "plasmodesmata": 0,
-        "immune": 1,
+        "immune": 0,
         "phylogeny": 0,
         "mitosis": 0,
         "apoptosis": 0,
@@ -1555,7 +1555,7 @@
     "tests/unit/core/test_v3_zero_legacy_invariants.py": {
       "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
       "counts": {
-        "soma": 2,
+        "soma": 0,
         "cell": 0,
         "genome": 0,
         "enzyme": 0,
@@ -1563,7 +1563,7 @@
         "membrane": 0,
         "vacuole": 0,
         "organ": 0,
-        "organelle": 1,
+        "organelle": 0,
         "telomere": 0,
         "chloroplast": 0,
         "plasmodesmata": 0,
@@ -1639,7 +1639,7 @@
         "telomere": 0,
         "chloroplast": 0,
         "plasmodesmata": 0,
-        "immune": 2,
+        "immune": 0,
         "phylogeny": 0,
         "mitosis": 0,
         "apoptosis": 0,
@@ -1807,8 +1807,8 @@
     "aegis_cli/migrate.py": {
       "reason": "STRIP-LEGACY-2: round 5b preserves migrate help at tip bytes so cli_tree.json and docs/reference.md stay unchanged; remove aegis migrate after MC-2 owns both generated artifacts.",
       "counts": {
-        "soma": 4,
-        "cell": 3,
+        "soma": 0,
+        "cell": 0,
         "genome": 0,
         "enzyme": 0,
         "wall": 0,
@@ -1907,6 +1907,7 @@
         "- Breaking: aegis_cli.hooks.management.SOMA_HOOK_FORMAT was removed with retired workspace support.",
         "- Breaking: aegis_cli.init.SOMA_HOOK_FORMAT was removed with retired workspace support.",
         "- Breaking: aegis_core.verification.checkpoint_checks.LEGACY_SOMA_DIRNAME was removed with retired workspace support.",
+        "- Breaking: aegis_cli.cli.LEGACY_SOMA_DIRNAME was removed with retired workspace support.",
         "- Breaking: aegis_core.workspace.discovery.LEGACY_SOMA_UPGRADE_MSG was removed with retired workspace support."
       ],
       "reason": "Only owner-requested Unreleased Breaking lines containing the tracked vocabulary; unrelated Breaking lines need no exemption."
