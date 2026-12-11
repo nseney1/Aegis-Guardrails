@@ -2280,6 +2280,48 @@ def test_review_verification_is_a_public_facade_over_bounded_retention():
     assert refused.kept == [] and refused.count == 1
 
 
+@pytest.mark.parametrize("keyword", ["proved", "validated"])
+def test_overflow_observation_rejects_validation_bypasses(keyword):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(0, render, lambda text: True)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.observe_past_cap("has\nnewline", **{keyword: True})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+@pytest.mark.parametrize(("keyword", "value", "limit"), [
+    pytest.param("validated", True, 0, id="validated"),
+    pytest.param("rendered", "shown", 1, id="rendered"),
+])
+def test_problem_add_rejects_prerendering_keywords(keyword, value, limit):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(limit, render, lambda text: False)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.add("has\nnewline", **{keyword: value})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+def test_prerendered_problem_counts_without_rerendering():
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def unexpected(_text):
+        pytest.fail("Pre-rendered insertion must not call rendering or proof")
+
+    prefix = files.ProblemPrefix(1, unexpected, unexpected)
+    prefix.add_rendered("first mode", "shown first")
+    assert prefix.kept == ["shown first"] and prefix.count == 1
+    prefix.add_rendered("second mode", "shown second")
+    assert prefix.kept == ["shown first"] and prefix.count == 2
+
+
 def test_problem_cap_keeps_order_total_and_the_entry_limit(monkeypatch, tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
@@ -2368,6 +2410,74 @@ def test_scaffold_summary_precedes_modes_and_proved_lines_skip_render(monkeypatc
     assert ".git is missing" not in calls
     assert "candidate is writable" not in calls
     assert any(text.startswith("candidate/") and text.endswith(" is writable") for text in calls)
+
+
+def test_verify_bounds_scaffold_output_and_refuses_late_multiline_names(monkeypatch, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    for side in ("base", "candidate"):
+        (out / side).mkdir()
+    for name in ("changes.diff", "commits.txt", "base.files.jsonl", "candidate.files.jsonl"):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "base": {"commit": "a" * 40, "listing_sha256": empty},
+        "candidate": {"commit": "b" * 40, "listing_sha256": empty},
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o555, 0o444)
+    assert review_copy.verify(str(out))[0] == 0
+
+    scaffold.chmod(0o755)
+    modes = [scaffold / "diagnostic-a", scaffold / "diagnostic-b"]
+    for path in modes:
+        path.write_bytes(b"extra")
+    problems = [".git changed", ".git is writable", *[f".git/{path.name} is writable" for path in modes]]
+
+    for cap in (5, 4, 3, 1):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        status, body = review_copy.verify(str(out))
+        assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+        assert body["problems"] == problems[:cap]
+
+    late = scaffold / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    before = _snapshot(out)
+    fds = _fds() if Path("/proc/self/fd").exists() else None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(review_copy.verify, str(out)) for _ in range(2)]
+        results = [check.result(timeout=10) for check in checks]
+    for status, body in results:
+        assert (status, body["code"]) == (2, "multiline_field")
+        assert "diagnostic-z" not in json.dumps(body)
+    assert _snapshot(out) == before
+
+    late.unlink()
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+    assert body["problems"] == problems[:1]
+
+    candidate = out / "candidate"
+    candidate.chmod(0o755)
+    late = candidate / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"]) == (2, "multiline_field")
+    assert "diagnostic-z" not in json.dumps(body)
+    late.unlink()
+    candidate.chmod(0o555)
+    for path in modes:
+        path.unlink()
+    scaffold.chmod(0o555)
+    assert review_copy.verify(str(out))[0] == 0
+    if fds is not None:
+        assert _fds() == fds
 
 
 def test_late_multiline_refusal_survives_the_cap_and_retries_clean(monkeypatch, tmp_path):
