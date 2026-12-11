@@ -432,6 +432,148 @@ def test_window_threshold_order_refuses_at_the_window_and_user_conflicts_are_ign
     assert preference["reason"] == "threshold preferences conflict with repository"
 
 
+def test_user_capacity_preference_requires_valid_repository_windows():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    base = "model_settings.capacity.primary"
+    target = base + ".thresholds.hold_pct"
+    preference = "model_settings.capacity.codex-cli.thresholds.hold_pct"
+    window_error = (
+        "capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
+        base + ".window_thresholds.7d", "repo", "/".join(profile.REPO_PATH), 1,
+    )
+
+    def repository(hold):
+        return {"model_settings": {"capacity": {"primary": {
+            "thresholds": {"hold_pct": hold}, "window_thresholds": {"7d": {"route_pct": 90}},
+        }}}}
+
+    def user_preference(hold):
+        return {"model_settings": {"capacity": {"codex-cli": {"thresholds": {"hold_pct": hold}}}}}
+
+    def refusal(repo, user=None):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, user=user)
+        error = refused.value
+        return (str(error), error.path, error.layer, error.file, error.exit_code)
+
+    invalid, valid, user = repository(80), repository(92), user_preference(95)
+    before = json.dumps((invalid, valid, user))
+    assert refusal(invalid) == window_error
+    assert refusal(valid, user_preference(101)) == (
+        "value out of range: " + preference, preference, "user", "~/" + "/".join(profile.USER_PATH), 1,
+    )
+    ignored = profile.resolve(repo=valid, user=user_preference(80))["values"]
+    assert (ignored[target]["value"], ignored[target]["layer"]) == (92, "repo")
+    assert ignored["user." + preference]["status"] == "ignored"
+    assert ignored["user." + preference]["reason"] == "threshold preferences conflict with repository"
+
+    gate = Barrier(2, timeout=5)
+
+    def resolve_invalid():
+        gate.wait()
+        for _ in range(2):
+            assert refusal(invalid, user) == window_error
+
+    def resolve_valid():
+        gate.wait()
+        resolved = profile.resolve(repo=valid, user=user)
+        assert profile.resolve(repo=valid, user=user) == resolved
+        values = resolved["values"]
+        assert resolved["profile"]["model_settings"]["capacity"]["primary"]["thresholds"]["hold_pct"] == 95
+        assert values[target] == {
+            "value": 95, "layer": "user", "frozen_at_run_start": True, "path": target.split("."),
+        }
+        assert values["user." + preference] == {
+            "value": 95, "layer": "user", "frozen_at_run_start": True, "status": "applied",
+            "reason": "bound by registered host kind", "applied_to": [target],
+            "applied_paths": [target.split(".")], "path": ["user", *preference.split(".")],
+        }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        invalid_result = pool.submit(resolve_invalid)
+        valid_result = pool.submit(resolve_valid)
+        invalid_result.result(timeout=10)
+        valid_result.result(timeout=10)
+    assert json.dumps((invalid, valid, user)) == before
+
+
+def test_repository_refusal_survives_user_and_flag_overlays():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    def runners(cpus):
+        return {"run_config": {"runners": {"custom": {"cpus": cpus}}}}
+
+    def threshold(hold):
+        return {"model_settings": {"capacity": {"primary": {"thresholds": {"hold_pct": hold}}}}}
+
+    def window(hold):
+        document = threshold(hold)
+        document["model_settings"]["capacity"]["primary"]["window_thresholds"] = {"7d": {"route_pct": 90}}
+        return document
+
+    def refusal(repo, **layers):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, **layers)
+        error = refused.value
+        return str(error), error.path, error.layer, error.file, error.exit_code
+
+    repo_file = "/".join(profile.REPO_PATH)
+    user_file = "~/" + "/".join(profile.USER_PATH)
+    gate = {"policy": {"gates": [{"name": "full", "runner": "custom", "selector": "whole", "must_pass": True}]}}
+    valid_gate = {**gate, **runners(2)}
+    custom_runner, raised_threshold = runners(3), threshold(95)
+    invalid_window, valid_window = window(80), window(92)
+    documents = (gate, valid_gate, custom_runner, invalid_window, valid_window, raised_threshold)
+    before = json.dumps(documents)
+    concurrent = Barrier(2, timeout=5)
+
+    def runner_overlays():
+        baseline = refusal(gate)
+        assert baseline == ("gate references undeclared runner", None, "repo", repo_file, 1)
+        concurrent.wait()
+        for _ in range(2):
+            assert refusal(gate, user=custom_runner) == baseline
+            assert refusal(gate, flags=custom_runner) == baseline
+            result = profile.resolve(repo=valid_gate, user=custom_runner)
+            assert result["profile"]["run_config"]["runners"]["custom"]["cpus"] == 3
+            path = "run_config.runners.custom.cpus"
+            assert result["values"][path] == {
+                "value": 3, "layer": "user", "frozen_at_run_start": True, "path": path.split("."),
+            }
+            assert refusal(valid_gate, user=runners(0)) == ("value out of range: " + path, path, "user", user_file, 1)
+
+    def threshold_overlays():
+        base = "model_settings.capacity.primary"
+        path = base + ".thresholds.hold_pct"
+        baseline = refusal(invalid_window)
+        assert baseline == (
+            "capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
+            base + ".window_thresholds.7d", "repo", repo_file, 1,
+        )
+        concurrent.wait()
+        for _ in range(2):
+            assert refusal(invalid_window, flags=raised_threshold) == baseline
+            assert refusal(invalid_window, user=custom_runner, flags=raised_threshold) == baseline
+            result = profile.resolve(repo=valid_window, user=custom_runner, flags=raised_threshold)
+            assert result["profile"]["model_settings"]["capacity"]["primary"]["thresholds"]["hold_pct"] == 95
+            assert result["values"][path] == {
+                "value": 95, "layer": "flags", "frozen_at_run_start": True, "path": path.split("."),
+            }
+            assert refusal(valid_window, user=custom_runner, flags=threshold(85)) == (
+                baseline[0], baseline[1], "flags", "<command-line>", 1,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runner_result = pool.submit(runner_overlays)
+        threshold_result = pool.submit(threshold_overlays)
+        runner_result.result(timeout=10)
+        threshold_result.result(timeout=10)
+    assert json.dumps(documents) == before
+
+
 def test_window_thresholds_refuse_an_oversized_map_first():
     path = "model_settings.capacity.primary.window_thresholds"
     with pytest.raises(profile.ProfileError, match="^profile object size limit exceeded$") as refused:
@@ -439,6 +581,84 @@ def test_window_thresholds_refuse_an_oversized_map_first():
             "window_thresholds": {str(i): None for i in range(9)}}}}})
     assert refused.value.exit_code == 1
     assert refused.value.path == path
+
+
+def test_capacity_policy_concurrent_resolution_keeps_overlay_provenance():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    defaults = {"hold_pct": 99, "route_pct": 95, "flex_route_pct": 80}
+    assert profile.resolve()["profile"]["model_settings"]["capacity"] == {}
+    assert profile.CAPACITY_DEFAULTS == profile.capacity_thresholds({}) == defaults
+    assert profile.capacity_thresholds({}, window="2d") == defaults
+
+    entry = {"thresholds": {"hold_pct": 92, "route_pct": 79, "flex_route_pct": 74},
+             "window_thresholds": {"7d": {"route_pct": 87}, "3h": {"hold_pct": 62}}}
+    repo = {"model_settings": {"capacity": {"primary": entry}}}
+    before = json.dumps(repo)
+    base = "model_settings.capacity.primary.thresholds.hold_pct"
+    barrier = Barrier(2, timeout=5)
+
+    def resolve_preference(preference):
+        user = {"model_settings": {"capacity": {"codex-cli": {"thresholds": {"hold_pct": preference}}}}}
+        barrier.wait()
+        resolved = profile.resolve(repo=repo, user=user)
+        assert profile.resolve(repo=repo, user=user) == resolved
+        profile.validate_resolved(resolved)
+        capacity = resolved["profile"]["model_settings"]["capacity"]["primary"]
+        assert profile.capacity_thresholds(capacity, window="3h") == dict.fromkeys(defaults, 62)
+        thresholds = profile.capacity_thresholds(capacity, window="7d")
+        assert (thresholds["route_pct"], thresholds["flex_route_pct"]) == (87, 74)
+        record = resolved["values"]["user.model_settings.capacity.codex-cli.thresholds.hold_pct"]
+        return thresholds["hold_pct"], resolved["values"][base]["layer"], record["status"], record["reason"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(resolve_preference, (90, 84))) == [
+            (90, "user", "applied", "bound by registered host kind"),
+            (92, "repo", "ignored", "threshold preferences conflict with repository"),
+        ]
+    assert json.dumps(repo) == before
+
+
+def test_capacity_policy_neutral_repository_refusal_order_and_retry(tmp_path):
+    root = _landing_git_root(tmp_path / "forest", initial_branch="field/canopy")
+    assert (root / ".git" / "HEAD").read_bytes() == b"ref: refs/heads/field/canopy\n"
+    assert profile.load(root, user_root=root)["profile"]["model_settings"]["capacity"] == {}
+
+    base = "model_settings.capacity.canopy"
+    entry = {"thresholds": {"hold_pct": 93},
+             "window_thresholds": {"7d": {"hold_pct": 72, "route_pct": 74},
+                                   "12h": {"hold_pct": 67, "route_pct": 69}}}
+    repo = {"version": 1, "policy": {"landing": {"target_branch": "field/canopy"}},
+            "model_settings": {"hosts": {"canopy": {"kind": "codex-cli"}}, "capacity": {"canopy": entry}}}
+    target = root.joinpath(*profile.REPO_PATH)
+    target.parent.mkdir(mode=0o700, parents=True)
+
+    for host_thresholds, field in [({"hold_pct": 93}, "window_thresholds.12h"),
+                                   ({"hold_pct": 93, "route_pct": 94}, "thresholds")]:
+        entry["thresholds"] = host_thresholds
+        raw = json.dumps(repo).encode("utf-8")
+        target.write_bytes(raw)
+        for _ in range(2):
+            with pytest.raises(profile.ProfileError) as refused:
+                profile.load(root, user_root=root)
+            error = refused.value
+            assert (str(error), error.exit_code, error.layer, error.file, error.path) == (
+                "capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
+                1, "repo", str(target), base + "." + field)
+            assert target.read_bytes() == raw
+
+    entry.update(thresholds={"hold_pct": 93}, window_thresholds={"12h": {"hold_pct": 67}})
+    raw = json.dumps(repo).encode("utf-8")
+    target.write_bytes(raw)
+    loaded = profile.load(root, user_root=root)
+    assert loaded == profile.load(root, user_root=root)
+    assert loaded["profile"]["policy"]["landing"]["target_branch"] == "field/canopy"
+    assert loaded["values"][base + ".thresholds.hold_pct"]["layer"] == "repo"
+    capacity = loaded["profile"]["model_settings"]["capacity"]["canopy"]
+    assert profile.capacity_thresholds(capacity) == {"hold_pct": 93, "route_pct": 93, "flex_route_pct": 80}
+    assert profile.capacity_thresholds(capacity, window="12h") == {"hold_pct": 67, "route_pct": 67, "flex_route_pct": 67}
+    assert target.read_bytes() == raw
 
 
 def test_redaction_after_canonicalization_before_truncation():
@@ -2292,7 +2512,7 @@ def test_two_unrelated_profiles_resolve_landing_policy():
     assert "required_legs" not in profile.resolve()["profile"]["policy"]["landing"]
 
 
-def _landing_git_root(path):
+def _landing_git_root(path, *, initial_branch=None):
     import os
     from pathlib import Path
     import shutil
@@ -2305,7 +2525,8 @@ def _landing_git_root(path):
     root.mkdir()
     env = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-    git(root, "init", "-q", env=env)
+    branch_option = ("-b", initial_branch) if initial_branch is not None else ()
+    git(root, "init", "-q", *branch_option, env=env)
     assert Path(git(root, "rev-parse", "--show-toplevel", env=env).decode().strip()).resolve() == root
     return root
 

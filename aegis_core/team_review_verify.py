@@ -63,25 +63,25 @@ def _file_problem(dir_fd, name, expected, prefix, host):
         prefix.add(name + " changed", proved=True)
 
 
-def _listing_rows(dir_fd, side, expected, prefix, host):
+def _listing_digests(dir_fd, side, expected, prefix, host):
     name = side + ".files.jsonl"
     info = host.stat_leaf(dir_fd, name)
     if info is None or not stat.S_ISREG(info.st_mode):
         suffix = " became a symlink" if info and stat.S_ISLNK(info.st_mode) else " is missing"
         prefix.add(name + suffix, proved=True)
-        return []
+        return {}
     try:
         fd = host.open_readonly(name, dir_fd)
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             prefix.add(name + " became a symlink", proved=True)
-            return []
+            return {}
         raise
     with host.held(fd):
         info = host.file_fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             prefix.add(name + " is missing", proved=True)
-            return []
+            return {}
         if info.st_size > host.max_listing_bytes:
             raise host.refusal("limit_exceeded")
         raw = b"".join(host.read_chunks(fd, info.st_size))
@@ -91,7 +91,15 @@ def _listing_rows(dir_fd, side, expected, prefix, host):
         limit = 6 * host.max_path_bytes + host.max_header_bytes
         if sum(1 for line in host.records(raw, b"\n", limit) if line) > host.max_entries:
             raise host.refusal("limit_exceeded")
-        return [strict_json(line.decode("ascii")) for line in host.records(raw, b"\n", limit) if line]
+        digests = {}
+        for line in host.records(raw, b"\n", limit):
+            if not line:
+                continue
+            row = strict_json(line.decode("ascii"))
+            if type(row) is dict and type(row.get("path")) is str and type(row.get("sha256")) is str:
+                digests[row["path"]] = row["sha256"]
+            del row
+        return digests
     except (UnicodeError, ValueError):
         raise host.refusal("manifest_shape") from None
 
@@ -125,9 +133,7 @@ def _walk_files(dir_fd, side, relative_prefix, expected, prefix, seen, depth, ho
 
 
 def _side_problems(dir_fd, side, expected_listing, prefix, host):
-    rows = _listing_rows(dir_fd, side, expected_listing, prefix, host)
-    expected = {row["path"]: row["sha256"] for row in rows
-                if type(row) is dict and type(row.get("path")) is str and type(row.get("sha256")) is str}
+    expected = _listing_digests(dir_fd, side, expected_listing, prefix, host)
     info = host.stat_leaf(dir_fd, side)
     if info is not None and stat.S_ISLNK(info.st_mode):
         prefix.add(side + " became a symlink", proved=True)

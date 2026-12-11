@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from tests.integration.test_hierarchy_mailbox import ROOT, git, invoke, message, pilot, readiness  # noqa: F401
+from tests.integration.test_hierarchy_mailbox_mcp import exchange, payload
 
 
 HANDOFF = ROOT / "tools" / "hierarchy_handoff.py"
@@ -446,6 +447,88 @@ def test_a_busy_mailbox_is_reported_and_a_rerun_does_not_advance_finished_endpoi
     assert second["entries"][0]["acknowledge"] == first["entries"][0]["acknowledge"]
     for root, _ in roots:
         assert invoke(root, "status")["bindings"][root.parent.name + "/front-door"]["generation"] == 2
+
+
+def test_mixed_handoff_retry_acknowledges_only_the_verified_pending_binding(tmp_path, roots):
+    ready_root, _ = roots[0]
+    pending_root, brief = roots[1]
+    stale_root, _ = roots[2]
+    for identifier in ("first-note", "second-note"):
+        invoke(pending_root, "publish", message("beta/orchestrator", "beta/front-door", identifier=identifier))
+
+    spec = spec_for(roots)
+    ready_entry, pending_entry, stale_entry = spec["entries"]
+    failed_entry = {"root": str(pending_root), "endpoint": "beta/lane/none"}
+    spec["entries"] = [ready_entry, failed_entry, pending_entry, pending_entry, stale_entry]
+    first = handoff(tmp_path, spec, 3)
+    ready_request = first["entries"][0]["acknowledge"]
+    invoke(ready_root, "inbox", endpoint=ready_request["endpoint"], include_briefs=True)
+    assert invoke(ready_root, "ack-handoff", ready_request)["ready"] is True
+    ready_receipt = ready_root / "bindings" / "alpha" / "front-door" / "000002.ack"
+    original_receipt = ready_receipt.read_bytes()
+    assert json.loads(original_receipt) == ready_request
+
+    retry = handoff(tmp_path, spec, 3)
+    ready, failed, pending, duplicate, stale = retry["entries"]
+    assert retry["ok"] is False
+    assert failed == {**failed_entry, "ok": False, "error": "unknown endpoint: beta/lane/none"}
+    assert ready["ok"] and ready["already_bound"] and ready["ready"]
+    assert ready["acknowledge"] == ready_request
+    ready_view = invoke(ready_root, "inbox", endpoint=ready["endpoint"], binding_only=True)
+    assert ready_view["binding"]["ready"] is True
+    assert pending["ok"] and pending["already_bound"] and pending["ready"] is False
+    assert stale["ok"] and stale["already_bound"] and stale["ready"] is False
+    request = pending["acknowledge"]
+    assert pending["root"] == duplicate["root"] == str(pending_root)
+    assert duplicate["ok"] and duplicate["ready"] is False and duplicate["acknowledge"] == request
+
+    # Another handoff can supersede a pending result before the successor reads it.
+    handoff(tmp_path, {**spec, "host": "host-three", "entries": [stale_entry]}, 0)
+    stale_request = stale["acknowledge"]
+    stale_view = invoke(stale_root, "inbox", endpoint=stale_request["endpoint"], binding_only=True)
+    assert stale_view["binding"]["host"] == "host-three" != retry["host"]
+    assert stale_view["binding"]["generation"] == stale_request["generation"] + 1
+    assert invoke(stale_root, "ack-handoff", stale_request, ok=False) == {
+        "error": "handoff acknowledgment does not match binding"}
+    assert invoke(stale_root, "serve", ok=False, endpoint=stale_request["endpoint"], host=retry["host"],
+                  session=stale_request["session"], generation=stale_request["generation"]) == {
+        "error": "stale or mismatched sender binding"}
+
+    endpoint = request["endpoint"]
+    cli_view = invoke(pending_root, "inbox", endpoint=endpoint, binding_only=True)
+    identity = {"endpoint": endpoint, "host": retry["host"], "session": request["session"],
+                "generation": request["generation"]}
+    view = payload(exchange(pending_root, [("mailbox_inbox", {"binding_only": True})], **identity)[-1])
+    assert view == cli_view
+    binding = view["binding"]
+    assert binding["host"] == retry["host"]
+    assert {key: binding[key] for key in request} == request
+    assert binding["ready"] is False
+    assert view["checkpoint_briefs"] == [{**brief, "ok": True}]
+    assert view["messages_total"] == 2 and "messages" not in view
+
+    options = {"include_briefs": True, "limit": 1}
+    page = payload(exchange(pending_root, [("mailbox_inbox", options)], **identity)[-1])
+    assert page["binding"]["checkpoint"] == binding["checkpoint"]
+    assert page["checkpoint_briefs"] == [{**brief, "text": "Owner intent.\n"}]
+    assert len(page["messages"]) == 1 and page["remaining"] == 1
+    next_page = payload(exchange(pending_root, [
+        ("mailbox_inbox", {**options, "after_message_id": page["next_after"]})], **identity)[-1])
+    assert len(next_page["messages"]) == 1 and next_page["remaining"] == 0
+    assert next_page["next_after"] is None
+    assert {row["message"]["message_id"] for row in page["messages"] + next_page["messages"]} == {
+        "first-note", "second-note"}
+
+    assert set(tmp_path.glob("*/mailbox/bindings/**/*.ack")) == {ready_receipt}
+    acknowledged = payload(exchange(pending_root, [
+        ("mailbox_ack_handoff", {"checkpoint_sha256": request["checkpoint_sha256"]})], **identity)[-1])
+    assert acknowledged["ready"] is True
+    after = invoke(pending_root, "inbox", endpoint=duplicate["endpoint"], binding_only=True)
+    assert after["binding"] == {**binding, "ready": True}
+    pending_receipt = pending_root / "bindings" / "beta" / "front-door" / "000002.ack"
+    assert set(tmp_path.glob("*/mailbox/bindings/**/*.ack")) == {ready_receipt, pending_receipt}
+    assert json.loads(pending_receipt.read_bytes()) == request
+    assert ready_receipt.read_bytes() == original_receipt
 
 
 @pytest.mark.parametrize("change,error", [
