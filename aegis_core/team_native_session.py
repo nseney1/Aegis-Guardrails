@@ -6,6 +6,7 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext, suppress
 
+from aegis_core import team_decision_envelope as decision_envelope
 from aegis_core.team_mailbox_primitives import SLUG
 from aegis_core.team_native_authority import HostAuthority, LIVE_SCHEMA, fields, require, same_data, sha, uint
 from aegis_core.team_native_keys import LIVE_KEY, NATIVE_IDENTITIES as native_identities
@@ -17,11 +18,6 @@ _NS = 10**9
 _ACTOR_FIELDS = ("role", "generation", "profile_sha256", "runtime_profile_sha256",
                  "actor_started_monotonic_ns", "actor_deadline_monotonic_ns")
 _CORRELATION = ("actor_cid", "rpc_id", "thread_id", "turn_id", "call_id", "namespace", "tool", "event_id")
-_TARGET = ("event_id", "request_id", "request_sha256")
-_COMMAND_FIELDS = frozenset((*_TARGET, "decision", "reason"))
-_RESULT_FIELDS = frozenset((*_TARGET, "schema", "state", "effect", "code", "reason", "receipt", "native_qualified"))
-_EFFECTS = {"recorded": "canonical_decision", "recovered": "none", "refused": "none", "unknown": "possible"}
-_NEXT_ACTION = "Reconcile original canonical evidence before retrying."
 _UNKNOWN = "canonical decision outcome is unresolved"
 _BAD_FRAME = "invalid host protocol frame"
 _ADMISSION_TIMEOUT = "original appserver deadline expired"
@@ -488,8 +484,9 @@ def _slug(value):
 
 
 def _matches_command(command, original):
-    return (type(command) is dict and len(command) == len(_COMMAND_FIELDS)
-            and all(type(key) is str for key in command) and command.keys() == _COMMAND_FIELDS
+    command_fields = decision_envelope.COMMAND_FIELDS
+    return (type(command) is dict and len(command) == len(command_fields)
+            and all(type(key) is str for key in command) and command.keys() == command_fields
             and same_data(command, original))
 
 
@@ -511,19 +508,20 @@ class _DecisionCompletion(_NonTransferable):
 
 def _check_decision_result(result, command):
     code = "PROVIDER_OUTCOME_UNKNOWN"
-    require(type(result) is dict and len(result) in (len(_RESULT_FIELDS), len(_RESULT_FIELDS) + 1), code)
-    fields(result, _RESULT_FIELDS | ({"next_action"} if "next_action" in result else set()), code)
+    result_fields, effects = decision_envelope.RESULT_FIELDS, decision_envelope.STATE_EFFECTS
+    require(type(result) is dict and len(result) in (len(result_fields), len(result_fields) + 1), code)
+    fields(result, result_fields | ({"next_action"} if "next_action" in result else set()), code)
     state = result["state"]
-    require(type(state) is str and state in _EFFECTS and result["effect"] == _EFFECTS[state]
-            and result["schema"] == "aegis.protected-decision-commit/v1"
+    require(type(state) is str and state in effects and result["effect"] == effects[state]
+            and result["schema"] == decision_envelope.RESULT_SCHEMA
             and result["native_qualified"] is False and _text(result["reason"], 1024)
-            and all(same_data(result[key], command[key]) for key in _TARGET), code)
+            and all(same_data(result[key], command[key]) for key in decision_envelope.CORRELATION_FIELDS), code)
     if state in ("recorded", "recovered"):
         receipt = result["receipt"]
-        fields(receipt, {"event_id", "sequence", "event_sha256", "execution_enabled"}, code)
+        fields(receipt, decision_envelope.RECEIPT_FIELDS, code)
         require(result["code"] is None and "next_action" not in result
                 and receipt["event_id"] == command["event_id"] and uint(receipt["sequence"])
                 and sha(receipt["event_sha256"]) and receipt["execution_enabled"] is False, code)
     else:
         require(result["receipt"] is None and _text(result["code"], 256)
-                and result.get("next_action", _NEXT_ACTION) == _NEXT_ACTION, code)
+                and result.get("next_action", decision_envelope.NEXT_ACTION) == decision_envelope.NEXT_ACTION, code)

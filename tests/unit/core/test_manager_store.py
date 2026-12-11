@@ -9,11 +9,16 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+from aegis_core import manager_store as audit_store
+from aegis_core import storage_confined
 from aegis_core.manager_policy import ManagerError
 from aegis_core.manager_store import MAX_AUDIT_BYTES, MAX_ROW_BYTES, ManagerStore, in_git_worktree, resolve_placement_path
 from tests.conftest import symlink_or_skip
@@ -191,6 +196,84 @@ def test_append_replays_identical_chain_after_restart(tmp_path):
         assert root.stat().st_mode & 0o777 == 0o700
         assert (root / "audit.jsonl").stat().st_mode & 0o777 == 0o600
         assert (root / "audit.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_append_stamps_manager_events_in_the_verified_chain(tmp_path_factory, monkeypatch):
+    root = tmp_path_factory.mktemp("manager-clock").resolve() / "audit"
+    # Isolate placement policy from the append test, including sandboxes where
+    # pytest cannot create a directory outside a checkout.
+    monkeypatch.setattr(audit_store, "in_git_worktree", lambda path: False)
+    store = ManagerStore(root)
+    first = store.append({"kind": "decision", "decision_ref": "a" * 64})
+    second = store.append({"kind": "outcome", "request": {"decision_ref": first["decision_ref"]}})
+    for row, field in ((first, "served_at"), (second, "reported_at")):
+        assert datetime.fromisoformat(row[field]).tzinfo == timezone.utc
+        assert row["hash"] == hashlib.sha256(_encoded({key: value for key, value in row.items() if key != "hash"})).hexdigest()
+        with pytest.raises(ManagerError, match="^invalid_event$"):
+            store.append({"kind": row["kind"], field: "2000-01-01T00:00:00.000000+00:00"})
+    assert store.read() == [first, second]
+    audit = root / "audit.jsonl"
+    raw = audit.read_bytes()
+    audit.write_bytes(raw.replace(first["served_at"].encode("ascii"), b"2000-01-01T00:00:00.000000+00:00", 1))
+    with pytest.raises(ManagerError, match="^audit_corrupt$"):
+        store.read(lock=False)
+
+    for bad in ("2026-11-30T00:00:00.000000-01:00", "2026-11-31T00:00:00.000000+00:00",
+                "2000-01-01T00:00:00.00000\n+00:00", None):
+        body = {**first, "served_at": bad}
+        del body["hash"]
+        body["hash"] = hashlib.sha256(_encoded(body)).hexdigest()
+        audit.write_bytes(_encoded(body) + b"\n")
+        with pytest.raises(ManagerError, match="^audit_corrupt$"):
+            store.read(lock=False)
+
+
+def test_lock_free_read_does_not_open_a_lock_on_read_only_store(tmp_path, monkeypatch):
+    store = ManagerStore(tmp_path / "audit")
+    row = store.append({"kind": "init"})
+    lock = store.root / "audit.lock"
+    lock.unlink()
+
+    def refuse_write(*args, **kwargs):
+        raise OSError(errno.EROFS, "read-only audit store")
+
+    monkeypatch.setattr(audit_store, "storage", SimpleNamespace(file_lock=refuse_write))
+    assert store.read(lock=False) == [row]
+    assert not lock.exists()
+
+
+def test_lock_free_read_uses_verified_prefix_while_transaction_holds_lock(tmp_path):
+    store = ManagerStore(tmp_path / "audit")
+    row = store.append({"kind": "init"})
+    entered, release = Event(), Event()
+
+    def finish(rows):
+        assert rows == [row]
+        entered.set()
+        assert release.wait(timeout=10)
+        return {"kind": "decision"}, None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(store.transaction, finish)
+        try:
+            assert entered.wait(timeout=5)
+            assert store.read(lock=False) == [row]
+            assert not writer.done()
+        finally:
+            release.set()
+        writer.result(timeout=10)
+    assert [item["kind"] for item in store.read(lock=False)] == ["init", "decision"]
+
+
+def test_lock_free_read_refuses_without_posix_descriptor_probe(tmp_path_factory, monkeypatch):
+    root = tmp_path_factory.mktemp("manager-unsupported").resolve() / "audit"
+    store = ManagerStore(root)
+    monkeypatch.setattr(audit_store, "in_git_worktree", lambda path: False)
+    monkeypatch.setattr(audit_store, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(os), "supports_dir_fd": set()}))
+    with pytest.raises(ManagerError, match="^unsafe_store$"):
+        store.read(lock=False)
+    assert not root.exists()
 
 
 def test_transactions_return_result_and_can_decline_append(tmp_path):
