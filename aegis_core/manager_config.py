@@ -54,13 +54,16 @@ def public_file(value, *, private=False):
     path = _path(value)
     try:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
-                raise ManagerError("unsafe_config")
-            if private and os.name == "posix" and info.st_mode & 0o077:
-                raise ManagerError("unsafe_config")
-            return stream.read(65537)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                    raise ManagerError("unsafe_config")
+                if private and os.name == "posix" and info.st_mode & 0o077:
+                    raise ManagerError("unsafe_config")
+                return stream.read(65537)
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise ManagerError("config_unavailable") from exc
 

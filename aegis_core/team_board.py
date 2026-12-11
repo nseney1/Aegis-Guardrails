@@ -53,7 +53,7 @@ ACCESS = ("read", "post")
 # One answer for forbidden and missing, so a refusal says nothing about what exists.
 NOT_AVAILABLE = "that channel or post is not available to this endpoint"
 CLOSING = ("resolved", "withdrawn")
-EVENT_NAME = re.compile(r"(\d{8})\.json")
+EVENT_NAME = re.compile(r"([0-9]{8})\.json")
 PENDING_EVENT_NAME = re.compile(r"\.pending-[0-9a-f]{32}")
 # Newline and tab stay. C0, DEL, C1 and bidirectional overrides can hide or reorder text for a reader.
 FORBIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]")
@@ -284,7 +284,7 @@ def board_operation(write=False):
 
 @validation
 def initialize(path, *, clock, roles, hosts, caller_role):
-    """Create a complete board or roll back only entries created by this call."""
+    """Claim a new board root exclusively and roll back only this call's entries."""
     require(isinstance(roles, RoleTables) and callable(clock) and type(hosts) is dict and bool(hosts))
     roles.authorize(caller_role, "initialize")
     require(mailbox_storage.descriptor_supported(), reason="unsupported_platform")
@@ -296,7 +296,7 @@ def initialize(path, *, clock, roles, hosts, caller_role):
     event["digest"] = event_digest(event)
     with Store.from_parent(path.parent) as store, store.creation("mailbox"), store.evidence_transaction():
         require(not store.exists(path), reason="exists")
-        with store.directory(path, create=True, undo=[]) as root, ExitStack() as stack:
+        with store.directory(path, create=True, exclusive=True, undo=[]) as root, ExitStack() as stack:
             for name in ("content", "positions", "events"):
                 undo = []
                 fd = stack.enter_context(store.directory(path / name, create=True, undo=undo, parent=root))
@@ -410,27 +410,22 @@ class Board:
         return state
 
     def _reap_stale_pending(self, parent):
-        """Unlink exact staging names before they count. The write lock excludes a live publisher."""
-        require(type(parent) is int, reason="unsafe_path")
-        names = []
-        seen = 0
-        with os.scandir(parent) as scanned:
-            for entry in scanned:
-                seen += 1
-                require(seen <= MAX_RECORDS, reason="too_large")
-                name = entry.name
-                if type(name) is not str or len(name) > 41:
+        """Check event capacity under the write lock, with a fresh census after cleanup."""
+        count, names, valid_names = self.store.append_inventory(
+            parent, raw_limit=MAX_RECORDS, record_pattern=EVENT_NAME)
+        if names:
+            require(valid_names)
+            for name in names:
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except FileNotFoundError:
                     continue
-                if PENDING_EVENT_NAME.fullmatch(name) is None:
-                    continue
-                names.append(name)
-        for name in names:
-            try:
-                os.unlink(name, dir_fd=parent)
-            except FileNotFoundError:
-                continue
+            count, _, valid_names = self.store.append_inventory(
+                parent, raw_limit=MAX_RECORDS + 1, record_pattern=EVENT_NAME)
+        require(count < MAX_RECORDS, reason="too_large")
+        require(valid_names)
 
-    def _append(self, state, kind, data, *, undo=None):
+    def _prepare_append(self, state, kind, data):
         require(state.seq < MAX_RECORDS, reason="too_large")
         event = {"schema": SCHEMA, "seq": state.seq + 1, "at": self.timestamp(), "kind": kind,
                  "data": data, "prev": self.calls.previous}
@@ -439,14 +434,17 @@ class Board:
         raw = encoded(event) + b"\n"
         path = self.events / ("%08d.json" % event["seq"])
         require(self.calls.history_bytes + len(raw) <= MAX_HISTORY_BYTES, reason="too_large")
-        parent = self.calls.directories[self.events]
-        self._reap_stale_pending(parent)
-        require(len(self.store.entries(self.events, parent=parent)) < MAX_RECORDS,
-                reason="too_large")
+        self._reap_stale_pending(self.calls.directories[self.events])
+        return event, path, raw
+
+    def _publish_append(self, event, path, raw, *, undo=None):
         undo = self.calls.event_undo if undo is None else undo
         self.store.publish(path, raw, parent=self.calls.directories[self.events], undo=undo)
         self.calls.previous = hashlib.sha256(raw).hexdigest()
         return event
+
+    def _append(self, state, kind, data, *, undo=None):
+        return self._publish_append(*self._prepare_append(state, kind, data), undo=undo)
 
     @board_operation(write=True)
     def configure(self, kind, request):
@@ -688,11 +686,13 @@ class Board:
         undo = []
         with self.store.directory(self.content, undo=undo,
                                   parent=self.calls.directories[self.content], held=True) as parent:
-            if self.store.exists(path, parent=parent):
+            has_content = self.store.exists(path, parent=parent)
+            if has_content:
                 require(self.store.read(path, parent=parent) == raw, reason="exists")
-            else:
+            append = self._prepare_append(state, "post", data)
+            if not has_content:
                 self.store.publish(path, raw, parent=parent, undo=undo)
-            self._append(state, "post", data)
+            self._publish_append(*append)
             return {**self.view(state, state.posts[data["post_id"]], self.now()), "replayed": False}
 
     @board_operation(write=True)

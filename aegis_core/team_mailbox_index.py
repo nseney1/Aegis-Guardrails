@@ -1,6 +1,7 @@
 """Read-only mailbox index over the injected TA-1a mailbox and store.
 
 The shadow default compares against the product mailbox, never a tools import.
+ShadowReader exposes the authoritative read for explicit router replay.
 This service registers no adapter and changes no legacy host-plan behavior.
 Each instance serializes memo publication; separate instances share no cache.
 """
@@ -16,7 +17,7 @@ from aegis_core.team_mailbox_primitives import (
 from aegis_core.team_mailbox_index_scan import Evidence, scan_history
 from aegis_core.team_mailbox_service import operation
 
-__all__ = ["Index", "compare"]
+__all__ = ["Index", "ShadowReader", "compare"]
 
 
 class _InboxView:
@@ -123,6 +124,43 @@ class Index:
     def evidence_stats(self):
         with self._guard:
             return self._evidence.stats()
+
+
+class ShadowReader:
+    """Serialize explicit router reads and report unavailable index observation."""
+
+    def __init__(self, mailbox):
+        require(isinstance(mailbox, Mailbox))
+        self._mailbox = mailbox
+        self._guard = RLock()
+        self._last_divergence = []
+
+    @property
+    def mode(self):
+        return "shadow"
+
+    @property
+    def last_divergence(self):
+        with self._guard:
+            return deepcopy(self._last_divergence)
+
+    @property
+    def content_changed(self):
+        return []
+
+    def _read(self, key, *, entire):
+        with self._guard:
+            self._last_divergence = []
+            history = self._mailbox.messages()
+            pinned = history if entire else history.get(key)
+            self._last_divergence = [{"kind": "mailbox_index_error", "text": "shadow index read failed"}]
+            return pinned
+
+    def messages(self):
+        return self._read(None, entire=True)
+
+    def get(self, message_id):
+        return self._read(message_id, entire=False)
 
 
 def _differences(left, right):

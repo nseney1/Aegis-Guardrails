@@ -96,6 +96,46 @@ def test_config_symlink_loop_is_unsafe(tmp_path):
     assert list(tmp_path.iterdir()) == [loop]
 
 
+def test_public_file_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_bytes(b"config")
+    signers = tmp_path / "signers"
+    signers.write_bytes(b"signers")
+    real_os = manager_config.os
+    failed = []
+    closed = []
+
+    def wrap(fd, *args, **kwargs):
+        if not failed:
+            failed.append(fd)
+            assert manager_config.public_file(signers) == b"signers"
+            real_os.fstat(fd)
+            raise OSError(errno.EIO, "simulated stream wrapping failure")
+        return real_os.fdopen(fd, *args, **kwargs)
+
+    def close(fd):
+        closed.append(fd)
+        real_os.close(fd)
+
+    monkeypatch.setattr(manager_config, "os", SimpleNamespace(**{**vars(real_os), "fdopen": wrap, "close": close}))
+
+    try:
+        with pytest.raises(ManagerError, match="^config_unavailable$"):
+            manager_config.public_file(config)
+        [failed_fd] = failed
+        with pytest.raises(OSError) as error:
+            real_os.fstat(failed_fd)
+        assert error.value.errno == errno.EBADF
+        assert closed.count(failed_fd) == 1
+    finally:
+        if failed and failed[0] not in closed:
+            real_os.close(failed[0])
+
+    assert manager_config.public_file(config) == b"config"
+    with pytest.raises(ManagerError, match="^config_unavailable$"):
+        manager_config.public_file(tmp_path / "missing")
+
+
 def test_benign_external_symlink_prefix_prepares(manager_root):
     control = manager_root / "control"
     control.mkdir()

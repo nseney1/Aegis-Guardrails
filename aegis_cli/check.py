@@ -87,30 +87,24 @@ def _record_conflict(args: argparse.Namespace) -> str:
     return next(iter(_given(args, _NOT_WITH_RECORD)), "")
 
 
-def _test_refusal(tests: dict) -> str:
-    """Explain the TestsRun evidence predicate, including legacy/global receipts."""
-    if tests.get("timed_out"):
-        return "timeout"
-    if not tests.get("complete", True):
-        return "incomplete_report"
-    if tests.get("failed", 0):
-        return "failed_tests"
-    if not tests.get("passed", 0):
-        return "no_tests_passed"
-    return "nonzero_exit" if tests.get("exit", 0) else ""
-
-
 def _record_components(row: dict, *, failing: bool):
     """Select failures before advisory notes without copying omitted entries."""
+    from aegis_core.witness_status import assess_test_receipt, assess_test_run, receipt_suites
+
     tests = row.get("tests")
-    if tests and failing:
-        languages = tests.get("languages")
-        if languages:
-            for language in languages:
-                if not language.get("evidence"):
-                    yield "tests", language
-        elif _test_refusal(tests):
+    if tests is not None and failing:
+        if isinstance(tests, dict) and "languages" in tests:
+            shown = False
+            for language in receipt_suites(tests):
+                if assess_test_run(language, suite=True).reason:
+                    yield "tests", language if isinstance(language, dict) else {"reason": "incomplete_report"}
+                    shown = True
+            if not shown and assess_test_receipt(tests).reason:
+                yield "tests", {"reason": "incomplete_report"}
+        elif isinstance(tests, dict) and assess_test_run(tests).reason:
             yield "tests", tests
+        elif not isinstance(tests, dict):
+            yield "tests", {"reason": "incomplete_report"}
     for evidence in row.get("layer1", {}).get("evidence", ()):
         if (not evidence.get("verdict")) == failing and (failing or evidence.get("reason")):
             yield "Layer 1", evidence
@@ -140,18 +134,24 @@ def _record_config_hint(reason: str, language: str = "", *, detail: str = "", in
 
 
 def _record_component_text(kind: str, component: dict) -> str:
+    from aegis_core.witness_status import assess_test_run
+
     reason = component.get("reason", "")
+    if not isinstance(reason, str):
+        reason = "" if kind == "Layer 1" else "incomplete_report"
     if kind == "Layer 1":
         tool = _receipt_text(component.get("tool", "unknown"), identifier=True)
         target = _receipt_text(component.get("target", ""), identifier=True)
         config = _record_config_hint(reason)
         return f"Layer 1: {tool} ({target}): {_receipt_text(reason) or 'finding'}{config}"
-    language = component.get("language", "")
+    language = component.get("language")
+    language = language if isinstance(language, str) else ""
     label = f"tests[{_receipt_text(language, 40)}]" if language else "tests"
     if language == "python" or reason in ("", "ok", "failed_tests", "no_tests_passed"):
-        reason = _test_refusal(component) or "unavailable"
+        reason = assess_test_run(component, suite="language" in component).reason or "unavailable"
+    incomplete_errors = component.get("incomplete_errors")
     config = _record_config_hint(reason, language, detail=component.get("detail", ""),
-                                 incomplete_errors=component.get("incomplete_errors", ()))
+                                 incomplete_errors=incomplete_errors if isinstance(incomplete_errors, (list, tuple)) else ())
     detail = _receipt_text(component.get("detail", ""), 160)
     return f"{label}: {_receipt_text(reason, 80)}{config}" + (f"; {detail}" if detail else "")
 
@@ -159,7 +159,13 @@ def _record_component_text(kind: str, component: dict) -> str:
 def _print_record_receipt(row: dict) -> None:
     """Keep successful receipts concise; bound failure detail to eight single-line rows."""
     tests = row.get("tests")
-    detail = f", tests {tests['passed']} passed, {tests['failed']} failed" if tests else ", Layer 1 only"
+    detail = ", Layer 1 only"
+    if tests is not None:
+        counts = (tests.get("passed"), tests.get("failed")) if isinstance(tests, dict) else (None, None)
+        if all(type(count) is int and count >= 0 and count.bit_length() <= 64 for count in counts):
+            detail = f", tests {counts[0]} passed, {counts[1]} failed"
+        else:
+            detail = ", test counts unavailable"
     print(f"recorded: tree {row['tree'][:12]} {'passed' if row['passed'] else 'FAILED'}{detail}"
           + ("; protected paths changed: no credit until approved" if row["protected_changed"] else ""))
     if row["passed"]:
@@ -186,6 +192,8 @@ def _run_record(args: argparse.Namespace) -> int:
     from aegis_cli import sanitize_display
     from aegis_cli.verify import _resolve_git_cwd, _wants_json
     from aegis_core import checkrun
+    from aegis_core.credit import approval_lookup, landed_lookup, project_credits
+    from aegis_core.witness_status import check_qualification, qualification_line
 
     clash = _record_conflict(args)
     if clash:
@@ -199,11 +207,20 @@ def _run_record(args: argparse.Namespace) -> int:
         return 1
     outcome = checkrun.record(root, tests=bool(getattr(args, "tests", False)), base=getattr(args, "base", None))
     row = outcome.row or {}
+
+    def project_snapshot(view):
+        landed = landed_lookup(root)
+        return project_credits(root, view=view, landed=landed), landed
+
+    qualification = check_qualification(root, outcome.status, row,
+                                        project_snapshot=project_snapshot, approval_lookup=approval_lookup)
     if use_json:
         document = primitives.envelope("aegis check --record", {"workspace": str(root), "tree": row.get("tree"),
                                                               "base": row.get("base")})
         document.update(status=outcome.status, witness=row.get("witness"), reason=outcome.reason, check=row or None,
                         tree=outcome.binding.as_dict() if outcome.binding else None)
+        if qualification:
+            document["qualification"] = qualification
         print(json.dumps(document, indent=2))
     elif outcome.status == "recorded":
         _print_record_receipt(row)
@@ -212,6 +229,11 @@ def _run_record(args: argparse.Namespace) -> int:
     else:
         print(clip_rendered_text(f"{outcome.status}: {_receipt_text(outcome.reason, _RECORD_FIELD_MAX_CHARS)}", 300),
               file=sys.stderr)
+    if qualification and not use_json:
+        if outcome.status == "recorded" and qualification.get("check") != row["id"]:
+            print(f"  Recorded check {row['id']}.")
+        print(f"  {qualification_line(qualification)}",
+              file=sys.stdout if outcome.status == "recorded" else sys.stderr)
     if outcome.status != "recorded":
         return 1
     return 0 if row.get("passed") else 1

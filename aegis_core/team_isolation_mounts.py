@@ -568,14 +568,33 @@ def _mount_operation_context(*, home, observed, owner_uid, private_gids=(), owne
 
 
 def _mount_ancestor_identities(paths, identities):
-    """Group observed mount ancestors by identity within one access domain."""
-    ancestors = {ancestor for path in paths for ancestor in (path, *path.parents)}
+    """Index each identity by mount position and observed ancestor spelling."""
     by_identity = {}
-    for ancestor in ancestors:
-        identity = identities.get(str(ancestor))
-        if identity is not None:
-            by_identity.setdefault(identity, set()).add(ancestor)
+    for index, path in enumerate(paths):
+        for ancestor in (path, *path.parents):
+            name = str(ancestor)
+            identity = identities.get(name)
+            if identity is not None:
+                mounts = by_identity.setdefault(identity, {})
+                # Multiple spellings guarantee a distinct match with any opposite mount in this bucket.
+                mounts[index] = None if index in mounts else name
     return by_identity
+
+
+def _mount_alias_candidates(writable_paths, read_only_paths, identities):
+    writable = _mount_ancestor_identities(writable_paths, identities)
+    read_only = _mount_ancestor_identities(read_only_paths, identities)
+    candidates = set()
+    for identity in writable.keys() & read_only.keys():
+        by_ancestor = {}
+        for right, ancestor in read_only[identity].items():
+            by_ancestor.setdefault(ancestor, []).append(right)
+        for left, ancestor in writable[identity].items():
+            for right_ancestor, mounts in by_ancestor.items():
+                # A shared lexical ancestor alone cannot introduce a new overlap.
+                if ancestor is None or ancestor != right_ancestor:
+                    candidates.update((left, right) for right in mounts)
+    return sorted(candidates)
 
 
 def _enforce_mount_policy(rows, observed, identities, protected, *, owner_uid, private_gids, qualified):
@@ -593,16 +612,10 @@ def _enforce_mount_policy(rows, observed, identities, protected, *, owner_uid, p
     # mount_rows checked lexical overlap. Distinct paths can only alias through a repeated identity.
     if not all(paths.values()) or len(set(identities.values())) == len(identities):
         return rows
-    writable = _mount_ancestor_identities(paths[True], identities)
-    read_only = _mount_ancestor_identities(paths[False], identities)
-    # A shared lexical ancestor alone cannot create a new suffix overlap.
-    if not any(len(writable[key]) > 1 or writable[key] != read_only[key]
-               for key in writable.keys() & read_only.keys()):
-        return rows
     # Compare the suffixes from matching ancestors, including confirmed missing tails.
-    for left in paths[True]:
-        for right in paths[False]:
-            require(not aliases_overlap(left, right, identities), "mount_overlap")
+    writable, read_only = paths[True], paths[False]
+    for left, right in _mount_alias_candidates(writable, read_only, identities):
+        require(not aliases_overlap(writable[left], read_only[right], identities), "mount_overlap")
     return rows
 
 

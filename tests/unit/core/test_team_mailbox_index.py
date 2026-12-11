@@ -11,6 +11,7 @@ from conftest import symlink_or_skip
 from aegis_core import team_mailbox_index as core
 from aegis_core import team_mailbox_index_scan as scan
 from aegis_core import team_mailbox_store as store_module
+from aegis_core.team_mailbox import Mailbox
 from tests.unit.core.test_team_mailbox import (  # noqa: F401
     populated, request, snapshot, refusal, mailbox, owner_plane,
 )
@@ -283,3 +284,190 @@ def test_restore_a_cannot_erase_returned_b_coverage_gap(tmp_path, monkeypatch, m
             assert index.get("one") == record
         assert_coverage_gap(index.verify())
         assert index.verify() == []
+
+
+SHADOW_ERROR = [{"kind": "mailbox_index_error", "text": "shadow index read failed"}]
+
+
+@pytest.mark.parametrize("surface,key", [
+    ("messages", None), ("get", "one"), ("get", "missing"), ("get", "missing/id"), ("get", None),
+], ids=["messages", "present", "missing", "literal-key", "none"])
+@pytest.mark.parametrize("change", ["bytes", "manifest"])
+def test_router_shadow_authority_only(tmp_path, monkeypatch, surface, key, change):
+    root, box = seed(tmp_path)
+    with box:
+        histories, refreshes, attempts = [], [], []
+        pinned_read, store_read = box.messages, box.store.read
+        manifest = root / "manifest.json"
+        original_manifest = manifest.read_bytes()
+
+        def read_store(path, **kwargs):
+            if path == manifest:
+                refreshes.append(path)
+            return store_read(path, **kwargs)
+
+        def capture():
+            assert reader.last_divergence == []
+            assert reader.content_changed == []
+            history = pinned_read()
+            histories.append(history)
+            if change == "manifest" and len(histories) == 2:
+                manifest.write_bytes(b"invalid manifest")
+            return history
+
+        def observe(*args, **kwargs):
+            attempts.append(True)
+            raise RuntimeError("secondary observer ran")
+
+        monkeypatch.setattr(core, "Index", observe)
+        monkeypatch.setattr(core, "scan_history", observe)
+        reader = core.ShadowReader(box)
+        assert reader.mode == "shadow"
+        with pytest.raises(AttributeError):
+            reader.mode = "indexed"
+        box.messages = capture
+        box.store.read = read_store
+        read = reader.messages if surface == "messages" else lambda: reader.get(key)
+
+        try:
+            for count in (1, 2):
+                before = snapshot(root)
+                actual = read()
+                assert len(histories) == len(refreshes) == count
+                history = histories[-1]
+                assert actual is (history if surface == "messages" else history.get(key))
+                assert attempts == []
+                assert reader.last_divergence == SHADOW_ERROR
+                returned = reader.last_divergence
+                returned[0].clear()
+                assert reader.last_divergence == SHADOW_ERROR
+                changes = reader.content_changed
+                changes.append({"kind": "fixture"})
+                assert reader.content_changed == []
+                if change == "manifest" and count == 2:
+                    before["manifest.json"] = b"invalid manifest"
+                assert snapshot(root) == before
+                if change == "bytes" and count == 1:
+                    record = Path(history["one"]["path"])
+                    original = record.read_bytes()
+                    edited = original.replace(b"---\n{", b"---\n{ ", 1)
+                    assert edited != original
+                    record.write_bytes(edited)
+        finally:
+            manifest.write_bytes(original_manifest)
+
+
+@pytest.mark.parametrize("surface", ["messages", "get", "unhashable"])
+def test_router_shadow_authority_refusal(tmp_path, monkeypatch, surface):
+    root, box = seed(tmp_path)
+    with box:
+        reader = core.ShadowReader(box)
+        pinned = box.messages
+        history = reader.messages()
+        assert reader.last_divergence == SHADOW_ERROR
+        path = Path(history["one"]["path"])
+        original = path.read_bytes()
+        path.write_bytes(b"malformed mailbox record")
+        with refusal("invalid_record") as expected:
+            pinned()
+        calls, attempts = [], []
+
+        def capture():
+            calls.append(True)
+            assert reader.last_divergence == []
+            assert reader.content_changed == []
+            return pinned()
+
+        def observe(*args, **kwargs):
+            attempts.append(True)
+            raise RuntimeError("secondary observer ran")
+
+        box.messages = capture
+        monkeypatch.setattr(core, "Index", observe)
+        monkeypatch.setattr(core, "scan_history", observe)
+        key = [] if surface == "unhashable" else "one"
+        read = reader.messages if surface == "messages" else lambda: reader.get(key)
+        before = snapshot(root)
+        with refusal("invalid_record") as actual:
+            read()
+        assert actual.value.as_dict() == expected.value.as_dict()
+        assert calls == [True]
+        assert attempts == []
+        assert reader.last_divergence == reader.content_changed == []
+        assert snapshot(root) == before
+
+        path.write_bytes(original)
+        key = "one"
+        assert read() == (history if surface == "messages" else history["one"])
+        assert calls == [True, True]
+        assert attempts == []
+        assert reader.last_divergence == SHADOW_ERROR
+        assert reader.content_changed == []
+
+
+class CapturedMailbox(Mailbox):
+    def __init__(self, read):
+        self.read = read
+
+    def messages(self):
+        return self.read()
+
+
+def test_router_shadow_lookup_order_without_descriptors(monkeypatch):
+    history = {"known": {"message": {"body": "pinned fixture"}}}
+    events = []
+
+    def capture():
+        events.append("pinned")
+        return history
+
+    def observe(*args, **kwargs):
+        events.append("observer")
+        raise RuntimeError("secondary observer ran")
+
+    monkeypatch.setattr(store_module, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(core, "Index", observe)
+    monkeypatch.setattr(core, "scan_history", observe)
+    reader = core.ShadowReader(CapturedMailbox(capture))
+
+    assert reader.messages() is history
+    assert reader.last_divergence == SHADOW_ERROR
+    with pytest.raises(TypeError, match="^unhashable type: 'list'$"):
+        reader.get([])
+    assert reader.last_divergence == reader.content_changed == []
+    assert reader.get("known") is history["known"]
+    assert reader.last_divergence == SHADOW_ERROR
+    assert events == ["pinned", "pinned", "pinned"]
+
+
+def test_router_shadow_serializes_shared_reader():
+    history = {"one": {"message": {"body": "pinned fixture"}}}
+    entered, release, second_started = Event(), Event(), Event()
+    events = []
+
+    def capture():
+        events.append("enter")
+        if len(events) == 1:
+            entered.set()
+            assert release.wait(timeout=5), "first authoritative read timed out"
+        events.append("return")
+        return history
+
+    def lookup():
+        second_started.set()
+        return reader.get("one")
+
+    reader = core.ShadowReader(CapturedMailbox(capture))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reader.messages)
+        try:
+            assert entered.wait(timeout=5)
+            second = pool.submit(lookup)
+            assert second_started.wait(timeout=5)
+        finally:
+            release.set()
+        assert first.result(timeout=5) is history
+        assert second.result(timeout=5) is history["one"]
+    assert events == ["enter", "return", "enter", "return"]
+    assert reader.last_divergence == SHADOW_ERROR
+    assert reader.content_changed == []

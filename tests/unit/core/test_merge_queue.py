@@ -903,6 +903,17 @@ def refusal_of(code, action):
     return caught.value
 
 
+def _refuse_restore_cycle(action):
+    with pytest.raises(mq.QueueRefused) as caught:
+        action()
+    assert caught.value.code == "state_unavailable"
+    assert str(caught.value) == mq.REFUSALS["state_unavailable"]
+    assert caught.value.next_action == {
+        "actor": "custodian",
+        "command": "reconcile durable queue dependencies before restarting",
+    }
+
+
 def _withdrawal_entry(lane, head, **changes):
     reviews = changes.pop("reviews", None)
     if reviews is None:
@@ -2509,7 +2520,8 @@ def test_enqueue_cycle_refuses_and_open_prefix_restores(rig):
 
     restarted = fresh_queue(rig, backend=rig.backends[q], initialize=False)
     assert prepare(restarted, rig).status == "blocked-by-parent"
-    before = rig.backends[restarted].state
+    backend = rig.backends[restarted]
+    before = backend.state
     barrier = Barrier(2)
 
     def close(_):
@@ -2517,11 +2529,13 @@ def test_enqueue_cycle_refuses_and_open_prefix_restores(rig):
         try:
             return restarted.enqueue(rig.store, closing)
         except mq.QueueRefused as exc:
+            assert exc.next_action == {"actor": "custodian", "command": mq.REFUSALS["parent_cycle"]}
             return exc.code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(close, (0, 1))) == ["parent_cycle", "parent_cycle"]
     assert rig.backends[restarted].state == before
+    assert not backend.dirty and not backend.pending
     opened = replace(closing, parents=())
     assert restarted.enqueue(rig.store, opened) == "queued"
     assert restarted.enqueue(rig.store, opened) == "already"
@@ -2569,6 +2583,71 @@ def test_restart_refuses_cyclic_checkpoint_and_retries_acyclic_graph(rig):
     assert prepare(repaired, rig).lane == "new"
 
 
+def test_pending_dependency_checkpoint_at_capacity():
+    """The storage port opens a full chain and refuses corrupt snapshots read-only."""
+    lanes = tuple(f"lane-{index}" for index in range(mq.MAX_ENTRIES))
+    entries = tuple(_synthetic_entry(lane, (parent,))
+                    for lane, parent in zip(lanes, lanes[1:] + ("external",)))
+    backend = StateBackend()
+    checkpoint = mq.QueueState("integration", mq.REQUIRED_LEGS, ("linux-3.12",), entries=entries)
+    backend.state = checkpoint
+
+    def unexpected_write(*args):
+        pytest.fail("opening a checkpoint attempted a durable write")
+
+    def open_queue():
+        return mq.MergeQueue("integration", storage=port)
+
+    def concurrent_attempts(attempt):
+        barrier = Barrier(2)
+
+        def run(_):
+            barrier.wait(timeout=10)
+            attempt()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tuple(pool.map(run, (0, 1)))
+
+    port = replace(backend.port(), begin=unexpected_write, save=unexpected_write)
+    concurrent_attempts(open_queue)
+
+    # Close the full chain by replacing the only external edge.
+    closed = replace(checkpoint, entries=entries[:-1] + (replace(entries[-1], parents=(lanes[0],)),))
+    backend.state = closed
+    concurrent_attempts(lambda: _refuse_restore_cycle(open_queue))
+    _refuse_restore_cycle(open_queue)
+    assert backend.state == closed
+
+    # Break the first component away from the final two lanes, then cycle those lanes.
+    disconnected = replace(checkpoint, entries=entries[:-3] + (
+        replace(entries[-3], parents=("external",)), entries[-2],
+        replace(entries[-1], parents=(lanes[-2],)),
+    ))
+    backend.state = disconnected
+    _refuse_restore_cycle(open_queue)
+    assert backend.state == disconnected
+
+    duplicate = replace(checkpoint, entries=entries[:-1] + (entries[-2],))
+    backend.state = duplicate
+    assert refusal_of("state_unavailable", open_queue).next_action == {
+        "actor": "custodian", "command": mq.REFUSALS["state_unavailable"],
+    }
+
+    def unreadable(target):
+        raise OSError("private storage failure")
+
+    readable = port
+    port = replace(port, load=unreadable)
+    assert refusal_of("state_unavailable", open_queue).next_action == {
+        "actor": "custodian", "command": mq.REFUSALS["state_unavailable"],
+    }
+    assert backend.state == duplicate
+    port = readable
+    backend.state = checkpoint
+    concurrent_attempts(open_queue)
+    assert backend.state == checkpoint
+
+
 def test_reloaded_cycle_refuses_issued_check_until_repaired_restart(rig):
     """check_issued reloads through the same restore validation as restart."""
     q = queue(rig)
@@ -2579,10 +2658,13 @@ def test_reloaded_cycle_refuses_issued_check_until_repaired_restart(rig):
     left = entry(rig, lane="left", parents=("right",))
     right = entry(rig, lane="right", parents=("left",))
     backend.state = replace(backend.state, entries=(record.entry, left, right))
-    refused("state_unavailable", lambda: q.check_issued(
+    checkpoint = backend.state
+    _refuse_restore_cycle(lambda: q.check_issued(
         rig.store, receipt, read_target=lambda _: rig.base, read_mode=lambda *args: "none", now=100))
     refused("state_unavailable", lambda: q.check_issued(
         rig.store, receipt, read_target=lambda _: rig.base, read_mode=lambda *args: "none", now=100))
+    assert backend.state == checkpoint
+    assert not backend.dirty and not backend.pending
     backend.state = replace(backend.state, entries=(record.entry, left, replace(right, parents=("outside",))))
     restarted = fresh_queue(rig, backend=backend, initialize=False)
     restarted.restore_target(rig.store, mq.HostedResult(rig.base, True), read_target=lambda _: rig.base)

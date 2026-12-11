@@ -10,10 +10,78 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import testexec
+from aegis_core.language_runtime import RuntimeUnavailable
 from aegis_core.verification import language_tests
 from aegis_core.verification.language_tests import GoTest, LanguageTestPlan, run_language_snapshot
+from aegis_core.verification.regression_identity import prepare_native_selection
 from aegis_core.verification.test_outcomes import RunOutcome, RustTarget
 from tests.conftest import symlink_or_skip
+
+
+def test_expired_selection_is_reported_as_a_shared_snapshot_timeout(tmp_path):
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    selection = prepare_native_selection(workspace, snapshot, "rust", ["tests/a.rs"],
+                                         scratch=tmp_path / "selection", deadline=0.0)
+    outcome = run_language_snapshot(selection.plan, snapshot, workspace, scratch)
+    assert outcome == RunOutcome("rust", "aegis", 124, timed_out=True,
+                                 incomplete_errors=frozenset({"deadline_exceeded"}))
+    assert not outcome.evidence and not scratch.exists()
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["within-budget", "expired"])
+@pytest.mark.parametrize("error,reason", [
+    (RuntimeUnavailable("deps_unavailable", "setup refused"), "deps_unavailable"),
+    (OSError("setup refused"), "execution_failed"),
+    (ValueError("setup refused"), "tests_runner_not_configured"),
+])
+def test_precommand_setup_refusal_keeps_the_limiting_deadline(tmp_path, monkeypatch, error, reason, expired):
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    (snapshot / "a_test.go").touch()
+    plan = LanguageTestPlan("go", workspace=str(workspace.resolve()), command=(sys.executable,),
+                            files=("a_test.go",))
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+
+    def refuse(*args):
+        clock.now = 105.0 if expired else 104.0
+        raise error
+
+    def unexpected(*args):
+        pytest.fail("the test command must not run after setup refused")
+
+    monkeypatch.setattr(language_tests, "time", clock)
+    monkeypatch.setattr(language_tests, "language_runtime_environment", refuse)
+    monkeypatch.setattr(language_tests, "testexec", SimpleNamespace(run_tests=unexpected))
+    outcome = run_language_snapshot(plan, snapshot, workspace, scratch, deadline=105.0)
+    expected = (RunOutcome("go", "aegis", 124, timed_out=True, incomplete_errors=frozenset({"deadline_exceeded"}))
+                if expired else RunOutcome("go", "aegis", 127, build_errors=frozenset({reason + ":setup refused"})))
+    assert outcome == expected
+    assert not outcome.evidence
+
+
+def test_nonempty_scratch_refusal_keeps_the_elapsed_deadline(tmp_path, monkeypatch):
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    scratch.mkdir()
+    (snapshot / "a_test.go").touch()
+    evidence = scratch / "previous.log"
+    evidence.write_text("prior attempt", encoding="utf-8")
+    plan = LanguageTestPlan("go", workspace=str(workspace.resolve()), command=(sys.executable,),
+                            files=("a_test.go",))
+    ticks = iter((100.0, 105.0))
+    monkeypatch.setattr(language_tests, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+
+    outcome = run_language_snapshot(plan, snapshot, workspace, scratch, deadline=105.0)
+
+    assert outcome == RunOutcome("go", "aegis", 124, timed_out=True,
+                                 incomplete_errors=frozenset({"deadline_exceeded"}))
+    assert evidence.read_text(encoding="utf-8") == "prior attempt"
+    assert list(scratch.iterdir()) == [evidence]
 
 
 @pytest.fixture(params=["go", "rust", "ts"])

@@ -22,11 +22,13 @@ except ImportError:  # Windows has no passwd database.
 from aegis_core import events, gitsafe, storage, team, team_paths, team_writer_binding
 from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import redact_command_secrets
+from aegis_core.workspace.layout import WorkspaceLayout
 
 __all__ = ["ClaimRefusal", "validate_pending", "transition", "fingerprint",
-           "recovery_refusal", "observe_leases", "check_writer", "reconcile_completed"]
+           "recovery_refusal", "observe_leases", "check_writer", "reconcile_completed", "valid_revision"]
 
 MAX_RECEIPT_BYTES = 65536
+_REVISION = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _LEASE_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}\Z")
 _CAUSE_REASONS = ("queue_size_limit", "unclaim_event_unavailable", "unclaim_lease_refused", "queue_io_unavailable")
 _WRITER_REASONS = frozenset(("writer_live", "writer_not_stopped", "identity_unavailable",
@@ -65,10 +67,8 @@ class _CoveringLeases:
 def _writer_verdict(root, lane, oid, covering):
     """Judge only the covering claim, even after its ref was released in recovery.
 
-    Absence is the binding observation ``no_binding_config`` published by the
-    real ``judge``. A storage failure is never treated as a missing config, a
-    replaced ``judge`` keeps the reason it returned, and the object is not read
-    again. A non-string reason is refused before that absence fact is read.
+    Only the verdict paired with ``no_binding_config`` can represent trusted
+    absence. A replacement returning a bare verdict supplies no binding evidence.
     """
     if oid is None:
         return "no_bound_liveness_source"
@@ -77,16 +77,18 @@ def _writer_verdict(root, lane, oid, covering):
         if not isinstance(lease, team.Lease):
             return "bindings_unavailable"
         home = _passwd_home()
-        token = team_writer_binding.observation_token()
-        verdict = team_writer_binding.judge(home, team.LeaseSet((lease,), ()), {})
+        observed = team_writer_binding.observe(home, team.LeaseSet((lease,), ()), {})
+        if type(observed) is not dict:
+            return "bindings_unavailable"
+        paired = "verdict" in observed or "binding" in observed
+        verdict = observed.get("verdict") if paired else observed
         if type(verdict) is not dict:
             return "bindings_unavailable"
         reason = verdict.get("reason")
         if type(reason) is not str:
             return "bindings_unavailable"
-        observed = team_writer_binding.observation_since(token)
-        if (reason == "bindings_unavailable" and type(observed) is dict
-                and observed.get("binding") == "no_binding_config"):
+        kind = observed.get("binding")
+        if reason == "bindings_unavailable" and type(kind) is str and kind == "no_binding_config":
             return "no_bound_liveness_source"
         if reason in _WRITER_REASONS or reason in ("writer_bound", "no_bound_liveness_source"):
             return reason
@@ -143,6 +145,11 @@ class ClaimRefusal(ValueError):
         self.reason, self.blockers = reason, blockers
 
 
+def valid_revision(value):
+    """Whether value is 64 lowercase hex characters. Performs no I/O."""
+    return type(value) is str and len(value) == 64 and _REVISION.fullmatch(value) is not None
+
+
 def validate_pending(state, key_valid, text_valid):
     """Validate decoded intent before using any recovery field."""
     if "unclaim" not in state:
@@ -154,7 +161,7 @@ def validate_pending(state, key_valid, text_valid):
     if not key_valid(intent["id"]) or not key_valid(intent["lane"]) or not team.valid_lane(intent["lane"]):
         return False
     for field in ("revision", "to_revision"):
-        if type(intent[field]) is not str or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None:
+        if not valid_revision(intent[field]):
             return False
     oid = intent["lease_oid"]
     if oid is not None and (type(oid) is not str or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) is None):
@@ -349,12 +356,11 @@ def _preflight(root, row, lane, caller, now, covering):
     return selected
 
 
-def _receipt_file(root, token, *, create=False):
+def _receipt_file(state_root, token, *, create=False):
     """Only a validated transaction ID can select a queue-owned receipt."""
-    if type(token) is not str or len(token) != 64 or re.fullmatch(r"[0-9a-f]{64}", token) is None:
+    if not valid_revision(token):
         raise ClaimRefusal("unclaim_event_unavailable")
-    return storage.confined_file(storage.state_dir(root),
-                                ("unclaim-receipts", token + ".json"), create_parents=create)
+    return storage.confined_file(state_root, ("unclaim-receipts", token + ".json"), create_parents=create)
 
 
 def _receipt_detail(intent):
@@ -371,10 +377,10 @@ def _receipt_matches(detail, intent):
             and detail.get("queue") is True and detail == _receipt_detail(intent))
 
 
-def _read_receipt(root, token, decode):
+def _read_receipt(state_root, token, decode):
     """Read only this ID, bounding the regular file before allocation/parsing."""
     try:
-        with _receipt_file(root, token) as handle:
+        with _receipt_file(state_root, token) as handle:
             raw = handle.read_bytes(MAX_RECEIPT_BYTES)
         detail = decode(raw, "invalid_queue_state")
         if type(detail) is not dict:
@@ -388,14 +394,14 @@ def _read_receipt(root, token, decode):
         raise ClaimRefusal("unclaim_event_unavailable") from None
 
 
-def _receipt_state(root, intent, decode):
-    detail = _read_receipt(root, intent["to_revision"], decode)
+def _receipt_state(state_root, intent, decode):
+    detail = _read_receipt(state_root, intent["to_revision"], decode)
     if detail is not None and not _receipt_matches(detail, intent):
         raise ClaimRefusal("unclaim_event_unavailable")
     return detail
 
 
-def _write_receipt(root, intent):
+def _write_receipt(state_root, intent):
     """Exclusive publication under the caller's workspace lock; never overwrite."""
     detail = _receipt_detail(intent)
     # A conservative ASCII-JSON bound, before serialization or encoding. Queue
@@ -405,27 +411,19 @@ def _write_receipt(root, intent):
     if 1024 + sum(12 * len(value) for value in strings) > MAX_RECEIPT_BYTES:
         raise ClaimRefusal("unclaim_event_unavailable")
     data = json.dumps(detail, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-    with _receipt_file(root, intent["to_revision"], create=True) as handle:
+    with _receipt_file(state_root, intent["to_revision"], create=True) as handle:
         handle.publish_bytes(data, replace=False, mode=0o600)
 
 
-def _remove_receipt(root, token):
+def _remove_receipt(state_root, token):
     try:
-        with _receipt_file(root, token) as handle:
+        with _receipt_file(state_root, token) as handle:
             handle.remove()
     except storage.ConfinedFileError as error:
         if error.reason != "missing":
             raise ClaimRefusal("queue_io_unavailable") from None
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
         raise ClaimRefusal("queue_io_unavailable") from None
-
-
-def _record(root, intent, shown):
-    """Metrics are best-effort and never transaction evidence."""
-    try:
-        events.try_append(root, "lease_claimed", "queue_unclaim", shown(_receipt_detail(intent)))
-    except (OSError, ValueError, RuntimeError, gitsafe.GitError):
-        pass
 
 
 def _completed_intent(row, detail):
@@ -436,8 +434,7 @@ def _completed_intent(row, detail):
     # JSON escapes can decode to lone surrogates despite display stability.
     if (row["state"] != "queued" or not _display_stable(caller, 200) or not caller or
             type(lane) is not str or len(lane) > 64 or not team.valid_lane(lane) or
-            type(revision) is not str or len(revision) != 64 or
-            re.fullmatch(r"[0-9a-f]{64}", revision) is None or
+            not valid_revision(revision) or
             not _display_stable(reason, RECOVERY_TEXT_LIMIT) or
             any(0xD800 <= ord(char) <= 0xDFFF for text in (caller, reason) for char in text) or
             type(released) is not list or len(released) > 1 or
@@ -458,27 +455,28 @@ def reconcile_completed(root, row, decode):
     removed idempotently so a prior unlink/fsync failure cannot resurface an
     unreachable file after the revision changes. No metrics log is consulted.
     """
-    if row is None:
+    if row is None or row["state"] != "queued":
         return
-    detail = _read_receipt(root, row["revision"], decode)
+    state_root = WorkspaceLayout(Path(root)).state_dir
+    detail = _read_receipt(state_root, row["revision"], decode)
     if detail is not None:
         _completed_intent(row, detail)
-    _remove_receipt(root, row["revision"])
+    _remove_receipt(state_root, row["revision"])
 
 
-def _finished_unclaim(root, state, identifier, expect, lane, caller, reason, decode):
+def _finished_unclaim(state_root, state, identifier, expect, lane, caller, reason, decode):
     """Recover a crash between the final queue publication and receipt removal."""
     row = state["items"].get(identifier)
     if row is None or row["state"] != "queued" or row["revision"] == expect:
         return None
-    detail = _read_receipt(root, row["revision"], decode)
+    detail = _read_receipt(state_root, row["revision"], decode)
     if detail is None:
         return None
     intent = _completed_intent(row, detail)
     if ((expect, lane, caller) != (intent["revision"], intent["lane"], intent["caller"]) or
             (reason and reason != intent["reason"])):
         raise ClaimRefusal("stale_revision")
-    _remove_receipt(root, row["revision"])
+    _remove_receipt(state_root, row["revision"])
     return {"row": row, "released_lease_ids": intent["released_lease_ids"], "state": state}
 
 
@@ -516,7 +514,7 @@ def _check_leases(root, state, intent, now, covering, *, released=False):
             raise _lease_refusal(root, intent["lane"], current or oid)
 
 
-def _release_lease(root, lane, oid, *, caller, shown, recovering=False):
+def _release_lease(root, lane, oid, *, caller, record, recovering=False):
     """Use the existing strict CAS transport without inferring deletion from absence.
 
     The legacy release facade deliberately accepts lost acknowledgements. Here
@@ -543,8 +541,7 @@ def _release_lease(root, lane, oid, *, caller, shown, recovering=False):
         raise
     if outcome != "updated":
         return False
-    events.try_append(root, "lease_claimed", "released", shown({
-        "lane": lane, "oid": None, "previous": oid, "caller": caller, "owner": caller}))
+    record("released", {"lane": lane, "oid": None, "previous": oid, "caller": caller, "owner": caller})
     return True
 
 
@@ -562,7 +559,7 @@ def _release(root, state, intent, now, recovering, receipt, publish, progress, c
     progress["release_attempted"] = True
     try:
         confirmed = _release_lease(root, intent["lane"], oid, caller=intent["caller"],
-                                   shown=progress["shown"], recovering=recovering)
+                                   record=progress["record"], recovering=recovering)
     except team.LeaseRefused:
         progress["release_attempted"] = False
         raise
@@ -576,16 +573,28 @@ def _release(root, state, intent, now, recovering, receipt, publish, progress, c
 
 
 def transition(root, state, *, identifier, expect, lane, reason, caller, writer_stopped,
-               now, publish, restore, shown, decode, covering=None):
+               now, publish, restore, shown, decode, warn_metrics, covering=None):
     """Separate rollback-capable initial execution from irreversible recovery."""
     recovering = "unclaim" in state
     intent = state.get("unclaim")
     if covering is None:
         covering = _CoveringLeases(root, lane)
-    progress = {"release_attempted": False, "receipt": False, "finalized": False, "shown": shown}
+    # The workspace lock prepares state. Confined opens walk the lexical path
+    # without following links, including in the workspace's own components.
+    state_root = WorkspaceLayout(Path(root)).state_dir
+    def record(result, detail):
+        displayed = shown(detail)
+        try:
+            failed = events.try_append(root, "lease_claimed", result, displayed) is not None
+        except Exception:  # A metrics failure cannot change the transaction result.
+            failed = True
+        if failed:
+            warn_metrics()
+
+    progress = {"release_attempted": False, "receipt": False, "finalized": False, "record": record}
     try:
         if not recovering:
-            finished = _finished_unclaim(root, state, identifier, expect, lane, caller, reason, decode)
+            finished = _finished_unclaim(state_root, state, identifier, expect, lane, caller, reason, decode)
             if finished is not None:
                 return finished
         if recovering:
@@ -593,14 +602,14 @@ def transition(root, state, *, identifier, expect, lane, reason, caller, writer_
                     identifier, expect, lane, caller) or (reason and reason != intent["reason"])):
                 raise recovery_refusal(intent, root=root)
             _check_writer(root, lane, intent["lease_oid"], writer_stopped, covering=covering)
-            receipt = _receipt_state(root, intent, decode)
+            receipt = _receipt_state(state_root, intent, decode)
             if receipt is not None:
                 progress["receipt"] = True
             intent["writer_stopped"] = writer_stopped
         else:
             intent = _initial_intent(root, state, identifier, expect, lane, reason, caller, now,
                                      writer_stopped, covering)
-            if _receipt_state(root, intent, decode) is not None:
+            if _receipt_state(state_root, intent, decode) is not None:
                 raise ClaimRefusal("unclaim_event_unavailable")
             state["unclaim"] = intent
             receipt = None
@@ -614,8 +623,8 @@ def transition(root, state, *, identifier, expect, lane, reason, caller, writer_
         if receipt is None:
             # Publication/fsync can fail after the exclusive link landed.
             progress["receipt"] = True
-            _write_receipt(root, intent)
-            _record(root, intent, shown)
+            _write_receipt(state_root, intent)
+            record("queue_unclaim", _receipt_detail(intent))
         _check_leases(root, state, intent, now, covering, released=intent["lease_oid"] is not None)
         row = dict(state["items"][identifier])
         row.update(state="queued", lane=None, expires_at=None, revision=intent["to_revision"])
@@ -627,7 +636,7 @@ def transition(root, state, *, identifier, expect, lane, reason, caller, writer_
         progress["finalized"] = True
         # The queue is committed even if cleanup fails. A retry authenticates
         # this completed transaction from its remaining private receipt.
-        _remove_receipt(root, intent["to_revision"])
+        _remove_receipt(state_root, intent["to_revision"])
         return {"row": row, "released_lease_ids": intent.get("released_lease_ids", []), "state": final}
     except (ClaimRefusal, team.LeaseRefused) as error:
         if intent is None or (not recovering and "unclaim" not in state):

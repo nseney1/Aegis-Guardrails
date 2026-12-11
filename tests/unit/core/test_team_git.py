@@ -4042,23 +4042,29 @@ def test_bad_object_budget_returns_refusal(repo, cap):
 
 def test_snapshot_has_one_index_writer_and_can_retry_after_busy(repo, monkeypatch):
     context = make_store(repo)
+    # A different size from the indexed file forces the snapshot to read x.
+    payload = b"changed\n"
+    (repo / "x").write_bytes(payload)
+    # Git subprocesses on either side of the read can be delayed by parallel suite load.
+    wait_timeout = 30
     entered, release = Event(), Event()
     def pause_read(fd, size):
         if not entered.is_set():
             entered.set()
-            assert release.wait(3), "snapshot read was never released"
+            assert release.wait(wait_timeout), "snapshot read was never released"
         return os.read(fd, size)
     monkeypatch.setattr(tg, "os", SimpleNamespace(**{**vars(os), "read": pause_read}))
     with context as store, ThreadPoolExecutor(max_workers=1) as pool:
         first = pool.submit(tg.snapshot_tree, store)
         try:
-            assert entered.wait(3), "snapshot did not reach the read boundary"
+            assert entered.wait(wait_timeout), "snapshot did not reach the read boundary"
             with pytest.raises(tg.GitRefusal) as caught:
                 tg.snapshot_tree(store)
             assert caught.value.code == "store_busy"
         finally:
             release.set()
-        tree = first.result(timeout=3)
+        tree = first.result(timeout=wait_timeout)
+        assert store.read_blob(tree, "x") == payload
         assert tg.snapshot_tree(store) == tree
 
 

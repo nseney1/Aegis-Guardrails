@@ -915,8 +915,11 @@ def merge_refusals(checkout, commit, merge, *, planned=None):
     require(bool(bases), "commit and merge have no merge base: unrelated histories are not merged")
     refuse_submodules(checkout, (commit, merge), planned=planned)
     changed = set()
-    for base in bases:
-        for side in (commit, merge):
+    sides = tuple(dict.fromkeys((commit, merge)))
+    for base in dict.fromkeys(bases):
+        for side in sides:
+            if base == side:
+                continue
             listed = pinned_git(checkout, "diff-tree", "-r", "-z", "--name-only", "--no-renames", base, side, planned=planned)
             require(listed.returncode == 0, "could not list the paths changed on either side")
             changed.update(name for name in listed.stdout.split(b"\0") if name)

@@ -20,6 +20,7 @@ import uuid
 
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, local
 from types import SimpleNamespace
 from unittest.mock import patch as jobs2_patch
 
@@ -4125,6 +4126,63 @@ def assert_stopped(shop, before, state, *reasons):
 def two_sides(shop):
     side = side_commit(shop, "side", {"src/app.py": "value = 3\n", "docs/side.md": "side\n"})
     return side, main_commit(shop, {"docs/main.md": "main\n"})
+
+
+def test_merge_preflight_compares_distinct_nonidentity_pairs(shop, monkeypatch):
+    older = shop.head()["commit"]
+    base = main_commit(shop, {"docs/base.md": "base\n"})
+    merge, commit = two_sides(shop)
+    topology = (base, older, base)
+    pairs = [(base, commit), (base, merge), (older, commit), (older, merge)]
+    changed = b"docs/base.md\0docs/main.md\0docs/side.md\0src/app.py\0"
+    attempts = local()
+    overlap = Barrier(2, timeout=10)
+    original = jobs2_module.pinned_git
+
+    def git_read(checkout, *args, **kwargs):
+        attempt = attempts.current
+        if args[:2] == ("merge-base", "--all"):
+            return SimpleNamespace(returncode=0 if attempt.bases else 1,
+                                   stdout="".join(oid + "\n" for oid in attempt.bases).encode("ascii"))
+        if args[0] == "diff-tree":
+            pair = args[-2:]
+            attempt.comparisons.append(pair)
+            if attempt.concurrent and len(attempt.comparisons) == 1:
+                overlap.wait()
+            if pair == attempt.fail_at:
+                return SimpleNamespace(returncode=128, stdout=b"")
+        if args[0] == "check-attr":
+            paths = kwargs["stdin"]
+            attempt.attributes.append((args[4], paths))
+            rows = b"".join(path + b"\0filter\0unspecified\0" + path + b"\0merge\0unspecified\0"
+                            for path in paths.split(b"\0")[:-1])
+            return SimpleNamespace(returncode=0, stdout=rows)
+        return original(checkout, *args, **kwargs)
+
+    monkeypatch.setattr(jobs2_module, "pinned_git", git_read)
+
+    def attempt(left, bases, expected, paths=None, *, fail_at=None, reason=None, concurrent=False):
+        state = SimpleNamespace(bases=bases, comparisons=[], attributes=[], fail_at=fail_at, concurrent=concurrent)
+        attempts.current = state
+        if reason is None:
+            assert jobs2_module.merge_refusals(shop.checkout, left, merge) is None
+        else:
+            with pytest.raises(ValueError) as refused:
+                jobs2_module.merge_refusals(shop.checkout, left, merge)
+            assert str(refused.value) == reason
+        assert state.comparisons == expected
+        assert state.attributes == ([] if paths is None else [(left, paths), (merge, paths)])
+
+    attempt(commit, topology, pairs, changed)
+    attempt(base, (base, base), [(base, merge)], b"docs/side.md\0src/app.py\0")
+    attempt(commit, (), [], reason="commit and merge have no merge base: unrelated histories are not merged")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        failed = pool.submit(attempt, commit, topology, pairs[:2], fail_at=pairs[1], concurrent=True,
+                             reason="could not list the paths changed on either side")
+        succeeded = pool.submit(attempt, commit, topology, pairs, changed, concurrent=True)
+        failed.result(timeout=20)
+        succeeded.result(timeout=20)
+    attempt(commit, topology, pairs, changed)
 
 
 def test_a_merge_job_commits_exactly_the_predicted_tree_with_both_parents(shop):
