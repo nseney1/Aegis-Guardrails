@@ -148,7 +148,9 @@ def parser_factory(parent):
             return values, extras
 
         def _get_value(self, action, arg_string):
-            if len(arg_string) > MAX_BYTES or action.type is int and len(arg_string) > 8:
+            # Integer spellings match argparse type=int. The argument budget is
+            # the only length gate; each read keeps its own semantic limit.
+            if len(arg_string) > MAX_BYTES:
                 self.error("")
             return super()._get_value(action, arg_string)
 
