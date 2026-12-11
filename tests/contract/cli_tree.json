@@ -1634,8 +1634,8 @@
             "required": false
           }
         ],
-        "description": "Plan, then with --apply perform, the move to the v4 layout: the v3 ledger becomes .aegis/state/ledger.jsonl (v2 rows), aegis.conf/slots.yaml/config.yaml become .aegis/config.json, .soma cells move to .aegis/rules/<type>/, derived counters leave rule frontmatter and v3 runtime state is removed. Every changed file is backed up to .aegis/state/migrate-backup-<time>/ first; running it again changes nothing.",
-        "help": "Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply)"
+        "description": "Plan maintenance for an existing .aegis workspace. Use --apply to normalize rule types and directories, remove derived keys from rule frontmatter, merge local worktree ledgers into the shared ledger, and tighten shared state permissions. Maintenance backs up affected workspace files under .aegis/state/migrate-backup-<time>/. Archive unsupported state outside the workspace before running maintenance.",
+        "help": "Maintain an existing Aegis workspace (dry run unless --apply)"
       },
       "msg": {
         "aliases": [],
@@ -8511,7 +8511,7 @@
     {
       "aliases": [],
       "category": "Setup & Environment",
-      "help": "Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply)",
+      "help": "Maintain an existing Aegis workspace (dry run unless --apply)",
       "name": "migrate"
     },
     {
@@ -8586,7 +8586,6 @@
     "drivers": "use aegis doctor",
     "handoff": "no replacement",
     "hook governance-monitor": "no replacement; remove it from your agent host's hook config",
-    "hook immune-init": "no replacement; remove it from your agent host's hook config",
     "hook post-session": "no replacement; remove it from your agent host's hook config",
     "hook pre-commit": "use aegis check --hook",
     "hook pre-invocation": "no replacement; remove it from your agent host's hook config",
