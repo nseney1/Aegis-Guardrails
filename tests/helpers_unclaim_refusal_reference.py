@@ -5,7 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial, update_wrapper
-from inspect import isgeneratorfunction
+from inspect import getattr_static, isgeneratorfunction
 from os.path import relpath
 from pathlib import Path
 from types import FunctionType, MappingProxyType
@@ -20,6 +20,7 @@ __all__ = [
 
 BEGIN = "<!-- BEGIN GENERATED UNCLAIM REFUSALS -->"
 END = "<!-- END GENERATED UNCLAIM REFUSALS -->"
+_PYTEST_PARAMETER_SET = type(pytest.param(None))
 
 
 class Phase(Enum):
@@ -217,14 +218,61 @@ def _link(guide, source, definitions, name):
     return f"[`{name}`]({path}#L{definitions[name]})"
 
 
-def render_unclaim_refusals(guide, source, regressions, cli_source, cli_name):
-    """Render only rows with metadata and a named test in the supplied source."""
+def _require_pytest_mark_enabled(mark, label, prefix=""):
+    if not isinstance(mark, (pytest.Mark, pytest.MarkDecorator)):
+        raise ValueError(f"{label} declares an invalid pytest mark")
+    if mark.name in ("skip", "skipif", "xfail"):
+        raise ValueError(f"{label} opts out of pytest via {prefix}{mark.name}")
+
+
+def _require_pytest_enabled(target, kind):
+    label = f"unclaim {kind} {target.__name__}"
+    if not getattr_static(target, "__test__", True):
+        raise ValueError(f"{label} opts out of pytest via __test__")
+    marks = getattr_static(target, "pytestmark", [])
+    for mark in marks if isinstance(marks, list) else (marks,):
+        _require_pytest_mark_enabled(mark, label)
+        if mark.name != "parametrize":
+            continue
+        values = mark.args[1] if len(mark.args) > 1 else mark.kwargs.get("argvalues")
+        # A lazy iterator may be exhausted by collection and cannot be inspected without consuming it.
+        if type(values) not in (list, tuple):
+            raise ValueError(f"{label} has pytest parameters outside a list or tuple")
+        if not values:
+            raise ValueError(f"{label} has an empty pytest parameter set")
+        for value in values:
+            if isinstance(value, _PYTEST_PARAMETER_SET):
+                for param_mark in value.marks:
+                    _require_pytest_mark_enabled(param_mark, label, prefix="parameter ")
+
+
+def render_unclaim_refusals(guide, regression_module, regressions, cli_source, cli_name):
+    """Render rows from the exact regressions bound in the collected module."""
     if type(regressions) is not tuple:
         raise ValueError("expected an ordered tuple of unclaim regressions")
+    _require_pytest_enabled(regression_module, "module")
+    source = Path(regression_module.__file__)
     definitions = _definitions(source)
     if not regressions:
         raise ValueError("missing unclaim refusal metadata")
     cli_link = _link(guide, cli_source, _definitions(cli_source), cli_name)
+    linked_cases = []
+    for regression in regressions:
+        if type(regression) is FunctionType:
+            _link(guide, source, definitions, regression.__name__)
+        cases = regression_cases(regression)
+        name = regression.__name__
+        link = _link(guide, source, definitions, name)
+        collected = getattr_static(regression_module, name, None)
+        if collected is None:
+            raise ValueError("missing collected unclaim regression binding")
+        if regression is not collected:
+            if tuple(cases.items()) != tuple(regression_cases(collected).items()):
+                raise ValueError("unclaim regression case metadata differs from the collected binding")
+            raise ValueError("unclaim regression is not the collected binding")
+        _require_pytest_enabled(regression, "regression")
+        linked_cases.append((link, cases))
+
     lines = [
         BEGIN,
         "**Recovering an unclaim**",
@@ -237,12 +285,7 @@ def render_unclaim_refusals(guide, source, regressions, cli_source, cli_name):
         "| State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for regression in regressions:
-        if type(regression) is FunctionType:
-            _link(guide, source, definitions, regression.__name__)
-        cases = regression_cases(regression)
-        name = regression.__name__
-        link = _link(guide, source, definitions, name)
+    for link, cases in linked_cases:
         for case in dict.fromkeys(cases.values()):
             cause = f"`{case.cause}`" if case.cause else "—"
             owner = "Cause" if case.cause else "Top level"
