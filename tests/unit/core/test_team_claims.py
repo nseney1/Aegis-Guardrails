@@ -1,6 +1,7 @@
 """Recoverable unclaim transitions through the public queue service."""
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from dataclasses import replace
 import hashlib
 import json
 import multiprocessing
@@ -22,8 +23,79 @@ from aegis_core import team_writer_binding as binding
 from aegis_core.pathlookup import git_fence
 from aegis_core.pathlookup_gitcache import bound_ordinary_root
 from aegis_core.workspace.binding import resolve_cli_root
+from tests.helpers_unclaim_refusal_reference import (
+    ExpectedState, ObservedState, Phase, RefusalObservation, RefusalReference, unclaim_regression,
+)
 from tests.helpers_writer_binding import install_passwd_home, prepare_passwd_home, root_binding_case
 from tests.unit.core.test_team_queue import _PipeControls, _spawn_race
+
+
+FIRST_CALL = ExpectedState("claimed", intent=False, receipt=False)
+HELD_CLAIM = replace(FIRST_CALL, lease=True)
+PENDING_WITH_LEASE = replace(HELD_CLAIM, intent=True)
+COMMITTED = ExpectedState("queued", intent=False, lease=False, receipt=False)
+PRESERVED = ("queue", "refs", "receipts")
+RECOVERY_REQUIRED = "unclaim_recovery_required"
+RETRY_AFTER_IO = "Check the trusted workspace and retry the recorded unclaim."
+FIRST_LEASE_REFUSAL = RefusalReference(
+    FIRST_CALL, Phase.LEASE_PREFLIGHT, "unclaim_lease_refused",
+    "Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.",
+    replace(FIRST_CALL, unchanged=PRESERVED),
+)
+FIRST_LEASE_CASES = dict.fromkeys(("foreign-owner", "foreign-lane", "unreadable"), FIRST_LEASE_REFUSAL)
+FIRST_RECEIPT_REFUSAL = RefusalReference(
+    HELD_CLAIM, Phase.INITIAL_RECEIPT, "unclaim_event_unavailable",
+    "Ask the coordinator to reconcile unreadable or inconsistent private unclaim receipts in .aegis/state/unclaim-receipts from trusted evidence, then retry the queue operation.",
+    replace(HELD_CLAIM, unchanged=PRESERVED),
+)
+FIRST_RECEIPT_CASES = {None: FIRST_RECEIPT_REFUSAL}
+PUBLICATION_REFUSALS = {
+    phase.value[0]: RefusalReference(HELD_CLAIM, phase, RECOVERY_REQUIRED, RETRY_AFTER_IO, state,
+                                    cause="queue_io_unavailable")
+    for phase, state in (
+        (Phase.BEFORE_PUBLICATION, replace(HELD_CLAIM, unchanged=PRESERVED)),
+        (Phase.AFTER_PUBLICATION, PENDING_WITH_LEASE),
+    )
+}
+CRASH_REFUSALS = {
+    phase.value[0]: RefusalReference(HELD_CLAIM, phase, RECOVERY_REQUIRED, RETRY_AFTER_IO, state,
+                                    cause="queue_io_unavailable")
+    for phase, state in (
+        (Phase.BEFORE_RELEASE, PENDING_WITH_LEASE),
+        (Phase.AFTER_RELEASE, replace(PENDING_WITH_LEASE, lease=False)),
+        (Phase.AFTER_RECEIPT, replace(PENDING_WITH_LEASE, lease=False, receipt=True)),
+    )
+}
+PENDING_LEASE_REFUSAL = RefusalReference(
+    replace(FIRST_CALL, intent=True), Phase.RETRY_LEASE,
+    RECOVERY_REQUIRED, "Inspect the covering lease before retrying: aegis team release",
+    replace(FIRST_CALL, intent=True, unchanged=PRESERVED),
+    cause="unclaim_lease_refused", action_prefix=True,
+)
+PENDING_RECEIPT_REFUSAL = RefusalReference(
+    replace(PENDING_WITH_LEASE, receipt=True), Phase.RETRY_RECEIPT, RECOVERY_REQUIRED,
+    "Ask the coordinator to reconcile the unreadable or inconsistent private unclaim receipt from trusted evidence before retrying unclaim.",
+    replace(PENDING_WITH_LEASE, receipt=True, unchanged=PRESERVED),
+    cause="unclaim_event_unavailable",
+)
+PENDING_REFUSALS = {
+    **dict.fromkeys(("foreign", "unreadable"), PENDING_LEASE_REFUSAL),
+    **dict.fromkeys(("missing-newline", "torn-row", "malformed", "duplicate"), PENDING_RECEIPT_REFUSAL),
+}
+CLEANUP_REFUSALS = {
+    phase.value[0]: RefusalReference(
+        HELD_CLAIM, phase, "queue_io_unavailable",
+        "Check the trusted workspace and queue paths, then list before retrying a mutation.",
+        replace(COMMITTED, receipt=receipt),
+    )
+    for phase, receipt in ((Phase.CLEANUP_UNLINK, True), (Phase.CLEANUP_FSYNC, False))
+}
+CONCURRENT_REFUSAL = RefusalReference(
+    HELD_CLAIM, Phase.CONCURRENT_LOSER,
+    "stale_revision", "List the item again and decide whether to retry with its current revision.",
+    replace(COMMITTED, winners=1, events=1),
+)
+CONCURRENT_CASES = {None: CONCURRENT_REFUSAL}
 
 
 @pytest.fixture
@@ -59,6 +131,21 @@ def unclaim(root, revision, **kwargs):
 
 def unclaim_metric_rows(root):
     return [row for row in events.read(root).rows if row["detail"].get("action") == "unclaim"]
+
+
+def observe_unclaim_state(root, *, winners=None):
+    state_dir = root / ".aegis/state"
+    raw = (state_dir / "team-queue.json").read_bytes()
+    state = json.loads(raw)
+    refs = tuple(sorted(gitsafe.list_refs(root, team.LANES_REF)))
+    directory = state_dir / "unclaim-receipts"
+    receipts = tuple((path.name, path.read_bytes()) for path in sorted(directory.iterdir())) if directory.is_dir() else ()
+    return ObservedState(
+        state["items"]["ONE"]["state"], "unclaim" in state,
+        any(name == team.lane_ref("alpha") for name, _ in refs),
+        raw, refs, receipts, winners=winners,
+        events=len(unclaim_metric_rows(root)) if winners is not None else None,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -684,8 +771,8 @@ def test_unclaim_reason_is_bounded_single_line_and_private(make_store, reason, c
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
 
 
-@pytest.mark.parametrize("case", ["foreign-owner", "foreign-lane", "unreadable"])
-def test_unclaim_lease_preflight_refuses_without_changes(make_store, case):
+@unclaim_regression(FIRST_LEASE_CASES, "case")
+def test_unclaim_lease_preflight_refuses_without_changes(make_store, case, record_property):
     revision, oid = held(make_store)
     if case == "foreign-owner":
         team.transfer(make_store, "alpha", oid, owner="someone-else", now=102)
@@ -697,8 +784,10 @@ def test_unclaim_lease_preflight_refuses_without_changes(make_store, case):
         gitsafe.update_ref(make_store, team.lane_ref("alpha"), bad, oid)
     path = make_store / ".aegis" / "state" / "team-queue.json"
     before, refs = path.read_bytes(), gitsafe.list_refs(make_store, team.LANES_REF)
+    entry = observe_unclaim_state(make_store)
     for _ in range(2):
         result = unclaim(make_store, revision)
+        yield RefusalObservation(result, Phase.LEASE_PREFLIGHT, entry, observe_unclaim_state(make_store))
         assert result["reason"] == "unclaim_lease_refused" and result["exit_code"] == 1
         assert result["blockers"][0]["lease_oid"] and "aegis team release" in result["blockers"][0]["next_action"]
         assert path.read_bytes() == before and gitsafe.list_refs(make_store, team.LANES_REF) == refs
@@ -729,18 +818,26 @@ def test_unclaim_moved_oid_is_refused_before_any_change(make_store, monkeypatch)
     assert unclaim_metric_rows(make_store) == []
 
 
-@pytest.mark.parametrize("phase", ["before-release", "after-release", "after-receipt"])
-def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, monkeypatch, phase):
-    revision, _ = held(make_store)
+@unclaim_regression(CRASH_REFUSALS, "phase")
+def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, monkeypatch, phase, record_property):
+    revision, oid = held(make_store)
+    path = make_store / ".aegis/state/team-queue.json"
+    before = json.loads(path.read_bytes())
+    entry = observe_unclaim_state(make_store)
     original_release, original_publish = team_claims._release_lease, queue._publish
+    reached = []
 
     def crash_release(*args, **kwargs):
         if phase == "after-release":
             original_release(*args, **kwargs)
+            reached.append(Phase.AFTER_RELEASE)
+        else:
+            reached.append(Phase.BEFORE_RELEASE)
         raise OSError("private-value")
 
     def crash_publish(root, state, **kwargs):
         if "unclaim" not in state:
+            reached.append(Phase.AFTER_RECEIPT)
             raise OSError("private-value")
         return original_publish(root, state, **kwargs)
 
@@ -751,6 +848,18 @@ def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, mo
     result = unclaim(make_store, revision)
     monkeypatch.setattr(queue, "_publish", original_publish)
     monkeypatch.setattr(team_claims, "_release_lease", original_release)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
+    saved = json.loads(path.read_bytes())
+    assert saved["items"] == before["items"]
+    assert saved["unclaim"]["revision"] == revision
+    receipt = receipt_path(make_store, saved["unclaim"]["to_revision"])
+    assert receipt.exists() is (phase == "after-receipt")
+    lease = team.read_leases(make_store).get("alpha")
+    if phase == "before-release":
+        assert lease.oid == oid
+    else:
+        assert lease is None
     assert result["reason"] == "unclaim_recovery_required" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result) and "unclaim" in result["next_action"]
     for verb in ("claim", "release", "done"):
@@ -823,11 +932,16 @@ def test_blocked_unclaim_race_worker_is_reaped_before_retry(make_store, passwd_h
     assert set(multiprocessing.active_children()) == children_before
 
 
-def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home):
+@unclaim_regression(CONCURRENT_CASES)
+def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home, record_property):
     revision, _ = held(make_store)
+    entry = observe_unclaim_state(make_store)
     jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
     results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
+    after = observe_unclaim_state(make_store, winners=sum(not row["refused"] for row in results))
+    loser = next(row for row in results if row["refused"])
+    yield RefusalObservation(loser, Phase.CONCURRENT_LOSER, entry, after)
     assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -863,19 +977,34 @@ def test_metrics_failure_leaves_no_private_receipt_after_unclaim(make_store, mon
 
 
 
-@pytest.mark.parametrize("phase", ["before-publication", "after-publication"])
-def test_intent_publication_failure_returns_recovery_step(make_store, monkeypatch, phase):
+@unclaim_regression(PUBLICATION_REFUSALS, "phase")
+def test_intent_publication_failure_returns_recovery_step(make_store, monkeypatch, phase, record_property):
     revision, oid = held(make_store)
+    path = make_store / ".aegis/state/team-queue.json"
+    before = path.read_bytes()
+    entry = observe_unclaim_state(make_store)
     original = queue._publish
+    reached = []
 
     def failed(root, state, **kwargs):
         if phase == "after-publication":
             original(root, state, **kwargs)
+            reached.append(Phase.AFTER_PUBLICATION)
+        else:
+            reached.append(Phase.BEFORE_PUBLICATION)
         raise OSError("private-value")
 
     monkeypatch.setattr(queue, "_publish", failed)
     result = unclaim(make_store, revision)
     monkeypatch.setattr(queue, "_publish", original)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
+    saved = path.read_bytes()
+    if phase == "after-publication":
+        assert json.loads(saved)["items"] == json.loads(before)["items"]
+        assert json.loads(saved)["unclaim"]["revision"] == revision
+    else:
+        assert saved == before
     assert result["reason"] == "unclaim_recovery_required" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result)
     assert team.read_leases(make_store).get("alpha").oid == oid
@@ -1717,13 +1846,17 @@ def cause_of(result):
     return result["blockers"][1]
 
 
-def test_initial_receipt_refusal_restores_queue_bytes(make_store):
+@unclaim_regression(FIRST_RECEIPT_CASES)
+def test_initial_receipt_refusal_restores_queue_bytes(make_store, record_property):
     revision, oid = held(make_store)
     target = make_store / ".aegis/state/unclaim-receipts"
     target.write_bytes(b"not a directory")
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
+    entry = observe_unclaim_state(make_store)
     result = unclaim(make_store, revision)
+    yield RefusalObservation(result, Phase.INITIAL_RECEIPT, entry, observe_unclaim_state(make_store))
+    assert target.read_bytes() == b"not a directory"
     assert result["reason"] == "unclaim_event_unavailable" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result)
     assert path.read_bytes() == before and "unclaim" not in json.loads(before)
@@ -2508,9 +2641,8 @@ def test_initial_duplicate_rows_are_not_a_receipt_conflict(make_store):
     assert not unclaim(make_store, revision)["refused"]
 
 
-@pytest.mark.parametrize("blocker", ["foreign", "unreadable", "missing-newline", "torn-row",
-    "malformed", "duplicate"])
-def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, blocker):
+@unclaim_regression(PENDING_REFUSALS, "blocker")
+def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, blocker, record_property):
     revision, oid, path = plant_pending(make_store, monkeypatch)
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
@@ -2535,21 +2667,29 @@ def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, b
             "unclaim_id": pending["to_revision"], "note": "private-value"}},
             separators=(",", ":")).encode("ascii") + b"\n")
         log.write_bytes(original_log + receipt + receipt)
+    refs = gitsafe.list_refs(make_store, team.LANES_REF)
+    receipt_bytes = log.read_bytes() if log.exists() else None
+    entry = observe_unclaim_state(make_store)
     for _ in range(2):
         result = unclaim(make_store, revision)
         cause = cause_of(result)
         assert path.read_bytes() == before
+        assert gitsafe.list_refs(make_store, team.LANES_REF) == refs
         assert "private-value" not in json.dumps(result)
         assert "\n" not in json.dumps(cause)
         if blocker in ("foreign", "unreadable"):
+            step = Phase.RETRY_LEASE
             assert cause["reason"] == "unclaim_lease_refused"
             assert cause["lane"] == "beta" and cause["lease_oid"]
             release = cause["next_action"].split(": ", 1)[1]
             assert release.startswith("aegis team release beta --expect " + cause["lease_oid"] + " --workspace ")
             assert str(make_store) in release
         else:
+            step = Phase.RETRY_RECEIPT
+            assert log.read_bytes() == receipt_bytes
             assert cause["reason"] == "unclaim_event_unavailable"
             assert set(cause) == {"refused", "reason", "next_action"}
+        yield RefusalObservation(result, step, entry, observe_unclaim_state(make_store))
     if blocker == "foreign":
         foreign = team.read_leases(make_store).get("beta")
         team.release(make_store, "beta", foreign.oid, caller="someone-else")
@@ -3187,14 +3327,17 @@ def test_finalized_receipt_recovery_consumes_only_its_transaction(make_store, pa
     assert not target.exists() and len(unclaim_metric_rows(make_store)) == 1
 
 
-@pytest.mark.parametrize("failure", ["unlink", "fsync"])
-def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, monkeypatch, failure):
+@unclaim_regression(CLEANUP_REFUSALS, "failure")
+def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, monkeypatch, failure, record_property):
     revision, oid = held(make_store)
+    entry = observe_unclaim_state(make_store)
     removed = []
+    reached = []
 
     def unlink(path, **kwargs):
         selected = path.endswith(".json")
         if selected and failure == "unlink":
+            reached.append(Phase.CLEANUP_UNLINK)
             raise OSError("token=private-value\nunlink failed")
         result = os.unlink(path, **kwargs)
         if selected:
@@ -3203,11 +3346,14 @@ def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, mo
 
     def fsync(fd):
         if removed and failure == "fsync":
+            reached.append(Phase.CLEANUP_FSYNC)
             raise OSError("token=private-value\nfsync failed")
         return os.fsync(fd)
 
     monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "unlink": unlink, "fsync": fsync}))
     result = unclaim(make_store, revision)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
     assert result["reason"] == "queue_io_unavailable" and result["exit_code"] == 1, result
     assert "private-value" not in json.dumps(result)
     state = json.loads((make_store / ".aegis/state/team-queue.json").read_bytes())
@@ -3487,3 +3633,14 @@ def test_unclaim_guidance_names_private_receipt_store(reason):
     assert result["reason"] == reason and result["exit_code"] == 1
     assert ".aegis/state/unclaim-receipts" in result["next_action"]
     assert "events" not in result["next_action"] and "16 MiB" not in result["next_action"]
+
+
+UNCLAIM_REFUSAL_REGRESSIONS = (
+    test_unclaim_lease_preflight_refuses_without_changes,
+    test_initial_receipt_refusal_restores_queue_bytes,
+    test_intent_publication_failure_returns_recovery_step,
+    test_crash_recovery_blocks_other_transitions_and_records_once,
+    test_recovery_cause_names_the_blocker_and_retries,
+    test_cleanup_failure_is_typed_after_commit_and_can_be_retried,
+    test_concurrent_unclaims_have_one_recorded_winner,
+)

@@ -76,6 +76,7 @@ _NEXT = {
     "unsupported_platform": "Use a platform with descriptor-relative no-follow storage.",
     "unknown_host": "Select a host in the injected host table.",
     "host_unavailable": "Provide a qualified host observation port, then retry.",
+    "invalid_profile": "Review the team profile with aegis team config show --json, then retry.",
     "delivery_context_required": "Configure the owner-selected delivery roots before writing evidence.",
     "too_large": "Reduce the input or reconcile retained history before retrying.",
     "unsafe_path": "Restore regular, singly linked records under the trusted root.",

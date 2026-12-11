@@ -178,27 +178,29 @@ Release and done accept `--lane`; live claims require their matching lane
 lane is supplied). Lane labels are cooperative caller
 assertions, not authenticated identities or OS permissions.
 
+<!-- BEGIN GENERATED UNCLAIM REFUSALS -->
 **Recovering an unclaim**
 
-If an unclaim cannot complete, read the top-level `reason` and `next_action`
-in the JSON response. In the tested retries with a saved intent and a lease or
-receipt blocker, the response also shows the cause and its `next_action` in
-`blockers`. Follow the applicable `next_action`. In the tested case of a live
-foreign covering lease, the cause's action contains the `aegis team release`
-command after the `Inspect the covering lease before retrying` prefix.
-[`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L710),
-[`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L1643).
+Read the top-level `reason` and `next_action` in the JSON response. When
+`blockers` includes a recovery command, resolve the reported cause and use
+the recorded caller, item, lane and revision. The command can include an
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2771).
 
-Retry the same unclaim for the recorded item, lane and revision as the recorded
-caller. In those recovery cases, a later run that finds the saved intent
-completes it once the blocker is resolved or reports the pending cause while it
-persists.
-[`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2448),
-[`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L1643).
-
-In the concurrent-unclaim regression, one caller wins and one `unclaim` event
-is recorded.
-[`test_concurrent_unclaims_have_one_recorded_winner`](../tests/unit/core/test_team_claims.py#L745).
+| State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
+| --- | --- | --- | --- | --- | --- | --- |
+| Item is claimed. No saved intent. No receipt is present. | Lease preflight | `unclaim_lease_refused` | — | Top level says `Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.` | Item is claimed. No saved intent. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_unclaim_lease_preflight_refuses_without_changes`](../tests/unit/core/test_team_claims.py#L775) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt check before intent publication | `unclaim_event_unavailable` | — | Top level says `Ask the coordinator to reconcile unreadable or inconsistent private unclaim receipts in .aegis/state/unclaim-receipts from trusted evidence, then retry the queue operation.` | Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_initial_receipt_refusal_restores_queue_bytes`](../tests/unit/core/test_team_claims.py#L1850) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Intent publication fails before writing | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_intent_publication_failure_returns_recovery_step`](../tests/unit/core/test_team_claims.py#L981) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Intent publication writes before failing | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. No receipt is present. | [`test_intent_publication_failure_returns_recovery_step`](../tests/unit/core/test_team_claims.py#L981) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted before lease removal | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. No receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted after lease removal | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is gone. No receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted after recording the receipt | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is gone. A receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. Saved intent is present. No receipt is present. | Lease check sees a foreign covering lease or unreadable ref | `unclaim_recovery_required` | `unclaim_lease_refused` | Cause starts with `Inspect the covering lease before retrying: aegis team release` | Item is claimed. Saved intent is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L2645) |
+| Item is claimed. Saved intent is present. The claim lane's lease ref is present. A receipt is present. | Private receipt is unreadable or inconsistent | `unclaim_recovery_required` | `unclaim_event_unavailable` | Cause says `Ask the coordinator to reconcile the unreadable or inconsistent private unclaim receipt from trusted evidence before retrying unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. A receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L2645) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt unlink fails after final queue publication | `queue_io_unavailable` | — | Top level says `Check the trusted workspace and queue paths, then list before retrying a mutation.` | Item is queued. No saved intent. The claim lane's lease ref is gone. A receipt is present. | [`test_cleanup_failure_is_typed_after_commit_and_can_be_retried`](../tests/unit/core/test_team_claims.py#L3331) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt directory sync fails after final queue publication | `queue_io_unavailable` | — | Top level says `Check the trusted workspace and queue paths, then list before retrying a mutation.` | Item is queued. No saved intent. The claim lane's lease ref is gone. No receipt is present. | [`test_cleanup_failure_is_typed_after_commit_and_can_be_retried`](../tests/unit/core/test_team_claims.py#L3331) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Losing call checks the revision after the winner commits | `stale_revision` | — | Top level says `List the item again and decide whether to retry with its current revision.` | Item is queued. No saved intent. The claim lane's lease ref is gone. No receipt is present. Successful calls: 1. Shared `unclaim` events: 1. | [`test_concurrent_unclaims_have_one_recorded_winner`](../tests/unit/core/test_team_claims.py#L936) |
+<!-- END GENERATED UNCLAIM REFUSALS -->
 
 Successful `queue list --json` responses include `claimable_fingerprint`, a
 SHA-256 digest of scheduling state: claimable item IDs and revisions, item and
