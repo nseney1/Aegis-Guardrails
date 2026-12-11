@@ -19,7 +19,7 @@ from aegis_core import primitives
 from aegis_cli.commands_table import REMOVED_COMMANDS
 from aegis_cli.registry import get_default_registry
 from aegis_core._version import __version__
-from aegis_core.workspace.layout import LEGACY_SOMA_DIRNAME, is_aegis_workspace
+from aegis_core.workspace.layout import is_aegis_workspace
 
 __all__ = ["main", "AegisParser", "REMOVED_COMMANDS"]
 
@@ -175,7 +175,7 @@ def _build_parser(prog: str = PROG, *, error_policy=None) -> argparse.ArgumentPa
     return parser
 
 
-def _resolve_cli_binding(explicit, pin, accept=is_aegis_workspace):
+def _resolve_cli_binding(explicit, pin, *, accept=None):
     """Keep discovery provenance separate from resolve_cli_root's fallback path."""
     from aegis_core.workspace.binding import resolve_cli_root
 
@@ -183,7 +183,7 @@ def _resolve_cli_binding(explicit, pin, accept=is_aegis_workspace):
 
     def record(candidate):
         nonlocal discovered
-        accepted = accept(candidate)
+        accepted = (accept or is_aegis_workspace)(candidate)
         if accepted:
             discovered = candidate
         return accepted
@@ -201,17 +201,14 @@ def _attach_workspace(args: argparse.Namespace) -> None:
     ``resolve_cli_root``: never above the target's git toplevel, never ``$HOME``, and a
     WorkspaceHold when an ``AEGIS_WORKSPACE`` pin disagrees with ``--workspace`` or,
     without it, with the cwd's workspace or repository.
-    ``aegis init`` keeps its target as given but takes the same hold. An unmigrated
-    ``.soma/`` on the walk (or at the pin) raises the upgrade message, except for the
-    ``_LEGACY_TOLERANT_COMMANDS``; ``aegis migrate`` stops at it to convert it, and
-    ``aegis init`` refuses while ``.soma/`` still holds rule files. Unmigrated v3 state
-    makes status, scan and sync refuse and check warn (``_check_upgrade_state``).
+    ``aegis init`` keeps its target as given but takes the same hold. Retired state in
+    an Aegis workspace makes status, scan and sync refuse and check warn
+    (``_check_upgrade_state``).
     """
     from aegis_core.config import env_workspace
     from aegis_core.errors import WorkspaceNotFoundError
     from aegis_core.workspace.base import Workspace
     from aegis_core.workspace.binding import check_pin_agrees
-    from aegis_core.workspace.discovery import refuse_unmigrated_v3, unconverted_rule_files
 
     args._ordinary_binding_root = None
     raw_ws = getattr(args, "workspace", None)
@@ -228,27 +225,33 @@ def _attach_workspace(args: argparse.Namespace) -> None:
     if args.command == "init":
         if raw_ws and pin:
             check_pin_agrees(raw_ws, pin, Path.cwd())
-        target = Path(os.path.expanduser(raw_ws)) if raw_ws else Path.cwd()
-        if unconverted_rule_files(target):
-            # .aegis/ beside them would leave their gates unserved: migrate converts them.
-            refuse_unmigrated_v3(target)
         args._allow_home_fallback = True
         args.ws = Workspace.for_init(raw_ws or Path.cwd())
     elif args.command == "migrate":
-        # A legacy .soma/ is a workspace to migrate too.
-        root, args._ordinary_binding_root = _resolve_cli_binding(raw_ws, pin, accept=_migratable)
+        from aegis_cli.migrate import MigrationLayoutRefused, accepts_migration_workspace
+        from aegis_core.workspace.binding import bounded_walk_up
+
+        try:
+            if pin:
+                # Give a pin disagreement precedence over the migration layout refusal.
+                root, binding_root = _resolve_cli_binding(raw_ws, pin)
+                bounded_walk_up(raw_ws or Path.cwd(), accepts_migration_workspace)
+            else:
+                root, binding_root = _resolve_cli_binding(raw_ws, pin, accept=accepts_migration_workspace)
+            args._ordinary_binding_root = binding_root
+        except MigrationLayoutRefused as error:
+            if pin:
+                raise
+            root = error.root
+            args._migration_layout_refusal = error
         args.ws = None
         args._project_root = root
         args.workspace = str(root)
         return
     else:
         try:
-            if args.command in _LEGACY_TOLERANT_COMMANDS:
-                root, args._ordinary_binding_root = _resolve_cli_binding(raw_ws, pin)
-            else:
-                root, args._ordinary_binding_root = _resolve_cli_binding(raw_ws, pin, accept=_refuse_legacy)
-                refuse_unmigrated_v3(root)  # a pin is not walked
-                _check_upgrade_state(args.command, root, args=args)
+            root, args._ordinary_binding_root = _resolve_cli_binding(raw_ws, pin)
+            _check_upgrade_state(args.command, root, args=args)
             args.ws = Workspace(root=root)
         except WorkspaceNotFoundError:
             if args.command not in _HOST_LEVEL_COMMANDS:
@@ -295,22 +298,6 @@ def _check_upgrade_state(command: str, root: Path, *, args=None) -> None:
     print(f"Warning: {message}", file=sys.stderr)
 
 
-def _migratable(directory: Path) -> bool:
-    return is_aegis_workspace(directory) or (directory / LEGACY_SOMA_DIRNAME).is_dir()
-
-
-def _refuse_legacy(directory: Path) -> bool:
-    """The walk stops at a workspace and raises the upgrade message at an unmigrated
-    ``.soma/``, so a v3 repository is refused instead of read as an empty workspace
-    (where ``aegis check --hook`` would pass vacuously)."""
-    from aegis_core.workspace.discovery import refuse_unmigrated_v3
-
-    if is_aegis_workspace(directory):
-        return True
-    refuse_unmigrated_v3(directory)
-    return False
-
-
 # Commands that inspect the machine (hosts, registrations) as well as a workspace.
 _HOST_LEVEL_COMMANDS = frozenset({"doctor"})
 
@@ -318,10 +305,6 @@ _HOST_LEVEL_COMMANDS = frozenset({"doctor"})
 # a v3 one is pending) or, the gate, warn and still run.
 _UPGRADE_REFUSED = frozenset({"status", "scan", "sync"})
 _UPGRADE_WARNED = frozenset({"check"})
-
-# Commands that must still work in an unmigrated v3 repository (migrate has its own
-# branch): doctor diagnoses it, uninstall removes what an older version installed.
-_LEGACY_TOLERANT_COMMANDS = frozenset({"doctor", "uninstall"})
 
 # scan's exit codes are a contract (aegis_cli/scan.py): a workspace error, a hold
 # included, is 2 there; every other command exits 1.

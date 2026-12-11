@@ -2,6 +2,8 @@
 
 Role tables and permissions are owner-injected policy; they confer no OS authority.
 Records retain the legacy wire format. No tools imports or process execution.
+Adapters select a published JsonDecodingPolicy. Mailbox calls keep the strict
+policy. The legacy source_bytes keyword only restates a published policy.
 Public mailbox boundaries render refusals from raw state and known advice families,
 never from instance methods. Class-creation checks are defence in depth: mixins,
 hooks skipping super(), __getattribute__ and metaclasses are outside those checks'
@@ -28,6 +30,7 @@ from aegis_core.primitives import json_preflight, sanitize_display
 from aegis_core.redaction import clip_rendered_text, guidance_value
 
 __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "BusyError", "RoleTables", "MAX_BYTES", "MAX_RECORDS",
+           "JsonDecodingPolicy", "MAILBOX_JSON_POLICY", "SOURCE_TEXT_JSON_POLICY",
            "bounded_tree", "strict_json", "encoded", "digest", "parse_time", "safe_path",
            "fields", "text", "integer", "matching", "strings", "validation",
            "status_entries", "bounded_inbox", "message_types", "record_types",
@@ -471,9 +474,37 @@ def safe_path(value):
     return path
 
 
-def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=False):
-    """Budget JSON-shaped values before serialization; reject cycles and depth."""
+@dataclass(frozen=True)
+class JsonDecodingPolicy:
+    """Immutable decoding decisions. Callers must pass a published instance."""
+
+    allow_surrogates: bool
+    allow_nonfinite: bool
+    budget_numeric_atoms: bool
+    retain_source_text: bool
+
+
+MAILBOX_JSON_POLICY = JsonDecodingPolicy(
+    allow_surrogates=False, allow_nonfinite=False,
+    budget_numeric_atoms=True, retain_source_text=False)
+SOURCE_TEXT_JSON_POLICY = JsonDecodingPolicy(
+    allow_surrogates=True, allow_nonfinite=True,
+    budget_numeric_atoms=False, retain_source_text=True)
+
+
+def _decoding_policy(source_bytes, policy):
+    """Select a published policy. The legacy flag cannot override an explicit one."""
     require(type(source_bytes) is bool)
+    if policy is None:
+        return SOURCE_TEXT_JSON_POLICY if source_bytes else MAILBOX_JSON_POLICY
+    require(policy is MAILBOX_JSON_POLICY or policy is SOURCE_TEXT_JSON_POLICY)
+    require(not source_bytes or policy is SOURCE_TEXT_JSON_POLICY)
+    return policy
+
+
+def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=False, policy=None):
+    """Budget JSON-shaped values before serialization; reject cycles and depth."""
+    selected = _decoding_policy(source_bytes, policy)
     budget = [limit, 0]
 
     def visit(item, depth):
@@ -493,7 +524,7 @@ def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=Fa
             else:
                 for char in item:
                     code = ord(char)
-                    require(source_bytes or not 0xD800 <= code <= 0xDFFF)
+                    require(selected.allow_surrogates or not 0xD800 <= code <= 0xDFFF)
                     if ascii_strings:
                         cost = (2 if char in ('"', "\\", "\b", "\f", "\n", "\r", "\t")
                                 else 6 if code < 32 or 127 <= code <= 65535
@@ -518,9 +549,9 @@ def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=Fa
                     visit(key, depth + 1)
         elif item is None or type(item) in (bool, int, float):
             require(type(item) is not int or item.bit_length() <= 64)
-            require(source_bytes or type(item) is not float or math.isfinite(item))
+            require(selected.allow_nonfinite or type(item) is not float or math.isfinite(item))
             # Scalars are bounded above before this small representation allocation.
-            if not source_bytes or type(item) not in (int, float):
+            if selected.budget_numeric_atoms or type(item) not in (int, float):
                 budget[0] -= len(repr(item))
         else:
             require(False)
@@ -529,17 +560,18 @@ def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=Fa
     visit(value, 0)
 
 
-def strict_json(raw, *, limit=MAX_BYTES, max_atom=64, source_bytes=False):
+def strict_json(raw, *, limit=MAX_BYTES, max_atom=64, source_bytes=False, policy=None):
     require(type(raw) in (str, bytes))
     require(type(limit) is int and limit >= 0)
-    require(type(max_atom) is int and max_atom > 0 and type(source_bytes) is bool)
+    require(type(max_atom) is int and max_atom > 0)
+    selected = _decoding_policy(source_bytes, policy)
     require(len(raw) <= limit, reason="too_large")
     try:
         preflight = raw
-        if source_bytes and type(raw) is str:
+        if selected.retain_source_text and type(raw) is str:
             # Count original UTF-8/surrogatepass width before allocating a copy.
             # The two extra bytes are bounded_tree's surrounding string quotes.
-            bounded_tree(raw, limit=limit + 2, source_bytes=True)
+            bounded_tree(raw, limit=limit + 2, policy=selected)
             # U+FFFD has the same width and JSON lexical role as a surrogate.
             # Only preflight sees it; parsing retains the original legacy text.
             preflight = re.sub("[\ud800-\udfff]", "\ufffd", raw)
@@ -555,18 +587,18 @@ def strict_json(raw, *, limit=MAX_BYTES, max_atom=64, source_bytes=False):
         def nonfinite(value):
             raise MailboxRefusal("invalid_record")
         def bounded_integer(value):
-            # A raw-byte policy may admit long float atoms, never giant ints.
+            # Source-text policy may admit long float atoms, never giant ints.
             require(len(value) <= 21)
             digits = value.lstrip("-")
             require(len(digits) < 20 or len(digits) == 20 and digits <= "18446744073709551615")
             return int(value)
-        if not source_bytes:
+        if not selected.retain_source_text:
             result = json.loads(checked, object_pairs_hook=pairs, parse_constant=nonfinite)
         else:
             source = raw if type(raw) is str else checked
             result = json.loads(source, object_pairs_hook=pairs, parse_constant=nonfinite,
                                 parse_int=bounded_integer)
-        bounded_tree(result, limit=limit, source_bytes=source_bytes)
+        bounded_tree(result, limit=limit, policy=selected)
         return result
     except MailboxRefusal as error:
         render_mailbox_refusal(error, reraise=True)

@@ -954,6 +954,51 @@ def test_bounded_tree_surrogate_refusal_precedence(value, limit, reason, ascii_s
     assert caught.value.as_dict() == MailboxRefusal(expected).as_dict()
 
 
+def test_mailbox_decoding_policy_defaults_stay_strict():
+    """The mailbox adapter keeps the strict policy; a copy cannot select source text."""
+    policy = primitives.MAILBOX_JSON_POLICY
+    assert type(policy) is primitives.JsonDecodingPolicy
+    assert policy.allow_surrogates is False and policy.allow_nonfinite is False
+    assert policy.budget_numeric_atoms is True and policy.retain_source_text is False
+    with pytest.raises(AttributeError):
+        policy.budget_numeric_atoms = False
+    copied = primitives.JsonDecodingPolicy(False, False, True, False)
+    assert copied == policy and copied is not policy
+    with refusal("invalid_record") as caught:
+        primitives.strict_json(b"{}", policy=copied)
+    assert caught.value.code == 1 and caught.value.as_dict()["reason"] == "invalid_record"
+    marker = "mailbox-policy-marker"
+    with refusal("invalid_record") as caught:
+        primitives.strict_json('"' + marker + '\ud800"')
+    assert marker not in str(caught.value) + repr(caught.value.as_dict())
+    with refusal("invalid_record"):
+        primitives.strict_json(b'{"edge":1,"edge":2}', policy=policy)
+    with refusal("invalid_record"):
+        primitives.strict_json(b"18446744073709551616", policy=policy)
+    assert primitives.strict_json(b"18446744073709551615", policy=policy) == 18446744073709551615
+    with refusal("too_large"):
+        primitives.strict_json(b"{}", limit=1, policy=policy)
+    with refusal("too_large"):
+        primitives.bounded_tree(10 ** 18, limit=18, policy=policy)
+    assert primitives.bounded_tree(10 ** 18, limit=18, policy=primitives.SOURCE_TEXT_JSON_POLICY) is None
+    with refusal("invalid_record"):
+        primitives.bounded_tree(float("nan"), policy=policy)
+    assert primitives.bounded_tree(float("nan"), policy=primitives.SOURCE_TEXT_JSON_POLICY) is None
+    assert primitives.strict_json(b'"retry"', policy=policy) == "retry"
+
+    def check(_index):
+        with refusal("invalid_record"):
+            primitives.strict_json('"\ud800"', policy=primitives.MAILBOX_JSON_POLICY)
+        assert primitives.strict_json('"\ud800"', policy=primitives.SOURCE_TEXT_JSON_POLICY) == "\ud800"
+        with refusal("invalid_record"):
+            primitives.strict_json(b'{"a":1,"a":2}')
+        assert primitives.strict_json(b"{}") == {}
+        return True
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(check, range(6))) == [True] * 6
+
+
 def read_binding_surface(box, surface):
     if surface == "status":
         return box.status()["bindings"]["alpha/front-door"]

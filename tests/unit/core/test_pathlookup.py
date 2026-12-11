@@ -3944,7 +3944,7 @@ def test_unresolved_cli_commands_keep_outermost_git_fence(ordinary_unbound_repo,
         result = cli.main(argv)
     assert not marker.exists(), "an unresolved public CLI command executed checkout Git"
     assert selected == [None], "a fallback directory is not a completed binding"
-    assert result == 0
+    assert result == (1 if command == "migrate" else 0)
     assert pathlookup.ordinary_root.get() is None
     assert pathlookup.GitCache().for_cwd(sub).fence != _carrier_fence(sub)
 
@@ -4012,7 +4012,7 @@ def test_unresolved_mcp_requests_keep_outermost_git_fence(ordinary_unbound_repo,
 
 @pytest.mark.parametrize("pinned", [False, True], ids=["discovered", "pin"])
 @pytest.mark.parametrize("legacy", [False, True], ids=["workspace", "migration"])
-def test_cli_binding_provenance_resets_on_failure_and_retries(ordinary_unbound_repo, pinned, legacy):
+def test_cli_binding_provenance_resets_on_failure_and_retries(ordinary_unbound_repo, pinned, legacy, capsys):
     from aegis_cli.registry import get_default_registry
     from tests.contract.test_legacy_ratchet import REQUIRED_WORDS
 
@@ -4025,11 +4025,12 @@ def test_cli_binding_provenance_resets_on_failure_and_retries(ordinary_unbound_r
     command = get_default_registry().get(name)
     original = command.execute
     seen = []
+    supported = not legacy
 
     def execute(args):
         seen.append(pathlookup.ordinary_root.get())
         assert bound_git.run(["--version"], deep).returncode == 0
-        return 0
+        return 0 if supported else original(args)
 
     if pinned:
         os.environ["AEGIS_WORKSPACE"] = str(sub)
@@ -4037,6 +4038,19 @@ def test_cli_binding_provenance_resets_on_failure_and_retries(ordinary_unbound_r
     try:
         argv = [name, "--workspace", str(deep), "--plain"]
         with _ordinary_cwd(deep):
+            if legacy:
+                for _ in range(2):
+                    assert cli.main(argv) == 1
+                    assert capsys.readouterr().err == (
+                        "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+                    )
+                    assert not marker.exists(), "an unsupported layout must not permit checkout Git"
+                    assert pathlookup.ordinary_root.get() is None
+                assert seen == ([] if pinned else [None, None])
+                seen.clear()
+                workspace_marker = sub / ".aegis"
+                workspace_marker.mkdir()
+                supported = True
             assert cli.main(argv) == 0
             assert seen == [_carrier_fence(sub)]
             assert marker.exists(), "a completed binding should permit Git in its enclosing checkout"
@@ -4060,15 +4074,15 @@ def test_cli_discovery_result_survives_marker_removal_before_execution(ordinary_
     repo, sub, marker = ordinary_unbound_repo
     workspace_marker = sub / ".aegis"
     workspace_marker.mkdir()
-    accept = cli._refuse_legacy
+    accepts = cli.is_aegis_workspace
 
-    def remove_after_accept(candidate):
-        accepted = accept(candidate)
-        if accepted:
+    def remove_after_acceptance(candidate):
+        accepted = accepts(candidate)
+        if candidate == sub and accepted:
             workspace_marker.rmdir()
         return accepted
 
-    monkeypatch.setattr(cli, "_refuse_legacy", remove_after_accept)
+    monkeypatch.setattr(cli, "is_aegis_workspace", remove_after_acceptance)
     command = get_default_registry().get("status")
     original = command.execute
     seen = []
