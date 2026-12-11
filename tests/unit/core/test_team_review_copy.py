@@ -2407,13 +2407,18 @@ def test_late_multiline_refusal_survives_the_cap_and_retries_clean(monkeypatch, 
         assert _fds() == fds
 
 
-def test_concurrent_verify_stays_read_only_and_a_stat_swap_stays_typed(monkeypatch, tmp_path):
+def test_concurrent_verify_stays_read_only(tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
     out = tmp_path / "review"
-    assert _prepare(repo, base, candidate, out)[0] == 0
+    status, prepared = _prepare(repo, base, candidate, out)
+    assert status == 0
+    clean = {
+        "ok": True, "manifest_sha256": prepared["manifest_sha256"], "base": base,
+        "candidate": candidate, "problems": [], "problem_count": 0,
+    }
     before = _snapshot(out)
-    fds = _fds() if Path("/proc/self/fd").exists() else None
+    fds = _fds()
     barrier = threading.Barrier(2)
     results = []
     errors = []
@@ -2431,38 +2436,74 @@ def test_concurrent_verify_stays_read_only_and_a_stat_swap_stays_typed(monkeypat
     for thread in threads:
         thread.join(timeout=60)
     assert errors == [] and sorted(thread.is_alive() for thread in threads) == [False, False]
-    assert [item[0] for item in results] == [0, 0]
+    assert results == [(0, clean), (0, clean)]
     assert _snapshot(out) == before
-    if fds is not None:
-        assert _fds() == fds
-    _chmod_tree(out, 0o755, 0o644)
-    armed = {"go": True}
+    assert _fds() == fds
 
-    def swap_stat(path, *args, **kwargs):
-        info = os.stat(path, *args, **kwargs)
-        dir_fd = kwargs.get("dir_fd")
-        if armed["go"] and dir_fd is not None and stat.S_ISREG(info.st_mode):
-            armed["go"] = False
-            os.unlink(path, dir_fd=dir_fd)
-            os.symlink("replaced-leaf", path, dir_fd=dir_fd)
+
+def test_verify_named_scaffold_leaf_swap_returns_filesystem_and_can_retry(monkeypatch, tmp_path):
+    _require_git_descriptors()
+    repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
+    out = tmp_path / "review"
+    status, prepared = _prepare(repo, base, candidate, out)
+    assert status == 0
+    before = _snapshot(out)
+    fds = _fds()
+    scaffold = out / ".git"
+    leaf = scaffold / "HEAD"
+    saved = tmp_path / "saved-head"
+    identity = scaffold.stat()
+    mode = stat.S_IMODE(identity.st_mode)
+    injected_name = "replaced-leaf\ninjected-scaffold-name"
+    state = {"fd": None}
+    open_errors = []
+
+    def swap_stat(path, *, dir_fd=None, follow_symlinks=True):
+        info = os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if (state["fd"] is None and path == leaf.name and dir_fd is not None and not follow_symlinks
+                and stat.S_ISREG(info.st_mode) and os.path.samestat(os.fstat(dir_fd), identity)):
+            scaffold.chmod(mode | stat.S_IWUSR)
+            leaf.rename(saved)
+            symlink_or_skip(injected_name, leaf)
+            state["fd"] = dir_fd
         return info
 
-    support = review_copy.descriptor_support
-    monkeypatch.setattr(review_copy, "os", SimpleNamespace(**{**vars(os), "stat": swap_stat}))
-    monkeypatch.setattr(review_copy, "descriptor_support", lambda: True)
-    outcome = review_copy.verify(str(out))
-    assert isinstance(outcome, tuple) and len(outcome) == 2
-    code, body = outcome
-    assert armed["go"] is False
-    assert code == 2 and isinstance(body, dict) and isinstance(body.get("code"), str)
-    rendered = json.dumps(body)
-    assert "replaced-leaf" not in rendered and "\n" not in rendered
-    if fds is not None:
-        assert _fds() == fds
-    monkeypatch.setattr(review_copy, "os", os)
-    monkeypatch.setattr(review_copy, "descriptor_support", support)
-    fresh = tmp_path / "fresh"
-    assert _prepare(repo, base, candidate, fresh)[0] == 0
-    assert review_copy.verify(str(fresh))[0] == 0
-    if fds is not None:
-        assert _fds() == fds
+    def track_open(path, flags, *args, dir_fd=None):
+        try:
+            return os.open(path, flags, *args, dir_fd=dir_fd)
+        except OSError as error:
+            if state["fd"] is not None and path == leaf.name and dir_fd == state["fd"]:
+                open_errors.append(error.errno)
+            raise
+
+    proxy = SimpleNamespace(**{**vars(os), "stat": swap_stat, "open": track_open})
+    real_os = review_copy.os
+    real_support = review_copy.descriptor_support
+    try:
+        monkeypatch.setattr(review_copy, "os", proxy)
+        monkeypatch.setattr(review_copy, "descriptor_support", lambda: True)
+        code, body = review_copy.verify(str(out))
+    finally:
+        if saved.exists():
+            leaf.unlink(missing_ok=True)
+            saved.rename(leaf)
+        scaffold.chmod(mode)
+        monkeypatch.setattr(review_copy, "os", real_os)
+        monkeypatch.setattr(review_copy, "descriptor_support", real_support)
+
+    assert state["fd"] is not None and open_errors == [errno.ELOOP]
+    assert (code, body) == (2, {
+        "code": "filesystem", "reason": "filesystem",
+        "next_action": "Retry when the output filesystem accepts the copy.",
+    })
+    for field in body.values():
+        assert field.splitlines() == [field]
+        assert all(fragment not in field for fragment in injected_name.splitlines())
+    assert _fds() == fds
+    assert _snapshot(out) == before
+    assert review_copy.verify(str(out)) == (0, {
+        "ok": True, "manifest_sha256": prepared["manifest_sha256"], "base": base,
+        "candidate": candidate, "problems": [], "problem_count": 0,
+    })
+    assert _fds() == fds
+    assert _snapshot(out) == before
