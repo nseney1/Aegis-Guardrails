@@ -186,15 +186,38 @@ def configure_parser(sub, common, parent):
             child.add_argument("--generation", type=int, default=None, help="The reading root's binding generation")
 
 
+def _named_hosts(resolved):
+    """Finish profile validation before any observation port is constructed."""
+    if type(resolved) is not dict:
+        raise MailboxRefusal("invalid_profile")
+    profile = resolved.get("profile")
+    settings = profile.get("model_settings") if type(profile) is dict else None
+    hosts = settings.get("hosts") if type(settings) is dict else None
+    if type(hosts) is not dict:
+        raise MailboxRefusal("invalid_profile")
+    for name in hosts:
+        if type(name) is not str or not 1 <= len(name) <= 128 or "\x00" in name or "\n" in name or "\r" in name:
+            raise MailboxRefusal("invalid_profile")
+    return hosts
+
+
+def _load_profile(root):
+    try:
+        resolved = team_profile.load(root)
+    except team_profile.ProfileError:
+        raise MailboxRefusal("invalid_profile") from None
+    except (OSError, ValueError, RuntimeError):
+        raise MailboxRefusal("host_unavailable") from None
+    return _named_hosts(resolved)
+
+
 def options(args):
     require(storage.descriptor_supported(), reason="unsupported_platform")
     root = args.ws.root if getattr(args, "ws", None) is not None else args.workspace
-    try:
-        resolved = team_profile.load(root)
-    except (team_profile.ProfileError, OSError, ValueError, RuntimeError):
-        raise MailboxRefusal("host_unavailable") from None
-    hosts = {name: object() for name in resolved["profile"]["model_settings"]["hosts"]}
-    require(bool(hosts), reason="unknown_host")
+    named = _load_profile(root)
+    require(bool(named), reason="unknown_host")
+    # MAILBOX-HOST-PORTS-CLI-ENABLE wires the observation ports.
+    hosts = {name: object() for name in named}
     roles = RoleTables(writes={"owner": {"publish", "initialize", "configure", "tombstone",
                                        "record_read", "write_delivery_receipt"}})
     return dict(clock=now_utc, roles=roles, hosts=hosts, caller_role="owner")
