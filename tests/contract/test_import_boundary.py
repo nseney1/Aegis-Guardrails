@@ -148,6 +148,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_mailbox_delivery": 1,
     "aegis_core.team_mailbox_doctor": 1,
     "aegis_core.team_mailbox_guidance": 1,
+    "aegis_core.team_mailbox_host_ports": 0,
     "aegis_core.team_mailbox_index": 1,
     "aegis_core.team_mailbox_index_scan": 0,
     "aegis_core.team_mailbox_pager": 0,
