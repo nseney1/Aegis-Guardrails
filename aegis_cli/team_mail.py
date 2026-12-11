@@ -5,6 +5,7 @@ from functools import partial
 import json
 import os
 import sys
+from sys import getsizeof
 import unicodedata
 
 from aegis_core import team_mailbox as core
@@ -21,6 +22,9 @@ from aegis_core.team_mailbox_primitives import (
 
 __all__ = ["MailBoardErrorPolicy", "configure_parser", "run_mail", "workspace_refusal", "options",
            "request", "emit", "parser_factory", "cli_line"]
+
+_INBOX_DISPLAY_ENTRIES = 1024
+_INBOX_DISPLAY_BYTES = MAX_INBOX_RESPONSE_BYTES
 
 
 def now_utc():
@@ -52,18 +56,42 @@ def display_text(value, *, whole=False):
     return canonical[:65536]
 
 
-def display(value, *, field=None):
+def display(value, *, field=None, prepare=None):
     if isinstance(value, str):
-        return display_text(value, whole=field in ("brief_text", "text"))
+        return (display_text if prepare is None else prepare)(value, whole=field in ("brief_text", "text"))
     if isinstance(value, dict):
-        return {display(key): display(item, field=key) for key, item in value.items()}
+        return {display(key, prepare=prepare): display(item, field=key, prepare=prepare)
+                for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [display(item, field=field) for item in value]
+        return [display(item, field=field, prepare=prepare) for item in value]
     return value
 
 
-def cli_line(value):
-    return (json.dumps(display(value), sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+def cli_line(value, *, prepare=None):
+    return (json.dumps(display(value, prepare=prepare), sort_keys=True, ensure_ascii=True, allow_nan=False)
+            + "\n").encode("ascii")
+
+
+def _inbox_renderer():
+    """Share prepared strings across the candidate pages of one inbox read."""
+    fields = {}
+    remaining = _INBOX_DISPLAY_BYTES
+
+    def prepare(value, *, whole):
+        nonlocal remaining
+        key = (value, whole)
+        prepared = fields.get(key)
+        if prepared is None:
+            prepared = display_text(value, whole=whole)
+            # Count both strings, even when they share storage. Bound table
+            # overhead separately. An unmeasurable string exceeds the budget.
+            size = getsizeof(value, remaining + 1) + getsizeof(prepared, remaining + 1)
+            if len(fields) < _INBOX_DISPLAY_ENTRIES and size <= remaining:
+                fields[key] = prepared
+                remaining -= size
+        return prepared
+
+    return partial(cli_line, prepare=prepare)
 
 
 def fragment_size(value):
@@ -73,13 +101,13 @@ def fragment_size(value):
 cli_line.board_page_framing = (fragment_size, 2)
 
 
-def emit(value, *, rendered=False, stream=None):
+def emit(value, *, rendered=False, stream=None, render=cli_line):
     if rendered:
         # Board digests already prepare every field before interpolation; preserve
         # their trusted line framing rather than treating it as one data field.
         print(json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False), file=stream)
     else:
-        print(cli_line(value).decode("ascii"), end="", file=stream)
+        print(render(value).decode("ascii"), end="", file=stream)
 
 
 def usage():
@@ -241,7 +269,7 @@ def request(store, value):
     return strict_json(raw)
 
 
-def read(box, args):
+def read(box, args, render=cli_line):
     if args.binding_only:
         require(not (args.include_briefs or args.limit is not None or args.after is not None or args.mark_read))
         return box.binding_view(args.endpoint)
@@ -251,7 +279,7 @@ def read(box, args):
         require(all(value is not None for value in (args.delivery_dir, args.host, args.session, args.generation)))
     result = box.inbox(args.endpoint, include_briefs=args.include_briefs,
                        limit=20 if args.limit is None else args.limit, after=args.after)
-    return bounded_inbox(result, cli_line)
+    return bounded_inbox(result, render)
 
 
 def report_receipt_warnings(store):
@@ -265,6 +293,7 @@ def report_receipt_warnings(store):
 
 def run_mail(args):
     emitted = False
+    render = cli_line
     try:
         if args.mail_action == "doctor" and not doctor.descriptor_reads_supported():
             raise doctor.Refusal("MD_PLATFORM")
@@ -285,9 +314,11 @@ def run_mail(args):
                     box.host = payload.get("host") if type(payload) is dict else None
                     result = box.publish(payload)
                 else:
-                    result = read(box, args)
+                    if not args.binding_only:
+                        render = _inbox_renderer()
+                    result = read(box, args, render)
                     if args.mark_read:
-                        emit(result)
+                        emit(result, render=render)
                         emitted = True
                         sys.stdout.flush()
                         try:
@@ -307,7 +338,7 @@ def run_mail(args):
         result, code = render_mailbox_refusal(MailboxRefusal("io")), 1
     try:
         if not emitted or code:
-            emit(result, stream=sys.stderr if emitted else None)
+            emit(result, stream=sys.stderr if emitted else None, render=cli_line if code else render)
     except (OSError, UnicodeError):
         return 1
     return code
