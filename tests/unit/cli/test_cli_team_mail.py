@@ -525,6 +525,69 @@ def test_r1b_brief_pages_record_only_fully_shown_messages(mailbox, capsys):
     assert box.delivery(delivery, endpoint="a/root")["endpoints"]["a/root"]["read"] == 20
 
 
+def test_read_reuses_display_fields_without_changing_pages_or_receipts(mailbox, capsys, monkeypatch):
+    shared = "Ｆirst\nsecond\tthird"
+    raw = shared.encode("utf-8")
+    path = mailbox.parent / "brief.md"
+    path.write_bytes(raw)
+    reference = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+    box = legacy.Mailbox(mailbox)
+    for identifier, body in (("z-first", shared), ("a-second", "ｔｏｋｅｎ＝PRIVATE_DISPLAY"), ("m-next", shared)):
+        box.publish(request(**{"message_id": identifier, "body": body, "brief": reference,
+                               "from": "a/orchestrator", "to": "a/root", "session": "a/orchestrator"}))
+    full = box.inbox("a/root", include_briefs=True, limit=20)
+    expected = team_mail.cli_line({**full, "messages": full["messages"][:2], "remaining": 1,
+                                   "next_after": "a-second"})
+    bounded_inbox = team_mail.bounded_inbox
+    monkeypatch.setattr(team_mail, "bounded_inbox",
+                        lambda result, render: bounded_inbox(result, render, max_response_bytes=len(expected)))
+
+    prepared_modes = []
+    display_text = team_mail.display_text
+
+    def prepare(value, *, whole=False):
+        if value == shared:
+            prepared_modes.append(whole)
+        return display_text(value, whole=whole)
+
+    monkeypatch.setattr(team_mail, "display_text", prepare)
+    delivery = mailbox.parent / "delivery"
+    delivery.mkdir()
+    read = ["--workspace", str(mailbox.parent), "team", "mail", "read", "--root", str(mailbox),
+            "--endpoint", "a/root", "--include-briefs", "--json"]
+    mark = [*read, "--mark-read", "--delivery-dir", str(delivery), "--host", "primary",
+            "--session", "a/root", "--generation", "1"]
+    errors = io.StringIO()
+    flushed = []
+
+    def flush():
+        flushed.append(capsys.readouterr().out.encode("ascii"))
+        assert snapshot(delivery) == {}
+        if len(flushed) == 1:
+            # Another invocation runs while the marked read is still at the flush boundary.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(main, read).result(timeout=10) == 0
+            overlapping = capsys.readouterr()
+            assert overlapping.out.encode("ascii") == expected and overlapping.err == ""
+            raise OSError("PRIVATE_FLUSH_FAILURE")
+
+    monkeypatch.setattr(team_mail, "sys", SimpleNamespace(stdout=SimpleNamespace(flush=flush), stderr=errors))
+    assert main(mark) == 1
+    assert snapshot(delivery) == {}
+    refusal = json.loads(errors.getvalue())
+    assert refusal["reason"] == "io" and refusal["next_action"]
+    assert "PRIVATE_FLUSH_FAILURE" not in errors.getvalue()
+    assert main(mark) == 0
+    assert flushed == [expected, expected]
+    receipt, = snapshot(delivery).values()
+    assert json.loads(receipt)["message_ids"] == ["z-first", "a-second"]
+    page = json.loads(expected)
+    assert page["messages"][0]["message"]["body"] == "First second third"
+    assert all(row["brief_text"] == "First\nsecond\tthird" for row in page["messages"])
+    assert b"PRIVATE_DISPLAY" not in expected
+    assert prepared_modes.count(False) == prepared_modes.count(True) == 3
+
+
 def test_r1b_oversized_checkpoint_briefs_refuse_before_receipts(mailbox, capsys):
     raw = b"v" * MAX_BYTES
     references = []
