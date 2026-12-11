@@ -1064,6 +1064,74 @@ def test_verify_rechecks_mixed_access_aliases_on_retry_and_in_parallel(core, ver
     assert verify_snapshot(distinct) == []
 
 
+def test_verify_compares_only_distinct_mount_alias_candidates(core, verifier, monkeypatch):
+    alpha, beta, gamma, delta = "/shared/alpha", "/shared/beta", "/shared/gamma", "/other/delta"
+    left_a, left_b = alpha + "/mid/write-a", beta + "/mid/write-b"
+    right_a, right_b = gamma + "/mid/read-a", delta + "/mid/read-b"
+    secret = "/owner/.ssh"
+    distinct = facts(left_a, left_b, right_a, right_b, "/owner", secret)
+    rows = [dict(source=path, destination=path, rw=rw)
+            for path, rw in ((left_a, True), (left_b, True), (right_a, False), (right_b, False))]
+    context = verification_context()
+    homes = context["owner_homes"]
+    wanted = round2_expected(verifier, homes, distinct, rows)
+    actual = inspected(core, verifier, wanted)
+
+    def snapshot(*aliases, missing=()):
+        observed = copy.deepcopy(distinct)
+        for source, target in aliases:
+            observed[target]["inode"] = observed[target]["after"]["inode"] = observed[source]["inode"]
+        for path in missing:
+            observed[path] = None
+        return observed
+
+    def verify_snapshot(observed):
+        return verifier.verify(actual, wanted, **dict(context, observed=observed))
+
+    sparse = snapshot((alpha, gamma), (alpha + "/mid", gamma + "/mid"))
+    shared = snapshot(("/shared", "/other"))
+    repeated = snapshot(("/shared", alpha), ("/shared", alpha + "/mid"))
+    dense = snapshot((alpha, beta), (alpha, gamma), (alpha, delta))
+    absent = snapshot((left_a, gamma + "/mid"), missing=(right_a,))
+    protected = snapshot((secret, left_a))
+
+    assert _refusal(core, absent, homes, rows) == "mount_overlap"
+    assert _refusal(core, protected, homes, rows) == "unsafe_mount"
+    lexical = rows + [dict(source="/shared", destination="/shared", rw=False)]
+    assert _refusal(core, sparse, homes, lexical) == "mount_overlap"
+    changed = copy.deepcopy(sparse)
+    changed[gamma]["after"]["inode"] = distinct[gamma]["inode"]
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$"):
+        verify_snapshot(changed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(verify_snapshot, [sparse, absent, dense, protected] * 2,
+                             timeout=10)) == [[], ["mounts"], [], ["mounts"]] * 2
+    assert verify_snapshot(distinct) == []
+
+    compared = []
+    compare = core.aliases_overlap
+
+    def record_overlap(first, second, identities):
+        compared.append((str(first), str(second)))
+        return compare(first, second, identities)
+
+    mount_order = sorted((left_a, left_b, right_a, right_b))
+    protected_checks = [(path, secret) for path in mount_order]
+    monkeypatch.setattr("aegis_core.team_isolation_mounts.aliases_overlap", record_overlap)
+    for observed, pairs in (
+        (distinct, []),
+        (sparse, [(left_a, right_a)]),
+        (shared, [(left_a, right_b), (left_b, right_b)]),
+        (repeated, [(left_a, right_a)]),
+        (dense, [(left, right) for left in (left_a, left_b) for right in (right_b, right_a)]),
+    ):
+        assert verify_snapshot(observed) == []
+        assert compared == protected_checks + pairs
+        compared.clear()
+    assert verify_snapshot(absent) == ["mounts"]
+    assert compared == protected_checks + [(left_a, right_a)]
+
+
 def test_direct_and_verify_keep_mount_and_home_error_precedence(core, verifier):
     wanted = expected(core, verifier)
     actual = inspected(core, verifier, wanted)

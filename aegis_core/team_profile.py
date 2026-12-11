@@ -19,6 +19,7 @@ import stat
 from typing import Any
 
 from aegis_core import hosts as host_registry, pathlookup, storage, team_profile_schema, team_supervisor
+from aegis_core import team_capacity_policy
 from aegis_core.primitives import json_preflight
 from aegis_core.team_profile_display import (
     NEXT_ACTION_TEMPLATES, TERMINAL_NAMES as _TERMINALS,
@@ -34,7 +35,7 @@ __all__ = [
     "MAX_NODES", "MAX_STRING", "MAX_HOSTS", "MAX_FALLBACK_CHAIN", "MAX_LENSES", "MAX_FALLBACK_EDGES",
     "PRESET_DATA", "PROFILE_SCHEMA", "REPO_PATH", "USER_PATH", "USER_JSON_SCHEMA", "ProfileError",
     "capacity_thresholds", "descriptor_supported", "doctor", "plan", "governance_status", "initialize",
-    "load", "resolve", "validate_resolved", "display_profile", "NEXT_ACTION_TEMPLATES",
+    "load", "resolve", "validate_resolved", "display_profile", "writer_destinations", "NEXT_ACTION_TEMPLATES",
 ]
 
 MAX_BYTES = 131072
@@ -48,7 +49,7 @@ MAX_LENSES = 16
 MAX_FALLBACK_EDGES = 64
 CAPACITY_KINDS = ("writer", "review", "extra-review", "doc", "research",
                   "reviewer.correctness", "reviewer.security", "lens.extra")
-CAPACITY_DEFAULTS = {"hold_pct": 99, "route_pct": 95, "flex_route_pct": 80}
+CAPACITY_DEFAULTS = team_capacity_policy.CAPACITY_DEFAULTS
 MAX_CAPACITY_WINDOWS = 8
 CAPACITY_WINDOW_PATTERN = r"^[1-9][0-9]{0,7}(?:s|m|h|d|w|mo)$"
 _CAPACITY_ALIASES = {"review": "reviewer.correctness", "extra-review": "lens.extra"}
@@ -178,6 +179,8 @@ JSON_SCHEMA = {
         "preset": {"type": "string", "enum": list(PRESET_DATA["presets"])},
         "policy": _object({
             "review": _object({"require_cross_family": _BOOL, "cap": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000},
+                               "vote_deadline_s": {"type": "integer", "minimum": 1, "maximum": 86400},
+                               "recurrence_threshold": {"type": "integer", "minimum": 1, "maximum": 100},
                                "mode": {"type": "string", "enum": ["full", "delta"]},
                                "extra_lens_blocks_on": {"type": "string", "enum": ["confirmed"]},
                                "lenses": _array(_object({"name": _IDENTIFIER, "host_pref": _array(_IDENTIFIER, MAX_HOSTS),
@@ -212,7 +215,9 @@ JSON_SCHEMA = {
         "model_settings": {"validation_order": ("hosts", "roles", "capacity"), **_object({
             "hosts": _map(_HOST, MAX_HOSTS, reserved=_TERMINALS), "roles": _object({
             name: _ROLE for name in ("writer", "reviewer.correctness", "reviewer.security", "lens.extra", "research")}),
-            "capacity": _map(_CAPACITY, reserved=_TERMINALS)})},
+            "capacity": _map(_CAPACITY, reserved=_TERMINALS),
+            "route_policy": team_profile_schema.route_policy_schema(
+                _object, _array, _map, _IDENTIFIER, CAPACITY_WINDOW_PATTERN, MAX_FALLBACK_CHAIN)})},
         "run_config": _object({"runners": _map(_RUNNER),
             "autopilot": _object({"queue_full_on_ready": _BOOL, "claim_next": _BOOL, "resume_writer": _BOOL,
                                    "rulings": {"type": "string", "enum": ["owner", "coordinator"]}}),
@@ -277,23 +282,7 @@ def _leaves(value, prefix=()):
 
 def capacity_thresholds(capacity, *, window=None):
     """Inherited values fit a lower explicit hold/route threshold."""
-    supplied = capacity.get("thresholds", {})
-    defaults = CAPACITY_DEFAULTS
-    if window is not None:
-        defaults = capacity_thresholds(capacity)
-        supplied = capacity.get("window_thresholds", {}).get(window, {})
-    hold = supplied.get("hold_pct", defaults["hold_pct"])
-    route = supplied.get("route_pct", min(hold, defaults["route_pct"]))
-    flex = supplied.get("flex_route_pct", min(route, defaults["flex_route_pct"]))
-    return {"hold_pct": hold, "route_pct": route, "flex_route_pct": flex}
-
-
-def _invalid_threshold_path(capacity):
-    for window in (None, *sorted(capacity.get("window_thresholds", {}))):
-        thresholds = capacity_thresholds(capacity, window=window)
-        if not thresholds["flex_route_pct"] <= thresholds["route_pct"] <= thresholds["hold_pct"]:
-            return "thresholds" if window is None else "window_thresholds." + window
-    return None
+    return team_capacity_policy.capacity_thresholds(capacity, window=window)
 
 
 def _capacity_complete(settings):
@@ -303,10 +292,11 @@ def _capacity_complete(settings):
         path = "model_settings.capacity." + name
         if name not in hosts:
             raise ProfileError("capacity references undeclared host", path=path)
-        invalid_path = _invalid_threshold_path(capacity)
-        if invalid_path:
+        invalid, window = team_capacity_policy.first_threshold_violation(capacity)
+        if invalid:
+            field = "thresholds" if window is None else "window_thresholds." + window
             raise ProfileError("capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
-                               path=path + "." + invalid_path)
+                               path=path + "." + field)
         fallbacks = capacity.get("fallback", {})
         for kind in sorted(fallbacks):
             chain = fallbacks[kind]
@@ -409,6 +399,13 @@ def _lens_identities(profile):
         names.add(lens["name"])
 
 
+def writer_destinations(plans, admitted):
+    """Collect admitted writer hosts from the plans for all legal starts."""
+    return {entry["host"] for route in plans
+            for entry in (route["entries"][:1] if route["pinned"] else route["entries"])
+            if entry.get("host") in admitted}
+
+
 def _review_routes(profile, families):
     roles, hosts = profile["model_settings"]["roles"], profile["model_settings"]["hosts"]
     kinds = [kind for kind in sorted(roles) if roles[kind]["hosts"]]
@@ -425,10 +422,8 @@ def _review_routes(profile, families):
     for kind, host in starts:
         planned(kind, host)
     admitted = {kind: set(binding["admitted"]) for kind, binding in bindings.items()}
-    writers = {entry["host"] for kind, host in starts if kind == "writer"
-               for route in (planned(kind, host),)
-               for entry in (route["entries"][:1] if route["pinned"] else route["entries"])
-               if "host" in entry and entry["host"] in admitted["writer"]}
+    writers = writer_destinations((planned(kind, host) for kind, host in starts if kind == "writer"),
+                                  admitted.get("writer", ()))
     writer_families = {families[host] for host in writers}
     checked = {kind: set() for kind in kinds}
     cross_family = profile["policy"]["review"]["require_cross_family"]
@@ -518,6 +513,12 @@ def _complete(profile, *, registry_fields=None):
                                               *("model_settings.hosts." + host + ".kind" for host in chain)))
 
     _review_routes(profile, families)
+    if "route_policy" in settings:
+        from aegis_core import model_select, team_route_policy
+
+        team_route_policy.validate_registry(
+            profile, plan=plan, validate_bindings=model_select.validate_bindings,
+            reserved=CAPACITY_KINDS, refusal=ProfileError)
     for gate in profile["policy"]["gates"]:
         if not {"name", "runner", "selector", "must_pass"} <= gate.keys():
             raise ProfileError("incomplete gate")
@@ -532,7 +533,8 @@ def _policy_layer(document, layer):
     if layer == "flags" and any(any(key in value for key in ("optional", "pinned_family"))
                                 for value in settings.get("roles", {}).values()):
         raise _context(ProfileError("optional/pinned-family settings are repository-only; use the approval-before-merge path"), layer)
-    governed = ("policy" in document or any(key in document.get("run_config", {}) for key in ("autopilot", "limits"))
+    governed = ("policy" in document or "route_policy" in settings
+                or any(key in document.get("run_config", {}) for key in ("autopilot", "limits"))
                 or any(any(kind in value.get("fallback", {}) for kind in
                            (("review", "reviewer.correctness", "reviewer.security", "extra-review", "lens.extra")
                             if layer == "user" else CAPACITY_KINDS))
@@ -568,7 +570,8 @@ def _user_threshold_hosts(repository, names, entry):
     for name in names:
         prior = repository["model_settings"]["capacity"].get(name, {})
         thresholds = {**prior.get("thresholds", {}), **entry.get("thresholds", {})}
-        if _invalid_threshold_path({**prior, "thresholds": thresholds}) is None:
+        invalid, _ = team_capacity_policy.first_threshold_violation({**prior, "thresholds": thresholds})
+        if not invalid:
             compatible.append(name)
     return compatible
 
@@ -628,14 +631,15 @@ def _user_layer(document, repository):
 
 
 def resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
-    """Attribute intrinsic repository defects before evaluating the owner ceiling."""
+    """Check intrinsic repository policy before applying overlays or the owner ceiling."""
+    repository_checked_first = repo is not None and (user is not None or flags is not None)
+    if repository_checked_first:
+        _repository_intrinsic(preset, repo)
     try:
         return _resolve(preset=preset, repo=repo, user=user, flags=flags, live_run=live_run)
     except ProfileError as error:
-        try:
+        if not repository_checked_first:
             _repository_intrinsic(preset, repo)
-        except ProfileError as repository_error:
-            raise _context(repository_error, "repo") from None
         try:
             _resolve(preset=preset, repo=repo, user=user)
         except ProfileError as user_error:
@@ -719,7 +723,8 @@ def _resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
         raise _context(ProfileError(str(error), path=error.path, layer=error.layer), error.layer or "repo")
     result["supervisor"] = supervisor
     origins.update(supervisor_origins)
-    values = {path: {"value": value, "layer": origins[path],
+    values = {path: {"value": deepcopy(value) if path[:2] == ("model_settings", "route_policy") else value,
+                     "layer": origins[path],
                      "frozen_at_run_start": path[0] in ("model_settings", "run_config", "supervisor")}
               for path, value in _leaves(result)}
     values.update(user_records)

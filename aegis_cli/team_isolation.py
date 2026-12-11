@@ -323,24 +323,45 @@ def inspect_image(argv, *, workspace, search_path=None):
         raise IsolationRefusal("image_inspect") from None
 
 
-def _display_field(value):
-    # Normalization can reveal or erase a credential match. Check both views
-    # before preserving the original spelling, and truncate only after redaction.
-    for spelling in (value, unicodedata.normalize("NFKC", value)):
-        projected = receipt_value(spelling, limit=max(4096, len(spelling)), identifier=True)
-        if projected != spelling:
-            return "[REDACTED]"
+def _screen_spelling(spelling, screened):
+    clean = screened.get(spelling)
+    if clean is None:
+        clean = screened[spelling] = (
+            receipt_value(spelling, limit=max(4096, len(spelling)), identifier=True) == spelling)
+    return clean
+
+
+def _display_field(value, screened=None):
+    # Normalization can reveal or erase a credential match. Screen the original
+    # spelling, then a distinct NFKC spelling, and truncate only after screening.
+    if screened is None:
+        screened = {}
+    if not _screen_spelling(value, screened):
+        return "[REDACTED]"
+    normalized = unicodedata.normalize("NFKC", value)
+    if normalized != value and not _screen_spelling(normalized, screened):
+        return "[REDACTED]"
     return value[:4096]
 
 
 def _display(value):
-    if type(value) is str:
-        return _display_field(value)
-    if type(value) is dict:
-        return {_display(key): _display(item) for key, item in value.items()}
-    if type(value) is list:
-        return [_display(item) for item in value]
-    return value
+    # Reuse screened results by exact original text within one render only.
+    memo = {}
+    screened = {}
+
+    def walk(node):
+        if type(node) is str:
+            shown = memo.get(node)
+            if shown is None:
+                shown = memo[node] = _display_field(node, screened)
+            return shown
+        if type(node) is dict:
+            return {walk(key): walk(item) for key, item in node.items()}
+        if type(node) is list:
+            return [walk(item) for item in node]
+        return node
+
+    return walk(value)
 
 
 def _emit(args, value):

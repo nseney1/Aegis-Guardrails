@@ -82,13 +82,13 @@ def _ctime_key(info):
     ns = getattr(info, "st_ctime_ns", None)
     return (int(info.st_ctime * 1000000000) if ns is None else int(ns)) & ((1 << 64) - 1)
 
-def _census(parent):
+def _census(parent, raw_limit):
     with os.scandir(parent) as scanned:
         names = []
         for entry in scanned:
-            require(len(names) < MAX_RECORDS + 1, reason="too_large")
+            require(len(names) < raw_limit, reason="too_large")
             names.append(entry.name)
-    present, seen = [], set()
+    present, seen = 0, set()
     for name in names:
         info = _optional_stat(parent, name)
         if info is None:
@@ -98,9 +98,9 @@ def _census(parent):
         key = (info.st_dev, info.st_ino)
         require(key not in seen, reason="unsafe_path")
         seen.add(key)
-        require(len(present) < MAX_RECORDS, reason="too_large")
-        present.append(name)
-    return present
+        require(present < MAX_RECORDS, reason="too_large")
+        present += 1
+        yield name
 
 def _sample(parent, name, observed):
     _regular(observed)
@@ -298,7 +298,8 @@ class Store:
     @contextmanager
     def _mutation_directory(self, path, create, **options):
         with self.evidence_transaction():
-            if create and self._leaf_only() and path not in (self.root, self.root.parent) and options.get("parent") is None:
+            if (create and not options.get("exclusive") and self._leaf_only()
+                    and path not in (self.root, self.root.parent) and options.get("parent") is None):
                 options.pop("parent", None)
                 with self.directory(path.parent) as parent:
                     with self.directory(path, create=True, parent=parent, **options) as fd:
@@ -321,12 +322,17 @@ class Store:
         return base, parts, active
     @contextmanager
     def directory(self, path, create=False, *, verification=None, temporary=False, undo=None, temporary_parent=None,
-                  parent=None, held=False):
+                  parent=None, held=False, exclusive=False):
+        """Bind a directory, optionally claiming a direct child of the selected parent."""
         path = safe_path(path)
+        require(type(exclusive) is bool and (not exclusive or (
+            create and self._parent_anchor and path.parent == self.root
+            and path != self.root and parent is None and temporary_parent is None)))
         if (create or temporary or undo is not None) and (getattr(self._local, "evidence", None) is None or
-                create and self._leaf_only() and path not in (self.root, self.root.parent) and parent is None):
+                create and not exclusive and self._leaf_only() and path not in (self.root, self.root.parent) and parent is None):
             with self._mutation_directory(path, create, verification=verification, temporary=temporary,
-                                          undo=undo, temporary_parent=temporary_parent, parent=parent, held=held) as fd:
+                                          undo=undo, temporary_parent=temporary_parent, parent=parent, held=held,
+                                          exclusive=exclusive) as fd:
                 yield fd
             return
         base, parts, active = self._directory_parts(path, create, verification, temporary, temporary_parent, parent, held)
@@ -344,6 +350,8 @@ class Store:
                             os.mkdir(component, 0o700, dir_fd=fd)
                         except FileExistsError:
                             os.close(anchor)
+                            if exclusive:
+                                raise
                         except BaseException:
                             os.close(anchor)
                             raise
@@ -430,11 +438,24 @@ class Store:
             with self.directory(path) if parent is None else nullcontext(parent) as parent:
                 opened = True
                 with refusals():
-                    return [path / name for name in sorted(_census(parent))]
+                    return [path / name for name in sorted(_census(parent, MAX_RECORDS + 1))]
         except MailboxRefusal as error:
             if missing and render_mailbox_refusal(error)["reason"] == "missing" and not opened:
                 return []
             render_mailbox_refusal(error, reraise=True)
+    def append_inventory(self, parent, *, raw_limit, record_pattern):
+        """Count validated entries and identify staging names under the caller's writer lock."""
+        require(type(parent) is int and parent in getattr(self._local, "directories", ()), reason="unsafe_path")
+        require(type(raw_limit) is int and 0 <= raw_limit <= MAX_RECORDS + 1)
+        count, pending, valid_names = 0, [], True
+        with refusals():
+            for name in _census(parent, raw_limit):
+                count += 1
+                if _exact_staging_name(name):
+                    pending.append(name)
+                elif record_pattern.fullmatch(name) is None:
+                    valid_names = False
+        return count, pending, valid_names
     def require_room(self, directory, needed=1):
         require(type(needed) is int and 0 <= needed <= MAX_RECORDS)
         directory = safe_path(directory)
@@ -601,7 +622,7 @@ class Store:
 
 
 def initialize_store(root, raw, folders):
-    """Create an exclusive root and roll back this call's entries on failure."""
+    """Claim the root exclusively under its selected parent and roll back on failure."""
     require(descriptor_supported(), reason="unsupported_platform")
     root = safe_path(root)
     require(type(raw) is bytes and len(raw) <= MAX_BYTES, reason="too_large")
@@ -611,12 +632,11 @@ def initialize_store(root, raw, folders):
         for part in parts:
             matching(part, SLUG, "folder component")
     created = []
-    with Store(UserLayout(_account_home()).aegis_dir) as owner, owner.evidence_transaction() as transaction:
-        with refusals():
-            parent = _open_absolute(root.parent)
+    with Store(UserLayout(_account_home()).aegis_dir) as owner, owner.evidence_transaction():
+        with Store.from_parent(root.parent) as store, refusals():
+            parent = store.fd
             fd, root_created, manifest_created = None, False, False
             try:
-                _private_directory(parent)
                 os.mkdir(root.name, 0o700, dir_fd=parent)
                 root_created = True
                 fd = os.open(root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -657,5 +677,6 @@ def initialize_store(root, raw, folders):
                 raise
             finally:
                 _close_all(anchor for anchor, _name in created)
-                _close_all(number for number in (fd, parent) if number is not None)
+                if fd is not None:
+                    _close_all((fd,))
     return owner.drain_warnings()

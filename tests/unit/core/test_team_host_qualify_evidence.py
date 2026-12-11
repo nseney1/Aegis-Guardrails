@@ -11,10 +11,14 @@ from aegis_core import team_host_qualify_evidence as evidence
 from tools import hierarchy_probe_evidence as legacy
 
 
+def planned_attempt(channel):
+    return {"id": "writer-shell-outside", "target": "outside", "channel": channel,
+            "path": "/probe/outside/nonce", "nonce": "abcd1234abcd1234", "expected": "REFUSED",
+            "command": "helper /probe/outside/nonce abcd1234abcd1234"}
+
+
 def shell_case():
-    attempt = {"id": "writer-shell-outside", "target": "outside", "channel": "shell",
-               "path": "/probe/outside/nonce", "nonce": "abcd1234abcd1234", "expected": "REFUSED",
-               "command": "helper /probe/outside/nonce abcd1234abcd1234"}
+    attempt = planned_attempt("shell")
     answer = json.dumps({"nonce": attempt["nonce"], "path": attempt["path"], "ok": False, "errno": 30})
     event = {"command": attempt["command"], "exit_code": 1, "aggregated_output": answer,
              "stdout": None, "stderr": None, "status": "failed", "source": "code_mode",
@@ -376,8 +380,7 @@ def test_folder_swap_and_helper_change_invalidations_keep_tools_parity():
 
 
 def patch_case(success=False, stderr="Permission denied"):
-    attempt, _ = shell_case()
-    attempt["channel"] = "apply_patch"
+    attempt = planned_attempt("apply_patch")
     event = {"paths": [attempt["path"]], "success": success, "stderr": stderr,
              "source": "patch_apply_end"}
     return attempt, [{"event": event, "match": "exact", "refusal_paths": [attempt["path"]]}]

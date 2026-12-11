@@ -23,14 +23,58 @@ if __name__ == "__main__":
 import aegis_core.team_review_copy as review_copy
 
 
+def pipe_ready(fd, timeout):
+    """Wait for data or EOF on a pipe, including descriptors outside select's range."""
+    if not math.isfinite(timeout):
+        raise ValueError("pipe poll timeout must be finite")
+    milliseconds = 0 if timeout <= 0 else math.ceil(timeout * 1000)
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    events = poller.poll(milliseconds)
+    if not events:
+        return False
+    _, event = events[0]
+    if event & select.POLLNVAL:
+        raise OSError(errno.EBADF, "invalid pipe descriptor")
+    if event & select.POLLERR:
+        raise OSError(errno.EIO, "pipe poll failed")
+    return bool(event & (select.POLLIN | select.POLLHUP))
+
+
+def read_checkpoint(fd, size, timeout):
+    """Read up to size bytes using one deadline. Return None on timeout."""
+    return read_checkpoint_until(fd, size, monotonic() + timeout)
+
+
+def read_checkpoint_until(fd, size, deadline):
+    """Use the same absolute deadline across successive parts of a checkpoint."""
+    reply = bytearray()
+    while len(reply) < size:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not pipe_ready(fd, remaining):
+            return None
+        if monotonic() >= deadline:
+            return None
+        chunk = os.read(fd, size - len(reply))
+        if not chunk:
+            break
+        reply.extend(chunk)
+    return bytes(reply)
+
+
 class GitProcess:
     """Read caller-sized chunks and wait within one Git child deadline."""
 
-    def __init__(self, popen, timeout, deadline):
+    def __init__(self, popen, timeout, deadline, *, observe=None):
         self.popen = popen
         self.timeout = timeout
         self.deadline = deadline
+        self.observe = observe
         self.closed = False
+
+    def _record(self, event, data=None):
+        if self.observe is not None:
+            self.observe((event, data))
 
     def _remaining(self):
         remaining = self.deadline - monotonic()
@@ -44,17 +88,25 @@ class GitProcess:
             stream.close()
 
     def read(self, count):
-        fd = self.popen.stdout.fileno()
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
-        if not poller.poll(math.ceil(self._remaining() * 1000)):
-            raise subprocess.TimeoutExpired(self.popen.args, self.timeout)
-        self._remaining()
-        return os.read(fd, count)
+        try:
+            fd = self.popen.stdout.fileno()
+            if not pipe_ready(fd, self._remaining()):
+                raise subprocess.TimeoutExpired(self.popen.args, self.timeout)
+            self._remaining()
+            data = os.read(fd, count)
+        except subprocess.TimeoutExpired:
+            self._record("read_timeout")
+            raise
+        self._record("read", data)
+        return data
 
     def wait(self, timeout):
-        status = self.popen.wait(timeout=min(timeout, self._remaining()))
-        self._remaining()
+        try:
+            status = self.popen.wait(timeout=min(timeout, self._remaining()))
+            self._remaining()
+        except subprocess.TimeoutExpired:
+            self._record("wait_timeout")
+            raise
         return status
 
     def kill(self):
@@ -69,16 +121,18 @@ class GitProcess:
             cleanup.callback(self.popen.wait, timeout=5)
             cleanup.callback(self.kill)
             cleanup.callback(self.popen.stdout.close)
+            if self.popen.stderr is not None:
+                cleanup.callback(self.popen.stderr.close)
             self.close_stdin()
 
 
-def real_spawn(repository, args, env, timeout):
+def real_spawn(repository, args, env, timeout, *, stderr=subprocess.DEVNULL, observe=None):
     deadline = monotonic() + timeout
     popen = subprocess.Popen(
         args, env=env, cwd=f"/proc/{os.getpid()}/fd/{repository}",
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
     )
-    return GitProcess(popen, timeout, deadline)
+    return GitProcess(popen, timeout, deadline, observe=observe)
 
 
 def require(condition, detail):
@@ -175,11 +229,11 @@ class DescriptorPressure:
         raise AssertionError("selected open unexpectedly succeeded at the descriptor limit")
 
 
-def wait_for_peer(checkpoint):
-    os.write(1, checkpoint)
-    ready, _, _ = select.select([0], [], [], 30)
-    require(bool(ready), "peer did not release the worker")
-    reply = os.read(0, 1)
+def wait_for_peer(checkpoint, *, input_fd=0, output_fd=1, timeout=30):
+    os.write(output_fd, checkpoint)
+    reply = read_checkpoint(input_fd, 1, timeout)
+    require(reply is not None, "peer did not release the worker")
+    require(reply != b"", "peer closed the acknowledgement pipe")
     require(reply == b"G", "peer did not acknowledge the checkpoint")
 
 

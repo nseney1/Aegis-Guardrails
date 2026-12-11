@@ -8,6 +8,29 @@ control repository. Its JSON projection is separate from repository rule fitness
 and from manager MCP. Manager acknowledgements continue to carry zero fitness
 credit.
 
+Use the absolute path to the Python interpreter that has the reviewed Aegis
+wheel installed. Run it with `-I` to isolate imports from the current directory
+and Python environment settings. Substitute your interpreter path in these
+examples. In PowerShell, use `&` to invoke the quoted `Scripts\python.exe` path.
+
+POSIX shell
+
+```sh
+"/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication prepare --help
+"/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication verify --help
+```
+
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication prepare --help
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication verify --help
+```
+
+Both commands take the registered manager config path and the owner-pinned
+SHA-256 digest of its exact bytes. In the PowerShell recipes, set the referenced
+`$env:` variables in the current PowerShell session before running the command.
+
 ## Prepare and sign a review
 
 Commit a reviewed JSON object at `adjudication/label.json` in the control
@@ -38,10 +61,20 @@ An acknowledgement, self-reported result or evidence reference from the manager
 does not establish either. The evidence digest commits to the reviewed bytes.
 The command does not fetch evidence or infer whether it is relevant.
 
+POSIX shell
+
 ```sh
-python -m aegis_cli.manager_adjudication prepare \
+"/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication prepare \
   --config "$MANAGER_CONFIG" --config-digest "$MANAGER_CONFIG_SHA256" \
   --manifest "$REVIEWED_MANIFEST_COMMIT"
+```
+
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication prepare `
+  --config "$env:MANAGER_CONFIG" --config-digest "$env:MANAGER_CONFIG_SHA256" `
+  --manifest "$env:REVIEWED_MANIFEST_COMMIT"
 ```
 
 The result contains the signing statement, its digest and a required trailer.
@@ -66,10 +99,20 @@ previous schema require fresh owner review and signing with a checkpoint.
 
 ## Rebuild the projection
 
+POSIX shell
+
 ```sh
-python -m aegis_cli.manager_adjudication verify \
+"/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication verify \
   --config "$MANAGER_CONFIG" --config-digest "$MANAGER_CONFIG_SHA256" \
   --anchor "$ACCEPTED_ADJUDICATION_COMMIT"
+```
+
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication verify `
+  --config "$env:MANAGER_CONFIG" --config-digest "$env:MANAGER_CONFIG_SHA256" `
+  --anchor "$env:ACCEPTED_ADJUDICATION_COMMIT"
 ```
 
 The command rebuilds the `aegis.manager-fitness/v2` projection from one validated
@@ -87,6 +130,12 @@ one provisional unresolved opportunity per served revision until the owner
 links it to a reviewed episode. Actions with no served rules have zero eligible
 opportunities.
 
+In the JSON from `verify`, private episode IDs appear as ordinals such as
+`[redacted-episode-1]`. Use the same ordinal to correlate rows for a private
+episode within one rendering. Ordinals follow the order in which private IDs
+first appear in the report and can change when row order changes. To compare
+reports or prepare a correction, use the reviewed label and its `decision_refs`.
+
 `by_revision` counts distinct reviewed episodes and provisional opportunities.
 `by_action` counts these within each action and served revision. In both,
 `eligible` is the sum of `tp`, `fp` and `unresolved`. The action's `covered`
@@ -102,7 +151,9 @@ and shows zero opportunities for their actions. Appending or removing rows after
 the signed checkpoint can change the tail. The signed metrics stay fixed.
 
 Successful commands write JSON to stdout. An invalid invocation exits 2 with
-`invalid_arguments`. A refused review exits 1 and writes a JSON refusal to stderr.
+`invalid_arguments`. A refused review exits 1. Both write a JSON refusal to
+stderr. The `invalid_arguments` and `missing_anchor` refusals include a fixed
+`next_action` field with repair guidance.
 
 | Refusal | Meaning |
 | --- | --- |

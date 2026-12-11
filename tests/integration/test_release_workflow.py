@@ -1111,6 +1111,50 @@ def test_verify_uses_last_digest_for_each_expected_name(tmp_path):
     assert accepted.stdout.splitlines() == sorted(str(path) for path in dist.iterdir() if path != sums)
 
 
+def test_verify_checksum_name_refusals_preserve_manifest_precedence(tmp_path):
+    dist = _dist(tmp_path)
+    next(dist.glob("*.whl")).rename(dist / "aegis release+1.whl")
+    _write_sums(dist)
+    sums = dist / "SHA256SUMS"
+    original = sums.read_bytes()
+    row = b"0" * 64 + b"  "
+    good = row + b"aegis release+1.whl\n" + original.rstrip(b"\n")
+    unavailable = "member-sha256=unavailable"
+    overlong = "member-sha256=overlong"
+    refusals = [
+        (row + b"nested/name\n", "nested/name"),
+        (row + b"nested\\name", "nested\\name"),
+        (row + b"nested\nname", "name"),
+        (row + b"nested\rname\xff", unavailable),
+        (row + b"nested\x00name\xff", unavailable),
+        (row + b"\n", ""),
+        (row + b".\n", "."),
+        (row + b"..", ".."),
+        (b"malformed tail", "malformed tail"),
+        (row + b"\xff", unavailable),
+        (row + b"\x00" + b"x" * 4096 + b"\n", overlong),
+    ]
+    for char in "\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+        name = f"nested{char}name".encode("utf-8")
+        fingerprint = hashlib.sha256(name).hexdigest()[:16]
+        refusals.append((row + name, "member-sha256=" + fingerprint))
+
+    # An unlisted name and a wrong digest must both wait for the reader to reach EOF.
+    prefix = row + b"unexpected\n" + row + b"aegis release+1.whl\n"
+    for tail, detail in refusals:
+        manifest = prefix + tail
+        sums.write_bytes(manifest)
+        refused = _verify("verify", str(dist))
+        assert (refused.returncode, refused.stdout, refused.stderr) == (
+            1, "", f"verify_dist: refused dist name: {detail}\n")
+        assert sums.read_bytes() == manifest
+
+    sums.write_bytes(good)
+    accepted = _verify("verify", str(dist))
+    assert (accepted.returncode, accepted.stderr) == (0, "")
+    assert accepted.stdout.splitlines() == sorted(str(path) for path in dist.iterdir() if path != sums)
+
+
 def test_concurrent_team_template_records_do_not_cross_wires(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 

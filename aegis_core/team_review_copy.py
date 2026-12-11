@@ -30,6 +30,7 @@ SIDES = ("base", "candidate")
 GIT_TIMEOUT_SECONDS = 300
 SCAFFOLD_TIMEOUT_SECONDS = 60
 CHUNK_BYTES = 1048576
+_LISTING_BLOCK_BYTES = 64 * 1024
 MAX_PROBLEMS = 100
 MAX_OBJECT_BYTES = 64 * 1024 * 1024
 MAX_SIDE_BYTES = 512 * 1024 * 1024
@@ -434,20 +435,22 @@ def _write_blob(side_fd, path, data):
     parent, leaf = _place(side_fd, path)
     try:
         _write_named(parent, leaf, data)
-        return hashlib.sha256(data).hexdigest()
     finally:
         os.close(parent)
 def _blob_batches(entries, sizes):
-    batch, used = [], 0
+    batch, wanted, used = [], {}, 0
     for entry in entries:
-        size = sizes[entry[2]] if entry[1] == "blob" else 0
-        if batch and used + size > MAX_OBJECT_BYTES:
-            yield batch
-            batch, used = [], 0
+        _, kind, oid, _ = entry
+        if kind == "blob" and oid not in wanted:
+            size = sizes[oid]
+            if used + size > MAX_OBJECT_BYTES:
+                yield batch, wanted
+                batch, wanted, used = [], {}, 0
+            wanted[oid] = size
+            used += size
         batch.append(entry)
-        used += size
     if batch:
-        yield batch
+        yield batch, wanted
 def _export_side(repository, pending_fd, side, entries, env, program, deadline):
     cwd, scratch = _git_directory(repository), _git_directory(pending_fd)
     oids = tuple(dict.fromkeys(oid for _, kind, oid, _ in entries if kind == "blob"))
@@ -460,30 +463,41 @@ def _export_side(repository, pending_fd, side, entries, env, program, deadline):
     os.mkdir(side, 0o755, dir_fd=pending_fd)
     rows = []
     with _held(_open_directory(side, pending_fd)) as side_fd:
-        for batch in _blob_batches(entries, sizes):
-            wanted = tuple(dict.fromkeys(oid for _, kind, oid, _ in batch if kind == "blob"))
-            limit = sum(sizes[oid] + row_limit + 1 for oid in wanted)
-            blobs = _git_objects(gitsafe.read_blobs, cwd, scratch, env, program, wanted, limit, deadline, "object_truncated")
-            if any(len(blobs[oid]) != sizes[oid] for oid in wanted):
+        for batch, wanted in _blob_batches(entries, sizes):
+            limit = sum(wanted.values()) + len(wanted) * (row_limit + 1)
+            blobs = _git_objects(gitsafe.read_blobs, cwd, scratch, env, program, tuple(wanted),
+                                 limit, deadline, "object_truncated")
+            if any(len(blobs[oid]) != size for oid, size in wanted.items()):
                 raise ReviewRefusal("object_truncated")
+            digests = {oid: hashlib.sha256(blobs[oid]).hexdigest() for oid in wanted}
             for mode, kind, oid, path in batch:
-                payload = {"commit": oid} if kind == "commit" else {"sha256": _write_blob(side_fd, path, blobs[oid])}
+                if kind == "commit":
+                    payload = {"commit": oid}
+                else:
+                    _write_blob(side_fd, path, blobs[oid])
+                    payload = {"sha256": digests[oid]}
                 rows.append({"path": path, "mode": mode, **payload})
             del blobs
     return rows
-def _listing_payload(rows):
-    chunks, total = [], 0
-    for row in rows:
-        line = (json.dumps(row, sort_keys=True) + "\n").encode("ascii")
-        total += len(line)
-        if total > MAX_LISTING_BYTES:
-            raise ReviewRefusal("limit_exceeded")
-        chunks.append(line)
-    return b"".join(chunks)
 def _store_listing(dir_fd, side, rows):
-    payload = _listing_payload(rows)
-    _write_named(dir_fd, side + ".files.jsonl", payload)
-    return hashlib.sha256(payload).hexdigest()
+    digest = hashlib.sha256()
+    block = bytearray()
+    remaining = MAX_LISTING_BYTES
+    with _held(_create_file(side + ".files.jsonl", dir_fd)) as fd:
+        for row in rows:
+            line = (json.dumps(row, sort_keys=True) + "\n").encode("ascii")
+            if len(line) > remaining:
+                raise ReviewRefusal("limit_exceeded")
+            remaining -= len(line)
+            # The validated path fits within one block even at six bytes per escaped byte.
+            if len(block) + len(line) > _LISTING_BLOCK_BYTES:
+                _write_full(fd, block)
+                digest.update(block)
+                block.clear()
+            block.extend(line)
+        _write_full(fd, block)
+        digest.update(block)
+    return digest.hexdigest()
 def _write_named(dir_fd, name, payload):
     with _held(_create_file(name, dir_fd)) as fd:
         _write_full(fd, payload)

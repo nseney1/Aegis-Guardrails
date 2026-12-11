@@ -287,6 +287,22 @@ def test_source_completion_and_one_reply(runtime, state):
     assert len(owner.commits) == len(owner.appserver.replies) == 1
 
 
+def test_recorded_outcome_uses_shared_envelope_vocabulary(runtime):
+    owner, session = runtime
+    install_writer(owner)
+    invocation = session.receive_invocation()
+    assert session.dispatch_decision(invocation, COMMAND) == {
+        "schema": "aegis.protected-decision-commit/v1",
+        "state": "recorded", "effect": "canonical_decision", "code": None,
+        "reason": "fixed decision result", "native_qualified": False,
+        "event_id": "decision-1", "request_id": "request-1", "request_sha256": "a" * 64,
+        "receipt": {"event_id": "decision-1", "sequence": 1,
+                    "event_sha256": "d" * 64, "execution_enabled": False},
+    }
+    assert hasattr(live, "decision_envelope"), "LIVE must use the shared envelope vocabulary"
+    assert live.decision_envelope is writers.decision_envelope
+
+
 @pytest.mark.parametrize("field", list(COMMAND))
 def test_mismatched_command_refusal_leaves_only_reply_eligible(runtime, field):
     owner, session = runtime
@@ -411,6 +427,53 @@ def test_ambiguous_writer_outcome_closes_and_cannot_be_retried(runtime, effect_f
     with refusal("STALE_INVOCATION", "runtime binding is closed"):
         session.dispatch_decision(invocation, COMMAND)
     assert len(owner.commits) == 1 and not owner.appserver.replies
+
+
+@pytest.mark.parametrize("field,value", [
+    ("event_id", "another-event"),
+    ("request_id", "another-request"),
+    ("request_sha256", "b" * 64),
+    ("effect", "none"),
+    ("receipt", {"event_id": "decision-1", "sequence": 1, "event_sha256": "d" * 64}),
+    ("receipt", {"event_id": "another-event", "sequence": 1,
+                 "event_sha256": "d" * 64, "execution_enabled": False}),
+])
+def test_inconsistent_decision_envelope_fences_binding(runtime, field, value):
+    owner, session = runtime
+
+    def change_result(result):
+        # A producer can also mutate its copy of the arguments before returning.
+        if field in {"event_id", "request_id", "request_sha256"}:
+            owner.commits[-1][1][field] = value
+        if field == "event_id":
+            result["receipt"]["event_id"] = value
+        return dict(result, **{field: value})
+
+    install_writer(owner, edit=change_result)
+    invocation = session.receive_invocation()
+    with refusal("PROVIDER_OUTCOME_UNKNOWN", "canonical decision outcome is unresolved"):
+        session.dispatch_decision(invocation, COMMAND)
+    assert owner.closed and invocation.stage == "unknown"
+    with refusal("STALE_INVOCATION", "runtime binding is closed"):
+        session.dispatch_decision(invocation, COMMAND)
+    assert len(owner.commits) == 1 and not owner.appserver.replies
+
+
+def test_malformed_request_id_refusal_is_unknown_to_live(runtime, tmp_path):
+    owner, session = runtime
+    owner.canonical_root = tmp_path / "canonical"
+    owner.canonical_api = writers
+    owner.mailbox = None
+    command = dict(COMMAND, request_id="not a valid id")
+    owner.appserver.calls.clear()
+    owner.appserver.calls.append(call(arguments=command))
+    invocation = session.receive_invocation()
+    with refusal("PROVIDER_OUTCOME_UNKNOWN", "canonical decision outcome is unresolved"):
+        session.dispatch_decision(invocation, command)
+    assert owner.closed and invocation.stage == "unknown"
+    with refusal("STALE_INVOCATION", "runtime binding is closed"):
+        session.dispatch_decision(invocation, command)
+    assert not owner.canonical_root.exists() and not owner.appserver.replies
 
 
 def test_concurrent_dispatch_enters_writer_once(runtime):

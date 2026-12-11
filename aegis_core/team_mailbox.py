@@ -613,11 +613,6 @@ class Mailbox(MailboxDelivery):
             return
         require(self.host_call("observe_readiness", readiness) is True, reason="host_unavailable")
         require(expiry > self.now(), "readiness lease has expired")
-        require(Path(self.git(worktree, "rev-parse", "--show-toplevel")) == worktree,
-                "readiness must name the exact worktree root")
-        require(self.git(worktree, "branch", "--show-current") == readiness["branch"],
-                "readiness branch does not match worktree")
-        self.git(worktree, "merge-base", "--is-ancestor", readiness["base_revision"], "HEAD")
 
     @operation(write=False)
     def completion(self, result, kind):

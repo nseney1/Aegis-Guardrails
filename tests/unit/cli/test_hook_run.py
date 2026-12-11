@@ -14,10 +14,10 @@ Payload shapes follow the host docs (cited in tests/unit/core/test_hook_events.p
 """
 from __future__ import annotations
 
-import ast
 import codecs
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 import gc
 import io
 import json
@@ -32,7 +32,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_cli.hooks import pretool
+from aegis_cli import cli
+from aegis_cli.hooks import pretool, runtime
 from aegis_core import events, scan_compliance
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists())
@@ -411,173 +412,185 @@ def test_an_oversized_payload_is_not_read_and_exits_0(ws, capsys, monkeypatch):
     assert _run(capsys, "claude-code", payload) == (0, "", "")
 
 
+class _ObservedHookBytes(bytes):
+    """See dispatched bytes.decode only. Outcome cases cover codecs, str and text wrappers."""
+
+    def __new__(cls, data, decode_calls):
+        value = super().__new__(cls, data)
+        value.decode_calls = decode_calls
+        return value
+
+    def decode(self, encoding="utf-8", errors="strict"):
+        self.decode_calls.append(encoding)
+        return super().decode(encoding, errors)
+
+
 class RecordingHookStdin(io.BytesIO):
-    """Record the arguments passed to the binary stream's read method."""
+    """An in-memory witness with the non-seekable surface of piped stdin."""
 
     def __init__(self, data: bytes):
         super().__init__(data)
-        self.read_sizes = []
+        self.reads = []
+        self.decode_calls = []
+        self.position = 0
+        self.seek_attempts = []
+
+    def seekable(self):
+        return False
+
+    def seek(self, offset, whence=0):
+        self.seek_attempts.append((offset, whence))
+        raise io.UnsupportedOperation("stdin is not seekable")
+
+    def tell(self):
+        raise io.UnsupportedOperation("stdin is not seekable")
+
+    def _observe_bytes(self, data):
+        self.position = super().tell()
+        return _ObservedHookBytes(data, self.decode_calls)
 
     def read(self, size=-1):
-        self.read_sizes.append(size)
-        return super().read(size)
+        self.reads.append(("read", size))
+        return self._observe_bytes(super().read(size))
+
+    def read1(self, size=-1):
+        self.reads.append(("read1", size))
+        return self._observe_bytes(super().read1(size))
+
+    def readinto(self, buffer):
+        self.reads.append(("readinto", memoryview(buffer).nbytes))
+        size = super().readinto(buffer)
+        self.position = super().tell()
+        return size
+
+    def readinto1(self, buffer):
+        self.reads.append(("readinto1", memoryview(buffer).nbytes))
+        size = super().readinto1(buffer)
+        self.position = super().tell()
+        return size
+
+    def readline(self, size=-1):
+        self.reads.append(("readline", size))
+        return self._observe_bytes(super().readline(size))
+
+    def readlines(self, hint=-1):
+        self.reads.append(("readlines", hint))
+        lines = super().readlines(hint)
+        self.position = super().tell()
+        return lines
+
+    def __iter__(self):
+        self.reads.append(("iter", -1))
+        return self
+
+    def __next__(self):
+        self.reads.append(("next", -1))
+        line = self._observe_bytes(super().readline())
+        if not line:
+            raise StopIteration
+        return line
+
+    def getvalue(self):
+        self.reads.append(("getvalue", -1))
+        raise io.UnsupportedOperation("stdin does not expose its contents")
+
+    def getbuffer(self):
+        self.reads.append(("getbuffer", -1))
+        raise io.UnsupportedOperation("stdin does not expose its contents")
 
 
-# The reader may return only the original bytes after checking their length.
-# The caller templates permit arbitrary work only after accepting those bytes.
-_BOUNDED_READER = """
-data = payload if isinstance(payload, bytes) else payload.read(MAX_PAYLOAD_BYTES + 1)
-return None if data is None or len(data) > MAX_PAYLOAD_BYTES else data
-"""
-_STDIN_CALLERS = {
-    "runtime": {
-        "_run_safety_gate": """
-workspace = Path(args.workspace) if getattr(args, "workspace", None) else Path.cwd()
-cmd = getattr(args, "cmd", None)
-payload = None
-if cmd is None:
-    from aegis_cli.hooks.pretool import read_hook_payload
-    try:
-        stdin = sys.stdin
-        stream = getattr(stdin, "buffer", None)
-        if stream is not None and not stdin.isatty():
-            raw = read_hook_payload(stream)
-            if raw:
-                ...
-    except Exception:
-        pass
-rc, res = run_safety_gate(cmd=cmd, payload=payload, workspace=workspace)
-print(json.dumps(res))
-return rc
-""",
-    },
-    "pretool": {
-        "run_hook_run": """
-try:
-    if getattr(args, "event", None) not in EVENTS:
-        return EXIT_ALLOW
-    stdin = getattr(sys.stdin, "buffer", None)
-    if stdin is None:
-        return EXIT_ALLOW
-    return run_pre_tool(str(getattr(args, "host", None) or ""), stdin, os.environ)
-except BaseException:
-    return EXIT_ALLOW
-""",
-        "run_pre_tool": """
-try:
-    with _deadline(DEADLINE_SECONDS), redirect_stdout(io.StringIO()):
-        try:
-            data = read_hook_payload(payload)
-            if data is None:
-                return EXIT_ALLOW
-            decision = _decide(host, data, environ, now)
-        except BaseException:
-            return EXIT_ALLOW
-        ...
-except BaseException:
-    return EXIT_ALLOW
-""",
-    },
-}
-_DECODE_SPELLINGS = {
-    "method": 'decoded_stdin.append(data.decode("utf-8", "replace"))',
-    "str": 'decoded_stdin.append(str(data, "utf-8", "replace"))',
-    "codecs": 'decoded_stdin.append(codecs.decode(data, "utf-8", "replace"))',
-    "text-wrapper": """
-with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace") as text:
-    decoded_stdin.append(text.read())
-""",
-}
-STDIN_DECODE_CASES = pytest.mark.parametrize("decode, suffix", [
-    pytest.param(spelling, suffix, id=f"{name}-{shape}")
-    for name, spelling in _DECODE_SPELLINGS.items()
-    for shape, suffix in (("oversized-valid", b" "), ("oversized-invalid", b"\xff"), ("exact-limit", b""))
-])
+def assert_hook_stdin_read(stream, limit, size):
+    """The byte budget permits one sentinel byte before refusing oversized input."""
+    assert stream.reads == [("read", limit + 1)], "unexpected stdin read request"
+    assert stream.seek_attempts == [], "unexpected stdin seek"
+    assert stream.position == min(size, limit + 1)
+    if size > limit:
+        assert stream.decode_calls == [], "oversized stdin reached bytes.decode"
 
 
-def _matches_stdin_source(actual, expected):
-    """Match the AST with a trailing ellipsis allowing a statement-list suffix."""
-    if type(actual) is not type(expected):
-        return False
-    if isinstance(expected, list):
-        if (expected and isinstance(expected[-1], ast.Expr)
-                and isinstance(expected[-1].value, ast.Constant)
-                and expected[-1].value.value is Ellipsis):
-            expected = expected[:-1]
-            actual = actual[:len(expected)]
-        return len(actual) == len(expected) and all(
-            _matches_stdin_source(node, pattern) for node, pattern in zip(actual, expected)
-        )
-    if isinstance(expected, ast.AST):
-        return _matches_stdin_source(
-            [value for _, value in ast.iter_fields(actual)],
-            [value for _, value in ast.iter_fields(expected)],
-        )
-    return actual == expected
+HOOK_STDIN_EDGES = ("invalid-utf8-short", "bom-exact", "bom-over", "crlf-exact", "crlf-over", "split-utf8")
+HOOK_STDIN_CONTROLS = (
+    pytest.param("unbounded", "unexpected stdin read request", id="unbounded"),
+    pytest.param("iterate", "unexpected stdin read request", id="iterate"),
+    pytest.param("rewind", "unexpected stdin seek", id="rewind"),
+    pytest.param("decode-reencode", "unexpected stdin decision", id="decode-reencode"),
+)
 
 
-def _stdin_function_body(function):
-    return function.body[1:] if ast.get_docstring(function) is not None else function.body
+def hook_stdin_edge(case, body):
+    """Build a byte budget from the original input, ahead of any decoding."""
+    if case == "invalid-utf8-short":
+        return body.replace(b"marker", b"\xff"), len(body) + 8, False
+    if case.startswith("bom-"):
+        data = codecs.BOM_UTF8 + body
+        return data, len(data) - (case == "bom-over"), case == "bom-exact"
+    if case.startswith("crlf-"):
+        data = b"\r\n" + body
+        return data, len(data) - (case == "crlf-over"), case == "crlf-exact"
+    assert case == "split-utf8"
+    character = "€".encode("utf-8")
+    data = body.replace(b"marker", character)
+    return data, data.index(character) + 1, False
 
 
-def _assert_bounded_reader(function):
-    assert _matches_stdin_source(_stdin_function_body(function), ast.parse(_BOUNDED_READER).body), (
-        "the binary reader must check length before allowing any use of the bytes"
-    )
+def hook_stdin_reader_control(reader, control):
+    @wraps(reader)
+    def wrapped(payload):
+        limit = pretool.MAX_PAYLOAD_BYTES
+        if control == "unbounded":
+            return reader(payload.read())
+        if control == "iterate":
+            return reader(b"".join(payload))
+        data = payload.read(limit + 1)
+        if control == "rewind":
+            payload.seek(0)
+            return reader(payload)
+        assert control == "decode-reencode"
+        return reader(codecs.decode(data, "utf-8-sig", "replace").encode("utf-8"))
+
+    return wrapped
 
 
-def stdin_reader_variants(caller, decode):
-    """Check the product path and build the same reader with an early decode."""
-    source = ast.parse(Path(caller.__file__).read_text(encoding="utf-8"))
-    functions = {node.name: node for node in source.body if isinstance(node, ast.FunctionDef)}
-    for name, expected in _STDIN_CALLERS[caller.__name__.rsplit(".", 1)[-1]].items():
-        assert _matches_stdin_source(_stdin_function_body(functions[name]), ast.parse(expected).body), (
-            f"{caller.__name__}.{name} must accept only length-checked stdin"
-        )
-    source = ast.parse(Path(pretool.__file__).read_text(encoding="utf-8"))
-    reader = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "read_hook_payload")
-    _assert_bounded_reader(reader)
-    reader.body[-1:-1] = ast.parse(decode).body
-    with pytest.raises(AssertionError, match="must check length before allowing any use of the bytes"):
-        _assert_bounded_reader(reader)
-    module = ast.Module(body=[reader], type_ignores=[])
-    decoded_stdin = []
-    namespace = dict(vars(pretool), codecs=codecs, decoded_stdin=decoded_stdin)
-    exec(compile(module, "<early stdin decode>", "exec"), namespace)
-    return pretool.read_hook_payload, namespace["read_hook_payload"], decoded_stdin
-
-
-@STDIN_DECODE_CASES
-def test_stdin_size_guard_precedes_every_decode_spelling(ws, capsys, monkeypatch, decode, suffix):
-    payload = claude(ws, "Bash", {"command": "git push --force"})
-    body = json.dumps(payload).encode("utf-8")
-    limit = len(body)
-    data = body + suffix
-    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+@pytest.fixture
+def run_hook_stdin(entry, ws, monkeypatch):
     monkeypatch.setattr(pretool, "os", SimpleNamespace(path=os.path, environ={"AEGIS_WORKSPACE": str(ws)}))
-    product, early_decode, decoded_stdin = stdin_reader_variants(pretool, decode)
     args = SimpleNamespace(event="pre-tool", host="claude-code")
-    block = ("guard_match", "claude-code", "block", {"tier": "block", "action": "block", "rule": "git-push-force"})
 
-    for calls, reader in enumerate((product, early_decode), start=1):
-        monkeypatch.setattr(pretool, "read_hook_payload", reader)
-        with RecordingHookStdin(data) as stream:
-            monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
-            code = pretool.run_hook_run(args)
-            assert stream.read_sizes == [limit + 1]
-        out, err = capsys.readouterr()
-        if suffix:
-            assert (code, out, err) == (0, "", "")
-            assert _events(ws) == []
-        else:
-            assert (code, out) == (2, "")
-            assert err.startswith("aegis: blocked git-push-force:")
-            assert _events(ws) == [block] * calls
-        assert decoded_stdin == ([] if calls == 1 else [data.decode("utf-8", "replace")])
+    def run(stdin):
+        streams = SimpleNamespace(stdin=stdin, stdout=sys.stdout, stderr=sys.stderr)
+        monkeypatch.setattr(pretool, "sys", streams)
+        if entry == "direct":
+            return pretool.run_hook_run(args)
+        monkeypatch.setattr(cli, "sys", streams)
+        monkeypatch.setattr(runtime, "sys", streams)
+        argv = ["hook", "run", args.event, "--host", args.host]
+        if entry == "parsed":
+            argv = ["--workspace", str(ws), "--plain", *argv]
+        return cli.main(argv)
+
+    return run
+
+
+def _check_hook_stdin(run, capsys, ws, data, limit, blocks, *, block=False):
+    with RecordingHookStdin(data) as stream, io.TextIOWrapper(stream, encoding="utf-8") as stdin:
+        code = run(stdin)
+        assert_hook_stdin_read(stream, limit, len(data))
+    out, err = capsys.readouterr()
+    if block:
+        assert (code, out, err) == (
+            2, "", "aegis: blocked git-push-force: force push (--force, -f, --force-with-lease) "
+            "overwrites the remote branch. If it is intended, ask the user to run it.\n",
+        ), "unexpected stdin decision"
+        blocks.append(("guard_match", "claude-code", "block",
+                       {"tier": "block", "action": "block", "rule": "git-push-force"}))
+    else:
+        assert (code, out, err) == (0, "", ""), "unexpected stdin decision"
+    assert _events(ws) == blocks
 
 
 @pytest.mark.parametrize("encoding", ["ascii", "multibyte", "invalid-json", "invalid-utf8"])
-def test_a_stdin_stream_is_read_up_to_the_cap_and_no_further(ws, capsys, monkeypatch, encoding):
+@pytest.mark.parametrize("entry", ["direct", "registered", "parsed"])
+def test_a_stdin_stream_is_read_up_to_the_cap_and_no_further(ws, capsys, monkeypatch, run_hook_stdin, encoding):
     payload = claude(ws, "Bash", {"command": "git push --force"})
     payload["session_id"] = "é" if encoding == "multibyte" else "marker"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -585,36 +598,44 @@ def test_a_stdin_stream_is_read_up_to_the_cap_and_no_further(ws, capsys, monkeyp
         body = body[:-1]
     if encoding == "invalid-utf8":
         body = body.replace(b"marker", b"\xff")
+    blocks = []
+    _check_hook_stdin(run_hook_stdin, capsys, ws, b"", pretool.MAX_PAYLOAD_BYTES, blocks)
+
     limit = len(body) + 8
     monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
-    monkeypatch.setattr(pretool, "os", SimpleNamespace(path=os.path, environ={"AEGIS_WORKSPACE": str(ws)}))
-    args = SimpleNamespace(event="pre-tool", host="claude-code")
-    blocks = []
     for size in (limit - 1, limit, limit + 1, limit + 100):
-        with RecordingHookStdin(body.ljust(size)) as stream:
-            monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
-            code = pretool.run_hook_run(args)
-            assert stream.tell() == min(size, limit + 1)
-            if size > limit:
-                assert stream.read_sizes == [limit + 1], "oversized stdin must use one bounded read"
-        out, err = capsys.readouterr()
-        if size <= limit and encoding in ("ascii", "multibyte"):
-            assert (code, out, err) == (
-                2, "", "aegis: blocked git-push-force: force push (--force, -f, --force-with-lease) "
-                "overwrites the remote branch. If it is intended, ask the user to run it.\n",
-            )
-            blocks.append(("guard_match", "claude-code", "block",
-                           {"tier": "block", "action": "block", "rule": "git-push-force"}))
-        else:
-            assert (code, out, err) == (0, "", "")
-        assert _events(ws) == blocks
+        block = size <= limit and encoding in ("ascii", "multibyte")
+        _check_hook_stdin(run_hook_stdin, capsys, ws, body.ljust(size), limit, blocks, block=block)
 
-    stream = io.BytesIO()
-    stream.close()
-    monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream), stderr=sys.stderr))
-    assert pretool.run_hook_run(args) == 0
+    with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stdin:
+        stdin.close()
+        assert run_hook_stdin(stdin) == 0
     assert capsys.readouterr() == ("", "")
     assert _events(ws) == blocks
+
+
+@pytest.mark.parametrize("case", HOOK_STDIN_EDGES)
+@pytest.mark.parametrize("entry", ["direct", "registered", "parsed"])
+def test_hook_stdin_uses_original_byte_budget(ws, capsys, monkeypatch, run_hook_stdin, case):
+    payload = claude(ws, "Bash", {"command": "git push --force"})
+    payload["session_id"] = "marker"
+    body = json.dumps(payload).encode("utf-8")
+    data, limit, block = hook_stdin_edge(case, body)
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    _check_hook_stdin(run_hook_stdin, capsys, ws, data, limit, [], block=block)
+
+
+@pytest.mark.parametrize("control, failure", HOOK_STDIN_CONTROLS)
+@pytest.mark.parametrize("entry", ["direct", "registered", "parsed"])
+def test_hook_stdin_witness_rejects_decorated_reader(ws, capsys, monkeypatch, run_hook_stdin, control, failure):
+    body = json.dumps(claude(ws, "Bash", {"command": "git push --force"})).encode("utf-8")
+    data, limit, _ = hook_stdin_edge("bom-over", body)
+    if control in ("unbounded", "iterate"):
+        data += b" extra bytes"
+    monkeypatch.setattr(pretool, "MAX_PAYLOAD_BYTES", limit)
+    monkeypatch.setattr(pretool, "read_hook_payload", hook_stdin_reader_control(pretool.read_hook_payload, control))
+    with pytest.raises(AssertionError, match=failure):
+        _check_hook_stdin(run_hook_stdin, capsys, ws, data, limit, [])
 
 
 @pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt(), SystemExit(2), MemoryError()])

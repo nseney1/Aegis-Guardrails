@@ -8,15 +8,18 @@ refused (CLAIM_REFUSALS, including legacy_paths) or a git error, 2 usage.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+from threading import Event
 import time
 from types import SimpleNamespace
 from typing import List, Optional
+from unittest.mock import patch
 
 import pytest
 
@@ -24,6 +27,7 @@ from aegis_cli.cli import main
 from aegis_cli import team_lease_output
 from aegis_core import events, primitives, team, team_queue, team_lease_custody
 from aegis_core import gitsafe as rendering_git
+from aegis_core import storage
 from aegis_core._version import __version__
 from aegis_core.errors import WorkspaceError
 
@@ -1409,6 +1413,7 @@ def test_pathname_repository_identity_change_refuses_and_retries(ws, capsys, mon
 # ── lease refusal reasons are one source with the core ───────────────────────
 
 _LEGACY_SECRET = "docs/token=secret src/**"
+_REFUSAL_BRANCH = "docs-work"
 
 
 def _core_lease_reasons():
@@ -1463,8 +1468,16 @@ def _refusal_argv(repo: Path, reason: str):
     """Drive one core reason through the public CLI. The repo stays writable."""
     if reason == "absent":
         return ["release", "docs", "--expect", "a" * 40]
+    if reason == "branch_changed":
+        _git(repo, "branch", _REFUSAL_BRANCH)
+        _git(repo, "commit", "--allow-empty", "-qm", "Advance main")
+        old = team.claim(repo, "docs", ["docs/**"], owner="a@h", branch=_REFUSAL_BRANCH)
+        return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
     if reason == "expired":
         old = team.claim(repo, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+        return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if reason == "lease_unavailable":
+        old = team.claim(repo, "docs", ["docs/**"], owner="a@h")
         return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
     if reason == "legacy_paths":
         oid = _plant_blob(repo, "docs", {
@@ -1499,6 +1512,50 @@ def _invoke(root: Path, *argv: str):
     return code, out.getvalue(), err.getvalue()
 
 
+def _invoke_branch_drift(repo, *argv):
+    branch_tip = team.branch_tip
+    before = _git(repo, "rev-parse", "refs/heads/" + _REFUSAL_BRANCH)
+
+    def move_after_read(root, branch):
+        tip = branch_tip(root, branch)
+        if branch == _REFUSAL_BRANCH and tip == before:
+            _git(repo, "branch", "-f", branch, "HEAD")
+        return tip
+
+    try:
+        with patch.object(team, "branch_tip", move_after_read):
+            return _invoke(repo, *argv)
+    finally:
+        _git(repo, "branch", "-f", _REFUSAL_BRANCH, before)
+
+
+def _invoke_busy_transfer(repo, *argv):
+    held, release = Event(), Event()
+
+    def hold_workspace():
+        with storage.locked(repo):
+            held.set()
+            assert release.wait(10)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        holder = workers.submit(hold_workspace)
+        try:
+            assert held.wait(5)
+            with patch.object(team, "_TRANSFER_LOCK_TIMEOUT_S", 0.05):
+                return _invoke(repo, *argv)
+        finally:
+            release.set()
+            holder.result(timeout=5)
+
+
+def _invoke_lease_refusal(repo, reason, *argv):
+    if reason == "branch_changed":
+        return _invoke_branch_drift(repo, *argv)
+    if reason == "lease_unavailable":
+        return _invoke_busy_transfer(repo, *argv)
+    return _invoke(repo, *argv)
+
+
 def _concurrent_refusal_cli(root, argv, *, unavailable_view=False):
     import sys
     from concurrent.futures import ThreadPoolExecutor
@@ -1524,68 +1581,90 @@ def _concurrent_refusal_cli(root, argv, *, unavailable_view=False):
         return list(pool.map(once, range(3)))
 
 
-def test_claim_refusal_text_is_the_core_reason_set(ws: Path):
-    """Each core lease reason exits 1 with its fixed text; legacy paths are not echoed."""
+_LEASE_REFUSAL_CASES = (
+    "absent", "branch_changed", "expired", "lease_unavailable", "legacy_paths",
+    "overlap", "stale", "taken", "unreadable",
+)
+
+
+def test_claim_refusal_text_is_the_core_reason_set():
     from aegis_cli import team as cli_team
-    from aegis_core.primitives import utc_stamp
 
     reasons = _core_lease_reasons()
     assert cli_team.CLAIM_REFUSALS == {reason: reason + ":" for reason in reasons}
     assert "legacy_paths" in reasons
-    held = {}
-    for reason in sorted(reasons):
-        repo = _fresh_repo(ws, reason)
-        argv = _refusal_argv(repo, reason)
-        lane = "core" if reason == "overlap" else "docs"
-        current = _ref(repo, lane)
-        expected = {
-            "absent": "absent: lane docs has no lease",
-            "expired": f"expired: lane docs's lease expired at {utc_stamp(NOW + 60)}; claim or renew it instead",
-            "legacy_paths": ("legacy_paths: lane docs has legacy whitespace paths; "
-                             f"release docs --expect {current}, then claim each path as its own entry"),
-            "overlap": "overlap: lane core may overlap live lease(s) of api",
-            "stale": f"stale: lane docs holds {current}, not {argv[-1]}",
-            "taken": f"taken: lane docs is leased (oid {current})",
-            "unreadable": (f"unreadable: lane docs holds {current}, which is no readable lease; "
-                           f"release it with --expect {current}"),
-        }[reason]
-        code, out, err = _invoke(repo, *argv)
-        assert code == 1, (reason, out, err)
-        fixed = cli_team.CLAIM_REFUSALS[reason]
-        assert err.splitlines()[0] == expected, (reason, err)
-        assert _LEGACY_SECRET not in out + err
+    assert set(_LEASE_REFUSAL_CASES) == reasons
+
+
+@pytest.mark.parametrize("reason", _LEASE_REFUSAL_CASES)
+def test_claim_refusal_preserves_the_lease_on_retry(ws: Path, reason):
+    """Each core lease reason has fixed text, JSON and an unchanged ref."""
+    from aegis_cli import team as cli_team
+    from aegis_core.primitives import utc_stamp
+
+    next_actions = {
+        "branch_changed": "Reconcile the recorded branch before retrying the transfer.",
+        "lease_unavailable": "Check workspace and claim lock availability, then list leases.",
+    }
+    repo = _fresh_repo(ws, reason)
+    argv = _refusal_argv(repo, reason)
+    lane = "core" if reason == "overlap" else "docs"
+    current = _ref(repo, lane)
+    expected = {
+        "absent": "absent: lane docs has no lease",
+        "branch_changed": "branch_changed:",
+        "expired": f"expired: lane docs's lease expired at {utc_stamp(NOW + 60)}; claim or renew it instead",
+        "lease_unavailable": "lease_unavailable:",
+        "legacy_paths": ("legacy_paths: lane docs has legacy whitespace paths; "
+                         f"release docs --expect {current}, then claim each path as its own entry"),
+        "overlap": "overlap: lane core may overlap live lease(s) of api",
+        "stale": f"stale: lane docs holds {current}, not {argv[-1]}",
+        "taken": f"taken: lane docs is leased (oid {current})",
+        "unreadable": (f"unreadable: lane docs holds {current}, which is no readable lease; "
+                       f"release it with --expect {current}"),
+    }[reason]
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv)
+    assert code == 1, (reason, out, err)
+    fixed = cli_team.CLAIM_REFUSALS[reason]
+    assert err.splitlines()[0] == expected, (reason, err)
+    if reason in next_actions:
+        assert err.splitlines()[1:] == [next_actions[reason]]
+    assert _LEGACY_SECRET not in out + err
+    assert _ref(repo, lane) == current
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv, "--json")
+    assert (code, err) == (1, ""), (reason, err)
+    payload = json.loads(out)
+    assert payload["reason"] == reason
+    assert payload["message"] == expected
+    if reason in next_actions:
+        assert payload["next_action"] == next_actions[reason]
+    assert _LEGACY_SECRET not in out
+    assert _ref(repo, lane) == current
+    if reason == "legacy_paths":
+        assert payload["lease"] is None
+        assert payload["message"].endswith("claim each path as its own entry")
+        code, out, err = _invoke_lease_refusal(
+            repo, reason, "transfer", "docs", "--expect", current, "--owner", "n@h")
+        assert code == 1 and err.startswith(fixed) and _LEGACY_SECRET not in out + err
         assert _ref(repo, lane) == current
-        code, out, err = _invoke(repo, *argv, "--json")
-        assert (code, err) == (1, ""), (reason, err)
-        payload = json.loads(out)
-        assert payload["reason"] == reason
-        assert payload["message"] == expected
-        assert _LEGACY_SECRET not in out
-        assert _ref(repo, lane) == current
-        if reason == "legacy_paths":
-            assert payload["lease"] is None
-            assert payload["message"].endswith("claim each path as its own entry")
-            code, out, err = _invoke(repo, "transfer", "docs", "--expect", _ref(repo, "docs"),
-                                     "--owner", "n@h")
-            assert code == 1 and err.startswith(fixed) and _LEGACY_SECRET not in out + err
-        held[reason] = (lane, _ref(repo, lane))
     # Retry uses the lease left by the first refusal and must not write another.
     retry = {
         "absent": ["release", "docs", "--expect", "a" * 40],
+        "branch_changed": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
         "expired": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
+        "lease_unavailable": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
         "legacy_paths": ["renew", "docs", "--expect", "{oid}"],
         "overlap": ["claim", "core", "--paths", "src/core/**", "--owner", "o@h"],
         "stale": ["renew", "docs", "--expect", "b" * 40],
         "taken": ["claim", "docs", "--paths", "docs/**", "--owner", "again@box"],
         "unreadable": ["renew", "docs", "--expect", "{oid}"],
     }
-    assert set(retry) == reasons
-    for reason, (lane, oid) in held.items():
-        argv = [part.replace("{oid}", oid or "") for part in retry[reason]]
-        code, out, err = _invoke(ws / reason, *argv, "--json")
-        assert code == 1 and json.loads(out)["reason"] == reason, (reason, out, err)
-        assert _LEGACY_SECRET not in out + err
-        assert _ref(ws / reason, lane) == oid
+    assert set(retry) == set(_LEASE_REFUSAL_CASES)
+    argv = [part.replace("{oid}", current or "") for part in retry[reason]]
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv, "--json")
+    assert code == 1 and json.loads(out)["reason"] == reason, (reason, out, err)
+    assert _LEGACY_SECRET not in out + err
+    assert _ref(repo, lane) == current
 
 
 @pytest.mark.parametrize("action", ["renew", "transfer"])
