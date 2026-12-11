@@ -718,7 +718,9 @@ def test_observe_unsupported_platform_does_not_open(monkeypatch, tmp_path):
     monkeypatch.setattr(binding.storage_confined, "open_directory", refused)
     home = tmp_path / "zzmarker-home"
     summary = {}
+    token = binding.observation_token()
     observed = binding.observe(str(home), found(lease()), summary)
+    assert binding.observation_since(token) is None
     judged = binding.judge(str(home), found(lease()), summary)
     assert observed["binding"] == "storage_unsafe"
     assert observed["verdict"]["reason"] == "bindings_unavailable"

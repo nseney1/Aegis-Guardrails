@@ -3,16 +3,25 @@ from __future__ import annotations
 
 from typing import Mapping, NamedTuple, Optional, Sequence
 
-__all__ = ["assess_test_run", "assess_test_receipt", "receipt_suites"]
+__all__ = ["TestRecovery", "assess_test_run", "assess_test_receipt", "assess_test_receipt_with_recovery", "receipt_suites"]
 
 _COUNTS = ("passed", "failed", "collected", "skipped", "deselected")
 # Snapshot selection runs Python plus up to one suite per native adapter.
 _MAX_SUITES = 4
+_SUITE_NAMES = {"python": "Python", "go": "Go", "rust": "Rust", "ts": "TS/JS"}
 
 
 class _TestAssessment(NamedTuple):
     reason: str
     incomplete: bool = False
+
+
+class TestRecovery(NamedTuple):
+    """Validated runner details for witness recovery advice."""
+
+    reason: str
+    suite_name: str = ""
+    exit_code: Optional[int] = None
 
 
 def _count(value: object) -> bool:
@@ -90,23 +99,61 @@ def receipt_suites(tests: Mapping) -> Sequence:
     return suites if isinstance(suites, list) and 0 < len(suites) <= _MAX_SUITES else ()
 
 
-def assess_test_receipt(tests: object) -> _TestAssessment:
-    """Require matching aggregate totals and trusted evidence from every selected suite."""
+def _suite_recovery(suites: Sequence, assessments: Sequence[_TestAssessment], reason: str) -> Optional[TestRecovery]:
+    first_timeout = None
+    for suite, assessed in zip(suites, assessments):
+        if assessed.reason != reason:
+            continue
+        language = suite.get("language")
+        name = _SUITE_NAMES.get(language) if type(language) is str and len(language) <= len("python") else None
+        if name is None:
+            continue
+        if reason == "nonzero_exit":
+            return TestRecovery(reason, name, suite["exit"])
+        errors = suite.get("incomplete_errors")
+        if isinstance(errors, list) and "deadline_exceeded" in errors:
+            return TestRecovery("deadline_exceeded")
+        if first_timeout is None:
+            first_timeout = TestRecovery(reason, name)
+    return first_timeout
+
+
+def _assess_test_receipt(tests: object) -> tuple[_TestAssessment, Sequence, Sequence[_TestAssessment]]:
     aggregate = assess_test_run(tests)
     if not isinstance(tests, Mapping) or "languages" not in tests:
-        return aggregate
+        return aggregate, (), ()
     suites = receipt_suites(tests)
     if not suites:
-        return _TestAssessment("incomplete_report", True)
+        return _TestAssessment("incomplete_report", True), (), ()
     assessments = [assess_test_run(suite, suite=True) for suite in suites]
     incomplete = aggregate.incomplete or any(item.incomplete for item in assessments)
     if not incomplete:
         incomplete = not _suite_totals_match(tests, suites)
     evidence = {item.reason for item in assessments}
     if "failed_tests" in evidence:
-        return _TestAssessment("failed_tests", incomplete)
-    if "nonzero_exit" in evidence:
-        return _TestAssessment("nonzero_exit", incomplete)
-    if incomplete or aggregate.reason:
-        return _TestAssessment("incomplete_report", True)
-    return _TestAssessment("")
+        assessment = _TestAssessment("failed_tests", incomplete)
+    elif "nonzero_exit" in evidence:
+        assessment = _TestAssessment("nonzero_exit", incomplete)
+    elif incomplete or aggregate.reason:
+        assessment = _TestAssessment("incomplete_report", True)
+    else:
+        assessment = _TestAssessment("")
+    return assessment, suites, assessments
+
+
+def assess_test_receipt(tests: object) -> _TestAssessment:
+    """Require matching aggregate totals and trusted evidence from every selected suite."""
+    assessment, _, _ = _assess_test_receipt(tests)
+    return assessment
+
+
+def assess_test_receipt_with_recovery(tests: object) -> tuple[_TestAssessment, Optional[TestRecovery]]:
+    """Assess the receipt and select recovery details from those same runner results."""
+    assessment, suites, assessments = _assess_test_receipt(tests)
+    if assessment.reason == "timeout":
+        return assessment, TestRecovery("timeout")
+    if assessment.reason == "nonzero_exit":
+        return assessment, _suite_recovery(suites, assessments, "nonzero_exit")
+    if assessment.reason == "incomplete_report":
+        return assessment, _suite_recovery(suites, assessments, "timeout")
+    return assessment, None

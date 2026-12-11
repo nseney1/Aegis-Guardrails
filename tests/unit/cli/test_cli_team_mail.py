@@ -13,6 +13,7 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_cli.cli import main
 from aegis_cli import team_mail
+from aegis_core import team_mailbox_host_ports as host_ports
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_profile
 from aegis_core.model_select import MAX_INPUT_BYTES
@@ -544,3 +545,72 @@ def test_r1b_oversized_checkpoint_briefs_refuse_before_receipts(mailbox, capsys)
                           "--generation", "2")
     assert code == 1 and result["reason"] == "too_large" and result["next_action"]
     assert snapshot(delivery) == {} and snapshot(mailbox) == before
+
+
+def test_profile_error_is_invalid_profile_without_effect(mailbox, capsys, monkeypatch):
+    def broken(root):
+        raise team_profile.ProfileError("SECRET\nsecond")
+
+    def ports():
+        raise AssertionError("observation ports must not be built")
+
+    monkeypatch.setattr(team_profile, "load", broken)
+    monkeypatch.setattr(host_ports, "HostPorts", ports)
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "invalid_profile"
+    assert result["next_action"] == "Review the team profile with aegis team config show --json, then retry."
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def test_profile_shape_refuses_before_ports(mailbox, capsys, monkeypatch):
+    def ports():
+        raise AssertionError("observation ports must not be built")
+
+    monkeypatch.setattr(host_ports, "HostPorts", ports)
+    monkeypatch.setattr(team_profile, "load", lambda root: {"profile": {"model_settings": {"hosts": {}}}})
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "unknown_host" and result["next_action"]
+    monkeypatch.setattr(team_profile, "load", lambda root: {"profile": {"model_settings": {"hosts": ["SECRET"]}}})
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "invalid_profile"
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monkeypatch):
+    manifest = json.loads((mailbox / "manifest.json").read_text(encoding="utf-8"))
+    manifest["endpoints"]["a/lane/work"] = {"kind": "implementer"}
+    (mailbox / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    legacy.Mailbox(mailbox).bind({"endpoint": "a/lane/work", "host": "primary", "session": "a/lane/work",
+                                  "expected_generation": 0})
+    # initialize only creates folders for endpoints present at that time.
+    (mailbox / "a" / "lane").mkdir(mode=0o700)
+    brief = mailbox.parent / "brief.md"
+    brief.write_bytes(b"bounded brief\n")
+    reference = {"path": str(brief), "sha256": hashlib.sha256(brief.read_bytes()).hexdigest()}
+    path = mailbox.parent / "request.json"
+    path.write_text(json.dumps(request(**{"message_id": "dispatch", "from": "a/orchestrator",
+                                          "to": "a/lane/work", "session": "a/orchestrator",
+                                          "type": "dispatch", "brief": reference})), encoding="utf-8")
+    assert invoke(mailbox, capsys, "send", "--request", str(path))[0] == 0
+    worktree = mailbox.parent / "SECRET-worktree"
+    worktree.mkdir()
+    readiness = {"worktree": str(worktree), "branch": "lane", "base_revision": "a" * 40,
+                 "lease_ref": "refs/aegis/lanes/work", "lease_oid": "c" * 40,
+                 "lease_expires_at": "2099-01-01T00:00:00Z", "owned_paths": ["owned.py"],
+                 "scan_workspace": str(worktree), "scan_evidence": "scan",
+                 "enforcement_tier": "advisory", "hook_evidence": "hook"}
+    acceptance = request(**{"message_id": "accepted", "from": "a/lane/work", "to": "a/orchestrator",
+                            "session": "a/lane/work", "type": "ack", "acknowledgment": "accepted",
+                            "in_reply_to": "dispatch", "readiness": readiness})
+
+    def observe(*args, **kwargs):
+        pytest.fail("CLI acceptance reached host observation")
+
+    monkeypatch.setattr(host_ports, "run_observation", observe)
+    path.write_text(json.dumps(acceptance), encoding="utf-8")
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "send", "--request", str(path))
+    assert code == 1 and result["reason"] == "host_unavailable" and result["next_action"]
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before

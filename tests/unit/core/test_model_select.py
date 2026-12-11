@@ -57,6 +57,181 @@ def choose(bindings, policy, **kwargs):
     return select_model(bindings, policy, "T9", "implementer", [], **kwargs)
 
 
+def routed_model_inputs(bindings, policy, *, review_role="reviewer.correctness"):
+    from aegis_core import team_profile, team_review_schedule as schedule
+
+    original = next(row for row in bindings["hosts"] if row["host"] == "claude-code" and row["class"] == "coding")
+    selected = "orchard-reader"
+    row = {**original, "host": selected, "model": "orchard-review", "effort_encoding": "model_suffix"}
+    bindings["hosts"].append(row)
+    hosts = ("codex-cli", "claude-code", selected)
+    policy.update(team_family="codex", manager_family="claude", family_order=["codex", "claude"],
+                  target_shares={"codex": 0.7, "claude": 0.3}, task_intents={},
+                  family_hosts={"codex": ["codex-cli"], "claude": ["claude-code", selected]},
+                  review_families={"T4": {"primary": "claude"}, "T5": {"primary": "codex"},
+                                   "T6": {"primary": "codex", "whole": "claude"},
+                                   "T8": {"primary": "opposite", "second": "author"}})
+    voting = review_role == "reviewer.correctness"
+    correct_host = selected if voting else "claude-code"
+    tiers = [{"name": "swift", "host": selected, "class": "coding", "effort": "deep"}]
+    chains = {review_role: ["swift"]}
+    if not voting:
+        tiers.append({"name": "checked", "host": correct_host, "class": "coding", "effort": "deep"})
+        chains["reviewer.correctness"] = ["checked"]
+    registry = {**bindings, "hosts": [item for item in bindings["hosts"] if item["host"] in hosts]}
+    doc = {"version": 1, "preset": "ci-only", "policy": {
+        "landing": {"target_branch": "workbench/orchard"}, "review": {
+            "require_cross_family": True, "vote_deadline_s": 2,
+            "lenses": [] if voting else [{"name": review_role, "host_pref": [selected], "voting": False}],
+        }},
+        "model_settings": {
+            "hosts": {host: {"kind": "codex-cli" if host == "codex-cli" else "claude-code"} for host in hosts},
+            "roles": {"writer": {"hosts": ["codex-cli"]}, "reviewer.correctness": {"hosts": [correct_host]}},
+            "capacity": {host: {"usage_source": "credits"} for host in (selected, correct_host)},
+            "route_policy": {"bindings": registry, "tiers": tiers, "chains": chains},
+        }}
+    profile = team_profile.resolve(repo=doc)
+    target = schedule.ReviewTarget("orchard", "a" * 40, "round-one", "owner", "codex")
+    vote = schedule.VoteAttempt(target, "review-attempt", review_role)
+    state = schedule.queue_vote(schedule.create_schedule(profile).state, vote, now=98).state
+    live = tuple(schedule.HostCapacity(host, "reader", "claude", 1) for host in dict.fromkeys((selected, correct_host)))
+    measurements = {"swift": {"credits_left": 1}}
+    if not voting:
+        measurements["checked"] = {"credits_left": 0}
+    issued = schedule.reserve_vote(state, "first-run", live, now=98, tier_capacity=measurements,
+                                   current_profile=profile)
+    return schedule.RouteAuthority(issued.state), issued.effect, hosts
+
+
+def test_selected_route_uses_the_exact_host_and_current_binding(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    args = (bindings, policy, "T8", "reviewer", [])
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99}
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    baseline, original = select_model(*args, **request)
+    assert select_model(*args, route=None, **request) == (baseline, original)
+    assert baseline["host"] == "claude-code"
+    choice, decision = select_model(*args, route=selection, **request)
+    assert (choice["host"], choice["model"], choice["level"], decision["intent"]) == (
+        route["host"], route["model"] + "-" + route["effort"], route["effort"], route["intent"])
+    assert decision["choice"] == choice
+    with pytest.raises(ModelSelectionError, match="^invalid_route$"):
+        select_model(*args, route=selection, **{**request, "now": route["deadline"]})
+    for changes in ({"attempt": "old-attempt"}, {"disposition": "historical"}, {"tier": "swift\nagain"},
+                    {"host": ["broken"]}, {"host": "codex-cli"}, {"intent": "deep\nlight"}):
+        with pytest.raises(ModelSelectionError, match="^invalid_route$"):
+            changed = authority.selection({**route, **changes}, role="reviewer.correctness", voting=True)
+            select_model(*args, route=changed, **request)
+    for changes in ({"model": "old-model"}, {"family": "first"}, {"effort": "high\nlow"},
+                    {"class": "frontier"}, {"effort_encoding": "flag"}):
+        with pytest.raises(ModelSelectionError, match="^route_binding_mismatch$"):
+            changed = authority.selection({**route, **changes}, role="reviewer.correctness", voting=True)
+            select_model(*args, route=changed, **request)
+
+
+@requires_anchored_io
+def test_selected_route_refusal_leaves_history_untouched_and_retry_can_append(bindings, policy, tmp_path):
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    path = tmp_path / "decisions.jsonl"
+    args = (path, bindings, policy, "T8", "reviewer")
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99}
+    _, earlier = core.select_and_append(*args, **request)
+    before = path.read_bytes()
+    with pytest.raises(ModelSelectionError, match="^route_binding_mismatch$"):
+        changed = authority.selection({**route, "model": "changed"}, role="reviewer.correctness", voting=True)
+        core.select_and_append(*args, route=changed, **request)
+    assert path.read_bytes() == before
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    choice, routed = core.select_and_append(*args, route=selection, **request)
+    assert choice["host"] == route["host"]
+    assert read_decisions(path) == [earlier, routed]
+
+
+def test_nonvoting_lens_route_cannot_select_formal_correctness(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy, review_role="style")
+    route = effect.route
+    assert (route["role"], route["voting"]) == ("style", False)
+    selection = authority.selection(route, role="style", voting=False)
+    with pytest.raises(ModelSelectionError, match="^route_role_mismatch$"):
+        select_model(bindings, policy, "T4", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                     author_family="codex", route=selection, now=99)
+    with pytest.raises(ModelSelectionError, match="^route_role_mismatch$"):
+        select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                     author_family="codex", route=authority.selection(route, role="style", voting=True), now=99)
+    choice, _ = select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                             author_family="codex", route=selection, now=99)
+    assert choice["host"] == route["host"]
+
+
+@requires_anchored_io
+def test_selected_and_appended_route_cannot_be_used_twice(bindings, policy, tmp_path):
+    from aegis_core import team_review_schedule as schedule
+
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    path = tmp_path / "decisions.jsonl"
+    args = (path, bindings, policy, "T8", "reviewer")
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99, "route": selection}
+    issued_state = authority.state
+    _, first = core.select_and_append(*args, **request)
+    with pytest.raises(ModelSelectionError, match="^route_already_consumed$"):
+        core.select_and_append(*args, **request)
+    restored = schedule.RouteAuthority(issued_state)
+    with pytest.raises(ModelSelectionError, match="^route_already_consumed$"):
+        core.select_and_append(*args, **{**request, "route": restored.selection(
+            route, role="reviewer.correctness", voting=True)})
+    assert restored.state is issued_state
+    row = effect.reservation
+    terminal = schedule.TerminalVote(row.vote, row.host, row.reviewer, row.family, 99, "completed", "accept", "b" * 64)
+    before = authority.state
+    done = schedule.settle_vote(before, terminal, now=99)
+    assert done.effect.status == "settled" and authority.publish(before, done)
+    with pytest.raises(ModelSelectionError, match="^route_not_current$"):
+        core.select_and_append(*args, **request)
+    assert read_decisions(path) == [first]
+
+
+def test_saved_unconsumed_route_refuses_after_settlement(bindings, policy):
+    from aegis_core import team_review_schedule as schedule
+
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    selection = authority.selection(effect.route, role="reviewer.correctness", voting=True)
+    row = effect.reservation
+    terminal = schedule.TerminalVote(row.vote, row.host, row.reviewer, row.family, 99, "completed", "accept", "b" * 64)
+    before = authority.state
+    done = schedule.settle_vote(before, terminal, now=99)
+    assert done.effect.status == "settled" and authority.publish(before, done)
+    with pytest.raises(ModelSelectionError, match="^route_not_current$"):
+        select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=row.vote.attempt,
+                     author_family="codex", route=selection, now=99)
+    assert authority.state is done.state
+
+
+def test_concurrent_routed_model_selection_consumes_only_once(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+
+    def select():
+        try:
+            choice, _ = select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts,
+                                     subject=route["attempt"], author_family="codex", now=99,
+                                     route=authority.selection(route, role="reviewer.correctness", voting=True))
+        except ModelSelectionError as exc:
+            return str(exc)
+        return choice["host"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(select) for _ in range(2)]
+        assert {call.result(timeout=2) for call in calls} == {"orchard-reader", "route_already_consumed"}
+
+
 def _warm_measured(action):
     """Run the traced entry point once so first-import allocations stay outside the peak.
 

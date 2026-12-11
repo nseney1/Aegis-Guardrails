@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from aegis_core import approval_shape, gitsafe, gitsafe_run
+from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.manager_config import initialize, load_config, verify_owner
 from aegis_core.manager_policy import (
     ACTIONS, CONTEXT_LIMITS, DECISION_REF_LENGTH, EVIDENCE_LIMITS, MAX_EVIDENCE, MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -41,6 +42,28 @@ def _pending(rows):
     scanned = {row["decision_ref"] for row in rows if row["kind"] == "decision"}
     reported = {row["request"]["decision_ref"] for row in rows if row["kind"] == "outcome"}
     return sorted(scanned - reported)
+
+
+def _decision_status(rows, outcomes):
+    latest = {row["request"]["decision_ref"]: row for row in outcomes}
+    decisions = {}
+    for row in rows:
+        if row["kind"] != "decision":
+            continue
+        ref = row["decision_ref"]
+        reported = latest.get(ref)
+        legacy = "served_at" not in row
+        decisions[ref] = {
+            "action": row["action"],
+            "context": {key: receipt_value(value, limit=CONTEXT_LIMITS[key], identifier=key != "summary")
+                        for key, value in row["context"].items()},
+            "served_at": row.get("served_at"),
+            "legacy": legacy,
+            "needs_reconciliation": legacy and reported is None,
+            "outcome_state": "pending" if reported is None else "reported",
+            "reported_at": None if reported is None else reported.get("reported_at"),
+        }
+    return decisions
 
 
 def _activation(rows):
@@ -408,7 +431,7 @@ class ManagerService:
 
     def __init__(self, config_path, provenance=None, expected_config_digest=None):
         self._bind(config_path, provenance, expected_config_digest)
-        self._rows()
+        self._rows(lock=False)
 
     def _bind(self, config_path, provenance, expected_config_digest):
         self.config_path = Path(config_path)
@@ -438,7 +461,10 @@ class ManagerService:
         try:
             for index, row in enumerate(rows):
                 kind = row["kind"]
-                if type(kind) is not str or kind not in fields or set(row) != envelope | fields[kind] or (kind == "init" and index != 0):
+                # The store has already validated the optional, kind-specific time fields.
+                if type(kind) is not str or kind not in fields \
+                        or row.keys() - {"served_at", "reported_at"} != envelope | fields[kind] \
+                        or (kind == "init" and index != 0):
                     raise ManagerError("audit_corrupt")
                 if kind == "activation":
                     if not _valid_ref(row["activation_ref"]) or row["activation_ref"] in activations:
@@ -467,9 +493,9 @@ class ManagerService:
             raise ManagerError("audit_corrupt") from exc
         return rows
 
-    def _rows(self):
+    def _rows(self, *, lock=True):
         load_config(self.config_path, self.config_digest)
-        return self._validate(self.store.read())
+        return self._validate(self.store.read(lock=lock))
 
     def _verified_activation(self, rows):
         current = _activation(rows)
@@ -603,7 +629,7 @@ class ManagerService:
         return self.store.transaction(activate)
 
     def status(self):
-        rows = self._rows()
+        rows = self._rows(lock=False)
         current = self._verified_activation(rows)
         outcomes = [row for row in rows if row["kind"] == "outcome"]
         references = [(row, entry) for row in outcomes for entry in row["request"]["evidence"]]
@@ -626,7 +652,8 @@ class ManagerService:
                 "control_commit": current["candidate"]["control_commit"] if current else None,
                 "policy_digest": current["candidate"]["policy_digest"] if current else None,
                 "membership_digest": current["candidate"]["membership_digest"] if current else None,
-                "pending_decisions": _pending(rows), "outcomes": len(outcomes), "evidence": states,
+                "pending_decisions": _pending(rows), "decisions": _decision_status(rows, outcomes),
+                "outcomes": len(outcomes), "evidence": states,
                 "evidence_total": len(references), "evidence_omitted": max(0, len(references) - MAX_EVIDENCE),
                 "omitted_evidence_state": "unverified", "membership": memberships,
                 "fitness_credit": 0, "native_enforcement_ready": False, "teams_mutations_enabled": False,

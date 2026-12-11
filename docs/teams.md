@@ -1,7 +1,8 @@
 # Agent teams
 
-This guide covers repository lanes. Use the [team surface chooser](../README.md#agent-teams)
-for management audit or the source-checkout runtime prototype.
+Use `aegis team claim` to lease paths and `aegis check --lane` to check a lane's changes.
+See [setup and limits](#setup-and-limits-of-each-surface) before claiming queue work,
+activating management audit or starting the source-checkout runtime prototype.
 
 A lane is an agent's worktree and branch. A dispatcher or person assigns paths,
 then checks the lane's committed changes before integration. The lease and lane-check
@@ -11,40 +12,17 @@ exact tree it reviewed. Review verdicts belong in the pull request, not the ledg
 
 ## On this branch
 
-These surfaces are in the tree. This page is the entry; the linked pages are the depth.
-
-| Surface | What you can use | Depth |
+| Task | Installed command or tool | Guide |
 |---|---|---|
-| Repository lanes | `aegis team claim` and `aegis check --lane` | the sections below |
-| Work queue | `aegis team queue` | [Queue work for teams](#queue-work-for-teams) |
+| Repository lanes | `aegis team claim` and `aegis check --lane` | [Claim and finish a lane](#claim-and-finish-a-lane) |
+| Work queue | `aegis team queue list --json` and `aegis team queue claim` | [Queue setup and claims](#queue-work-for-teams) |
 | Model selection | `aegis team model` and the `aegis_team_model` tool; a choice requires an admitted binding | [Model selection](model-selection.md) |
 | Team profile | `aegis team config`, `aegis team doctor` and `aegis team hosts` | [Team profiles](teams-profile.md) |
 | Message codec | `aegis msg` plus `aegis_msg_read` and `aegis_msg_write` | [Delivery over MCP](how-it-works.md#delivery-over-mcp) |
-| Product mailbox | `aegis team mail send` and `aegis team mail read` over `aegis_core.team_mailbox`; `aegis team mail doctor` over `aegis_core.team_mailbox_doctor` | [Mail and board](#mail-and-board) |
-| Team board | `aegis team board` configures, reads and inspects the board over `aegis_core.team_board` | [Mail and board](#mail-and-board) |
+| Product mailbox | `aegis team mail send`, `aegis team mail read` and `aegis team mail doctor` | [Mail and board](#mail-and-board) |
+| Team board | `aegis team board` configures, reads and inspects the board | [Mail and board](#mail-and-board) |
 | Container isolation | `aegis team isolation check` plans from an absolute team-run file or compares an inspection; it does not start a container | [Container isolation](teams-container-isolation.md) |
-| Source pages | `aegis_core.team_source` serves pinned object pages from an owner-selected root; refusals are fixed envelopes | [Architecture](architecture.md#where-to-read-next) |
-| Session wake | `aegis_core.team_session_wake` validates the profile binding and attempts a turn for unread mail | [Session wakes](#session-wakes) |
-| Codex stdio wire | `aegis_core.team_native_wire.ProtocolClient` launches no process; the caller owns and reaps the process and transfers both pipe streams to the client, which closes them on `close()` or a terminal protocol error; cancel through `client.close()` and never close or reuse the streams directly | [Architecture](architecture.md#where-to-read-next) |
-| Workspace ledger | `aegis_core.team_workspace_store` and `aegis_core.team_workspace_display`; `tools/hierarchy_workspace.py` stays outside the wheel | [Architecture](architecture.md#where-to-read-next) |
-| Session stop | `aegis_core.team_session_stop`, `team_session_census` and `team_session_custody`; a stop signals only a process proven to belong to the recorded session | [Security](../SECURITY.md#teams-trust-model) |
-| Served identity | `aegis_core.model_served.observe_served` records host, model, level, family and a fallback reason; it adds no command | [Model selection](model-selection.md) |
-| Job recipes and packets | `aegis_core.team_jobs_recipes`; validation includes typed `unknown_recipe` and `invalid_packet` refusals and grants no execution authority | [Architecture](architecture.md#where-to-read-next) |
-| Hierarchy runs | `tools/hierarchy_team.py`, outside the installed wheel | [Runtime guide](agent-hierarchies.md) and [prerequisites](hierarchy-team.md#prerequisites) |
-| Git delivery | snapshots, plans, compare-and-swap publishing and qualification as libraries. Publisher activation is still unwired. | [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities) |
-| Proposals and lint | proposal records, including source `mine`; `aegis rule lint` reports and exits 0 | [Proposals and rule lint](how-it-works.md#proposals-and-rule-lint) |
-| Supervisor | profile-driven pauses and backoff | [Supervisor profile](teams-supervisor.md) |
-
-Worktree snapshots, supplied-object Git plans and tested commits, the work queue
-and the proposal store are unavailable on Windows. Plans and tested commits skip
-the snapshot check and still require descriptor procfs (`/proc/self/fd`) and
-native Git. Linux subreaper support is required for qualification writes and
-merge-queue admission, candidate preparation, issued checks, landing observation
-and reconciliation. Automatic landing remains separate work.
-Processes sharing the trusted owner UID can access owner records despite file
-modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
-
-`tools/hierarchy_templates/` is outside the wheel. The wheel includes `job-recipes.json` and `role-registry.json` under `aegis_core/team_templates/`. `team_roles.registry` reads the role registry. An `invalid_registry` refusal keeps that reason; a missing field, a field type or routes puts the matching repair in `next_action`. [Absorption](teams-absorption.md) describes the package boundary for templates that are not moved yet.
+| Proposals and lint | `aegis rule lint` reports and exits 0. Proposal records include source `mine`. | [Proposals and rule lint](how-it-works.md#proposals-and-rule-lint) |
 
 ## Setup and limits of each surface
 
@@ -52,6 +30,10 @@ modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
 the installed CLI. Leases supply cooperative conflict information; these commands
 do not launch agents or reserve runtime capacity. The sections below cover lane
 setup, checks and lease operations.
+
+**Work queue** setup starts by declaring the lane in `.aegis/team.json` and
+establishing a separate path lease. Claims grant no execution authority and start
+no agent. See [queue prerequisites and commands](#queue-work-for-teams).
 
 **Management audit** uses `aegis workspace` from the reviewed, source-pinned
 prototype CLI, with a separate manager registration and owner-approved policy
@@ -62,22 +44,31 @@ authority and no native Teams enforcement. Follow the
 **Runtime team tools** are a source-checkout prototype; `tools/hierarchy_team.py`
 is outside the installed wheel. Team runs need Linux, Python 3.9+, Git, `bwrap`,
 the selected host CLI and a dedicated host login. They set up runs, start and stop
-supported CLI sessions, and inspect run status. Fixed start failures are
-recorded as `failed_to_start` or `start_incomplete`, with the reasons in the
-[runtime guide](agent-hierarchies.md#start-resume-and-stop-sessions). The job
-runner calls `check_settlement_processes` on settlement and recovery before it
-treats a stopped job as finished, and refuses while the recorded process group
-still has members. The small-change dispatcher calls `check_stopped` before it
-accepts a completed retained job. Under a host plan, a handoff checkpoint keeps open-work briefs, the last touching brief, briefs listed in `entries[].briefs`, and the last inherited brief when none qualifies; without a plan, briefs carry forward unchanged. Start with the
-[runtime guide](agent-hierarchies.md) and the
+supported CLI sessions, and inspect run status. Start with the
 [team-run prerequisites and configuration](hierarchy-team.md#prerequisites).
+Fixed start failures are recorded as `failed_to_start` or `start_incomplete`.
+See the [runtime guide](agent-hierarchies.md#start-resume-and-stop-sessions) for reasons.
+
+**Git delivery** provides snapshots, plans, compare-and-swap publishing and
+qualification as libraries. Publisher activation is still unwired. Automatic
+landing remains separate work. See [Architecture](architecture.md#git-delivery)
+for the merge-queue checkpoint and publisher contract.
+
+Worktree snapshots, supplied-object Git plans and tested commits, the work queue
+and the proposal store are unavailable on Windows. Plans and tested commits skip
+the snapshot check and still require descriptor procfs (`/proc/self/fd`) and
+native Git. Linux subreaper support is required for qualification writes and
+merge-queue admission, candidate preparation, issued checks, landing observation
+and reconciliation. See [Teams platform capabilities](architecture.md#teams-platform-capabilities).
+Processes sharing the trusted owner UID can access owner records despite file
+modes. A separate OS principal is tracked in `OS-PRINCIPAL-1`.
 
 ### Mail and board
 
-`aegis team mail send` publishes a request, `aegis team mail read` reads a
-bounded page, and `aegis team mail doctor` inspects mailbox health without
-writes. The doctor is `aegis_core.team_mailbox_doctor`, folded into that command;
-it is not a separate tool. `aegis team doctor` checks the team profile. `aegis team board` can
+`aegis team mail send` publishes a request and `aegis team mail read` reads a
+bounded page. Both use `aegis_core.team_mailbox`. `aegis team mail doctor` uses
+`aegis_core.team_mailbox_doctor` to inspect mailbox health without writes.
+`aegis team doctor` checks the team profile. `aegis team board` can
 configure channels and access, read pages and inspect board health through
 `aegis_core.team_board`. See the
 [mail](reference.md#aegis-team-mail) and [board](reference.md#aegis-team-board)
@@ -89,14 +80,6 @@ includes `O_NOFOLLOW`, `O_DIRECTORY`, descriptor-relative `open`, `mkdir`,
 After successful argument parsing and workspace resolution, missing descriptor
 support yields `unsupported_platform` for mail send, mail read and every board
 command, and `MD_PLATFORM` for mail doctor. A malformed option before `mail` or `board` is a fixed usage refusal (exit 2) and does not echo the caller's tokens. A board write waits up to 5.0 seconds for the board lock, then refuses `busy` if the lock is still held. A post or disposition refuses `rate_limited` when that endpoint already has 30 actions in the last 60 seconds: the refusal tells the caller to wait for the window and writes nothing.
-
-### Session wakes
-
-`aegis_core.team_session_wake.wake` refuses a mismatched profile with
-`binding_mismatch` before starting a turn. With a valid profile, an empty inbox
-returns `nothing_unread` and a dry run with unread mail returns `dry_run`. An
-actual wake with unread mail on a supported platform refuses with `busy` if
-the endpoint is already claimed. See [Security](../SECURITY.md#repository-trust).
 
 ## Claim and finish a lane
 
@@ -195,33 +178,38 @@ Release and done accept `--lane`; live claims require their matching lane
 lane is supplied). Lane labels are cooperative caller
 assertions, not authenticated identities or OS permissions.
 
+<!-- BEGIN GENERATED UNCLAIM REFUSALS -->
 **Recovering an unclaim**
 
-If an unclaim cannot complete, read the top-level `reason` and `next_action`
-in the JSON response. In the tested retries with a saved intent and a lease or
-receipt blocker, the response also shows the cause and its `next_action` in
-`blockers`. Follow the applicable `next_action`. In the tested case of a live
-foreign covering lease, the cause's action contains the `aegis team release`
-command after the `Inspect the covering lease before retrying` prefix.
-[`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L710),
-[`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L1643).
+Read the top-level `reason` and `next_action` in the JSON response. When
+`blockers` includes a recovery command, resolve the reported cause and use
+the recorded caller, item, lane and revision. The command can include an
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2771).
 
-Retry the same unclaim for the recorded item, lane and revision as the recorded
-caller. In those recovery cases, a later run that finds the saved intent
-completes it once the blocker is resolved or reports the pending cause while it
-persists.
-[`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2448),
-[`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L1643).
-
-In the concurrent-unclaim regression, one caller wins and one `unclaim` event
-is recorded.
-[`test_concurrent_unclaims_have_one_recorded_winner`](../tests/unit/core/test_team_claims.py#L745).
+| State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
+| --- | --- | --- | --- | --- | --- | --- |
+| Item is claimed. No saved intent. No receipt is present. | Lease preflight | `unclaim_lease_refused` | — | Top level says `Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.` | Item is claimed. No saved intent. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_unclaim_lease_preflight_refuses_without_changes`](../tests/unit/core/test_team_claims.py#L775) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt check before intent publication | `unclaim_event_unavailable` | — | Top level says `Ask the coordinator to reconcile unreadable or inconsistent private unclaim receipts in .aegis/state/unclaim-receipts from trusted evidence, then retry the queue operation.` | Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_initial_receipt_refusal_restores_queue_bytes`](../tests/unit/core/test_team_claims.py#L1850) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Intent publication fails before writing | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_intent_publication_failure_returns_recovery_step`](../tests/unit/core/test_team_claims.py#L981) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Intent publication writes before failing | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. No receipt is present. | [`test_intent_publication_failure_returns_recovery_step`](../tests/unit/core/test_team_claims.py#L981) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted before lease removal | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. No receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted after lease removal | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is gone. No receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Interrupted after recording the receipt | `unclaim_recovery_required` | `queue_io_unavailable` | Cause says `Check the trusted workspace and retry the recorded unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is gone. A receipt is present. | [`test_crash_recovery_blocks_other_transitions_and_records_once`](../tests/unit/core/test_team_claims.py#L822) |
+| Item is claimed. Saved intent is present. No receipt is present. | Lease check sees a foreign covering lease or unreadable ref | `unclaim_recovery_required` | `unclaim_lease_refused` | Cause starts with `Inspect the covering lease before retrying: aegis team release` | Item is claimed. Saved intent is present. No receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L2645) |
+| Item is claimed. Saved intent is present. The claim lane's lease ref is present. A receipt is present. | Private receipt is unreadable or inconsistent | `unclaim_recovery_required` | `unclaim_event_unavailable` | Cause says `Ask the coordinator to reconcile the unreadable or inconsistent private unclaim receipt from trusted evidence before retrying unclaim.` | Item is claimed. Saved intent is present. The claim lane's lease ref is present. A receipt is present. Queue bytes are unchanged. Lease refs are unchanged. Receipt entries are unchanged. | [`test_recovery_cause_names_the_blocker_and_retries`](../tests/unit/core/test_team_claims.py#L2645) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt unlink fails after final queue publication | `queue_io_unavailable` | — | Top level says `Check the trusted workspace and queue paths, then list before retrying a mutation.` | Item is queued. No saved intent. The claim lane's lease ref is gone. A receipt is present. | [`test_cleanup_failure_is_typed_after_commit_and_can_be_retried`](../tests/unit/core/test_team_claims.py#L3331) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Receipt directory sync fails after final queue publication | `queue_io_unavailable` | — | Top level says `Check the trusted workspace and queue paths, then list before retrying a mutation.` | Item is queued. No saved intent. The claim lane's lease ref is gone. No receipt is present. | [`test_cleanup_failure_is_typed_after_commit_and_can_be_retried`](../tests/unit/core/test_team_claims.py#L3331) |
+| Item is claimed. No saved intent. The claim lane's lease ref is present. No receipt is present. | Losing call checks the revision after the winner commits | `stale_revision` | — | Top level says `List the item again and decide whether to retry with its current revision.` | Item is queued. No saved intent. The claim lane's lease ref is gone. No receipt is present. Successful calls: 1. Shared `unclaim` events: 1. | [`test_concurrent_unclaims_have_one_recorded_winner`](../tests/unit/core/test_team_claims.py#L936) |
+<!-- END GENERATED UNCLAIM REFUSALS -->
 
 Successful `queue list --json` responses include `claimable_fingerprint`, a
 SHA-256 digest of scheduling state: claimable item IDs and revisions, item and
 typed-hold state, milestones, completion history and live lease OIDs (including
 unreadable lease evidence), configured lane eligibility and effective profile
 validity/capacity. The claimable set uses the same eligibility checks as claim.
+The full list shows one `registry_conflict` blocker and sets `conditions_met`
+to `false` when an unfinished item's write scope overlaps a shared registry.
+Both the full list and its fingerprint use the same registry policy snapshot.
 Git errors and timeouts refuse observation; they never mean an empty lease set.
 In a non-Git workspace, `lease_free` holds stay unmet because lease evidence is
 unavailable. The digest is independent of display filters and observation
@@ -358,12 +346,14 @@ accepts a UTF-8 BOM and uses its own limits. Prerequisites
 must be done; missing prerequisites remain visible with `next_action`. Claim checks
 the lane declaration, capability labels, overlap with other live queue claims and
 available writer slots. Under the queue mutation lock, claim re-reads repository
-leases and refuses `foreign_lease` for overlapping live foreign leases or unreadable
-lease records, even without a `lease_free` condition. The requested lane's own
-repository lease is exempt from this scope check. `brief_paths` are validated
-against the item's admitted globs at add time; an out-of-scope declaration refuses
-add with `brief_outside_scope` before the item enters the queue. Claim rechecks
-this declaration as part of its preflight.
+leases and reports `foreign_lease` blockers for overlapping foreign leases that
+are live or still record a branch, and for unreadable lease records, even without
+a `lease_free` condition. The requested lane's own readable repository lease is
+exempt from this scope check. See [claim recovery](#recover-a-refused-claim) for
+retry guidance. `brief_paths` are validated against the item's admitted globs at
+add time. An out-of-scope declaration refuses add with `brief_outside_scope`
+before the item enters the queue. Claim rechecks this declaration as part of its
+preflight.
 The lease observation is a snapshot; queue and repository lease stores are separate
 and this command grants no cross-store transaction or execution authority.
 The layered team profile supplies `run_config.limits.writers_max`; live repository
@@ -479,6 +469,27 @@ failures return `queue_io_unavailable`; unsupported hosts return
 `unsupported_platform`. Existing queue refusals, such as `stale_revision`,
 `blocked` and `queue_lock_timeout`, retain their core semantics. Exit codes in the
 envelope are 0 for success, 2 for invalid arguments and 1 for other refusals.
+
+Use `status` and `reason` to decide when to retry a claim from either the CLI
+or the owner-bound connection.
+
+- If the only reported blockers are overlapping live foreign repository leases
+  or live queue claims, the refusal has status `wait` and reason
+  `lease_overlap_wait`. `wait_until` is the earliest reported `expires_at`.
+  Follow `next_action` at or after that time, or retry sooner if the blockers
+  clear. Each retry checks current state, so other overlaps may still block it.
+  On the owner-bound connection, retry with `aegis_team_queue_claim` using the
+  current item revision as `expect`.
+- A hold has status `hold`, reason `lease_overlap_hold` and no `wait_until`.
+  An expired foreign lease that still records a branch keeps blocking. Expiry
+  leaves custody of that branch and any uncommitted work unresolved. Reconcile
+  the lease and its checkout before retrying. An expired repository lease without
+  a branch drops out of the overlap check.
+- An unreadable lease record also causes a hold. Its blocker has
+  `readable: false`. Repair or release the record before retrying. An overlap
+  combined with another blocker, such as an unmet prerequisite or `lease_free`
+  condition, also causes a hold. Resolve the listed blockers, then list the queue
+  and retry with the current item revision as `expect`.
 
 If the registration or session record becomes unreadable at either authority
 check (before acquiring the queue lock or while holding it), the claim returns
@@ -688,3 +699,34 @@ Lease operations and lane checks write operational events. Events cannot award
 fitness or compliance credit, and CI-runner events disappear unless uploaded.
 For storage paths see [how Aegis works](how-it-works.md); for every team command and
 flag see the [reference](reference.md).
+
+## Core libraries and runtime tools
+
+- [Architecture](architecture.md#where-to-read-next) describes pinned source pages,
+  the workspace ledger, and pipe ownership and cancellation in the Codex stdio
+  client. The client launches no process. See [Security](../SECURITY.md#teams-trust-model)
+  for frame authentication and the process custody required to stop a session.
+- [Model selection](model-selection.md) explains how `aegis_core.model_served.observe_served`
+  records the served host, model, level, family and fallback reason. It adds no command.
+- `aegis_core.team_jobs_recipes` validates recipes and packets. Its typed refusals
+  include `unknown_recipe` and `invalid_packet`. Validation grants no execution authority.
+- The [runtime guide](agent-hierarchies.md#replace-a-hostsession) describes which
+  briefs a host-plan handoff checkpoint keeps and how briefs carry forward
+  unchanged without a host plan. [Architecture](architecture.md#where-to-read-next)
+  covers stopped-process checks during job settlement and recovery.
+- The [supervisor profile](teams-supervisor.md) configures pauses and backoff.
+
+`tools/hierarchy_templates/` is outside the wheel. The wheel includes
+`job-recipes.json` and `role-registry.json` under `aegis_core/team_templates/`.
+`team_roles.registry` reads the role registry. An `invalid_registry` refusal
+keeps that reason. Missing fields, field types and routes have matching repairs
+in `next_action`. See [Absorption](teams-absorption.md) for the remaining templates.
+
+### Session wakes
+
+`aegis_core.team_session_wake.wake` validates the profile binding before
+attempting a turn for unread mail. A mismatch yields `binding_mismatch`. With
+a valid profile, an empty inbox returns `nothing_unread` and a dry run with
+unread mail returns `dry_run`. An actual wake with unread mail on a supported
+platform refuses with `busy` if the endpoint is already claimed. See
+[Security](../SECURITY.md#repository-trust).

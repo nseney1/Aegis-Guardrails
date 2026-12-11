@@ -16,9 +16,56 @@ __all__ = ["ReportConfig", "ReportConfigRefusal", "load_report_config"]
 
 _FILE = "team-isolation.json"
 _MAX_BYTES = 131072
-_PROFILE_KEYS = {"mcp_tools", "prohibited_call_tools", "file_tools"}
-_LIMIT_REASONS = {"size", "nesting", "nodes", "container", "string", "atom"}
-_STORAGE_CODES = {"missing": "missing_config", "too_large": "oversized", "unsupported": "unsupported_platform"}
+_MAX_DEPTH = 8
+_MAX_NODES = 8192
+_MAX_ITEMS = 256
+_MAX_STRING = 4096
+_MAX_ATOM = 64
+_PROFILE_TYPES = {"mcp_tools": (list,), "prohibited_call_tools": (dict,), "file_tools": (list, type(None))}
+# Resolution checks file tools, call mapping, then MCP inventory.
+_ELEMENT_FIELDS = {
+    "invalid_file_tools": "file_tools",
+    "invalid_prohibited_call_tools": "prohibited_call_tools",
+    "invalid_mcp_tools": "mcp_tools",
+}
+_STORAGE_CODES = {"missing": "missing_config", "unsupported": "unsupported_platform"}
+_FILE_LIMIT = f"at most {_MAX_BYTES // 1024} KiB"
+_LIMIT_ACTIONS = {
+    "size": f"Reduce the owner declaration file to {_FILE_LIMIT}.",
+    "nesting": f"Limit JSON nesting in the owner declaration to {_MAX_DEPTH} levels.",
+    "nodes": f"Reduce the number of JSON nodes in the owner declaration to at most {_MAX_NODES}.",
+    "container": f"Limit each JSON array or object in the owner declaration to {_MAX_ITEMS} entries.",
+    "string": f"Limit JSON strings in the owner declaration to {_MAX_STRING} units (each escape counts as one).",
+    "atom": f"Limit unquoted JSON tokens in the owner declaration to {_MAX_ATOM} characters.",
+}
+_DOCUMENT_ACTIONS = {
+    "root_fields": "Use only version and workspaces in the top-level JSON object.",
+    "workspace_record": "Set the selected workspace record to an object with only hosts and profiles.",
+    "hosts": "Set hosts in the selected workspace record to an object.",
+    "profiles": "Set profiles in the selected workspace record to an object.",
+    "role_entry": "Set the selected role entry in profiles to an object keyed by host.",
+    "profile_record": (
+        "Set the selected role-host profile to an object with only mcp_tools, prohibited_call_tools, and file_tools."
+    ),
+    "mcp_tools": "Set mcp_tools in the selected role-host profile to an array.",
+    "prohibited_call_tools": "Set prohibited_call_tools in the selected role-host profile to an object.",
+    "file_tools": "Set file_tools in the selected role-host profile to an array or null.",
+    "projection_failure": "Report a failure validating the generated isolation capability document.",
+}
+_STAGE_ACTIONS = {
+    "type": _DOCUMENT_ACTIONS,
+    "text": {
+        field: f"Replace the invalid Unicode character in {field} in the selected role-host profile."
+        for field in _PROFILE_TYPES
+    },
+    "elements": {
+        "mcp_tools": "Use strings for the tool labels in mcp_tools in the selected role-host profile.",
+        "prohibited_call_tools": (
+            "Set each prohibited_call_tools entry in the selected role-host profile to an array of capability strings."
+        ),
+        "file_tools": "Use strings for the tool names in file_tools in the selected role-host profile.",
+    },
+}
 _ACTIONS = {
     "unsupported_platform": "Use a platform with descriptor-relative no-follow filesystem support.",
     "missing_config": "Create the owner declaration at ~/.config/aegis/team-isolation.json.",
@@ -31,18 +78,30 @@ _ACTIONS = {
     "unknown_host": "Select a canonical host from the installed Teams host registry.",
     "unqualified_host": "Select an installed Teams host qualified for the requested role.",
     "registry_unavailable": "Restore the installed Teams role registry and retry.",
+    "ambiguous": "Remove the duplicate key from the selected owner declaration.",
+    "invalid_document": ("Repair the selected owner declaration using the documented v1 JSON object with "
+                         "integer version 1 and a workspaces object."),
+    "oversized": (f"Keep the owner declaration file to {_FILE_LIMIT} and reduce the size or nesting "
+                  "of the selected JSON structure."),
+    "uncovered_prohibited_calls": ("In the selected role-host profile, add a capability list to prohibited_call_tools "
+                                   "for every call the role denies."),
 }
 
 
 class ReportConfigRefusal(ValueError):
     """A fixed refusal code with an input-free operator action."""
 
-    def __init__(self, code):
+    def __init__(self, code, *, limit=None, boundary=None, stage="type"):
         catalog = team_isolation_capability.REFUSALS
         if type(code) is not str or (code not in _ACTIONS and code not in catalog):
             code = "internal"
         self.code = code
         command = _ACTIONS.get(code) or catalog[code]
+        if code == "oversized" and type(limit) is str:
+            command = _LIMIT_ACTIONS.get(limit, command)
+        elif type(boundary) is str and type(stage) is str:
+            if code == "invalid_document" or _ELEMENT_FIELDS.get(code) == boundary:
+                command = _STAGE_ACTIONS.get(stage, {}).get(boundary, command)
         self.next_action = {"actor": "operator", "command": command}
         super().__init__(code)
 
@@ -93,6 +152,8 @@ def _read_owner():
             parent.check()
             return data
     except storage_confined.ConfinedFileError as error:
+        if error.directory_stage != "check" and error.reason == "too_large":
+            raise ReportConfigRefusal("oversized", limit="size") from None
         code = _STORAGE_CODES.get(error.reason, "unsafe_config")
         raise ReportConfigRefusal("unsafe_config" if error.directory_stage == "check" else code) from None
     except (ImportError, KeyError, OSError, UnicodeError):
@@ -101,11 +162,13 @@ def _read_owner():
 
 def _parse(data):
     try:
-        text = json_preflight(data, max_bytes=_MAX_BYTES, max_depth=8, max_nodes=8192,
-                              max_items=256, max_string=4096, max_atom=64)
+        text = json_preflight(data, max_bytes=_MAX_BYTES, max_depth=_MAX_DEPTH, max_nodes=_MAX_NODES,
+                              max_items=_MAX_ITEMS, max_string=_MAX_STRING, max_atom=_MAX_ATOM)
     except ValueError as error:
-        code = "oversized" if error.args[0] in _LIMIT_REASONS else "invalid_document"
-        raise ReportConfigRefusal(code) from None
+        limit = error.args[0]
+        if limit in _LIMIT_ACTIONS:
+            raise ReportConfigRefusal("oversized", limit=limit) from None
+        raise ReportConfigRefusal("invalid_document") from None
     try:
         return strict_loads(text)
     except DuplicateKeyError:
@@ -114,28 +177,83 @@ def _parse(data):
         raise ReportConfigRefusal("invalid_document") from None
 
 
-def _closed_map(value, keys):
-    if type(value) is not dict or value.keys() != keys:
-        raise ReportConfigRefusal("invalid_document")
+def _selected_profile(value):
+    if type(value) is not dict:
+        raise ReportConfigRefusal("invalid_document", boundary="profile_record")
+    for key in _PROFILE_TYPES:
+        if key not in value:
+            raise ReportConfigRefusal("invalid_document", boundary=key)
+    if len(value) != len(_PROFILE_TYPES):
+        raise ReportConfigRefusal("invalid_document", boundary="profile_record")
     return value
 
 
 def _for_pair(data, workspace, role, host):
-    body = _closed_map(data, {"version", "workspaces"})
-    if type(body["version"]) is not int or body["version"] != 1 or type(body["workspaces"]) is not dict:
+    if type(data) is not dict:
+        raise ReportConfigRefusal("invalid_document", boundary="root_fields")
+    version, workspaces = data.get("version"), data.get("workspaces")
+    if type(version) is not int or version != 1 or type(workspaces) is not dict:
         raise ReportConfigRefusal("invalid_document")
-    if workspace not in body["workspaces"]:
+    if data.keys() != {"version", "workspaces"}:
+        raise ReportConfigRefusal("invalid_document", boundary="root_fields")
+    if workspace not in workspaces:
         raise ReportConfigRefusal("workspace_not_configured")
-    selected = _closed_map(body["workspaces"][workspace], {"hosts", "profiles"})
-    hosts, profiles = selected["hosts"], selected["profiles"]
-    if type(hosts) is not dict or type(profiles) is not dict:
-        raise ReportConfigRefusal("invalid_document")
+    selected = workspaces[workspace]
+    if type(selected) is not dict:
+        raise ReportConfigRefusal("invalid_document", boundary="workspace_record")
+    hosts, profiles = selected.get("hosts"), selected.get("profiles")
+    if type(hosts) is not dict:
+        raise ReportConfigRefusal("invalid_document", boundary="hosts")
+    if type(profiles) is not dict:
+        raise ReportConfigRefusal("invalid_document", boundary="profiles")
+    if selected.keys() != {"hosts", "profiles"}:
+        raise ReportConfigRefusal("invalid_document", boundary="workspace_record")
     for_role = profiles.get(role, {})
     if type(for_role) is not dict:
-        raise ReportConfigRefusal("invalid_document")
+        raise ReportConfigRefusal("invalid_document", boundary="role_entry")
     if host not in hosts or host not in for_role:
         raise ReportConfigRefusal("pair_not_configured")
-    return {host: hosts[host]}, _closed_map(for_role[host], _PROFILE_KEYS)
+    return {host: hosts[host]}, _selected_profile(for_role[host])
+
+
+def _has_invalid_unicode(value):
+    # The owner read and preflight have bounded the bytes, tree and depth.
+    if type(value) is str:
+        return not value.isascii() and any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    if type(value) is list:
+        return any(_has_invalid_unicode(item) for item in value)
+    if type(value) is dict:
+        return any(_has_invalid_unicode(key) or _has_invalid_unicode(item) for key, item in value.items())
+    return False
+
+
+def _has_wrong_element_type(field, value):
+    if field == "prohibited_call_tools":
+        return any(type(labels) is not list or any(type(label) is not str for label in labels)
+                   for labels in value.values())
+    return value is not None and any(type(item) is not str for item in value)
+
+
+def _projected_document_boundary(profile, code):
+    if code == "invalid_document":
+        # JSON serialization visits the fields in profile order. Its scalar
+        # preflight precedes the validator's fixed-order field type checks.
+        for field, value in profile.items():
+            if _has_invalid_unicode(value):
+                return field, "text"
+        for field, types in _PROFILE_TYPES.items():
+            if type(profile[field]) not in types:
+                return field, "type"
+        fields = _ELEMENT_FIELDS.values()
+    else:
+        # A field-specific resolution code has already passed both stages.
+        fields = (_ELEMENT_FIELDS[code],)
+    for field in fields:
+        if _has_wrong_element_type(field, profile[field]):
+            return field, "elements"
+    if code == "invalid_document":
+        return "projection_failure", "type"
+    return None, None
 
 
 def _installed_role(role, host):
@@ -196,6 +314,10 @@ def load_report_config(workspace, role, host):
                           ensure_ascii=False, separators=(",", ":"))
     report = team_isolation_capability.capability_report(document, vocabulary=vocabulary, hosts=hosts)
     if report["status"] != "resolved":
-        raise ReportConfigRefusal(report["code"])
+        code = report["code"]
+        if code == "invalid_document" or code in _ELEMENT_FIELDS:
+            boundary, stage = _projected_document_boundary(profile, code)
+            raise ReportConfigRefusal(code, boundary=boundary, stage=stage)
+        raise ReportConfigRefusal(code)
     _check_public_labels(profile)
     return ReportConfig(document, vocabulary, hosts)

@@ -7,7 +7,7 @@ import shutil
 
 import pytest
 
-from aegis_core import team_profile
+from aegis_core import model_select, team_profile
 from tests.helpers_team_git import git, queue_seed_env
 
 
@@ -70,8 +70,8 @@ def capacity(scheduler, **slots):
     return tuple(scheduler.HostCapacity(host, host + "-reader", "claude", count) for host, count in slots.items())
 
 
-def dispatch(scheduler, state, event, now, **slots):
-    return scheduler.reserve_vote(state, event, capacity(scheduler, **slots), now=now)
+def dispatch(scheduler, state, event, now, *, current_profile=None, **slots):
+    return scheduler.reserve_vote(state, event, capacity(scheduler, **slots), now=now, current_profile=current_profile)
 
 
 def terminal(scheduler, reservation, at, **changes):
@@ -80,6 +80,301 @@ def terminal(scheduler, reservation, at, **changes):
         "completed", "accept", EVIDENCE,
     )
     return replace(record, **changes)
+
+
+def routed_document():
+    doc = document(vote_deadline_s=7, lenses=[{"name": "style", "host_pref": ["birch"], "voting": False}])
+    settings = doc["model_settings"]
+    band = {"floor": "standard", "default": "standard", "ceiling": "standard"}
+    settings["capacity"] = {
+        "birch": {"usage_source": "subscription-window", "thresholds": {"flex_route_pct": 65, "route_pct": 85}},
+        "maple": {"usage_source": "credits"},
+    }
+    settings["route_policy"] = {
+        "bindings": {"schema": "aegis.model-bindings/v1",
+                     "roles": [{"kind": name, "model_class": "coding", "band": dict(band)}
+                               for name in ("orchestrator", "decider", "implementer", "integrator", "reviewer")],
+                     "hosts": [{"host": host, "class": "coding", "model": host + "-model",
+                                "levels": {"standard": "medium"}, "admission": {"standard": "admitted"}}
+                               for host in ("cedar", "birch", "maple")]},
+        "tiers": [{"name": "swift", "host": "birch", "class": "coding", "effort": "standard", "window": "5h"},
+                  {"name": "spare", "host": "maple", "class": "coding", "effort": "standard"}],
+        "chains": {"style": ["swift"], "reviewer.correctness": ["swift", "spare"]},
+    }
+    return doc
+
+
+def swift_usage(percent, reset="2026-11-16T22:00:00Z"):
+    return {"swift": {"windows": {"5h": {"used_pct": percent, "resets_at": reset}}}}
+
+
+def select_review_route(doc, attempt, route, now):
+    policy = {"team_id": "orchard", "manager_family": "codex", "team_family": "codex",
+              "target_shares": {"codex": 0.5, "claude": 0.5}, "family_order": ["codex", "claude"],
+              "family_hosts": {"codex": ["cedar"], "claude": ["maple", "birch"]}, "flexible_tasks": [],
+              "review_families": {"T4": {"primary": "claude"}, "T5": {"primary": "codex"},
+                                  "T6": {"primary": "claude", "whole": "codex"}, "T8": {"primary": "opposite"}}}
+    bindings = doc["model_settings"]["route_policy"]["bindings"]
+    return model_select.select_model(bindings, policy, "T8", "reviewer", [], subject=attempt,
+                                     host_kinds=("cedar", "birch", "maple"), author_family="codex",
+                                     route=route, now=now)
+
+
+def test_route_reservation_matrix_requires_current_tier_capacity(scheduler):
+    now = 1794862800  # 2026-11-16T21:00:00Z
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    required = vote(scheduler, "required", obj="orchard")
+    doc = routed_document()
+    current = team_profile.resolve(repo=doc)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), style, now - 2)
+    state = enqueue(scheduler, state, required, now - 1)
+    assert dispatch(scheduler, state, "run", now, current_profile=current, birch=2).effect.status == "waiting"
+
+    for percent in (20, 75, 90):
+        for slots in (0, 1, 2):
+            live = capacity(scheduler, birch=slots)
+            issued = scheduler.reserve_vote(state, "run", live, now=now, tier_capacity=swift_usage(percent),
+                                            current_profile=current)
+            if slots == 0 or percent == 90:
+                assert issued.state is state
+                assert issued.effect.status == "waiting"
+                assert [wait.reason for wait in issued.effect.waits] == [
+                    "tier_held" if percent >= 65 else "route_unavailable",
+                    "tier_held" if percent >= 85 else "route_unavailable",
+                ]
+                continue
+            row = issued.effect.reservation
+            assert row.vote == (style if (percent, slots) == (20, 2) else required)
+            assert (row.host, issued.effect.disposition) == ("birch", "current")
+            assert issued.effect.route["attempt"] == row.vote.attempt
+            assert issued.effect.route["tier"] == "swift"
+            assert dict(row.binding)["window"] == "5h"
+            provenance = {field: (path, layer) for field, path, layer in row.provenance}
+            assert provenance["tier"] == (("model_settings", "route_policy", "chains", row.vote.role), "repo")
+            authority = scheduler.RouteAuthority(issued.state)
+            route = authority.selection(issued.effect.route, role=row.vote.role, voting=row.voting)
+            choice, _ = select_review_route(doc, row.vote.attempt, route, now)
+            baseline, _ = select_review_route(doc, row.vote.attempt, None, now)
+            assert (choice["host"], choice["model"], baseline["host"]) == ("birch", "birch-model", "maple")
+
+            replay = scheduler.reserve_vote(issued.state, "run", (), now=now + 1)
+            assert replay.state is issued.state and replay.effect.reservation == row
+            assert (replay.effect.status, replay.effect.disposition, replay.effect.route) == (
+                "replayed", "current", None)
+            expired = scheduler.reserve_vote(issued.state, "run", (), now=row.deadline)
+            assert expired.state is issued.state and expired.effect.reservation == row
+            assert (expired.effect.status, expired.effect.disposition, expired.effect.route) == (
+                "replayed", "historical", None)
+            with pytest.raises(model_select.ModelSelectionError, match="^invalid_route$"):
+                select_review_route(doc, row.vote.attempt, route, row.deadline)
+            done = scheduler.settle_vote(issued.state, terminal(scheduler, row, now + 1), now=now + 1)
+            settled = scheduler.reserve_vote(done.state, "run", (), now=now + 1)
+            assert settled.state is done.state and settled.effect.reservation == row
+            assert (settled.effect.status, settled.effect.disposition, settled.effect.route) == (
+                "replayed", "historical", None)
+
+
+def test_correctness_hold_cannot_reserve_headroom_on_another_roles_tier(scheduler):
+    now = 1794862800
+    doc = routed_document()
+    registry = doc["model_settings"]["route_policy"]
+    registry["tiers"].append({"name": "checked", "host": "birch", "class": "coding",
+                              "effort": "standard", "window": "7d"})
+    registry["chains"]["reviewer.correctness"] = ["checked"]
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    required = vote(scheduler, "required", obj="orchard")
+    state = enqueue(scheduler, open_schedule(scheduler, doc), required, now)
+    state = enqueue(scheduler, state, style, now)
+    measurements = {**swift_usage(20), "checked": {"windows": {
+        "7d": {"used_pct": 95, "resets_at": "2026-11-16T22:00:00Z"}}}}
+    issued = scheduler.reserve_vote(state, "run", capacity(scheduler, birch=1), now=now,
+                                    tier_capacity=measurements, current_profile=team_profile.resolve(repo=doc))
+    assert issued.effect.reservation.vote == style
+    assert issued.effect.route["tier"] == "swift"
+    assert [(wait.vote, wait.reason) for wait in issued.effect.waits] == [(required, "tier_held")]
+
+
+def test_current_profile_change_cannot_issue_a_route_from_old_role_policy(scheduler):
+    now = 1794862800
+    doc = routed_document()
+    old = team_profile.resolve(repo=doc)
+    live = capacity(scheduler, birch=1)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), vote(scheduler, "first"), now)
+    running = scheduler.reserve_vote(state, "running", live, now=now, tier_capacity=swift_usage(20),
+                                     current_profile=old)
+    candidate = vote(scheduler, "required")
+    state = enqueue(scheduler, running.state, candidate, now)
+    settings = doc["model_settings"]
+    settings["roles"]["reviewer.correctness"]["hosts"] = ["maple"]
+    settings["route_policy"]["chains"]["reviewer.correctness"] = ["spare"]
+    current = team_profile.resolve(repo=doc)
+    result = scheduler.reserve_vote(state, "run", capacity(scheduler, birch=2), now=now,
+                                    tier_capacity=swift_usage(20), current_profile=current)
+    assert result.state is state and result.effect.reason == "profile_generation_mismatch"
+    missing = scheduler.reserve_vote(state, "run", live, now=now, tier_capacity=swift_usage(20))
+    assert missing.state is state and missing.effect.reason == "profile_generation_required"
+    waiting = scheduler.reserve_vote(state, "run", live, now=now, tier_capacity=swift_usage(20), current_profile=old)
+    assert waiting.state is state and waiting.effect.status == "waiting"
+    replay = scheduler.reserve_vote(state, "running", (), now=now, current_profile=current)
+    assert replay.state is state and replay.effect.disposition == "current" and replay.effect.route is None
+    row = running.effect.reservation
+    expired = scheduler.reserve_vote(state, "running", (), now=row.deadline, current_profile=current)
+    assert expired.state is state and expired.effect.disposition == "historical" and expired.effect.route is None
+    done = scheduler.settle_vote(state, terminal(scheduler, row, now + 1), now=now + 1)
+    historical = scheduler.reserve_vote(done.state, "running", (), now=now + 1, current_profile=current)
+    assert historical.state is done.state and historical.effect.disposition == "historical"
+
+
+def test_unqueued_correctness_headroom_uses_current_tier_eligibility(scheduler):
+    now = 1794862800
+    doc = routed_document()
+    registry = doc["model_settings"]["route_policy"]
+    registry["tiers"].append({"name": "checked", "host": "birch", "class": "coding",
+                              "effort": "standard", "window": "7d"})
+    registry["chains"]["reviewer.correctness"] = ["checked"]
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    state = enqueue(scheduler, open_schedule(scheduler, doc), style, now)
+    current = team_profile.resolve(repo=doc)
+    for percent, status in ((95, "reserved"), (20, "waiting")):
+        measurements = {**swift_usage(20), "checked": {"windows": {
+            "7d": {"used_pct": percent, "resets_at": "2026-11-16T22:00:00Z"}}}}
+        result = scheduler.reserve_vote(state, "run", capacity(scheduler, birch=1), now=now,
+                                        tier_capacity=measurements, current_profile=current)
+        assert result.effect.status == status
+
+
+def test_two_eligible_correctness_hosts_preserve_fifo_and_concurrency(scheduler):
+    now = 1794862800
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    required = vote(scheduler, "required", obj="orchard")
+    doc = routed_document()
+    current = team_profile.resolve(repo=doc)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), style, now)
+    state = enqueue(scheduler, state, required, now)
+    live = capacity(scheduler, birch=1, maple=1)
+    measurements = {**swift_usage(20), "spare": {"credits_left": 1}}
+    first = scheduler.reserve_vote(state, "first", live, now=now, tier_capacity=measurements, current_profile=current)
+    assert first.effect.reservation.vote == style
+    second = scheduler.reserve_vote(first.state, "second", live, now=now, tier_capacity=measurements,
+                                    current_profile=current)
+    assert second.effect.reservation.vote == required
+    assert second.effect.reservation.host == "maple"
+
+
+def test_settled_correctness_leaves_no_headroom_for_that_round(scheduler):
+    now = 1794862800
+    doc = routed_document()
+    current = team_profile.resolve(repo=doc)
+    required = vote(scheduler, "required", obj="orchard")
+    state = enqueue(scheduler, open_schedule(scheduler, doc), required, now)
+    live = capacity(scheduler, birch=1)
+    measurement = swift_usage(20)
+    issued = scheduler.reserve_vote(state, "first", live, now=now, tier_capacity=measurement, current_profile=current)
+    done = scheduler.settle_vote(issued.state, terminal(scheduler, issued.effect.reservation, now + 1), now=now + 1)
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    state = enqueue(scheduler, done.state, style, now + 1)
+    result = scheduler.reserve_vote(state, "second", live, now=now + 1, tier_capacity=measurement,
+                                    current_profile=current)
+    assert result.effect.reservation.vote == style
+
+
+@pytest.mark.parametrize("owing", ("queued", "unqueued", "settled"))
+@pytest.mark.parametrize("eligible", ("held", "one", "two"))
+@pytest.mark.parametrize("slots", (1, 2))
+def test_routed_headroom_matrix(scheduler, owing, eligible, slots):
+    now = 1794862800
+    doc = routed_document()
+    doc["run_config"]["limits"]["votes_max"] = slots
+    registry = doc["model_settings"]["route_policy"]
+    registry["tiers"].append({"name": "checked", "host": "birch", "class": "coding",
+                              "effort": "standard", "window": "7d"})
+    registry["chains"]["reviewer.correctness"] = ["checked", "spare"]
+    current = team_profile.resolve(repo=doc)
+    state = open_schedule(scheduler, doc)
+    style = vote(scheduler, "style", obj="orchard", role="style")
+    correct = vote(scheduler, "required", obj="orchard")
+    live = capacity(scheduler, birch=1, maple=1)
+
+    def reserve(snapshot, event, at, percent, spare):
+        measurements = {**swift_usage(20), "spare": {"credits_left": spare}, "checked": {"windows": {
+            "7d": {"used_pct": percent, "resets_at": "2026-11-16T22:00:00Z"}}}}
+        return scheduler.reserve_vote(snapshot, event, live, now=at, tier_capacity=measurements,
+                                      current_profile=current)
+
+    if owing == "settled":
+        state = enqueue(scheduler, state, correct, now - 2)
+        issued = reserve(state, "earlier", now - 2, 20, 0)
+        receipt = terminal(scheduler, issued.effect.reservation, now - 1)
+        state = scheduler.settle_vote(issued.state, receipt, now=now - 1).state
+    state = enqueue(scheduler, state, style, now)
+    if owing == "queued":
+        state = enqueue(scheduler, state, correct, now)
+    needs_headroom = owing != "settled" and eligible != "held" and (slots == 1 or eligible == "one")
+    result = reserve(state, "first", now, 95 if eligible == "held" else 20, int(eligible == "two"))
+    if needs_headroom and owing == "unqueued":
+        assert result.state is state and result.effect.status == "waiting"
+        assert any(skip.reason == "correctness_reserved" for skip in result.effect.waits[0].skips)
+    else:
+        assert result.effect.reservation.vote == (correct if needs_headroom else style)
+    if owing != "settled" and eligible == "two" and slots == 2:
+        state = result.state if owing == "queued" else enqueue(scheduler, result.state, correct, now)
+        second = reserve(state, "second", now, 20, 1)
+        assert (second.effect.reservation.vote, second.effect.reservation.host) == (correct, "maple")
+
+
+def test_routed_fallback_skips_full_host_and_concurrent_replay_cannot_issue(scheduler):
+    now = 1794862800
+    first = vote(scheduler, "first")
+    second = vote(scheduler, "second")
+    doc = routed_document()
+    current = team_profile.resolve(repo=doc)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), first, now - 1)
+    live = capacity(scheduler, birch=1, maple=1)
+    measurements = {**swift_usage(20), "spare": {"credits_left": 1}}
+    initial = scheduler.reserve_vote(state, "first-run", live, now=now, tier_capacity=measurements,
+                                     current_profile=current)
+    state = enqueue(scheduler, initial.state, second, now)
+
+    def reserve(snapshot, event):
+        return scheduler.reserve_vote(snapshot, event, live, now=now, tier_capacity=measurements, current_profile=current)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(reserve, state, "second-run") for _ in range(2)]
+        issued, concurrent = (call.result(timeout=2) for call in calls)
+    assert issued == concurrent  # The caller publishes just one successor against the shared predecessor.
+    assert issued.effect.reservation.vote == second
+    assert (issued.effect.route["host"], issued.effect.route["tier"]) == ("maple", "spare")
+    replay = reserve(issued.state, "second-run")
+    assert replay.state is issued.state and replay.effect.route is None
+    assert replay.effect.status == "replayed"
+
+
+def test_routed_reservation_rechecks_usage_on_replacement(scheduler):
+    now = 1794862800
+    original = vote(scheduler, "original")
+    doc = routed_document()
+    current = team_profile.resolve(repo=doc)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), original, now)
+    live = capacity(scheduler, birch=1)
+    issued = scheduler.reserve_vote(state, "original-run", live, now=now, tier_capacity=swift_usage(20),
+                                    current_profile=current)
+    row = issued.effect.reservation
+    expired = terminal(scheduler, row, row.deadline, state="stopped", verdict=None, evidence=None)
+    done = scheduler.settle_vote(issued.state, expired, now=row.deadline)
+    replacement = replace(original, attempt="replacement", retry_of=original.attempt)
+    state = enqueue(scheduler, done.state, replacement, row.deadline)
+    refused = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
+                                     tier_capacity={"swift\nother": {}}, current_profile=current)
+    assert refused.state is state and refused.effect.reason == "invalid_tier_capacity"
+    for measurements in (swift_usage(90), swift_usage(20, "2026-11-16T21:00:00Z")):
+        waiting = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
+                                         tier_capacity=measurements, current_profile=current)
+        assert waiting.state is state and waiting.effect.status == "waiting"
+    issued = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline, tier_capacity=swift_usage(20),
+                                    current_profile=current)
+    assert issued.effect.route["attempt"] == replacement.attempt
+    old = scheduler.reserve_vote(issued.state, "original-run", live, now=row.deadline)
+    assert old.effect.disposition == "historical" and old.effect.route is None
 
 
 def test_fifo_after_capacity_recovers_in_another_repository(scheduler, tmp_path):

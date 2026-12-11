@@ -1,9 +1,11 @@
 """Incomplete structured test receipts never award confirmed rule credit."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+from threading import Barrier
 
 import pytest
 
@@ -72,3 +74,66 @@ def test_structured_receipts_count_only_with_coherent_complete_suites(passed, co
     ]}
     result = _derive(receipt)
     assert (result.state, result.counts, result.reason) == ("confirmed", counts, reason)
+
+
+class _ObservedReceipt(dict):
+    def __init__(self, passed):
+        super().__init__(exit=0, passed=passed, failed=0, languages=[
+            {"language": language, "exit": 0, "passed": 1, "failed": 0,
+             "timed_out": False, "complete": True, "evidence": True}
+            for language in ("python", "go", "rust", "javascript")
+        ])
+        self.suite_reads = 0
+
+    def get(self, key, default=None):
+        if key == "languages":
+            self.suite_reads += 1
+        return super().get(key, default)
+
+
+def test_selected_receipt_is_assessed_once_per_projection():
+    tree, commit = "a" * 40, "c" * 40
+
+    def project(passed, overlap=None):
+        selected, denied = _ObservedReceipt(passed), _ObservedReceipt(4)
+        rows = [
+            {"event": "check", "id": check, "tree": tree, "passed": True, "tests": receipt,
+             "protected_changed": True, "protected": ["governance"]}
+            for check, receipt in (("selected", selected), ("denied", denied))
+        ]
+        rows.extend({"event": "report", "check": check, "rule": rule, "result": "tp"}
+                    for check, rule in (("selected", "trap-first"), ("denied", "trap-other"),
+                                        ("selected", "trap-last")))
+        rows.append({"event": "ci", "commit": commit, "ci_conclusion": "success"})
+        approvals = []
+
+        def landed(_tree):
+            if overlap is not None:
+                overlap.wait()
+            return commit
+
+        def approved(check, categories):
+            approvals.append((check, categories))
+            return check == "selected"
+
+        credits = credit.derive(rows, landed=landed, approved=approved, verified_ci={commit: "success"})
+        return credits, approvals, (selected.suite_reads, denied.suite_reads)
+
+    before = project(3)
+    overlap = Barrier(2, timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        repaired = workers.submit(project, 4, overlap)
+        still_invalid = workers.submit(project, 3, overlap)
+        after, concurrent = repaired.result(timeout=15), still_invalid.result(timeout=15)
+
+    denied = ("denied", ("governance",))
+    approved = ("selected", ("governance",))
+    for (credits, approvals, suite_reads), counts in ((before, False), (after, True), (concurrent, False)):
+        reason = "" if counts else "no_tests"
+        assert [(c.rule, c.state, c.counts, c.reason) for c in credits] == [
+            ("trap-first", "confirmed", counts, reason),
+            ("trap-other", "confirmed", False, "protected_changed"),
+            ("trap-last", "confirmed", counts, reason),
+        ]
+        assert approvals == ([approved, denied, approved] if counts else [denied])
+        assert suite_reads == (1, 1)

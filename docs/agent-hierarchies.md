@@ -602,22 +602,40 @@ kept when none qualifies. A standalone `draft-handoff` preview still lists every
 brief. When a governing host plan omits a brief, the preview and bound checkpoint
 have different SHA-256 digests. Without a plan, briefs carry forward unchanged.
 
-Inspect every row in `entries`, including after partial exit code `3`. Skip rows
-with `ready: true`. Resolve each `ok: false` row using its `error` before rerunning
-the batch. A row with `ok: true` and `ready: false` is a candidate based on the
-readiness snapshot from the batch. At that row's mailbox `root` and `endpoint`,
-read the current bound checkpoint and inbox. Compare the current binding's
-`host` with the batch result's `host` and its `endpoint`, `session`, `generation`
-and `checkpoint_sha256` with the row's `acknowledge` object. Stop processing that
-request if the binding differs or cannot be verified. Skip a binding that is
-already ready, including on duplicate rows and retries.
+Inspect every row in `entries`, including after partial exit code `3`. Report each
+`ok: false` row with its `error` and resolve it before rerunning the batch. Skip
+rows with `ready: true`. The remaining successful rows describe bindings that
+were pending when the batch processed them.
 
-Acknowledge each matching pending binding once in a separate operation after
-the read. Duplicate rows for the same binding at the same root need one
-acknowledgment. For the CLI, submit that row's `acknowledge` object unchanged
-with `ack-handoff --request` at that row's root. For MCP, use the connection
-configured for that same root, endpoint and successor binding. Call
-`mailbox_ack_handoff` with only that row's `checkpoint_sha256`.
+At each pending row's mailbox `root` and `endpoint`, read back the current
+binding. Set `ROOT` and `ENDPOINT` to the values from that row for the CLI command.
+
+```sh
+python3 /absolute/prototype/tools/hierarchy_mailbox.py --root "$ROOT" \
+  inbox --endpoint "$ENDPOINT" --binding-only
+```
+
+For MCP, call `mailbox_inbox` with `{"binding_only": true}` on the connection
+configured for that row's root, endpoint and successor binding. In either
+response, compare `binding.host` with the batch result's `host`. Compare
+`binding.endpoint`, `binding.session`, `binding.generation` and
+`binding.checkpoint_sha256` with the corresponding fields in the row's
+`acknowledge` object. Stop processing that request if any field differs or the
+readback cannot establish the current binding and its readiness. Skip it if
+`binding.ready` is already true.
+
+Group only verified pending rows with the same root, host, endpoint, session,
+generation and checkpoint digest. For each group, read the bound checkpoint
+and the inbox with briefs using `--include-briefs` or `include_briefs`. While
+`remaining` is nonzero, pass `next_after` as `--after` in the CLI or
+`after_message_id` in MCP. Stop if the checkpoint or any page cannot be
+verified against the matching binding.
+
+After reading, acknowledge each group once. For the CLI, submit the row's
+`acknowledge` object unchanged with `ack-handoff --request` at that row's root.
+For MCP, call `mailbox_ack_handoff` on the same connection with only the row's
+`checkpoint_sha256`. On a mixed retry, a matching ready binding keeps its
+original receipt. Only a matching pending binding gets a new acknowledgment.
 
 With `delivery_dir`, the draft includes every unread message ID, including messages
 that were woken but not read. The delivery status page's 100-ID display limit does

@@ -135,7 +135,7 @@ home directory or a filesystem root, either with `--workspace` or as the current
 also exits `1`. These workspace errors write an `Error:` line to stderr and leave stdout empty,
 even with `--json`.
 [Unusable pin regression](../tests/unit/cli/test_cli_team_isolation.py#L1174) ·
-[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1657)
+[Denied root regression](../tests/unit/cli/test_cli_team_isolation.py#L1701)
 
 Argument errors before `isolation`, at the top level or after `team`, exit `2`. For example,
 `--workspace --json` before `team` is missing the workspace value. The parser prints argparse
@@ -162,6 +162,21 @@ without `--json`.
   `isolation` or `check` parser raises a usage error, stdout contains the queue refusal and
   stderr contains the fixed isolation usage JSON from the table.
   [Queue policy regression](../tests/unit/cli/test_cli_team_isolation.py#L1630)
+
+### Retry with absolute paths
+
+Run the same `team isolation check` with the absolute path of the intended workspace directory
+and the absolute path of the config file. For a workspace named `model` and a config file named
+`queue`, use their full paths as shown here. Quote each path if it contains spaces.
+
+```sh
+/opt/aegis-cli/bin/aegis team isolation check --workspace /srv/aegis-workspaces/model --config /srv/aegis-operator/demo/queue
+```
+
+Keep `--inspect` and its absolute path if you were checking a saved inspection. Add `--json` for
+the JSON outcome in the table above. The absolute operands avoid the standalone policy tokens,
+so the check uses the normal workspace resolution and isolation output rules.
+[Absolute-path retry regression](../tests/unit/cli/test_cli_team_isolation.py#L1655)
 
 ## Owner declarations for capability reports
 
@@ -196,6 +211,71 @@ normalized MCP labels. Keep credentials, command arguments and private
 diagnostics out of the declaration. The file limit is 128 KiB. Duplicate
 keys, undeclared pairs, denied-call coverage gaps, and declarations that would
 grant capabilities associated with a denied call are refused.
+
+### Example owner declaration
+
+Copy the complete JSON object into `~/.config/aegis/team-isolation.json` in
+the server account's home. Replace `/srv/aegis-workspaces/demo` with the exact
+canonical workspace pin. The host settings and MCP labels below are synthetic.
+Set them to the settings and public tool labels for your installation, including
+the tools that implement each prohibited call.
+
+```json
+{
+  "version": 1,
+  "workspaces": {
+    "/srv/aegis-workspaces/demo": {
+      "hosts": {
+        "codex-cli": {
+          "file_tools": {
+            "Read": "read",
+            "Glob": "read",
+            "Grep": "read",
+            "Edit": "write-scope",
+            "Write": "write-scope"
+          },
+          "reader_shell": true,
+          "writer_shell": true,
+          "session_helpers": false
+        }
+      },
+      "profiles": {
+        "reviewer": {
+          "codex-cli": {
+            "mcp_tools": ["mcp:board/status"],
+            "prohibited_call_tools": {
+              "mailbox:dispatch": ["mcp:denied/mailbox:dispatch"],
+              "job:run": ["mcp:denied/job:run"],
+              "merge": ["mcp:denied/merge"],
+              "publish_release": ["mcp:denied/publish_release"]
+            },
+            "file_tools": null
+          }
+        },
+        "implementer": {
+          "codex-cli": {
+            "mcp_tools": [],
+            "prohibited_call_tools": {
+              "mailbox:dispatch": ["mcp:denied/mailbox:dispatch"],
+              "job:run": ["mcp:denied/job:run"],
+              "merge": ["mcp:denied/merge"],
+              "publish_release": ["mcp:denied/publish_release"]
+            },
+            "file_tools": ["Grep", "Edit"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The reviewer resolves to the default file tools `Read`, `Glob` and `Grep`.
+Changing the reviewer's `file_tools` from `null` to `[]` empties the file-tool
+inventory. The implementer resolves to `Grep` and `Edit` in that order. Removing
+the `merge` mapping from either profile yields `uncovered_prohibited_calls` for
+that pair. Selecting `decider` with `codex-cli` yields `pair_not_configured`
+until that pair is declared.
 
 The core reader returns fixed refusal codes and operator actions. Common
 codes include `missing_config`, `unsafe_config`, `unsupported_platform`,

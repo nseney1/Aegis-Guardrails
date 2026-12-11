@@ -6,7 +6,9 @@ their normal checks. An absent or broken index never permits a live-tree scan.
 """
 from __future__ import annotations
 
+from _imp import acquire_lock, release_lock
 from contextlib import contextmanager
+from functools import partial
 from importlib.machinery import FileFinder
 import hashlib
 import json
@@ -22,11 +24,10 @@ from aegis_core.redaction import redact_command_secrets
 
 GIT_TIMEOUT = 60
 REVIEWED_ROOTS = ("aegis_cli", "aegis_core", "aegis_mcp", "aegis_sdk", "tests", ".github/scripts")
-_ACTIVE_CENSUSES = getattr(sys, "_aegis_reviewed_source_censuses", [])
-_AUTHORITY = getattr(sys, "_aegis_reviewed_source_authority", {"paths": {}, "history": {}})
 _HELPER_FILE = real_key(__file__)
 _FILL_CACHE_CODE = FileFinder._fill_cache.__code__
 _FIND_SPEC_CODE = FileFinder.find_spec.__code__
+_AUDIT_OWNER_EVENT = "aegis.tests.reviewed_sources.owner"
 
 
 def _census_callers():
@@ -54,7 +55,13 @@ def _display_path(path):
     return redact_command_secrets(sanitize_display(path, max_len=None))[:512]
 
 
-def _audit_enumeration(event, args):
+def _audit_enumeration(owner, event, args):
+    if event == _AUDIT_OWNER_EVENT:
+        if len(args) == 1 and type(args[0]) is list:
+            caller = sys._getframe(1).f_code
+            if caller.co_name == "_bind_audit_owner" and real_key(caller.co_filename) == _HELPER_FILE:
+                args[0].append(owner)
+        return
     if event not in {"os.scandir", "os.listdir", "glob.glob", "glob.glob/2"}:
         return
     if event == "glob.glob" and sys.version_info >= (3, 10):
@@ -70,7 +77,8 @@ def _audit_enumeration(event, args):
     callers = _census_callers()
     if callers is None:
         return
-    active = tuple(_ACTIVE_CENSUSES)
+    active_censuses, authority = owner
+    active = tuple(active_censuses)
     if not active and not callers:
         return
     path = args[0]
@@ -108,7 +116,7 @@ def _audit_enumeration(event, args):
     for module_file, root in callers.items():
         if key_within(resolved, root):
             message = "live-tree census enumeration is forbidden: " + _display_path(resolved)
-            _AUTHORITY["history"].setdefault(module_file, []).append(message)
+            authority["history"].setdefault(module_file, []).append(message)
             failure = AssertionError(message)
     for state in active:
         if key_within(resolved, state["root"]):
@@ -118,12 +126,27 @@ def _audit_enumeration(event, args):
         raise failure
 
 
-# Audit hooks cannot be removed. Share both installation and active state across
-# reloads/runpy namespaces, as conftest does for its process write census.
-if not hasattr(sys, "_aegis_reviewed_source_censuses"):
-    sys._aegis_reviewed_source_censuses = _ACTIVE_CENSUSES
-    sys._aegis_reviewed_source_authority = _AUTHORITY
-    sys.addaudithook(_audit_enumeration)
+def _bind_audit_owner():
+    # The installed hook outlives module namespaces. Serialize lookup and first
+    # installation with the interpreter's import lock even for direct executions.
+    owners = []
+    acquire_lock()
+    try:
+        sys.audit(_AUDIT_OWNER_EVENT, owners)
+        if not owners:
+            owner = ([], {"paths": {}, "history": {}})
+            # partial keeps the state alive without inserting a Python wrapper
+            # frame between _audit_enumeration and the audited caller.
+            sys.addaudithook(partial(_audit_enumeration, owner))
+            sys.audit(_AUDIT_OWNER_EVENT, owners)
+        if len(owners) != 1:
+            raise AssertionError("reviewed-source audit ownership unavailable")
+        return owners[0]
+    finally:
+        release_lock()
+
+
+_ACTIVE_CENSUSES, _AUTHORITY = _bind_audit_owner()
 
 
 @contextmanager
