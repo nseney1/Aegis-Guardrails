@@ -43,8 +43,12 @@ _CONTEXT = _object({key: _string(4096 if key == "summary" else 128) for key in
 _EVIDENCE = _object({key: _string(1024 if key == "reference" else 256) for key in
                      ("member_id", "worktree_id", "source_tree", "check", "rule_id", "rule_revision", "reference")},
                     ("member_id", "worktree_id", "source_tree", "check", "rule_id", "rule_revision", "reference"))
+_SERVE = _object({
+    "why": {"type": "boolean"},
+    "known_policy_digest": {**_string(64), "minLength": 64, "pattern": "[0-9a-f]{64}"},
+})
 _SCHEMAS = {
-    "aegis_scan": _object({"action": {"type": "string", "enum": _ACTIONS}, "context": _CONTEXT},
+    "aegis_scan": _object({"action": {"type": "string", "enum": _ACTIONS}, "context": _CONTEXT, "serve": _SERVE},
                           ("action", "context")),
     "aegis_list_rules": _object({}),
     "aegis_report_outcome": _object({
@@ -107,7 +111,7 @@ def execute(config_path: str, config_digest: str, provenance: dict, name: str, a
 
     service = ManagerService(config_path, provenance=provenance, expected_config_digest=config_digest)
     if name == "aegis_scan":
-        return service.scan(arguments["action"], arguments["context"])
+        return service.scan(arguments["action"], arguments["context"], serve=arguments.get("serve"))
     if name == "aegis_list_rules":
         return service.list_rules()
     return service.report(arguments["decision_ref"], arguments["rules_used"], arguments["outcome"],

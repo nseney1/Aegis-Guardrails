@@ -6,7 +6,8 @@ The installed role registry supplies policy only. No tools module is imported,
 and even an injected qualification gate cannot enable execution in this observer.
 Wire data and witnesses remain unrendered data; diagnostic reasons use the shared
 canonicalize/redact/clip pipeline. Structural JSON bounds are the recorded TA-3f
-round-1b parity exceptions. Byte ceilings retain the legacy values.
+round-1b parity exceptions. Byte ceilings retain the legacy values. This adapter
+selects ROLLOUT_JSON_POLICY, the immutable source-text decoding policy.
 """
 from contextlib import closing
 from functools import wraps
@@ -21,13 +22,14 @@ import stat
 
 from aegis_core.diagnostic_messages import guidance_value
 from aegis_core.team_mailbox_primitives import (
-    MailboxRefusal, bounded_tree, require, render_mailbox_refusal, safe_path, strict_json,
+    MailboxRefusal, SOURCE_TEXT_JSON_POLICY, bounded_tree, require, render_mailbox_refusal,
+    safe_path, strict_json,
 )
 from aegis_core.team_mailbox_store import Store, descriptor_supported
 from aegis_core import team_roles
 
 __all__ = [
-    "NativeRolloutRefusal", "MAX_ROLLOUT_BYTES", "MAX_RECORD_BYTES", "NATIVE_GAP",
+    "NativeRolloutRefusal", "MAX_ROLLOUT_BYTES", "MAX_RECORD_BYTES", "ROLLOUT_JSON_POLICY", "NATIVE_GAP",
     "EXEC_SCHEMA", "MULTI_AGENT_SCHEMA", "AGENT_NAMESPACE", "AGENT_TOOL_NAMES",
     "PATCH_CALLS", "PATCH_HEADERS", "UNCONFIRMED_SHAPE", "codex_roles", "rollout_call_boundary", "rollout_records",
     "witness_of", "event_type", "turn_start", "inspect_codex", "observed_permissions",
@@ -38,6 +40,7 @@ __all__ = [
 
 MAX_ROLLOUT_BYTES = 128 * 1024 * 1024
 MAX_RECORD_BYTES = 16 * 1024 * 1024
+ROLLOUT_JSON_POLICY = SOURCE_TEXT_JSON_POLICY
 NATIVE_GAP = "authenticated native identity and tool capabilities are unavailable"
 EXEC_SCHEMA = "aegis.native-exec-events/v1"
 MULTI_AGENT_SCHEMA = "aegis.native-multi-agent/v1"
@@ -136,7 +139,7 @@ def rollout_call_boundary(function):
 
 def _mapping(value):
     require(type(value) is dict)
-    bounded_tree(value, limit=MAX_RECORD_BYTES, source_bytes=True)
+    bounded_tree(value, limit=MAX_RECORD_BYTES, policy=ROLLOUT_JSON_POLICY)
     return value
 
 
@@ -156,7 +159,7 @@ def _io_reason(error):
 
 
 def _rollout_json(raw):
-    return strict_json(raw, limit=MAX_RECORD_BYTES, max_atom=MAX_RECORD_BYTES, source_bytes=True)
+    return strict_json(raw, limit=MAX_RECORD_BYTES, max_atom=MAX_RECORD_BYTES, policy=ROLLOUT_JSON_POLICY)
 
 
 def _require_record(condition, line):
@@ -318,7 +321,7 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False, *, qua
     The optional gate is an injected downstream seam, never execution authority.
     """
     require(type(cid) is str and bool(cid) and len(cid) <= MAX_RECORD_BYTES)
-    bounded_tree(requested_tier, limit=MAX_RECORD_BYTES, source_bytes=True)
+    bounded_tree(requested_tier, limit=MAX_RECORD_BYTES, policy=ROLLOUT_JSON_POLICY)
     require(qualification_gate is None or callable(qualification_gate))
     metadata, context = None, None
     started_turn, running = None, False

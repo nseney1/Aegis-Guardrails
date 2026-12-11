@@ -92,6 +92,52 @@ def _context(value):
     return copy.deepcopy(value)
 
 
+def _serve_option(value):
+    if value is None:
+        return None
+    if type(value) is not dict or set(value) - {"why", "known_policy_digest"}:
+        raise ManagerError("invalid_arguments")
+    why = value.get("why", True)
+    if type(why) is not bool:
+        raise ManagerError("invalid_arguments")
+    known = None
+    if "known_policy_digest" in value:
+        known = value["known_policy_digest"]
+        if not _valid_ref(known):
+            raise ManagerError("invalid_arguments")
+    return why, known
+
+
+def _strip_why(text):
+    return text.partition(" Why: ")[0]
+
+
+def _served_view(rules, policy_digest, option):
+    why, known = option
+    if known == policy_digest:
+        return (
+            [{"id": rule["id"], "revision": rule["revision"]} for rule in rules],
+            {"why": False, "rules": "ids"},
+        )
+    if why:
+        return copy.deepcopy(rules), {"why": True, "rules": "full"}
+    return (
+        [{**copy.deepcopy(rule), "text": _strip_why(rule["text"])} for rule in rules],
+        {"why": False, "rules": "full"},
+    )
+
+
+def _valid_served_form(value):
+    return (
+        type(value) is dict
+        and set(value) == {"why", "rules"}
+        and type(value["why"]) is bool
+        and type(value["rules"]) is str
+        and value["rules"] in ("full", "ids")
+        and not (value["rules"] == "ids" and value["why"])
+    )
+
+
 def _member(candidate, member_id, worktree_id):
     for member in candidate["membership"]["repositories"]:
         if member["id"] == member_id:
@@ -391,6 +437,8 @@ def _decision_valid(row, activation):
                 "provenance": row["provenance"], "fitness_credit": 0, "delegation_authority": False}
     if row["action"] not in ACTIONS or row["context_digest"] != digest(_context(row["context"])) or result != expected:
         raise ManagerError("audit_corrupt")
+    if "serve" in row and not _valid_served_form(row["serve"]):
+        raise ManagerError("audit_corrupt")
 
 
 def _outcome_valid(row, decision, activation):
@@ -462,8 +510,9 @@ class ManagerService:
             for index, row in enumerate(rows):
                 kind = row["kind"]
                 # The store has already validated the optional, kind-specific time fields.
+                optional = {"served_at", "reported_at", "serve"} if kind == "decision" else {"served_at", "reported_at"}
                 if type(kind) is not str or kind not in fields \
-                        or row.keys() - {"served_at", "reported_at"} != envelope | fields[kind] \
+                        or row.keys() - optional != envelope | fields[kind] \
                         or (kind == "init" and index != 0):
                     raise ManagerError("audit_corrupt")
                 if kind == "activation":
@@ -665,7 +714,8 @@ class ManagerService:
                 "activation_ref": current["activation_ref"], "control_commit": current["candidate"]["control_commit"],
                 "rules": copy.deepcopy(current["candidate"]["policy"]["rules"]), "fitness_credit": 0}
 
-    def scan(self, action, context):
+    def scan(self, action, context, serve=None):
+        option = _serve_option(serve)
         context = _context(context)
         if type(action) is not str or action not in ACTIONS:
             raise ManagerError("invalid_action")
@@ -687,7 +737,11 @@ class ManagerService:
             event = {"kind": "decision", "workspace_id": self.config["workspace_id"], "decision_ref": ref,
                      "activation_ref": current["activation_ref"], "action": action, "context": context,
                      "context_digest": digest(context), "result": result, "provenance": self.provenance}
-            return event, result
+            if option is None:
+                return event, result
+            served_rules, served_form = _served_view(rules, candidate["policy_digest"], option)
+            event["serve"] = served_form
+            return event, {**result, "rules": served_rules, "serve": dict(served_form)}
         self._rows()
         return self.store.transaction(scan)
 
