@@ -1301,6 +1301,7 @@
   "aegis_core.taxonomy.LEGACY_TYPE_NAMES",
   "aegis_core.taxonomy.LEGACY_REVIEW_PRONG_ALIASES",
   "aegis_cli.install_hosts.LEGACY_SERVER_NAME",
-  "aegis_core.workspace.discovery.LEGACY_SOMA_UPGRADE_MSG"
+  "aegis_core.workspace.discovery.LEGACY_SOMA_UPGRADE_MSG",
+  "aegis_cli.cli.LEGACY_SOMA_DIRNAME"
  ]
 }

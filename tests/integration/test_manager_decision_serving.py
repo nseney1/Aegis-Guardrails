@@ -1622,3 +1622,181 @@ def test_git_ssh_probe_and_approval_ignore_ambient_signer(manager_root, checkout
     probe_git_ssh(tools, control, checkout_runtime)
     assert tools.git_result(control, "config", "--get", "gpg.ssh.program").returncode == 1
     signing_result(tools.sign(control, "owner approval control"), "sign owner approval")
+
+
+def _raw_tool_error(client: StdioClient, name: str, arguments: dict) -> dict:
+    client.request_id += 1
+    client.send({"jsonrpc": "2.0", "id": client.request_id, "method": "tools/call",
+                 "params": {"name": name, "arguments": arguments}})
+    line = client.responses.get(timeout=30)
+    assert line is not None
+    response = read_json(line)
+    assert response["id"] == client.request_id
+    assert "error" in response and "result" not in response
+    return response["error"]
+
+
+def test_direct_manager_compact_serving_over_mcp_wire(manager_root, checkout_runtime):
+    guard_direct_only()
+    rules = [
+        {
+            "id": "compact-with-why",
+            "actions": ["handoff"],
+            "match": {"phase": "cutover"},
+            "text": "Review handoff record before closing. Why: preserves audit trace. Why: second clause.",
+        },
+        {
+            "id": "compact-no-why",
+            "actions": ["handoff"],
+            "match": {"phase": "cutover"},
+            "text": "Retain decision_ref for outcome reporting.",
+        },
+        {
+            "id": "compact-checkpoint",
+            "actions": ["checkpoint"],
+            "match": {"phase": "cutover"},
+            "text": "Confirm checkpoint state. Why: enables resume.",
+        },
+    ]
+    root_id = NativePath.from_parent(manager_root)
+    environment = signing_environment(root_id.child("signing-home"), host_environment())
+    tools = signing_tools(root_id, environment)
+    control_id = root_id.child("control")
+    member_id = root_id.child("member")
+    for repo in (control_id, member_id):
+        repo.mkdir()
+        tools.git_text(repo, "init", "-q")
+    probe_git_ssh(tools, control_id, checkout_runtime)
+    tools.git_text(member_id, "commit", "--allow-empty", "-qm", "baseline")
+    revision = write_cutover_policy(tools, control_id, member_id, rules)
+    config_id = root_id.child("compact-config.json")
+    audit_dir = root_id.child("compact-audit")
+    cli = WorkspaceCLI(checkout_runtime, config_id, environment)
+    proposal = cli.call(
+        "init",
+        "--workspace-id",
+        WORKSPACE,
+        "--control-repo",
+        control_id,
+        "--store",
+        audit_dir,
+        "--trusted-signers",
+        tools.signers_id,
+    )
+    host = disposable_host(root_id, proposal["registration"], checkout_runtime, environment, config_id)
+    env = {"control": control_id, "member": member_id, "revision": revision, "tools": tools}
+    activate(env, cli)
+
+    expected_handoff = [dict(rule, revision=digest(rule)) for rule in rules[:2]]
+    expected_revisions = {rule["id"]: rule["revision"] for rule in expected_handoff}
+    policy_digest = cli.status()["policy_digest"]
+    stale_digest = "0" * 64 if policy_digest != "0" * 64 else "1" * 64
+
+    with connect(host) as client:
+        assert_direct_connection(client)
+
+        default_scan = scan(client, "handoff")
+        assert "serve" not in default_scan
+        assert default_scan["rules"] == expected_handoff
+
+        no_why = client.call("aegis_scan", {"action": "handoff", "context": SUBJECT, "serve": {"why": False}})
+        assert no_why["serve"] == {"why": False, "rules": "full"}
+        assert [rule["text"] for rule in no_why["rules"]] == [
+            "Review handoff record before closing.",
+            "Retain decision_ref for outcome reporting.",
+        ]
+        assert {rule["id"]: rule["revision"] for rule in no_why["rules"]} == expected_revisions
+
+        ids_only = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"known_policy_digest": policy_digest}},
+        )
+        assert ids_only["serve"] == {"why": False, "rules": "ids"}
+        assert ids_only["rules"] == [{"id": rule["id"], "revision": rule["revision"]} for rule in expected_handoff]
+
+        stale_no_why = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"why": False, "known_policy_digest": stale_digest}},
+        )
+        assert stale_no_why["serve"] == {"why": False, "rules": "full"}
+        assert stale_no_why["rules"] == no_why["rules"]
+
+        stale_full = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"known_policy_digest": stale_digest}},
+        )
+        assert stale_full["serve"] == {"why": True, "rules": "full"}
+        assert stale_full["rules"] == expected_handoff
+
+        head_before_bad = cli.status()["audit_head"]
+        pending_before_bad = cli.status()["pending_decisions"]
+        for bad_serve in (
+            None,
+            {"extra": True},
+            {"why": "false"},
+            {"known_policy_digest": "A" * 64},
+            {"known_policy_digest": "short"},
+        ):
+            error = _raw_tool_error(
+                client, "aegis_scan", {"action": "handoff", "context": SUBJECT, "serve": bad_serve},
+            )
+            assert error["code"] == -32602
+        assert cli.status()["audit_head"] == head_before_bad
+        assert cli.status()["pending_decisions"] == pending_before_bad
+
+        compact_decisions = (no_why, ids_only, stale_no_why)
+        for index, decision in enumerate(compact_decisions):
+            assert (
+                report(
+                    client,
+                    {
+                        "decision_ref": decision["decision_ref"],
+                        "rules_used": ["compact-checkpoint"],
+                        "outcome": "success",
+                        "idempotency_key": f"wire-bad-{index}",
+                    },
+                    refused=True,
+                )["error"]
+                == "unserved_rules"
+            )
+
+    stored_decisions = [
+        json.loads(line)
+        for line in (audit_dir.path / "audit.jsonl").read_text(encoding="ascii").splitlines()
+        if json.loads(line)["kind"] == "decision"
+    ]
+    assert len(stored_decisions) == 5
+    assert "serve" not in stored_decisions[0]
+    assert [row["serve"] for row in stored_decisions[1:]] == [
+        {"why": False, "rules": "full"},
+        {"why": False, "rules": "ids"},
+        {"why": False, "rules": "full"},
+        {"why": True, "rules": "full"},
+    ]
+    assert all(row["result"]["rules"] == expected_handoff for row in stored_decisions)
+
+    with connect(host) as reconnected:
+        assert_direct_connection(reconnected)
+        for index, decision in enumerate(compact_decisions):
+            ack = report(
+                reconnected,
+                {
+                    "decision_ref": decision["decision_ref"],
+                    "rules_used": ["compact-with-why"],
+                    "outcome": "success",
+                    "idempotency_key": f"wire-compact-{index}",
+                },
+            )
+            assert ack["acknowledgement"] == "recorded"
+            assert ack["rule_revisions"] == expected_revisions
+
+        ack = report(
+            reconnected,
+            {
+                "decision_ref": default_scan["decision_ref"],
+                "rules_used": ["compact-no-why"],
+                "outcome": "success",
+                "idempotency_key": "wire-default-after-compact",
+            },
+        )
+        assert ack["rule_revisions"] == expected_revisions
