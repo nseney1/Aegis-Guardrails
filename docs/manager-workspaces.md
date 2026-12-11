@@ -192,7 +192,17 @@ surface. Call `aegis_list_rules` to inspect the active policy and check the inte
 1. Call `aegis_scan` before deciding. For a compound decision, send one scan for
    each action and inspect all of the returned matches. Retain each
    `decision_ref`, action, served rule revisions, `policy_digest` and
-   `membership_digest` together.
+   `membership_digest` together. Without `serve`, `aegis_scan` returns the full
+   rule objects unchanged. To shrink repeated scan answers, pass an optional
+   `serve` object with `why: false` (cuts each rule's text before its first
+   `" Why: "` marker; rules without that marker stay unchanged) and/or
+   `known_policy_digest` (a 64-character lowercase hex digest; when it equals
+   the active `policy_digest`, each served rule is returned as `{"id",
+   "revision"}` only, and otherwise falls back to full or why-omitted rules).
+   When `serve` is supplied, the answer includes `"serve": {"why": <bool>,
+   "rules": "full" | "ids"}` so a client never mistakes an id-only list for an
+   empty policy; the audit store still records the full served rules, and the
+   client must still retain the served rule revisions for its report.
 2. Stop and seek review when policy activation is missing (`policy_not_active`),
    the subject is unknown or unavailable (`unauthorized_membership` or
    `membership_unavailable`), or a scan unexpectedly returns no rules. A
