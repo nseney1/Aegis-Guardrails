@@ -5,6 +5,7 @@ why-aegis is excluded; its version guard runs independently of command validatio
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -13,9 +14,18 @@ import subprocess
 
 import pytest
 
+from tests.helpers_unclaim_refusal_reference import (
+    BEGIN, END, ExpectedState, ObservedState, regression_cases, render_unclaim_refusals, unclaim_regression,
+)
+from tests.unit.core import test_team_claims as unclaim_tests
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ("README.md", "SECURITY.md", "PRIVACY.md", "CONTRIBUTING.md")
 PLANNED = "## Planned, not shipped"
+TEAMS_GUIDE = ROOT / "docs/teams.md"
+UNCLAIM_TESTS = ROOT / "tests/unit/core/test_team_claims.py"
+CLI_QUEUE_TESTS = ROOT / "tests/unit/cli/test_cli_team_queue.py"
+CLI_RETRY = "test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace"
 
 
 def shipped_text(text: str, name: str) -> str:
@@ -127,6 +137,112 @@ def test_documented_commands_and_flags_exist():
                 for problem in command_problems(current_examples(text, name, contract["removed_commands"]),
                                                 contract["parser"], name)]
     assert problems == []
+
+
+def render_unclaim_regressions(regressions):
+    return render_unclaim_refusals(TEAMS_GUIDE, UNCLAIM_TESTS, regressions, CLI_QUEUE_TESTS, CLI_RETRY)
+
+
+def render_teams_unclaim_reference():
+    return render_unclaim_regressions(unclaim_tests.UNCLAIM_REFUSAL_REGRESSIONS)
+
+
+def committed_unclaim_reference():
+    text = TEAMS_GUIDE.read_text(encoding="utf-8")
+    assert text.count(BEGIN) == text.count(END) == 1, "generate one unclaim reference block"
+    start = text.index(BEGIN)
+    stop = text.index(END, start) + len(END)
+    assert text.count("**Recovering an unclaim**") == 1
+    return text[start:stop]
+
+
+def test_unclaim_refusal_reference_matches_regressions():
+    assert committed_unclaim_reference() == render_teams_unclaim_reference()
+
+
+def test_unclaim_reference_requires_metadata_and_a_named_regression():
+    with pytest.raises(ValueError, match="^missing unclaim refusal metadata$"):
+        unclaim_regression({})
+    with pytest.raises(ValueError, match="missing regression definition: test_unclaim_refusal_reference_matches_regressions"):
+        render_unclaim_regressions((test_unclaim_refusal_reference_matches_regressions,))
+
+
+def test_unclaim_reference_rejects_an_orphan_case_before_rendering():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    cases = regression_cases(regression)
+    with pytest.raises(ValueError, match="^orphan unclaim refusal case: unused$"):
+        unclaim_regression({**cases, "unused": cases["after-release"]}, "phase")
+
+
+@pytest.mark.parametrize("field, invalid, valid", [
+    pytest.param("item", (None, False, "done"), ("claimed", "queued"), id="item"),
+    pytest.param("intent", (None, 0, "no"), (True, False), id="intent"),
+    pytest.param("lease", (0, "no"), (None, True, False), id="lease"),
+    pytest.param("receipt", (0, "no"), (None, True, False), id="receipt"),
+    pytest.param("unchanged", (None, ["queue"], ("unknown",), (False,)), ((), ("queue", "refs", "receipts")),
+                 id="unchanged"),
+    pytest.param("winners", (True, -1, 1.5), (None, 0, 1), id="winners"),
+    pytest.param("events", (True, -1, 1.5), (None, 0, 1), id="events"),
+])
+def test_unclaim_expected_state_rejects_invalid_required_values(field, invalid, valid):
+    crash = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    case = regression_cases(crash)["after-release"]
+    for state in (case.entry, case.state_after):
+        for value in invalid:
+            with pytest.raises(ValueError, match=f"^invalid unclaim state {field}$"):
+                replace(state, **{field: value})
+        for value in valid:
+            assert replace(state, **{field: value}).describe()
+    assert render_teams_unclaim_reference() == committed_unclaim_reference()
+
+
+def test_unclaim_expected_state_checks_intent_unconditionally():
+    observed = ObservedState("claimed", True, True, b"", (), ())
+    ExpectedState("claimed", True).check(observed)
+    with pytest.raises(AssertionError, match="^intent: expected False, observed True$"):
+        ExpectedState("claimed", False).check(observed)
+    with pytest.raises(AssertionError, match="^item: expected queued, observed claimed$"):
+        ExpectedState("queued", True).check(observed)
+
+
+def test_unclaim_reference_rejects_a_replaced_case_record():
+    regression = unclaim_tests.test_crash_recovery_blocks_other_transitions_and_records_once
+    cases = regression_cases(regression)
+    original = cases["after-release"]
+    changed = replace(original, state_after=replace(unclaim_tests.HELD_CLAIM, unchanged=unclaim_tests.PRESERVED))
+    with pytest.raises(TypeError, match="mappingproxy.*does not support item assignment"):
+        cases["after-release"] = changed
+    with pytest.raises(ValueError, match="^expected an ordered tuple of unclaim regressions$"):
+        render_unclaim_regressions({regression: {**cases, "after-release": changed}})
+    assert regression_cases(regression)["after-release"] is original
+
+
+def test_unclaim_reference_rejects_a_record_the_regression_does_not_execute():
+    moved = unclaim_tests.test_unclaim_moved_oid_is_refused_before_any_change
+    cases = {None: unclaim_tests.FIRST_LEASE_REFUSAL}
+    with pytest.raises(ValueError, match="^unclaim regression must yield observations: " + moved.__name__ + "$"):
+        unclaim_regression(cases)(moved)
+    with pytest.raises(ValueError, match="^missing unclaim refusal metadata for " + moved.__name__ + "$"):
+        render_unclaim_regressions((moved,))
+
+
+@pytest.mark.parametrize("regression", unclaim_tests.UNCLAIM_REFUSAL_REGRESSIONS,
+                         ids=[regression.__name__ for regression in unclaim_tests.UNCLAIM_REFUSAL_REGRESSIONS])
+def test_unclaim_reference_rejects_unbound_sibling_shapes(regression):
+    cases = regression_cases(regression)
+    key, original = next(iter(cases.items()))
+    changed = replace(original, state_after=replace(original.state_after, intent=not original.state_after.intent))
+    with pytest.raises(TypeError, match="mappingproxy.*does not support item assignment"):
+        cases[key] = changed
+    with pytest.raises(TypeError, match="mappingproxy.*does not support item assignment"):
+        cases["unused"] = original
+    with pytest.raises(ValueError, match="^expected a bound unclaim regression function$"):
+        render_unclaim_regressions((dict(cases),))
+    moved = unclaim_tests.test_unclaim_moved_oid_is_refused_before_any_change
+    with pytest.raises(ValueError, match="^unclaim regression must yield observations: " + moved.__name__ + "$"):
+        unclaim_regression({key: changed}, "phase")(moved)
+    assert regression_cases(regression)[key] is original
+    assert render_teams_unclaim_reference() == committed_unclaim_reference()
 
 
 def test_recovery_doc_names_every_run_open_exit_three_state():
