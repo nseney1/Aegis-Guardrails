@@ -6,10 +6,169 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
+import sys
 
 import pytest
 
 from aegis_cli.cli import main
+
+
+def test_migrate_refuses_unsupported_layouts_without_writing(tmp_path, capsys):
+    from tests.contract.test_legacy_ratchet import REQUIRED_WORDS
+
+    retired = tmp_path / "retired" / ("." + REQUIRED_WORDS[0]) / "rules" / "old.md"
+    retired.parent.mkdir(parents=True)
+    retired.write_bytes(b"retired input")
+    malformed = tmp_path / "malformed" / ".aegis"
+    malformed.parent.mkdir()
+    malformed.write_bytes(b"invalid workspace marker")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    for root in (retired.parents[2], malformed.parent, empty):
+        before = sorted(root.rglob("*"))
+        for flags in ([], ["--dry-run"], ["--apply"], ["--apply"]):
+            assert main(["migrate", "--workspace", str(root), *flags]) == 1
+            captured = capsys.readouterr()
+            expected = "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+            if root == malformed.parent:
+                expected += "Move the invalid .aegis entry aside before initializing.\n"
+            assert captured.err == expected
+            assert captured.out == ""
+            assert sorted(root.rglob("*")) == before
+    assert retired.read_bytes() == b"retired input"
+    assert malformed.read_bytes() == b"invalid workspace marker"
+
+
+def _run_migrate(cwd, argv, *, pin=None):
+    source = Path(__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONPATH=str(source), PYTHONIOENCODING="utf-8")
+    if pin is None:
+        env.pop("AEGIS_WORKSPACE", None)
+    else:
+        env["AEGIS_WORKSPACE"] = str(pin)
+    return subprocess.run([sys.executable, "-m", "aegis_cli", "migrate", *argv], cwd=cwd,
+                          env=env, capture_output=True, encoding="utf-8", timeout=15)
+
+
+@pytest.mark.parametrize("selection", ["cwd", "target"])
+@pytest.mark.parametrize("marker", ["regular-file", "retired-directory"])
+def test_migrate_reports_pin_conflict_before_layout_refusal(tmp_path, selection, marker):
+    from tests.contract.test_legacy_ratchet import REQUIRED_WORDS
+
+    pinned = tmp_path.resolve() / "pinned"
+    rule = pinned / ".aegis/rules/traps/t.md"
+    rule.parent.mkdir(parents=True)
+    rule.write_bytes(b"---\nid: t\ntype: trap\nscore: 0.4\n---\nBody\n")
+    other = tmp_path.resolve() / "other"
+    (other / ".git").mkdir(parents=True)
+    if marker == "regular-file":
+        (other / ".aegis").write_bytes(b"invalid workspace marker")
+    else:
+        (other / ("." + REQUIRED_WORDS[0])).mkdir()
+    before = {path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")}
+
+    argv = ["--json", "--apply"]
+    if selection == "target":
+        argv.extend(["--workspace", str(other)])
+    result = _run_migrate(other if selection == "cwd" else tmp_path, argv, pin=pinned)
+
+    assert result.returncode == 1
+    assert {path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")} == before
+    assert result.stderr == ""
+    hold = json.loads(result.stdout)
+    assert hold["status"] == "hold"
+    assert hold["root"] is None
+    assert hold["source"] == "aegis migrate"
+    assert hold["confidence"] is None
+    assert hold["reason"] == f"pin_conflicts_with_{selection}"
+    assert hold["message"]
+    details = {"target": str(other)} if selection == "target" else {"cwd": str(other), "cwd_root": str(other)}
+    assert hold["details"] == {"pin": str(pinned), **details}
+
+
+@pytest.mark.parametrize("marker", ["regular-file", "supported"])
+def test_migrate_keeps_pin_layout_outcomes(tmp_path, marker):
+    pinned = tmp_path / "pinned"
+    pinned.mkdir()
+    argv = ["--json"]
+    if marker == "regular-file":
+        (pinned / ".aegis").write_bytes(b"invalid workspace marker")
+    else:
+        (pinned / ".aegis").mkdir()
+        argv.extend(["--workspace", str(pinned)])
+
+    result = _run_migrate(tmp_path, argv, pin=pinned)
+
+    if marker == "regular-file":
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == (
+            "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+            "Move the invalid .aegis entry aside before initializing.\n"
+        )
+    else:
+        assert result.returncode == 0
+        assert result.stderr == ""
+        assert json.loads(result.stdout)["status"] == "up_to_date"
+
+
+@pytest.mark.parametrize("selection", ["cwd", "workspace", "pinned-cwd", "pinned-workspace"])
+@pytest.mark.parametrize("flags", [(), ("--apply",), ("--json",), ("--apply", "--json")],
+                         ids=["dry-run", "apply", "json", "apply-json"])
+def test_migrate_refuses_nested_retired_layout(tmp_path, selection, flags):
+    from tests.contract.test_legacy_ratchet import REQUIRED_WORDS
+
+    rule = tmp_path / ".aegis/rules/traps/t.md"
+    rule.parent.mkdir(parents=True)
+    rule.write_bytes(b"---\nid: t\ntype: trap\nscore: 0.4\n---\nBody\n")
+    retired = tmp_path / "retired"
+    (retired / ("." + REQUIRED_WORDS[0])).mkdir(parents=True)
+    start = retired / "child" if selection.endswith("workspace") else retired
+    start.mkdir(exist_ok=True)
+    before = {path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")}
+    pin = tmp_path if selection.startswith("pinned") else None
+    argv = list(flags)
+    if selection.endswith("workspace"):
+        argv.extend(["--workspace", str(start)])
+    cwd = tmp_path if selection.endswith("workspace") else start
+
+    captured = _run_migrate(cwd, argv, pin=pin)
+    assert captured.returncode == 1
+    assert captured.stdout == ""
+    assert captured.stderr == "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+    assert {path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")} == before
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+def test_migrate_explains_how_to_replace_a_regular_workspace_marker(tmp_path, pinned):
+    marker = tmp_path / ".aegis"
+    marker.write_bytes(b"invalid workspace marker")
+    pin = tmp_path if pinned else None
+    captured = _run_migrate(tmp_path, ["--json", "--apply", "--workspace", str(tmp_path)], pin=pin)
+    assert captured.returncode == 1
+    assert captured.stdout == ""
+    assert captured.stderr == (
+        "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+        "Move the invalid .aegis entry aside before initializing.\n"
+    )
+    assert marker.read_bytes() == b"invalid workspace marker"
+    assert list(tmp_path.iterdir()) == [marker]
+
+
+def test_migrate_displays_distinct_unreadable_paths(tmp_path, capsys):
+    rules = tmp_path / ".aegis/rules/traps"
+    rules.mkdir(parents=True)
+    names = ("a b.md", "a  b.md")
+    for name in names:
+        (rules / name).write_bytes(b"\xff")
+
+    assert main(["migrate", "--workspace", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    reports = [line for line in captured.out.splitlines() if line.startswith("  ! cannot read ")]
+    assert sorted(reports) == sorted(f"  ! cannot read .aegis/rules/traps/{name}: left in place" for name in names)
 
 
 def test_migrate_help_preserves_the_deferred_cli_contract(capsys):
