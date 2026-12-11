@@ -38,7 +38,7 @@ def test_manager_advertises_three_separate_schemas(tmp_path):
     assert responses[0]["result"]["serverInfo"]["name"] == "aegis-manager-mcp"
     definitions = {item["name"]: item for item in responses[1]["result"]["tools"]}
     assert set(definitions) == {"aegis_scan", "aegis_list_rules", "aegis_report_outcome"}
-    assert set(definitions["aegis_scan"]["inputSchema"]["properties"]) == {"action", "context"}
+    assert set(definitions["aegis_scan"]["inputSchema"]["properties"]) == {"action", "context", "serve"}
     assert definitions["aegis_scan"]["inputSchema"]["additionalProperties"] is False
     assert definitions["aegis_scan"]["annotations"]["readOnlyHint"] is False
     assert "audit" in responses[0]["result"]["instructions"].lower()
