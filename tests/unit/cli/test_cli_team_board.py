@@ -206,3 +206,17 @@ def test_r1b_digest_prepares_channel_and_sender_before_interpolation(board, caps
         digest = json.loads(output.out) if as_json else output.out.rstrip("\n")
         assert "\nOpen blockers:\n" in digest and "\nRecent posts, newest first:\n" in digest
     assert {p.relative_to(board).as_posix(): p.read_bytes() for p in board.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("port_name", ["git", "git_is_ancestor", "source_witness", "observe_readiness"])
+def test_board_options_expose_no_observation_ports(board, port_name):
+    config = team_mail.options(SimpleNamespace(workspace=board.parent, ws=None))
+    assert "primary" in config["hosts"]
+    for host in config["hosts"].values():
+        ports = {
+            "git": getattr(host, "git", None),
+            "git_is_ancestor": getattr(host, "git_is_ancestor", None),
+            "source_witness": getattr(host, "source_witness", None),
+            "observe_readiness": getattr(host, "observe_readiness", None),
+        }
+        assert not callable(ports[port_name])
