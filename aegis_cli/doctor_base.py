@@ -56,23 +56,12 @@ def _is_home(root: Path) -> bool:
 
 
 def _setup_command(root: Path) -> str:
-    """What sets governance up here: ``aegis migrate`` while an unmigrated v3 workspace is
-    here (``aegis init`` would leave its rules unserved, and the check would then pass on
-    none of them), else ``aegis init``."""
-    from aegis_core.errors import WorkspaceError
-    from aegis_core.workspace.discovery import refuse_unmigrated_v3
-
-    try:
-        refuse_unmigrated_v3(root)
-    except WorkspaceError:
-        return "aegis migrate"
+    """The command that sets up governance in the workspace."""
     return "aegis init"
 
 
 def _setup_fix(root: Path, purpose: str) -> str:
-    if _setup_command(root) == "aegis migrate":
-        return "Fix: Run 'aegis migrate' to see how this v3 workspace converts, then 'aegis migrate --apply'."
-    return f"Fix: Run 'aegis init' to {purpose}."
+    return f"Fix: Run '{_setup_command(root)}' to {purpose}."
 
 
 def _home() -> Optional[Path]:
@@ -198,7 +187,7 @@ class _Ctx:
     # run or None, the run) -> a registration. Only aegis_cli.doctor's probes start a host CLI.
     prober: Callable[[Any, Optional[str], "_Ctx"], Dict[str, Any]]
     is_home: bool = False
-    # What sets this workspace up: aegis migrate while an unmigrated v3 workspace is here.
+    # The command that sets up governance in the workspace.
     setup: str = "aegis init"
     _cache: Dict[Tuple[str, bool], _File] = field(default_factory=dict)
 
@@ -681,7 +670,7 @@ _COMMAND_STARTERS = frozenset({"&&", "||", "|", ";", "&", "!", "(", "{", "then",
 
 
 def _removed_host_phases() -> frozenset:
-    """The `aegis hook <phase>` commands v3 host configs called and v4 removed (the command table)."""
+    """The hook phases with removal advice in the CLI command table."""
     from aegis_cli.commands_table import _HOST_HOOK, REMOVED_COMMANDS
 
     return frozenset(name.partition(" ")[2] for name, pointer in REMOVED_COMMANDS.items()
