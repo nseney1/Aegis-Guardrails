@@ -6,7 +6,7 @@
      "gen":1,"branch":"lane/docs","paths":["docs/**"],"ts":1760000000,"ttl_s":3600}
 
 A lease records cooperative scope and display labels. Independent Git ref claims
-can race across lanes. Transfers share the workspace lock with queue claims
+can race across lanes. Transfers share workspace and common Git locks with queue claims
 and preserve the lease's branch, scope and expiry.
 
 **Events.** The events log's kinds are fixed: every lease change writes a
@@ -40,10 +40,10 @@ import time
 import types
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from aegis_core import events, gitsafe, storage, team_paths
+from aegis_core import events, gitsafe, team_lease_lock, team_paths
 from aegis_core.config import MAX_CONFIG_BYTES, ConfigError, read_capped
 from aegis_core.diagnostic_messages import receipt_value
-from aegis_core.errors import AegisError, AegisValidationError, PathTraversalError
+from aegis_core.errors import AegisError, AegisValidationError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
 from aegis_core.team_lease_cas import compare_and_swap as _cas
@@ -761,7 +761,7 @@ def transfer(root: Any, lane: str, expect: str, owner: str, role: Optional[str] 
     role = _check_label(role, "role") if role is not None else None
     repo = repository_root(root)
     try:
-        with storage.locked(repo, timeout=_TRANSFER_LOCK_TIMEOUT_S):
+        with team_lease_lock.transfer_exclusion(repo, timeout=_TRANSFER_LOCK_TIMEOUT_S) as (repo, cleanup):
             current = _expected(repo, read_leases(repo), lane, expect)
             tip = branch_tip(repo, current.branch)
             if current.expired(_now(now)):
@@ -790,11 +790,11 @@ def transfer(root: Any, lane: str, expect: str, owner: str, role: Optional[str] 
                         raise _stale(repo, lane, observed, expect)
             if not verified:
                 raise branch_changed
-    except (storage.LockOrderError, OSError, PathTraversalError):
+            warnings = _record(repo, "lease_claimed", "transferred", _detail(lease, expect, from_owner=current.owner))
+    except team_lease_lock.LeaseLockUnavailable:
         raise LeaseRefused("lease_unavailable", "lease_unavailable", display_lane,
                            next_action="Check workspace and claim lock availability, then list leases.") from None
-    warnings = _record(repo, "lease_claimed", "transferred", _detail(lease, expect, from_owner=current.owner))
-    return LeaseChange("transferred", lane, lease.oid, expect, lease, warnings=warnings)
+    return LeaseChange("transferred", lane, lease.oid, expect, lease, warnings=warnings + tuple(cleanup))
 
 
 def _removed(root: Path, action: str, lane: str, previous: str, caller: str, owner: Optional[str]) -> LeaseChange:

@@ -1,6 +1,8 @@
 """Pin process, lookup, conversion and envelope sites by function and count."""
 import ast
+from bisect import bisect_left
 from collections import Counter, namedtuple
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -21,9 +23,7 @@ RAW |= {"os." + n for n in (
     "posix_spawn", "posix_spawnp")}
 SPAWN_MODULES = frozenset(api.partition(".")[0] for api in RAW)
 POPEN_POSITIONAL_APIS = {"subprocess." + name for name in ("Popen", "run", "call", "check_call", "check_output")}
-
-# Coordinator ruling 2026-11-15T04:52:12Z: this reviewed source inventory is
-# the completeness gate. Resolver precision does not grant admission to a site.
+# Coordinator ruling 2026-11-15T04:52:12Z: reviewed sites gate admission independently of resolver precision.
 SELECTOR_SITE_TABLE = (
     ('aegis_cli/manager_registration.py', '_Binding.entry', 'resolved-python-program', 'Emit the reviewed isolated manager MCP launcher targeting aegis_mcp'),
     ('aegis_core/gitsafe.py', 'bound_git_metadata', 'reviewed-dynamic', 'Pass the central Git executable resolver to the fixed descriptor-bound metadata query with bounded capture.'),
@@ -318,13 +318,15 @@ def checked_prefix_function(modules, key, pins):
     return nodes[0]
 
 
-def test_process_census_matches_reviewed_sites():
-    assert selector_gate_errors(dict(module_trees(REPO)), SELECTOR_SITE_TABLE) == []
+def test_process_census_matches_reviewed_sites(checkout_census):
+    selector_errors, sites, holder_spawns = checkout_census
+    assert selector_errors == []
     record = json.loads(RECORD.read_text())
-    assert census_errors(process_sites(REPO), record) == []
+    assert census_errors(sites, record) == []
     assert sum(v["count"] for k, v in record.items() if k.startswith("typeerror:")) <= 18
     assert sum(v["count"] for k, v in record.items() if k.startswith("envelope:")) <= 2
     assert all(v["reason"].strip() for v in record.values())
+    assert sites["process:aegis_core/gitops_holder.py:main:subprocess.Popen"] == [holder_spawns[0].lineno]
 
 
 def test_census_detects_aliases_duplicate_calls_and_relocation(tmp_path):
@@ -358,14 +360,14 @@ def test_census_covers_conversion_lookup_envelope_and_bad_python(tmp_path):
     assert err.value.filename == "aegis_core/probe.py"
 
 
-def module_trees(root):
+def module_trees(root, *, source_cache=None):
+    from tests.helpers_census_cache import CENSUS_SOURCES
+
+    cache = CENSUS_SOURCES if source_cache is None else source_cache
     for package in PACKAGES:
         for path in sorted((root / package).rglob("*.py")):
             rel = path.relative_to(root).as_posix()
-            source = path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=rel)
-            tree.census_source = source
-            yield rel, tree
+            yield rel, cache.read(path, rel)
 
 
 def import_bindings(node, rel):
@@ -383,6 +385,12 @@ def import_bindings(node, rel):
             bindings.update((name.split(".")[1], name) for name in RAW if name.startswith(base + "."))
         return bindings
     return {}
+
+
+def census_nodes(tree):
+    """Reuse the breadth-first order for source trees, and use the same order for literals."""
+    nodes = getattr(tree, "census_nodes", None)
+    return ast.walk(tree) if nodes is None else iter(nodes)
 
 
 class _AliasScope:
@@ -501,10 +509,17 @@ class ScopedNames:
         if self.allowed is not None and id(node) not in self.allowed:
             return
         self.at[id(node)] = scope
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and scope.kind == "class":
-            if len(self.class_reads) >= _MAX_WORDS:
-                raise ValueError("selector import resolution limit")
-            self.class_reads.append((node, scope, node.id in scope.definite))
+        if not node._fields:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and scope.kind == "class":
+                if len(self.class_reads) >= _MAX_WORDS:
+                    raise ValueError("selector import resolution limit")
+                self.class_reads.append((node, scope, node.id in scope.definite))
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                scope.bind(node.id)
+            self._index(node.ctx, scope)
+            return
         if isinstance(node, ast.NamedExpr):
             owner = scope
             while owner.comprehension:
@@ -580,9 +595,7 @@ class ScopedNames:
             base = import_bindings(probe, self.rel)["__all__"].removesuffix(".__all__")
             if base.partition(".")[0] in PACKAGES:
                 scope.star_imports.add(base)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            scope.bind(node.id)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
+        if isinstance(node, ast.ExceptHandler) and node.name:
             scope.bind(node.name)
         elif type(node).__name__ in {"MatchAs", "MatchStar", "MatchMapping"}:
             local = getattr(node, "name", None) or getattr(node, "rest", None)
@@ -610,9 +623,17 @@ class ScopedNames:
             names = {base + "." + node.attr for base in self.resolve(node.value)}
         else:
             names = set()
-        if self.import_graph is None:
+        if not names or self.import_graph is None:
             return names
         return set().union(*(self.import_graph.resolve(name) for name in names))
+
+    def lexical_view(self):
+        """Use the same lexical index without following cross-module imports."""
+        from copy import copy
+
+        view = copy(self)
+        view.import_graph = None
+        return view
 
 
 class ImportGraph:
@@ -641,6 +662,7 @@ class ImportGraph:
         self.module_names = {namespace for namespace, scopes in self.namespaces.items()
                              if not scopes or any(scope.kind == "module" for scope in scopes)}
         self.repo_module_names = set(self.module_names)
+        self.escape_module_names = SPAWN_MODULES | self.repo_module_names
         if parent is None:
             children = {}
             for namespace in self.repo_module_names:
@@ -655,7 +677,7 @@ class ImportGraph:
                 if not candidates:
                     continue
                 conflicts = set()
-                for node in ast.walk(modules[rel]):
+                for node in census_nodes(modules[rel]):
                     if names.at.get(id(node)) is not owner:
                         continue
                     if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -680,7 +702,7 @@ class ImportGraph:
             self.shadowed_children = parent.shadowed_children
         if parent is not None:
             self.module_names.update(parent.module_names)
-        self.module_names.update(target for rel, tree in modules.items() for node in ast.walk(tree)
+        self.module_names.update(target for rel, tree in modules.items() for node in census_nodes(tree)
                                  if isinstance(node, ast.Import) for target in import_bindings(node, rel).values())
         # A literal adds namespaces without re-indexing or mutating its package
         # graph. Its parent scopes keep their original resolution context.
@@ -879,17 +901,21 @@ def alias_inputs(node):
 
 
 def literal_bindings(tree, rel, namespaces=frozenset(), modules=None, *, callees=None, helper_identity=None,
-                     module_identity=None, call_inputs=True):
+                     module_identity=None, call_inputs=True, indexed_names=None):
     """Keep alternatives, but never trust an initializer after an unsupported write."""
     # Value traversal must visit intermediate bindings and invalidations rather
     # than following an import-only graph straight to the terminal declaration.
-    names, bindings = ScopedNames(tree, rel), {}
+    names = ScopedNames(tree, rel) if indexed_names is None else indexed_names
+    bindings = {}
     for scope in set(names.at.values()):
         for name in scope.opaque:
             bindings[scope, name] = [_UNRESOLVED_IMPORT]
     changed, aliases, exports, export_aliases = set(), [], set(), []
     declarations, invalidated, parameters, untraced = set(), set(), set(), set()
-    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    nodes = getattr(tree, "census_nodes", None)
+    if nodes is None:
+        nodes = tuple(ast.walk(tree))
+    parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
 
     def key(target):
         scope = names.at[id(target)]
@@ -928,8 +954,8 @@ def literal_bindings(tree, rel, namespaces=frozenset(), modules=None, *, callees
         elif isinstance(target, ast.Starred):
             invalidate(target.value, mutation=mutation)
 
-    parameters.update((names.at[id(node)], node.arg) for node in ast.walk(tree) if isinstance(node, ast.arg))
-    for node in ast.walk(tree):
+    parameters.update((names.at[id(node)], node.arg) for node in nodes if isinstance(node, ast.arg))
+    for node in nodes:
         if isinstance(node, ast.arg):
             bindings.setdefault((names.at[id(node)], node.arg), []).append(None)
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
@@ -959,7 +985,6 @@ def literal_bindings(tree, rel, namespaces=frozenset(), modules=None, *, callees
             name = getattr(node, "name", None) or getattr(node, "rest", None)
             if name:
                 scope = names.at[id(node)]
-                scope.bound.add(name)
                 changed.add((binding_scope(scope, name), name))
                 invalidated.add((binding_scope(scope, name), name))
                 untraced.add((binding_scope(scope, name), name))
@@ -995,7 +1020,7 @@ def literal_bindings(tree, rel, namespaces=frozenset(), modules=None, *, callees
             for target in node.targets:
                 invalidate(target)
     if call_inputs:
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Call):
                 for target in mutable_call_inputs(node, names, bindings, namespaces, callees=callees,
                                                    helper_identity=helper_identity, module_identity=module_identity):
@@ -1223,7 +1248,7 @@ def selector_module_escape(node, parents, names, imports=None):
                 if any(imports.resolve(target) & (RAW | SPAWN_MODULES)
                        for target in scope.imports.get(node.attr, ())):
                     return True
-    modules = names.resolve(node) & (SPAWN_MODULES | (imports.repo_module_names if imports is not None else set()))
+    modules = names.resolve(node) & (SPAWN_MODULES if imports is None else imports.escape_module_names)
     if not modules:
         return False
     parent = parents.get(id(node))
@@ -1265,17 +1290,19 @@ def selector_module_mutation(node, names, imports):
     return target is not None and bool(names.resolve(target) & imports.module_names)
 
 
-def selector_escape_sites(modules):
+def selector_escape_sites(modules, *, imports=None):
     """Noncanonical imports and API values outside a direct callee need review."""
     found = {}
-    imports = ImportGraph(modules)
+    imports = ImportGraph(modules) if imports is None else imports
     for rel, tree in modules.items():
         if not rel.startswith(tuple(package + "/" for package in PACKAGES)):
             continue
         names = imports.names[rel]
-        parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-        callees = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        parents = {id(child): node for node in census_nodes(tree) for child in ast.iter_child_nodes(node)}
+        callees = {id(node.func) for node in census_nodes(tree) if isinstance(node, ast.Call)}
         for node, scope in qualified_nodes(tree, include_signature=True):
+            if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+                continue
             if (selector_import_escape(node, rel, names, imports)
                     or selector_module_escape(node, parents, names, imports)
                     or selector_module_mutation(node, names, imports)
@@ -1298,9 +1325,9 @@ def selector_expanded_spawn(node, names):
             or apis & POPEN_POSITIONAL_APIS and len(node.args) > 1)
 
 
-def selector_sites(modules, *, include_escapes=True, table=()):
+def selector_sites(modules, *, include_escapes=True, table=(), resolver=None):
     found = {}
-    resolver = CommandResolver(modules, option_pins={})
+    resolver = CommandResolver(modules, option_pins={}) if resolver is None else resolver
     imports = resolver.imports
     verdicts = spawn_totality(modules, table, resolver=resolver)
     for item in verdicts:
@@ -1317,7 +1344,8 @@ def selector_sites(modules, *, include_escapes=True, table=()):
         if not rel.startswith(tuple(package + "/" for package in PACKAGES)):
             continue
         names = imports.names[rel]
-        scopes = {id(node): scope for node, scope in qualified_nodes(tree, include_signature=True)}
+        qualified = tuple(qualified_nodes(tree, include_signature=True))
+        scopes = {id(node): scope for node, scope in qualified}
         scopes.update((id(item.node), item.scope) for item in verdicts if item.rel == rel)
         for node, source, origins, launch in resolver.programs(rel, with_locations=True):
             module_operand = source == ("external-module", None)
@@ -1328,11 +1356,12 @@ def selector_sites(modules, *, include_escapes=True, table=()):
         # Clause B is module-wide for expanded calls; callable alias analysis
         # is deliberately unnecessary. Keep the prior same-scope positional
         # rule as well. Defaults/decorators participate in their function.
-        for node, scope in qualified_nodes(tree, include_signature=True):
-            if any(imports.is_shadowed(target) for target in names.resolve(node)):
+        for node, scope in qualified:
+            resolved = names.resolve(node)
+            if any(imports.is_shadowed(target) for target in resolved):
                 found.setdefault((rel, scope), []).append(node.lineno)
-            imported = imports.imported(node, rel) & RAW
-            if names.resolve(node) & RAW or imported:
+            imported = imports.imported(node, rel) & RAW if isinstance(node, (ast.Import, ast.ImportFrom)) else ()
+            if resolved & RAW or imported:
                 references.add(scope)
                 module_reference = True
             if isinstance(node, ast.Call) and (any(isinstance(arg, ast.Starred) for arg in node.args)
@@ -1345,7 +1374,7 @@ def selector_sites(modules, *, include_escapes=True, table=()):
                 found.setdefault((rel, scope), []).extend(lines)
         for scope in references & positional.keys():
             found.setdefault((rel, scope), []).extend(positional[scope])
-        for node, scope in qualified_nodes(tree, include_signature=True):
+        for node, scope in qualified:
             try:
                 if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
                     selected = selector_constant(node.value)
@@ -1357,7 +1386,7 @@ def selector_sites(modules, *, include_escapes=True, table=()):
             if selected:
                 found.setdefault((rel, scope), []).append(node.lineno)
     if include_escapes:
-        for key, lines in selector_escape_sites(modules).items():
+        for key, lines in selector_escape_sites(modules, imports=imports).items():
             found.setdefault(key, []).extend(lines)
     return dict(sorted(found.items()))
 
@@ -1376,10 +1405,11 @@ def selector_site_errors(current, table):
     return errors
 
 
-def selector_gate_errors(modules, table):
+def selector_gate_errors(modules, table, *, non_escape_sites=None, imports=None):
     """Review every selector and API escape, including the escape row kind."""
-    escapes = selector_escape_sites(modules)
-    current = selector_sites(modules, include_escapes=False, table=table)
+    escapes = selector_escape_sites(modules, imports=imports)
+    current = (selector_sites(modules, include_escapes=False, table=table) if non_escape_sites is None else
+               {key: lines.copy() for key, lines in non_escape_sites.items()})
     for key, lines in escapes.items():
         current.setdefault(key, []).extend(lines)
     errors = selector_site_errors(current, table)
@@ -1650,7 +1680,7 @@ class CommandResolver:
         self.modules = modules if package_context is None else {**package_context.modules, **modules}
         self.imports = ImportGraph(modules, parent=None if package_context is None else package_context.imports)
         namespaces = {rel.removesuffix("/__init__.py").removesuffix(".py").replace("/", ".") for rel in modules}
-        namespaces.update(target for rel, tree in modules.items() for node in ast.walk(tree)
+        namespaces.update(target for rel, tree in modules.items() for node in census_nodes(tree)
                           if isinstance(node, ast.Import) for target in import_bindings(node, rel).values())
         namespaces.add("os.path")
         if package_context is not None:
@@ -1660,26 +1690,47 @@ class CommandResolver:
         # literal tree, keeping original modules available for its imports.
         self.contexts = {} if package_context is None else dict(package_context.contexts)
         self.contexts.update({rel: literal_bindings(tree, rel, namespaces, self.modules,
-                                                   callees=self.imports.names[rel], call_inputs=False)
+                                                   callees=self.imports.names[rel], call_inputs=False,
+                                                   indexed_names=self.imports.names[rel].lexical_view())
                               for rel, tree in modules.items()})
-        self.changed_exports = {name for _, _, changes in self.contexts.values() for name in changes}
+        self.changed_exports = sorted({name for _, _, changes in self.contexts.values() for name in changes})
         # Establish explicit bindings/writes before classifying call effects, so
         # a re-exported stdlib module is not mistaken for a mutable receiver.
         # The full pass retains all other call effects and capture immutability.
         self.contexts.update({rel: literal_bindings(tree, rel, namespaces, self.modules,
                                                    callees=self.imports.names[rel], helper_identity=self.helper_identity,
-                                                   module_identity=self.module_identity)
+                                                   module_identity=self.module_identity, indexed_names=self.contexts[rel][0])
                               for rel, tree in modules.items()})
-        self.changed_exports = {name for _, _, changes in self.contexts.values() for name in changes}
+        self.changed_exports = sorted({name for _, _, changes in self.contexts.values() for name in changes})
+        self._proven_cache = {}
+        self._unknown_bearing = lru_cache(maxsize=_MAX_WORDS)(
+            lambda node, origin: self.bearing(node, origin, unresolved_only=True))
+        self.set_option_pins(option_pins, modules)
+
+    def set_option_pins(self, option_pins, modules):
         pins = OPTION_PREFIX_PINS if option_pins is None else option_pins
         self.option_functions = ({key: checked_prefix_function(modules, key, pins) for key in pins}
                                  if OPTION_PREFIX_CALLER[0] in modules else {})
-        self._proven_cache = {}
+        # Only command proofs see the option exemption. Reuse the syntax indices.
+        self._launch_cache.clear()
+        self._proven_cache.clear()
+        self._unknown_bearing.cache_clear()
 
     def export_changed(self, qualified, *, descendants=True):
-        return any(qualified == name or qualified.startswith(name + ".")
-                   or descendants and name.startswith(qualified + ".")
-                   for name in self.changed_exports)
+        """Check exact dotted ancestry without rescanning every changed export."""
+        changes = self.changed_exports
+        if descendants:
+            prefix = qualified + "."
+            index = bisect_left(changes, prefix)
+            if index < len(changes) and changes[index].startswith(prefix):
+                return True
+        while True:
+            index = bisect_left(changes, qualified)
+            if index < len(changes) and changes[index] == qualified:
+                return True
+            qualified, dot, _ = qualified.rpartition(".")
+            if not dot:
+                return False
 
     def option_prefix(self, node, origin):
         if origin != OPTION_PREFIX_CALLER[0] or not self.option_functions:
@@ -2189,7 +2240,10 @@ class CommandResolver:
             return None
         self._checking_value_source = True
         try:
-            return _UNRESOLVED_IMPORT if self.bearing(node, origin, unresolved_only=True) else None
+            # Nested constant checks can suppress a fallback and change the proof.
+            unresolved = (self.bearing(node, origin, unresolved_only=True) if self._constant_checks else
+                          self._unknown_bearing(node, origin))
+            return _UNRESOLVED_IMPORT if unresolved else None
         finally:
             self._checking_value_source = False
 
@@ -2502,7 +2556,7 @@ class CommandResolver:
         cached = self._definite_cache.get(origin)
         if cached is None or cached[0] is not names:
             definite, count = set(), 0
-            for work, parent in enumerate(ast.walk(self.modules[origin])):
+            for work, parent in enumerate(census_nodes(self.modules[origin])):
                 if work >= _MAX_WORDS * _MAX_DEPTH:
                     self._definite_cache[origin] = names, None
                     return None
@@ -2602,7 +2656,7 @@ class CommandResolver:
             count = 0
             for origin, tree in self.modules.items():
                 names = self.contexts[origin][0]
-                for work, node in enumerate(ast.walk(tree)):
+                for work, node in enumerate(census_nodes(tree)):
                     if work >= _MAX_WORDS * _MAX_DEPTH:
                         self._method_graph = False
                         return None
@@ -2657,7 +2711,7 @@ class CommandResolver:
             # Distinguish that declaration metadata from an actual competing binding.
             for origin, tree in self.modules.items():
                 names = self.contexts[origin][0]
-                for work, node in enumerate(ast.walk(tree)):
+                for work, node in enumerate(census_nodes(tree)):
                     if work >= _MAX_WORDS * _MAX_DEPTH:
                         self._method_graph = False
                         return None
@@ -4043,9 +4097,9 @@ class CommandResolver:
         names = self.imports.names.get(rel) if tree is not None else None
         if tree is None or names is None:
             return frozenset()
-        parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        parents = {id(child): parent for parent in census_nodes(tree) for child in ast.iter_child_nodes(parent)}
         proven = set()
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 proven.update(self._proven_binding_ids(node, rel, names, parents))
         return frozenset(proven)
@@ -4161,7 +4215,7 @@ class CommandResolver:
         # deduplication instead of parent-shape or nested-container exclusions.
         tree = self.modules[rel]
         names = self.imports.names[rel]  # The graph resolves spawn callees only.
-        parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        parents = {id(child): node for node in census_nodes(tree) for child in ast.iter_child_nodes(node)}
         emitted = set()
         events = {}
         event_counts = [0, 0]
@@ -4177,13 +4231,13 @@ class CommandResolver:
                 event_counts[category] += 1
                 events[key] = (node, program, set(sources), launch)
 
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             if isinstance(node, ast.Call) and names.resolve(node.func) & RAW:
                 for api in sorted(names.resolve(node.func) & RAW):
-                    command = self.construction_command(node, api)
-                    expression = ast.Tuple(elts=list(command)) if isinstance(command, tuple) else command
-                    vectors = (self.sequence(expression, rel, frozenset()) if isinstance(command, tuple)
-                               else self.values(command, rel))
+                    construction = self.construction_command(node, api)
+                    expression = ast.Tuple(elts=list(construction)) if isinstance(construction, tuple) else construction
+                    vectors = (self.sequence(expression, rel, frozenset()) if isinstance(construction, tuple)
+                               else self.values(construction, rel))
                     extracted = api_arguments(node, api)
                     resolution = self.launch_resolution(node, api, rel)
                     unresolved = resolution.reason is not None
@@ -4211,16 +4265,13 @@ class CommandResolver:
                             emitted.add(key)
                             yield (node if with_nodes else node.lineno), program
                     if with_locations:
-                        command = self.construction_command(node, api)
-                        vectors = (self.sequence(ast.Tuple(elts=list(command)), rel, frozenset())
-                                   if isinstance(command, tuple) else self.values(command, rel))
                         for vector in vectors:
                             if not isinstance(vector, _Argv):
                                 continue
                             for program in self.construction_programs(vector, node, api, rel):
-                                sources = (self.program_sources(command, program, rel, executable=extracted[0], fragment=False)
+                                sources = (self.program_sources(construction, program, rel, executable=extracted[0], fragment=False)
                                            if isinstance(program, str) and extracted is not None else (
-                                               self.program_sources(command, program, rel) if isinstance(program, str) else set()))
+                                               self.program_sources(construction, program, rel) if isinstance(program, str) else set()))
                                 record(node, program, sources, True)
                 continue
             candidate = isinstance(node, (ast.List, ast.Tuple)) or (
@@ -4270,13 +4321,15 @@ def spawn_totality(modules, table, *, resolver=None):
     expected, found, verdicts = set(), set(), []
     for rel, tree in modules.items():
         names = resolver.imports.names[rel]
-        scopes = {id(node): scope for node, scope in qualified_nodes(tree, include_signature=True)}
-        for node in ast.walk(tree):
+        scopes = None
+        for node in census_nodes(tree):
             if not isinstance(node, ast.Call):
                 continue
             apis = names.resolve(node.func) & RAW
             if not apis:
                 continue
+            if scopes is None:
+                scopes = {id(item): scope for item, scope in qualified_nodes(tree, include_signature=True)}
             key = rel, id(node)
             expected.add(key)
             scope = scopes[id(node)]
@@ -4432,7 +4485,6 @@ def literal_process_sites(rel, tree, resolver, *, owner=None, origin_line=None, 
     context_rel = rel if context_rel is None else context_rel
     rows = selector_table if not depth else ()
     reviewed = {row[:2] for row in rows}
-    proven = resolver.proven_consumed_ids(context_rel)
     for verdict in spawn_totality({context_rel: tree}, rows, resolver=resolver):
         scopes[id(verdict.node)] = verdict.scope
         if verdict.verdict == "refused":
@@ -4449,7 +4501,7 @@ def literal_process_sites(rel, tree, resolver, *, owner=None, origin_line=None, 
         if not launch:
             construction = context_rel, id(node), source
             # Only a proven direct binding is the same event as its launch.
-            if id(node) in proven or construction in constructors:
+            if id(node) in resolver.proven_consumed_ids(context_rel) or construction in constructors:
                 continue
             constructors.add(construction)
         scope = scopes[id(node)] if owner is None else owner + "." + scopes[id(node)]
@@ -4483,8 +4535,10 @@ def literal_process_sites(rel, tree, resolver, *, owner=None, origin_line=None, 
     return found
 
 
-def process_sites(root, *, option_pins=None, selector_table=None, literal_exceptions=None):
-    modules = dict(module_trees(root))
+def process_sites(root, *, option_pins=None, selector_table=None, literal_exceptions=None,
+                  source_cache=None, modules=None, non_escape_sites=None, resolver=None):
+    if modules is None:
+        modules = dict(module_trees(root, source_cache=source_cache))
     # Temporary repositories have no inherited source reviews. The production
     # repository always uses the one static table, including rows for removed files.
     if selector_table is None:
@@ -4492,14 +4546,17 @@ def process_sites(root, *, option_pins=None, selector_table=None, literal_except
     if literal_exceptions is None:
         literal_exceptions = LITERAL_PROGRAM_EXCEPTIONS if root.resolve() == REPO else {}
     literal_exceptions = checked_literal_exceptions(literal_exceptions)
-    current = selector_sites(modules, include_escapes=False, table=selector_table)
+    if resolver is None:
+        resolver = CommandResolver(modules, option_pins={})
+    current = (selector_sites(modules, include_escapes=False, table=selector_table, resolver=resolver)
+               if non_escape_sites is None else non_escape_sites)
     # Escape review belongs to the selector gate; keep the process/reference
     # inventory independent, including the pinned default-expression fixture.
     applicable = tuple(row for row in selector_table if row[2] != "escape" or row[:2] in current)
     errors = selector_site_errors(current, applicable)
     if errors:
         raise ValueError(errors[0])
-    resolver = CommandResolver(modules, option_pins=option_pins)
+    resolver.set_option_pins(option_pins, modules)
     found = module_process_sites(modules, imports=resolver.imports)
     literals, constructors, used_reviews = [], set(), set()
     for rel, tree in modules.items():
@@ -4564,6 +4621,7 @@ def runner_violations(root, program):
 if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         sys.exit("usage: python3 tests/contract/test_process_ratchets.py --write")
+    sys.path.insert(0, str(REPO))
     try:
         errors = selector_gate_errors(dict(module_trees(REPO)), SELECTOR_SITE_TABLE)
         if errors:
@@ -5315,19 +5373,15 @@ def test_source_pinned_option_prefix_other_constructions_refuse(option_prefix_tr
 
 def test_holder_is_a_censused_isolated_module():
     from aegis_core import gitops_fds
+    from tests.helpers_census_cache import CENSUS_SOURCES
 
-    holder = REPO / "aegis_core/gitops_holder.py"
-    tree = ast.parse(holder.read_text(encoding="utf-8"))
-    names = ScopedNames(tree, "aegis_core/gitops_holder.py")
+    rel = "aegis_core/gitops_holder.py"
+    tree = CENSUS_SOURCES.read(REPO / rel, rel)
     assert all(not name.startswith("aegis_") for node in ast.walk(tree)
-               for name in import_bindings(node, "aegis_core/gitops_holder.py").values())
-    spawns = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-              and "subprocess.Popen" in names.resolve(node.func)]
-    assert len(spawns) == 1
-    key = "process:aegis_core/gitops_holder.py:main:subprocess.Popen"
-    assert process_sites(REPO)[key] == [spawns[0].lineno]
+               for name in import_bindings(node, rel).values())
+    assert len(holder_spawn_calls(tree)) == 1
     source = (REPO / "aegis_core/gitops_fds.py").read_text(encoding="utf-8")
-    assert gitops_fds._HOLDER_SOURCE == holder.read_text(encoding="utf-8")
+    assert gitops_fds._HOLDER_SOURCE == tree.census_source
     assert '[sys.executable, "-I", "-c", _HOLDER_SOURCE,' in source
 
 
@@ -12017,6 +12071,78 @@ def test_literal_spawn_census_imported_opaque_concat_keeps_each_launch(tmp_path,
     assert len(sites["process:aegis_core/probe.py:launch:subprocess.run"]) == launches
 
 
+def test_census_cache_tracks_exact_source_bytes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.helpers_census_cache import CensusSourceCache
+
+    package = tmp_path / "aegis_core"
+    package.mkdir()
+    path = package / "probe.py"
+    rel = "aegis_core/probe.py"
+    source = b"import subprocess\ndef one():\n    subprocess.run(['tool'])\n"
+    path.write_bytes(source)
+    cached = CensusSourceCache()
+    uncached = CensusSourceCache(max_entries=0)
+
+    def findings(cache):
+        modules = dict(module_trees(tmp_path, source_cache=cache))
+        selectors = list(selector_sites(modules).items())
+        sites = process_sites(tmp_path, source_cache=cache)
+        return json.dumps([selectors, sites], sort_keys=True)
+
+    before = findings(uncached)
+    original = cached.read(path, rel)
+    assert findings(cached) == before
+    assert cached.read(path, rel) is original
+
+    path.write_bytes(source.replace(b"\n", b"\r\n"))
+    normalized = cached.read(path, rel)
+    assert normalized is not original
+    assert normalized.census_source == original.census_source
+    assert findings(cached) == before
+
+    before_write = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"one", b"two"))
+    os.utime(path, ns=(before_write.st_atime_ns, before_write.st_mtime_ns))
+    assert cached.read(path, rel) is not normalized
+    assert findings(cached) == findings(uncached)
+    assert process_sites(tmp_path, source_cache=cached) == {f"process:{rel}:two:subprocess.run": [3]}
+
+    added = package / "added.py"
+    added.write_bytes(source)
+    expected = findings(uncached)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        scans = [workers.submit(findings, cached) for _ in range(2)]
+        assert [scan.result(timeout=30) for scan in scans] == [expected, expected]
+    assert process_sites(tmp_path, source_cache=cached) == {
+        "process:aegis_core/added.py:one:subprocess.run": [3],
+        f"process:{rel}:two:subprocess.run": [3],
+    }
+
+    path.write_bytes(b"def invalid(\n")
+    with pytest.raises(SyntaxError) as error:
+        findings(cached)
+    assert error.value.filename == rel
+    path.write_bytes(source)
+    assert findings(cached) == findings(uncached)
+
+    one_entry = CensusSourceCache(max_entries=1)
+    first = one_entry.read(path, rel)
+    one_entry.read(added, "aegis_core/added.py")
+    assert one_entry.read(path, rel) is not first
+    with pytest.raises(ValueError, match="^process census: invalid source cache entry limit$"):
+        CensusSourceCache(max_entries=-1)
+
+    oversized = package / "large.py"
+    with oversized.open("wb") as stream:
+        stream.truncate(2 * 1024 * 1024 + 1)
+    with pytest.raises(ValueError, match="^process census: source file size limit$"):
+        findings(cached)
+    oversized.unlink()
+    assert findings(cached) == findings(uncached)
+
+
 @pytest.mark.parametrize("route", ["local", "imported"])
 @pytest.mark.parametrize("scope", ["module", "function"])
 @pytest.mark.parametrize("target", ["plain", "tuple", "list", "starred", "chained"])
@@ -12117,3 +12243,23 @@ def test_census_formal_1531_imported_quoted_tail(tmp_path, route, opaque, launch
     sites = _exact_sites(tmp_path, files, rows)
     assert _deny_count(sites) == 1 + launches
     assert _exact_owners(sites) == {"aegis_core/shared.py:<module>", "aegis_core/probe.py:launch"}
+
+
+@pytest.fixture(scope="session")
+def checkout_census():
+    modules = dict(module_trees(REPO))
+    resolver = CommandResolver(modules, option_pins={})
+    selectors = selector_sites(modules, include_escapes=False, table=SELECTOR_SITE_TABLE, resolver=resolver)
+    errors = selector_gate_errors(modules, SELECTOR_SITE_TABLE, non_escape_sites=selectors, imports=resolver.imports)
+    if errors:
+        return errors, None, ()
+    sites = process_sites(REPO, modules=modules, non_escape_sites=selectors, resolver=resolver)
+    spawns = holder_spawn_calls(modules["aegis_core/gitops_holder.py"])
+    assert len(spawns) == 1
+    return errors, sites, spawns
+
+
+def holder_spawn_calls(tree):
+    names = ScopedNames(tree, "aegis_core/gitops_holder.py")
+    return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+            and "subprocess.Popen" in names.resolve(node.func)]

@@ -225,10 +225,11 @@ def _gather_status(root: Path, proj: Path) -> _StatusModel:
     served = [r for r in effective_rules.served if r.target_paths]
     from aegis_core.telemetry_engine import ledger
 
-    # One ledger read for every per-rule number below; what it could not use is shown.
-    view = ledger.read(proj)
     from aegis_core.credit import approval_lookup, claimed_summary, landed_lookup, passing_check, project_credits
-    from aegis_core.witness_status import status_qualification
+    from aegis_core.witness_status import WitnessSnapshot, status_qualification
+
+    # Share the classified ledger read for every per-rule number and the witness guidance.
+    view = WitnessSnapshot.from_view(ledger.read(proj))
 
     # aegis_report_outcome calls with no check row for their tree: counted apart, never per rule.
     claimed = claimed_summary(proj, view=view)

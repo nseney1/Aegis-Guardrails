@@ -1,4 +1,5 @@
 """Public disposable broker lifetime; never native identity or job settlement."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
@@ -13,14 +14,15 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from tests.support import hierarchy_fixture_broker as broker_module
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / "tools" / "hierarchy_fixture_broker.py"
+TOOL = ROOT / "tests" / "support" / "hierarchy_fixture_broker.py"
 
 
 def module():
     assert TOOL.is_file(), "persistent fixture broker public entry point is missing"
-    return importlib.import_module("tools.hierarchy_fixture_broker")
+    return importlib.import_module("tests.support.hierarchy_fixture_broker")
 
 
 def until(predicate, timeout=4):
@@ -34,7 +36,7 @@ def until(predicate, timeout=4):
 
 
 @pytest.fixture
-def broker(tmp_path, request):
+def supported_broker():
     candidate = module()
     try:
         candidate.supported()
@@ -42,6 +44,12 @@ def broker(tmp_path, request):
         if exc.code != "FIXTURE_UNSUPPORTED_HOST":
             raise
         pytest.skip(str(exc))
+    return candidate
+
+
+@pytest.fixture
+def broker(tmp_path, request, supported_broker):
+    candidate = supported_broker
     from tests.integration.test_hierarchy_lifecycle import Ledger, request as canonical_request
     ledger = Ledger(tmp_path)
     value = canonical_request("broker-work")
@@ -50,27 +58,59 @@ def broker(tmp_path, request):
     # Unix socket path limits are independent of pytest's potentially long
     # isolated evidence directory. This namespace is still test-owned.
     socket_home = tempfile.TemporaryDirectory(prefix="n4-broker-", dir="/tmp")
+    request.addfinalizer(socket_home.cleanup)
     directory = Path(socket_home.name).resolve() / "b"
-    output = (tmp_path / "broker-output").open("w+b")
     argv = [sys.executable, "-I", "-B", str(TOOL), "serve", "--directory", str(directory),
             "--lifecycle-root", str(ledger.path), "--work-seconds", "1.5",
             "--lifetime-seconds", "12", "--with-descendant"]
     mode = getattr(request, "param", None)
     if mode == "leader-exit-race":
-        # Model the real OS/Popen race: the child exits while a signal API is
-        # entered, and that API reaps it before returning. Work remains real;
-        # neither canonical state nor a positive authorization is substituted.
+        # Drive actual leader exit during delivery while keeping its waitid
+        # reservation. A reaping delivery API would lose that reservation.
         wrapper = tmp_path / "signal_boundary.py"
         wrapper.write_text(
-            "import sys,subprocess,runpy\n"
-            "original=subprocess.Popen.send_signal\n"
-            "def signal_boundary(process,number):\n"
-            "    process.wait(timeout=4)\n"
-            "    return original(process,number)\n"
-            "subprocess.Popen.send_signal=signal_boundary\n"
-            "sys.argv=sys.argv[1:]\nrunpy.run_path(sys.argv[0],run_name='__main__')\n"
+            "import os,subprocess,sys,time\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+            "sys.path.insert(0,sys.argv[1])\n"
+            "from tests.support import hierarchy_fixture_broker as candidate\n"
+            "def signal_boundary(pid,number):\n"
+            "    os.kill(pid,number)\n"
+            "    deadline=time.monotonic()+0.4\n"
+            "    while time.monotonic()<deadline:\n"
+            "        if os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None:\n"
+            "            Path(sys.argv[2]).touch()\n"
+            "            raise ProcessLookupError()\n"
+            "        time.sleep(0.01)\n"
+            "class ReapingDelivery(subprocess.Popen):\n"
+            "    def send_signal(self,number):\n"
+            "        try:\n"
+            "            signal_boundary(self.pid,number)\n"
+            "        finally:\n"
+            "            self.wait(timeout=0.4)\n"
+            "candidate.os=SimpleNamespace(**dict(vars(os),kill=signal_boundary))\n"
+            "candidate.subprocess=SimpleNamespace(**dict(vars(subprocess),Popen=ReapingDelivery))\n"
+            "sys.exit(candidate.main(sys.argv[3:]))\n",
+            encoding="utf-8",
         )
-        argv.insert(3, str(wrapper))
+        argv[argv.index("--work-seconds") + 1] = "4"
+        argv[3:4] = [str(wrapper), str(ROOT), str(tmp_path / "exit-observed")]
+    elif mode == "spawn-failure":
+        wrapper = tmp_path / "spawn_boundary.py"
+        wrapper.write_text(
+            "import subprocess,sys\nfrom types import SimpleNamespace\n"
+            "sys.path.insert(0,sys.argv[1])\n"
+            "from tests.support import hierarchy_fixture_broker as candidate\n"
+            "failed=False\n"
+            "def launch(argv,*args,**kwargs):\n"
+            "    global failed\n"
+            "    if not failed and len(argv)>4 and argv[4]=='worker':\n"
+            "        failed=True\n"
+            "        raise OSError('fixture worker startup failed')\n"
+            "    return subprocess.Popen(argv,*args,**kwargs)\n"
+            "candidate.subprocess=SimpleNamespace(**dict(vars(subprocess),Popen=launch))\n"
+            "sys.exit(candidate.main(sys.argv[2:]))\n",
+            encoding="utf-8",
+        )
+        argv[3:4] = [str(wrapper), str(ROOT)]
     elif mode == "startup-delay":
         # A slow external interpreter start must consume the ORIGINAL deadline,
         # not create a fresh relative work/descendant duration after startup.
@@ -81,23 +121,24 @@ def broker(tmp_path, request):
         )
         wrapper = tmp_path / "spawn_boundary.py"
         wrapper.write_text(
-            "import sys,subprocess,runpy\noriginal=subprocess.Popen\n"
+            "import sys,subprocess\nfrom types import SimpleNamespace\n"
+            "sys.path.insert(0,sys.argv[1])\n"
+            "from tests.support import hierarchy_fixture_broker as candidate\n"
             "def launch(argv,*args,**kwargs):\n"
             "    if len(argv)>4 and argv[4]=='worker':\n"
-            "        argv=argv[:3]+[" + repr(str(delayed)) + "]+argv[3:]\n"
-            "    return original(argv,*args,**kwargs)\n"
-            "subprocess.Popen=launch\nsys.argv=sys.argv[1:]\n"
-            "runpy.run_path(sys.argv[0],run_name='__main__')\n"
+            "        argv=argv[:3]+[sys.argv[2]]+argv[3:]\n"
+            "    return subprocess.Popen(argv,*args,**kwargs)\n"
+            "candidate.subprocess=SimpleNamespace(**dict(vars(subprocess),Popen=launch))\n"
+            "sys.exit(candidate.main(sys.argv[3:]))\n",
+            encoding="utf-8",
         )
-        argv.insert(3, str(wrapper))
-    process = subprocess.Popen(
-        argv,
-        stdout=output, stderr=output, start_new_session=True,
-    )
+        argv[3:4] = [str(wrapper), str(ROOT), str(delayed)]
+    output = tmp_path / "broker-output"
+    with output.open("wb") as log:
+        process = subprocess.Popen(argv, stdout=log, stderr=log, start_new_session=True)
     try:
         until(lambda: (directory / "ready.json").exists() or process.poll() is not None)
-        output.flush()
-        assert process.poll() is None, (tmp_path / "broker-output").read_text()
+        assert process.poll() is None, output.read_text(encoding="utf-8")
         spec = candidate.descriptor(directory, cwd=tmp_path, evidence_dir=tmp_path / "calls")
         target = {"provider": spec["provider"], "endpoint_id": spec["endpoint_id"],
                   "thread_id": "fixture-thread",
@@ -112,11 +153,9 @@ def broker(tmp_path, request):
             process.kill()
             process.wait(timeout=2)
             raise AssertionError("owned fixture broker cleanup exceeded deadline")
-        output.close()
         # Fixed workers publish this only after their own descendant was waited.
         for started in directory.glob("work-*/started.json"):
             until(lambda: (started.parent / "finished.json").exists(), timeout=4)
-        socket_home.cleanup()
 
 
 def submit(job, spec=None):
@@ -131,8 +170,19 @@ def observe(operator, ledger, value):
     return operator.observe(value["id"], ledger.target(value)["request_sha256"], ledger.operator, 1)
 
 
+def broker_frame(broker, method, *, actor=None, handle=None):
+    _, ledger, value, _, _, _, _ = broker
+    association = ledger.status()["requests"][value["id"]]["association"]
+    payload = {"schema": "aegis.fixture-process-call/v1", "call_id": "broker-test-call", "method": method,
+               "request": value, "request_sha256": ledger.target(value)["request_sha256"],
+               "actor": ledger.operator if actor is None else actor, "generation": 1,
+               "association": association["value"], "association_sha256": association["sha256"],
+               "provider_handle": handle, "reason": "fixture stop" if method == "cancel" else None}
+    return json.dumps(payload).encode("utf-8") + b"\n"
+
+
 def test_public_fixture_broker_exists():
-    assert module() is not None
+    assert callable(module().descriptor)
 
 
 def test_short_lived_n2_client_exit_preserves_actual_work_and_reconnect(broker):
@@ -163,26 +213,78 @@ def test_short_lived_n2_client_exit_preserves_actual_work_and_reconnect(broker):
     assert done["native_qualified"] is False
 
 
-def test_lost_submitting_client_response_keeps_one_actual_attempt(broker, tmp_path):
-    _, ledger, value, directory, _, spec, _ = broker
+def lost_reply_descriptor(broker, tmp_path):
+    _, _, _, directory, _, spec, _ = broker
     relay = tmp_path / "lost_reply.py"
     relay.write_text(
-        "import sys,json\nsys.path.insert(0, " + repr(str(ROOT / "tools")) + ")\n"
-        "from hierarchy_fixture_broker import call\n"
-        "raw=sys.stdin.buffer.read()\nresult=call(sys.argv[1],raw)\n"
+        "import sys,json\nsys.path.insert(0,sys.argv[1])\n"
+        "from tests.support.hierarchy_fixture_broker import call\n"
+        "raw=sys.stdin.buffer.read(768*1024+1)\nresult=call(sys.argv[2],raw)\n"
         "print('lost external transport reply' if json.loads(raw)['method']=='submit' else json.dumps(result))\n"
     )
-    changed = {**spec, "argv": [sys.executable, "-I", "-B", str(relay), str(directory)]}
-    _, lost = submit(broker, changed)
+    return {**spec, "argv": [sys.executable, "-I", "-B", str(relay), str(ROOT), str(directory)]}
+
+
+def test_lost_submitting_client_response_keeps_one_actual_attempt(broker, tmp_path):
+    candidate, ledger, value, directory, _, spec, _ = broker
+    _, lost = submit(broker, lost_reply_descriptor(broker, tmp_path))
     assert lost["state"] == "unknown" and lost["effect"] == "possible", lost
     assert len(until(lambda: list(directory.glob("work-*/started.json")))) == 1
     from tools.hierarchy_operator import Operator
     current = Operator(ledger.path, spec, evidence_only=True)
     recovered = observe(current, ledger, value)
     assert recovered["provider_state"] in {"running", "passed"}, recovered
+    raw = broker_frame(broker, "submit")
+    replayed = candidate.call(directory, raw)["result"]
+    assert replayed["provider_handle"] == recovered["provider_handle"]
     same = current.submit(value["id"], ledger.target(value)["request_sha256"], ledger.operator, 1, broker[6])
     assert same["intent_id"] == lost["intent_id"]
     assert len(list(directory.glob("work-*/started.json"))) == 1
+
+
+def test_concurrent_transport_replays_keep_the_original_attempt(broker):
+    candidate, _, _, directory, _, _, _ = broker
+    _, first = submit(broker)
+    raw = broker_frame(broker, "submit")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(candidate.call, directory, raw) for _ in range(2)]
+        replayed = [call.result(timeout=3)["result"] for call in calls]
+    assert all(item["provider_handle"] == first["provider_handle"] for item in replayed)
+    assert len(until(lambda: list(directory.glob("work-*/started.json")))) == 1
+    assert len(list(directory.glob("work-*/attempt.json"))) == 1
+
+
+@pytest.mark.parametrize("broker", ["spawn-failure"], indirect=True)
+def test_worker_spawn_failure_consumes_the_attempt_and_refuses_retry(broker):
+    candidate, _, _, directory, _, _, _ = broker
+    _, first = submit(broker)
+    assert first["state"] == "unknown" and first["effect"] == "possible"
+    raw = broker_frame(broker, "submit")
+    for _ in range(2):
+        result = candidate.call(directory, raw)["result"]
+        assert result["provider_state"] == "unknown" and result["quiescent"] is False
+    assert len(list(directory.glob("work-*/attempt.json"))) == 1
+    assert not list(directory.glob("work-*/spawned.json"))
+    assert not list(directory.glob("work-*/started.json"))
+
+
+@pytest.mark.parametrize("method", ["observe", "cancel"])
+def test_broker_checks_current_actor_and_handle_on_retry(broker, method):
+    candidate, _, _, directory, _, _, _ = broker
+    _, first = submit(broker)
+    handle = first["provider_handle"]
+    assert handle is not None
+    wrong = {**handle, "turn_id": "other-turn"}
+    for actor, supplied, code in [("operator-2", handle, "FIXTURE_STALE_ACTOR"),
+                                  (None, wrong, "FIXTURE_HANDLE_MISMATCH")]:
+        for _ in range(2):
+            with pytest.raises(candidate.BrokerError, match="^" + code + "$"):
+                candidate.call(directory, broker_frame(broker, method, actor=actor, handle=supplied))
+    observed = candidate.call(directory, broker_frame(broker, "observe", handle=handle))["result"]
+    assert observed["provider_state"] in {"running", "passed"}
+    match = candidate.call(directory, broker_frame(broker, method, handle=handle))["result"]
+    assert match["provider_handle"] == handle
+    assert len(list(directory.glob("work-*/attempt.json"))) == 1
 
 
 def test_current_owner_cancel_reaps_fixed_descendant(broker):
@@ -207,6 +309,7 @@ def test_cancel_preserves_leader_reservation_across_exit_race(broker):
     operator.cancel(value["id"], ledger.target(value)["request_sha256"], ledger.operator, 1, "owned exit race")
     final = until(lambda: (item if (item := observe(operator, ledger, value))["state"] == "completed" else None), timeout=6)
     assert final["provider_state"] in {"passed", "cancelled"}
+    assert (ledger.tmp / "exit-observed").is_file()
     assert json.loads(next(directory.glob("work-*/finished.json")).read_text())["descendant_reaped"] is True
 
 
@@ -222,10 +325,14 @@ def test_original_deadline_is_not_renewed_by_worker_startup(broker):
     assert finished["descendant_reaped"] is True
 
 
-def test_broker_loss_never_rebinds_or_resubmits_original_association(broker):
+@pytest.mark.parametrize("lost_reply", [False, True], ids=["delivered", "lost"])
+def test_broker_loss_never_rebinds_or_resubmits_original_association(broker, tmp_path, lost_reply):
     candidate, ledger, value, directory, process, _, _ = broker
-    operator, result = submit(broker)
+    operator, result = submit(broker, lost_reply_descriptor(broker, tmp_path) if lost_reply else None)
     original = ledger.status()["requests"][value["id"]]
+    if lost_reply:
+        assert result["state"] == "unknown" and result["effect"] == "possible"
+    until(lambda: list(directory.glob("work-*/started.json")))
     process.kill()
     process.wait(timeout=3)
     unknown = observe(operator, ledger, value)
@@ -233,6 +340,8 @@ def test_broker_loss_never_rebinds_or_resubmits_original_association(broker):
     assert unknown["association_sha256"] == result["association_sha256"]
     replay = operator.submit(value["id"], ledger.target(value)["request_sha256"], ledger.operator, 1, broker[6])
     assert replay["intent_id"] == result["intent_id"]
+    with pytest.raises(candidate.BrokerError, match="^FIXTURE_ENDPOINT_UNAVAILABLE$"):
+        candidate.call(directory, broker_frame(broker, "submit"))
     assert len(list(directory.glob("work-*/started.json"))) == 1
     row = ledger.status()["requests"][value["id"]]
     assert row["intent"] == original["intent"] and row["association"] == original["association"]
@@ -246,8 +355,10 @@ def test_broker_loss_never_rebinds_or_resubmits_original_association(broker):
     (b'NaN\n', "FIXTURE_FRAME_INVALID"),
     (b'\xff\n', "FIXTURE_FRAME_INVALID"),
     (b'{}\n{}\n', "FIXTURE_FRAME_INVALID"),
+    (b'[' * 33 + b'0' + b']' * 33 + b'\n', "FIXTURE_FRAME_INVALID"),
+    (b'1' * 100 + b'\n', "FIXTURE_FRAME_INVALID"),
     (b'x' * (768 * 1024 + 1), "FIXTURE_FRAME_TOO_LARGE"),
-], ids=["empty-object", "duplicate-key", "nan", "invalid-utf8", "multiple-frames", "oversized"])
+], ids=["empty-object", "duplicate-key", "nan", "invalid-utf8", "multiple-frames", "overdeep", "long-atom", "oversized"])
 def test_invalid_public_client_frame_refuses_before_endpoint_access(tmp_path, raw, code):
     candidate = module()
     with pytest.raises(candidate.BrokerError, match="^" + code + "$"):
@@ -255,7 +366,20 @@ def test_invalid_public_client_frame_refuses_before_endpoint_access(tmp_path, ra
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("seconds", [True, 0, -1, float("inf"), 31])
+def test_multiline_association_thread_refuses_before_endpoint_access(tmp_path):
+    candidate = module()
+    payload = {"schema": "aegis.fixture-process-call/v1", "call_id": "test-call", "method": "submit",
+               "actor": "operator-1", "generation": 1, "request": {"id": "broker-work", "source": {}},
+               "request_sha256": "a" * 64, "association": {"thread_id": "first\nsecond"},
+               "association_sha256": "b" * 64, "provider_handle": None, "reason": None}
+    raw = json.dumps(payload).encode("utf-8") + b"\n"
+    with pytest.raises(candidate.BrokerError, match="^FIXTURE_FRAME_INVALID$"):
+        candidate.call(tmp_path / "missing", raw)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("seconds", [True, 0, -1, float("inf"), 31, 10**400],
+                         ids=["bool", "zero", "negative", "infinite", "over-duration", "large-int"])
 def test_invalid_duration_refuses_before_creating_endpoint(tmp_path, seconds):
     candidate = module()
     with pytest.raises(candidate.BrokerError, match="^FIXTURE_INVALID_CONFIG$"):
@@ -263,20 +387,22 @@ def test_invalid_duration_refuses_before_creating_endpoint(tmp_path, seconds):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_missing_endpoint_has_exact_public_error_and_no_files(tmp_path):
-    candidate = module()
+def test_missing_endpoint_has_exact_public_error_and_no_files(tmp_path, supported_broker):
+    candidate = supported_broker
     with pytest.raises(candidate.BrokerError, match="^FIXTURE_ENDPOINT_UNAVAILABLE$"):
         candidate.descriptor(tmp_path / "missing", cwd=tmp_path, evidence_dir=tmp_path / "calls")
     assert list(tmp_path.iterdir()) == []
 
 
-def test_symlink_ready_file_has_closed_public_error_without_reading_target(tmp_path):
-    candidate = module()
+def test_symlink_ready_file_has_closed_public_error_without_reading_target(tmp_path, supported_broker):
+    from conftest import symlink_or_skip
+
+    candidate = supported_broker
     directory = tmp_path / "endpoint"
     directory.mkdir()
     target = tmp_path / "foreign.json"
     target.write_bytes(b'{"untrusted":"fixture target"}\n')
-    (directory / "ready.json").symlink_to(target)
+    symlink_or_skip(target, directory / "ready.json")
     before = target.read_bytes()
     with pytest.raises(candidate.BrokerError, match="^FIXTURE_INVALID_CONFIG$"):
         candidate.descriptor(directory, cwd=tmp_path, evidence_dir=tmp_path / "calls")
@@ -284,12 +410,107 @@ def test_symlink_ready_file_has_closed_public_error_without_reading_target(tmp_p
     assert not (tmp_path / "calls").exists()
 
 
-def test_unsupported_host_refuses_explicitly_without_endpoint(tmp_path, monkeypatch):
+def test_descriptor_rejects_ready_path_ancestor_swap_and_can_retry(tmp_path, supported_broker, monkeypatch):
+    from conftest import symlink_or_skip
+
+    candidate = supported_broker
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir()
+    ready = {"schema": "aegis.fixture-broker-ready/v1", "provider": "fixture-broker", "endpoint_id": "fixture-test",
+             "socket": "broker.sock", "lifecycle_root": str(tmp_path), "pid": 1, "native_qualified": False}
+    (endpoint / "ready.json").write_text(json.dumps(ready) + "\n", encoding="utf-8")
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "ready.json").write_text(json.dumps({**ready, "endpoint_id": "foreign"}) + "\n", encoding="utf-8")
+    original = candidate.read_file
+    parked = tmp_path / "parked"
+
+    def swap_ancestor(path):
+        endpoint.rename(parked)
+        symlink_or_skip(foreign, endpoint, target_is_directory=True)
+        return original(path)
+
+    monkeypatch.setattr(broker_module, "read_file", swap_ancestor)
+    with pytest.raises(candidate.BrokerError, match="^FIXTURE_INVALID_CONFIG$"):
+        candidate.descriptor(endpoint, cwd=tmp_path, evidence_dir=tmp_path / "calls")
+    monkeypatch.setattr(broker_module, "read_file", original)
+    endpoint.unlink()
+    parked.rename(endpoint)
+    descriptor = candidate.descriptor(endpoint, cwd=tmp_path, evidence_dir=tmp_path / "calls")
+    assert descriptor["endpoint_id"] == "fixture-test"
+    assert descriptor["argv"][3] == str(TOOL)
+    with pytest.raises(candidate.BrokerError, match="^FIXTURE_INVALID_CONFIG$"):
+        candidate.descriptor(endpoint, cwd=tmp_path / "missing", evidence_dir=tmp_path / "calls")
+    assert not (tmp_path / "calls").exists()
+
+
+def test_invalid_cli_argument_prints_only_closed_code(tmp_path):
+    result = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "serve", "untrusted\ninput"],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert (result.returncode, result.stdout, result.stderr) == (2, "", "FIXTURE_INVALID_CONFIG\n")
+
+
+@pytest.mark.parametrize("probe", ["descriptor", "os-name", "process"])
+def test_unsupported_host_refuses_explicitly_without_endpoint(tmp_path, monkeypatch, probe):
     candidate = module()
-    monkeypatch.delattr(os, "waitid", raising=False)
+    if probe == "descriptor":
+        monkeypatch.setattr(broker_module, "descriptor_supported", lambda: False)
+    elif probe == "process":
+        monkeypatch.setattr(broker_module, "process_supported", lambda: False)
+    else:
+        # Install an owned namespace before changing the process capability.
+        monkeypatch.setattr(broker_module, "os", SimpleNamespace(name=os.name))
+        monkeypatch.setattr(broker_module.os, "name", "unsupported")
+    with pytest.raises(candidate.BrokerError) as error:
+        candidate.supported()
+    assert error.value.code == "FIXTURE_UNSUPPORTED_HOST"
     with pytest.raises(candidate.BrokerError, match="^fixture broker requires POSIX waitid WNOWAIT$") as error:
         candidate.serve(tmp_path / "new", tmp_path / "missing", work_seconds=1, lifetime_seconds=2)
     assert error.value.code == "FIXTURE_UNSUPPORTED_HOST"
+    with pytest.raises(candidate.BrokerError) as error:
+        candidate.descriptor(tmp_path / "missing", cwd=tmp_path, evidence_dir=tmp_path / "calls")
+    assert error.value.code == "FIXTURE_UNSUPPORTED_HOST"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("include_follow", [False, True], ids=["missing-api", "missing-stat"])
+def test_supported_requires_nofollow_stat(supported_broker, monkeypatch, include_follow):
+    capabilities = SimpleNamespace(name=os.name, waitid=os.waitid, P_PID=os.P_PID, WEXITED=os.WEXITED,
+                                   WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT, stat=os.stat)
+    if include_follow:
+        capabilities.supports_follow_symlinks = set()
+    monkeypatch.setattr(broker_module, "os", capabilities)
+    with pytest.raises(supported_broker.BrokerError) as error:
+        supported_broker.supported()
+    assert error.value.code == "FIXTURE_UNSUPPORTED_HOST"
+
+
+@pytest.mark.parametrize("reason, code", [("unsupported", "FIXTURE_UNSUPPORTED_HOST"),
+                                         ("io", "FIXTURE_ENDPOINT_UNAVAILABLE")])
+def test_descriptor_maps_confined_read_refusal(tmp_path, supported_broker, monkeypatch, reason, code):
+    def refuse_read(_path):
+        raise broker_module.ConfinedFileError(reason)
+
+    monkeypatch.setattr(broker_module, "read_file", refuse_read)
+    with pytest.raises(supported_broker.BrokerError) as error:
+        supported_broker.descriptor(tmp_path / "endpoint", cwd=tmp_path, evidence_dir=tmp_path / "calls")
+    assert error.value.code == code
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("reason, code", [("unsupported", "FIXTURE_UNSUPPORTED_HOST"),
+                                         ("io", "FIXTURE_INVALID_CONFIG")])
+def test_serve_maps_confined_setup_refusal(tmp_path, supported_broker, monkeypatch, reason, code):
+    def refuse_setup(root, parts):
+        assert (root, parts) == (tmp_path, ("policy.json",))
+        raise broker_module.ConfinedFileError(reason)
+
+    monkeypatch.setattr(broker_module, "confined_file", refuse_setup)
+    # The ledger probe refuses before any endpoint I/O. Keep the socket spelling
+    # independent of the runner's temporary path length.
+    with pytest.raises(supported_broker.BrokerError) as error:
+        supported_broker.serve(Path("/fixture-broker"), tmp_path, work_seconds=1, lifetime_seconds=2)
+    assert error.value.code == code
     assert list(tmp_path.iterdir()) == []
 
 
@@ -376,7 +597,7 @@ def test_public_unsupported_serve_and_cli_preserve_inputs(tmp_path, monkeypatch,
     else:
         command = [sys.executable, "-I", "-B", "-c",
                    "import sys; sys.path.insert(0, sys.argv[1]); from types import SimpleNamespace; "
-                   "from tools import hierarchy_fixture_broker as candidate; "
+                   "from tests.support import hierarchy_fixture_broker as candidate; "
                    "missing=sys.argv[2]; name='socket' if missing=='AF_UNIX' else 'os'; "
                    "values=vars(getattr(candidate,name)).copy(); "
                    "values.update(name='unsupported') if missing=='name' else values.pop(missing,None); "

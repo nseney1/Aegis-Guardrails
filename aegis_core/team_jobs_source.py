@@ -27,6 +27,7 @@ from aegis_core.storage_confined import (
 )
 from aegis_core.team_jobs_witness_config import (
     MAX_CONFIG as _MAX_CONFIG,
+    OBJECT_READ_PIN_KEYS as _OBJECT_READ_PIN_KEYS,
     TRANSPORT_PINS as _TRANSPORT_PINS,
     apply_owner_policy,
 )
@@ -739,7 +740,9 @@ class JobSource:
         if projection is not None:
             env = apply_owner_policy(env, projection, require=_require,
                                      read_rows=partial(self._witness_config_rows, checkout, deadline))
-        _require(all(env.get(key) == value for key, value in _TRANSPORT_PINS[:3]), "invalid_input")
+        transport_pins = dict(_TRANSPORT_PINS)
+        _require(all(key in transport_pins and env.get(key) == transport_pins[key]
+                     for key in _OBJECT_READ_PIN_KEYS), "invalid_input")
         return env
 
     def _read(self, checkout, *arguments, planned=None, env=None, timeout=_READ_SECONDS, deadline=None,
@@ -828,19 +831,16 @@ class JobSource:
             record["git_stub"] = True
         return record
 
-    def _submodules(self, checkout, revisions, planned, deadline, *, preflight=False):
+    def _submodules(self, checkout, revisions, planned, deadline):
         reads = [("ls-files", "--stage", "-z")]
         reads.extend(("ls-tree", "-r", "-z", "--full-tree", revision) for revision in revisions)
         for args in reads:
-            if preflight:
-                code, raw = self._read(checkout, *args, planned=planned, deadline=deadline)
-            else:
-                code, raw = self._read(checkout, *args, planned=planned, timeout=_clock(deadline))
+            code, raw = self._read(checkout, *args, planned=planned, deadline=deadline)
             _require(code == 0, "git_failed")
             for row in _rows(raw):
-                if preflight:
-                    _clock(deadline)
+                _clock(deadline)
                 _require(not row.startswith(b"160000 "), "submodule")
+            _clock(deadline)
 
     def _status(self, checkout, view, planned, deadline, projection):
         _require(view is None or type(view) is dict and len(view) <= 64, "invalid_input")
@@ -960,16 +960,22 @@ class JobSource:
         bases = _merge_bases(code, raw, len(merge), deadline)
         _clock(deadline)
         _require(merge not in bases, "merge_contained")
-        self._submodules(checkout, (commit, merge), planned, deadline, preflight=True)
+        self._submodules(checkout, (commit, merge), planned, deadline)
         changed = set()
-        for base in bases:
-            for side in (commit, merge):
+        # Deduplicate comparisons after validating all topology rows.
+        sides = tuple(dict.fromkeys((commit, merge)))
+        for base in dict.fromkeys(bases):
+            for side in sides:
+                if base == side:
+                    continue
                 code, raw = self._read(checkout, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
                                        base, side, planned=planned, deadline=deadline)
                 _require(code == 0, "git_failed")
                 for name in _rows(raw, _MAX_PATH):
                     _clock(deadline)
-                    _require(len(changed) < _MAX_ENTRIES or name in changed, "git_output_limit")
+                    if name in changed:
+                        continue
+                    _require(len(changed) < _MAX_ENTRIES, "git_output_limit")
                     _parts(name, "invalid_path")
                     changed.add(name)
         _clock(deadline)

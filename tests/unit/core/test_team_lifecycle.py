@@ -135,8 +135,6 @@ def test_policy_refusals_name_only_fixed_field(core, field):
 
 def test_continuation_refusals_serialize_closed_causes_and_fixed_advice(core):
     exercise_authority_advice(core)
-    exercise_prerequisite_advice(core)
-    exercise_superseded_prerequisite_advice(core)
     exercise_plan_advice(core)
     exercise_succession_advice(core)
 
@@ -318,7 +316,7 @@ def record_passed_continuation(record, p, value):
     return result["sha256"]
 
 
-def exercise_prerequisite_advice(core):
+def test_prerequisite_requires_accepted_delivery_and_completion(core):
     p = policy()
     state, record, refuse = continuation_reducer(core, p)
     prior = continuation_request("prior-work")
@@ -379,7 +377,8 @@ def prepare_prerequisite_dependent(core, p, state, record, value, small_change):
     return "admit", {"source": SOURCE, "gates": {gate: p["authority"] for gate in legacy.GATES}}
 
 
-def exercise_superseded_prerequisite_advice(core):
+@pytest.mark.parametrize("small_change", [False, True], ids=["ordinary", "small-change"])
+def test_superseded_prerequisite_requires_a_corrected_request(core, small_change):
     p = policy()
     evidence = p["authority"]
     missing = "prerequisite lacks accepted delivery"
@@ -389,55 +388,54 @@ def exercise_superseded_prerequisite_advice(core):
         "Publish a fresh dependent request with corrected prerequisites and register a fresh plan where applicable, "
         "then obtain approval. If corrected prerequisites need an owner decision, record a hold and escalate to the owner."
     )
-    for small_change in (False, True):
-        state, record, refuse = continuation_reducer(core, p)
-        prior = continuation_request("prior-work")
-        successor = continuation_request("successor-work")
-        record("publish", request=raw(prior))
-        record("disposition", value=prior, status="FINAL",
-               resolution={"kind": "next", "request": raw(successor), "evidence": evidence})
-        refuse("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
+    state, record, refuse = continuation_reducer(core, p)
+    prior = continuation_request("prior-work")
+    successor = continuation_request("successor-work")
+    record("publish", request=raw(prior))
+    record("disposition", value=prior, status="FINAL",
+           resolution={"kind": "next", "request": raw(successor), "evidence": evidence})
+    refuse("disposition", value=prior, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
 
-        dependent = continuation_request("dependent", prerequisites=["prior-work"])
-        kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
-        answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
-        assert answer["next_action"] == recovery_advice
-        replacement = continuation_request("fresh-dependent", prerequisites=["successor-work"])
-        fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
-        answer = refuse(fresh_kind, "operator-1", value=replacement, cause=missing, **fresh_arguments)
-        assert answer["next_action"] == completion_advice
+    dependent = continuation_request("dependent", prerequisites=["prior-work"])
+    kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
+    answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
+    assert answer["next_action"] == recovery_advice
+    replacement = continuation_request("fresh-dependent", prerequisites=["successor-work"])
+    fresh_kind, fresh_arguments = prepare_prerequisite_dependent(core, p, state, record, replacement, small_change)
+    answer = refuse(fresh_kind, "operator-1", value=replacement, cause=missing, **fresh_arguments)
+    assert answer["next_action"] == completion_advice
 
-        record_authority_decision(record, successor)
-        admit_continuation(record, p, successor)
-        record("intent", "operator-1", value=successor, intent_id="attempt")
-        record("start", "operator-1", value=successor, intent_id="attempt")
-        result_sha = record_passed_continuation(record, p, successor)
-        record("review", "reviewer-1", value=successor, source=SOURCE, result_sha256=result_sha,
-               verdict="accept", evidence=evidence)
-        record("delivery", value=successor, evidence=evidence)
-        record("disposition", value=successor, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
+    record_authority_decision(record, successor)
+    admit_continuation(record, p, successor)
+    record("intent", "operator-1", value=successor, intent_id="attempt")
+    record("start", "operator-1", value=successor, intent_id="attempt")
+    result_sha = record_passed_continuation(record, p, successor)
+    record("review", "reviewer-1", value=successor, source=SOURCE, result_sha256=result_sha,
+           verdict="accept", evidence=evidence)
+    record("delivery", value=successor, evidence=evidence)
+    record("disposition", value=successor, status="FINAL", resolution={"kind": "complete", "evidence": evidence})
 
-        refuse("publish", request=raw({**dependent, "prerequisites": ["successor-work"]}))
-        answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
-        assert answer["next_action"] == recovery_advice
-        record(fresh_kind, "operator-1", value=replacement, **fresh_arguments)
-        fresh = state["requests"]["fresh-dependent"]
-        admission = fresh["small_change"]["admission"] if small_change else fresh["admission"]
-        assert admission["actor"] == "operator-1"
-        assert state["requests"]["dependent"]["request"]["prerequisites"] == ["prior-work"]
+    refuse("publish", request=raw({**dependent, "prerequisites": ["successor-work"]}))
+    answer = refuse(kind, "operator-1", value=dependent, cause=superseded, **arguments)
+    assert answer["next_action"] == recovery_advice
+    record(fresh_kind, "operator-1", value=replacement, **fresh_arguments)
+    fresh = state["requests"]["fresh-dependent"]
+    admission = fresh["small_change"]["admission"] if small_change else fresh["admission"]
+    assert admission["actor"] == "operator-1"
+    assert state["requests"]["dependent"]["request"]["prerequisites"] == ["prior-work"]
 
-        held = continuation_request("held-dependent", prerequisites=["unrecorded-work", "prior-work"])
-        hold_kind, hold_arguments = prepare_prerequisite_dependent(core, p, state, record, held, small_change)
-        answer = refuse(hold_kind, "operator-1", value=held, cause=superseded, **hold_arguments)
-        assert answer["next_action"] == recovery_advice
-        resolution = {"kind": "blocked", "owner": held["owner"], "next_decision": held["next_decision"],
-                      "condition": "owner decision on corrected prerequisites required", "evidence": evidence}
-        record("disposition", value=held, status="HOLD", resolution=resolution)
-        assert state["requests"]["held-dependent"]["resolution"] == resolution
-        refuse("intent", "operator-1", value=held, intent_id="held-attempt")
+    held = continuation_request("held-dependent", prerequisites=["unrecorded-work", "prior-work"])
+    hold_kind, hold_arguments = prepare_prerequisite_dependent(core, p, state, record, held, small_change)
+    answer = refuse(hold_kind, "operator-1", value=held, cause=superseded, **hold_arguments)
+    assert answer["next_action"] == recovery_advice
+    resolution = {"kind": "blocked", "owner": held["owner"], "next_decision": held["next_decision"],
+                  "condition": "owner decision on corrected prerequisites required", "evidence": evidence}
+    record("disposition", value=held, status="HOLD", resolution=resolution)
+    assert state["requests"]["held-dependent"]["resolution"] == resolution
+    refuse("intent", "operator-1", value=held, intent_id="held-attempt")
 
 
-def exercise_uncompletable_prerequisite(core, small_change, failed, both_admissions):
+def exercise_uncompletable_prerequisite(core, small_change, failed, *, before_admission=None):
     p = policy()
     evidence = p["authority"]
     state, record, refuse = continuation_reducer(core, p)
@@ -467,7 +465,8 @@ def exercise_uncompletable_prerequisite(core, small_change, failed, both_admissi
 
     dependent = continuation_request("dependent", prerequisites=["missing-work", "prior-work"])
     kind, arguments = prepare_prerequisite_dependent(core, p, state, record, dependent, small_change)
-    both_admissions.wait(timeout=10)
+    if before_admission is not None:
+        before_admission()
     answer = refuse(kind, "operator-1", value=dependent, cause="prerequisite cannot complete", **arguments)
     assert answer["next_action"] == (
         "If canonical succession is available, record a successor for each prerequisite that cannot complete, "
@@ -506,13 +505,18 @@ def exercise_uncompletable_prerequisite(core, small_change, failed, both_admissi
     assert admission["actor"] == "operator-1"
 
 
-def test_uncompletable_prerequisite_advice_and_corrected_retry(core):
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = []
-        for failed in (True, False):
-            both_admissions = Barrier(2)
-            futures.extend(pool.submit(exercise_uncompletable_prerequisite, core, small_change, failed, both_admissions)
-                           for small_change in (False, True))
+@pytest.mark.parametrize("small_change", [False, True], ids=["ordinary", "small-change"])
+@pytest.mark.parametrize("failed", [True, False], ids=["failed", "blocked"])
+def test_uncompletable_prerequisite_advice_and_corrected_retry(core, small_change, failed):
+    exercise_uncompletable_prerequisite(core, small_change, failed)
+
+
+@pytest.mark.parametrize("failed", [True, False], ids=["failed", "blocked"])
+def test_uncompletable_prerequisite_admissions_overlap(core, failed):
+    both_admissions = Barrier(2, timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(exercise_uncompletable_prerequisite, core, small_change, failed,
+                               before_admission=both_admissions.wait) for small_change in (False, True)]
         for future in futures:
             future.result(timeout=20)
 
@@ -966,6 +970,7 @@ def test_protected_decision_parity_and_recovery(decision, monkeypatch):
     reader, writer, invocation, command, hooks = decision
     first = writer.commit_decision(invocation, command)
     assert first["state"] == "recorded"
+    assert (first["code"], first["reason"]) == (None, "canonical decision recorded")
     recovered = writer.commit_decision(invocation, command)
     assert recovered["state"] == "recovered"
     assert recovered == legacy._decision_result(command, "recovered", receipt=first["receipt"])
@@ -975,6 +980,45 @@ def test_protected_decision_parity_and_recovery(decision, monkeypatch):
     assert result["reason"] and result["next_action"]
     assert reader.load() == before
     assert writer.commit_decision(invocation, command) == recovered
+
+
+def test_protected_decision_envelopes_match_public_contract(decision):
+    reader, writer, invocation, command, hooks = decision
+    before = lifecycle_bytes(reader.root)
+    base = {"schema": "aegis.protected-decision-commit/v1", "native_qualified": False,
+            "event_id": "approval", "request_id": command["request_id"],
+            "request_sha256": command["request_sha256"]}
+    negative = dict(base, receipt=None, next_action="Reconcile original canonical evidence before retrying.")
+    malformed = dict(command, request_id="not a valid id")
+    assert writer.commit_decision(invocation, malformed) == dict(
+        negative, request_id=None, state="refused", effect="none",
+        code="INVALID_DECISION_INPUT", reason="invalid decision command",
+    )
+
+    def unknown(*args):
+        raise host_module.HostAuthorityError("PROVIDER_OUTCOME_UNKNOWN", "private host detail")
+
+    hooks.append(unknown)
+    assert writer.commit_decision(invocation, command) == dict(
+        negative, state="unknown", effect="possible", code="PUBLICATION_UNKNOWN",
+        reason="canonical decision publication is unresolved",
+    )
+    hooks.clear()
+    assert lifecycle_bytes(reader.root) == before
+
+    recorded = writer.commit_decision(invocation, command)
+    receipt = reader.load()[1]["receipts"]["approval"]
+    success = dict(base, code=None, receipt={
+        "event_id": "approval", "sequence": 2,
+        "event_sha256": receipt["event_sha256"], "execution_enabled": False,
+    })
+    assert recorded == dict(success, state="recorded", effect="canonical_decision",
+                            reason="canonical decision recorded")
+    after = lifecycle_bytes(reader.root)
+    assert writer.commit_decision(invocation, command) == dict(
+        success, state="recovered", effect="none", reason="original canonical receipt recovered",
+    )
+    assert lifecycle_bytes(reader.root) == after
 
 
 def test_protected_target_changed_preserves_records_and_retry(decision, core, monkeypatch):
@@ -995,6 +1039,7 @@ def test_protected_target_changed_preserves_records_and_retry(decision, core, mo
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert {p.name: p.read_bytes() for p in original.iterdir()} == before
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original_publish)
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
@@ -1010,6 +1055,7 @@ def test_policy_change_during_guard_refuses_publication(decision, monkeypatch):
     result = writer.commit_decision(invocation, command)
     assert result["state"] == "refused"
     assert result["code"] == "target_changed"
+    assert result["reason"] == "canonical target changed before publication"
     assert len(list((reader.root / "events").iterdir())) == 1
     original.write_bytes(saved)
     hooks.clear()
@@ -1181,6 +1227,28 @@ def bootstrap(journal, core):
     return runtime, reservations, Guard(), port, enrollment, box
 
 
+@pytest.mark.parametrize(("code", "reason"), [
+    pytest.param("HOST_AUTHORITY_REFUSED", "current protected host authority is required", id="host-authority"),
+    pytest.param("PLAN_MISMATCH", "protected bootstrap plan does not match", id="plan-mismatch"),
+])
+def test_enrollment_refuses_mismatched_authority_or_plan(bootstrap, code, reason):
+    runtime, reservations, _, _, enrollment, box = bootstrap
+    supplied_runtime, supplied_plan = runtime, runtime.approved_plan_ref
+    if code == "HOST_AUTHORITY_REFUSED":
+        supplied_runtime = copy.copy(runtime)
+    else:
+        supplied_plan = {**supplied_plan, "sha256": "e" * 64}
+
+    with pytest.raises(writers_module.CanonicalGenesisError) as caught:
+        enrollment.initialize_reserved_genesis(supplied_runtime, reservations, supplied_plan)
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (code, reason)
+    assert not runtime.canonical_root.exists()
+
+    enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+    assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 1
+
+
 def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypatch):
     runtime, reservations, guard, port, enrollment, box = bootstrap
     writers = importlib.import_module("aegis_core.team_lifecycle_writers")
@@ -1195,6 +1263,10 @@ def test_protected_genesis_and_initial_recovery_parity(bootstrap, core, monkeypa
         enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
     assert caught.value.code == "ROOT_ALREADY_EXISTS"
     assert caught.value.as_dict()["effect"] == "none"
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "ROOT_ALREADY_EXISTS", "protected canonical root already exists",
+    )
     writer = writers.ProtectedCanonicalBootstrapWriter(original_root, mailbox=box, host_authority=port, clock=lambda: NOW)
     first = writer.commit_initial_creation(guard, reservations[0])
     assert first["state"] == "recorded"
@@ -1319,6 +1391,8 @@ def test_protected_generator_body_refusals(protected_refusal_case, monkeypatch, 
         case.unknown if case.kind == "decision" else "CANONICAL_INVALID")
     assert answer["code"] == expected
     assert answer["state"] == ("unknown" if expected == case.unknown else "refused")
+    if expected == "too_large":
+        assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert "untrusted" not in json.dumps(answer)
     assert lifecycle_bytes(case.reader.root) == before
     assert case.call()["state"] == "recorded"
@@ -1553,6 +1627,11 @@ def test_enrollment_transaction_failure_preserves_unknown_root(bootstrap, monkey
     monkeypatch.setattr(store_module.Store, "read", original)
     assert (caught.value.code, caught.value.state, caught.value.effect) == (
         "GENESIS_PUBLICATION_UNKNOWN", "unknown", "possible")
+    refusal = caught.value.as_dict()
+    assert (refusal["code"], refusal["reason"]) == (
+        "GENESIS_PUBLICATION_UNKNOWN",
+        "canonical genesis may have been published; retain the original root and reservations",
+    )
     assert "untrusted" not in json.dumps(caught.value.as_dict())
     before = lifecycle_bytes(runtime.canonical_root)
     assert writers_module.Lifecycle(runtime.canonical_root, mailbox=box).load()[1]["sequence"] == 0
@@ -1683,6 +1762,7 @@ def test_decision_preflight_size_refusal_has_no_effect(decision, monkeypatch):
     monkeypatch.setattr(writers_module.Lifecycle, "publish", original)
     assert entered == [2]
     assert (answer["state"], answer["code"], answer["effect"]) == ("refused", "too_large", "none")
+    assert answer["reason"] == "canonical lifecycle capacity exceeded"
     assert lifecycle_bytes(reader.root) == before
     assert writer.commit_decision(invocation, command)["state"] == "recorded"
 
@@ -1859,6 +1939,57 @@ def test_moved_lifecycle_schema_names_keep_original_objects(core):
     assert core.SMALL_CHANGE_PLAN is schema_module.SMALL_CHANGE_PLAN
     assert core.UINT64 is schema_module.UINT64
     assert core.ZERO is schema_module.ZERO
+
+
+def test_shared_lifecycle_permissions_are_immutable(core):
+    permissions = core.PERMISSIONS
+    assert permissions is schema_module.PERMISSIONS
+    assert permissions == legacy.PERMISSIONS
+    assert permissions["succeed"] is core.ROLES is schema_module.ROLES
+    assert core.OPTIONAL_ROLES is schema_module.OPTIONAL_ROLES
+    assert core.ROLES == legacy.ROLES
+    assert core.OPTIONAL_ROLES == legacy.OPTIONAL_ROLES
+
+    start = Barrier(2, timeout=5)
+
+    def check_admission():
+        p = policy()
+        state = core.initial_state(p)
+        expected = legacy.initial_state(p)
+        denied = event("publish", "operator-1", request=raw(request()))
+        allowed = event("publish", request=raw(request()))
+        start.wait()
+        for _ in range(2):
+            with pytest.raises(core.LifecycleRefusal, match="^lifecycle refused: invalid_record$") as caught:
+                core.reduce_event(p, state, denied, NOW)
+            assert caught.value.code == "invalid_record"
+            assert state == expected
+        assert core.reduce_event(p, state, allowed, NOW) == legacy.reduce_event(p, expected, allowed, NOW)
+        assert state == expected
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        admission = pool.submit(check_admission)
+        start.wait()
+        original = permissions["publish"]
+        try:
+            with pytest.raises(TypeError):
+                permissions["publish"] = {"operator"}
+        finally:
+            if permissions["publish"] is not original:
+                permissions["publish"] = original
+
+        for roles in (*schema_module.PERMISSIONS.values(), schema_module.OPTIONAL_ROLES):
+            assert "temporary-role" not in roles
+            try:
+                with pytest.raises(AttributeError, match="has no attribute 'add'"):
+                    roles.add("temporary-role")
+            finally:
+                if "temporary-role" in roles:
+                    roles.remove("temporary-role")
+        admission.result(timeout=5)
+
+    assert permissions == legacy.PERMISSIONS
+    assert core.OPTIONAL_ROLES == legacy.OPTIONAL_ROLES
 
 
 def test_schema_labels_remain_valid_actor_and_request_identifiers(core):
@@ -2097,6 +2228,10 @@ def test_generated_state_sequences(decision, core, monkeypatch, budget, pytest_r
         with pytest.raises(writers_module.CanonicalGenesisError) as caught:
             enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
         assert caught.value.code == "POLICY_INVALID" and not runtime.canonical_root.exists()
+        refusal = caught.value.as_dict()
+        assert (refusal["code"], refusal["reason"]) == (
+            "POLICY_INVALID", "protected bootstrap evidence is invalid",
+        )
         runtime.accepted_plan = original
         for reservation, witness in zip(reservations, witnesses):
             reservation.witness = witness

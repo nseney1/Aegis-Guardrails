@@ -11,15 +11,25 @@ credit.
 Use the absolute path to the Python interpreter that has the reviewed Aegis
 wheel installed. Run it with `-I` to isolate imports from the current directory
 and Python environment settings. Substitute your interpreter path in these
-examples. On Windows, use the corresponding absolute `Scripts/python.exe` path.
+examples. In PowerShell, use `&` to invoke the quoted `Scripts\python.exe` path.
+
+POSIX shell
 
 ```sh
 "/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication prepare --help
 "/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication verify --help
 ```
 
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication prepare --help
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication verify --help
+```
+
 Both commands take the registered manager config path and the owner-pinned
-SHA-256 digest of its exact bytes.
+SHA-256 digest of its exact bytes. In the PowerShell recipes, set the referenced
+`$env:` variables in the current PowerShell session before running the command.
 
 ## Prepare and sign a review
 
@@ -51,10 +61,20 @@ An acknowledgement, self-reported result or evidence reference from the manager
 does not establish either. The evidence digest commits to the reviewed bytes.
 The command does not fetch evidence or infer whether it is relevant.
 
+POSIX shell
+
 ```sh
 "/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication prepare \
   --config "$MANAGER_CONFIG" --config-digest "$MANAGER_CONFIG_SHA256" \
   --manifest "$REVIEWED_MANIFEST_COMMIT"
+```
+
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication prepare `
+  --config "$env:MANAGER_CONFIG" --config-digest "$env:MANAGER_CONFIG_SHA256" `
+  --manifest "$env:REVIEWED_MANIFEST_COMMIT"
 ```
 
 The result contains the signing statement, its digest and a required trailer.
@@ -79,10 +99,20 @@ previous schema require fresh owner review and signing with a checkpoint.
 
 ## Rebuild the projection
 
+POSIX shell
+
 ```sh
 "/absolute/path/to/reviewed-venv/bin/python" -I -m aegis_cli.manager_adjudication verify \
   --config "$MANAGER_CONFIG" --config-digest "$MANAGER_CONFIG_SHA256" \
   --anchor "$ACCEPTED_ADJUDICATION_COMMIT"
+```
+
+PowerShell
+
+```powershell
+& 'C:\Aegis Review\reviewed-venv\Scripts\python.exe' -I -m aegis_cli.manager_adjudication verify `
+  --config "$env:MANAGER_CONFIG" --config-digest "$env:MANAGER_CONFIG_SHA256" `
+  --anchor "$env:ACCEPTED_ADJUDICATION_COMMIT"
 ```
 
 The command rebuilds the `aegis.manager-fitness/v2` projection from one validated
