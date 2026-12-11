@@ -3,11 +3,13 @@
 All tests use tmp_path to avoid touching the real filesystem.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import errno
 import json
 import os
 import re
+from threading import Barrier
 
 import pytest
 
@@ -186,6 +188,67 @@ def test_status_prefers_the_whole_check_deadline_over_an_earlier_suite_timeout(w
     assert result["next_action"].startswith("Investigate why the whole-check test deadline expired.")
     assert "private-runner-detail" not in result["next_action"]
     assert result["next_action"] in _witness_status(repo, capsys)
+
+
+def test_check_and_status_reuse_one_assessment_per_suite(witness_receipt):
+    from aegis_core import credit, witness_status
+    from aegis_core.telemetry_engine import ledger
+
+    class ObservedSuite(dict):
+        assessments = 0
+
+        def get(self, key, default=None):
+            if key == "timed_out":
+                self.assessments += 1
+            return super().get(key, default)
+
+    repo, check = witness_receipt
+    projection = credit.CreditProjection((), ())
+    runner_error = "tests_runner_error"
+    incomplete = "tests_incomplete"
+    nonzero = {"exit": 5, "evidence": False}
+    timeout = {"timed_out": True, "complete": False, "evidence": False}
+    rerun = " Run `aegis check --record --tests --base <base-ref>` against the intended diff."
+    cases = [
+        ({"ts": nonzero}, runner_error, "Resolve the TS/JS test runner's nonzero exit (exit code 5)."),
+        ({"go": dict(nonzero, exit=2), "ts": nonzero}, runner_error,
+         "Resolve the Go test runner's nonzero exit (exit code 2)."),
+        ({"go": timeout}, incomplete, "Investigate the Go test suite timeout and review the runner's time budget."),
+        ({"go": timeout, "ts": dict(timeout, incomplete_errors=["deadline_exceeded"])}, incomplete,
+         "Investigate why the whole-check test deadline expired."),
+        ({"go": {"complete": False}}, incomplete,
+         "Configure a runner that produces a complete test report with passing tests."),
+        ({"ts": dict(nonzero, language="unknown\nRust")}, runner_error, "Resolve the test runner's nonzero exit."),
+    ]
+
+    def qualify(surface, row, overlap):
+        suites = [ObservedSuite(suite) for suite in row["tests"]["languages"]]
+        observed = dict(row, tests=dict(row["tests"], languages=suites))
+        overlap.wait()
+        if surface == "check":
+            qualification = witness_status.check_qualification(
+                repo.root, "recorded", observed, project_snapshot=None, approval_lookup=None)
+        else:
+            view = ledger.LedgerView([], raw_rows=(observed,))
+            qualification = witness_status.status_qualification(
+                repo.root, view, projection, approval_lookup=None, passing_check=credit.passing_check, landed=None)
+        return qualification, [suite.assessments for suite in suites]
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for index, (updates, code, advice) in enumerate(cases + cases[:1]):
+            suites = [_passing_suite(language) for language in ("python", "go", "rust", "ts")]
+            for suite in suites:
+                suite.update(updates.get(suite["language"], {}))
+            row = dict(check, id=f"{index:016x}", passed=False,
+                       tests={"exit": 5, "passed": len(suites), "languages": suites})
+            ledger.append_rows(repo.root, [row])
+            overlap = Barrier(2, timeout=10)
+            results = [workers.submit(qualify, surface, row, overlap) for surface in ("check", "status")]
+            for result in results:
+                qualification, counts = result.result(timeout=15)
+                assert qualification == {"check": row["id"], "tree": row["tree"], "code": code,
+                                         "next_action": advice + rerun}
+                assert counts == [1] * len(suites)
 
 
 def test_status_rechecks_tree_after_an_edit_and_after_a_revert(witness_receipt, capsys):

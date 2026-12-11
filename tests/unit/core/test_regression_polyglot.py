@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import testplans
+from aegis_core import checkrun, credit, rule_inventory, testplans
+from aegis_core import testexec as test_executor
 from aegis_core.regression import check_ci_regressions
 from aegis_core.verification import language_tests as language_runner
 from aegis_core.verification import regression_identity as native_selection
@@ -18,6 +19,7 @@ from aegis_core.verification import snapshot_tests
 from aegis_core.verification.language_tests import LanguageTestPlan
 from aegis_core.verification.test_outcomes import RunOutcome
 from tests import helpers_humangate as hg
+from tests.conftest import symlink_or_skip
 from tests.unit.core import test_language_tests
 
 native_project = test_language_tests.project
@@ -688,6 +690,404 @@ def test_polyglot_python_setup_refusal_keeps_the_elapsed_deadline(tmp_path, monk
     assert (python["language"], python["timed_out"], python["incomplete_errors"]) == (
         "python", True, ["deadline_exceeded"])
     assert not result.evidence and assess_test_receipt(receipt).incomplete
+
+
+@pytest.fixture
+def inventory_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_executor, "read_user_config", lambda _: None)
+    monkeypatch.setattr(testplans, "read_user_config", lambda _: None)
+    workspace, snapshot, scratch = (tmp_path / name for name in ("workspace", "snapshot", "scratch"))
+    workspace.mkdir()
+    snapshot.mkdir()
+    return workspace, snapshot, scratch
+
+
+def assert_inventory_refusal(result, logical, reason):
+    assert (result.exit, result.complete, result.evidence, result.timed_out) == (2, False, False, False)
+    row, = result.languages
+    assert (row["language"], row["witness"], row["exit"], row["complete"], row["evidence"]) == (
+        "global", "aegis", 2, False, False)
+    assert row["reason"] == reason
+    assert logical == ["snapshot test inventory refused"]
+
+
+def test_snapshot_inventory_refuses_unreadable_directory(inventory_paths, monkeypatch):
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("unreadable directory requires a non-root POSIX user")
+    workspace, snapshot, scratch = inventory_paths
+    tests = snapshot / "tests"
+    tests.mkdir()
+    (tests / "test_ok.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (snapshot / "pytest.ini").write_bytes(b"[pytest]\ntestpaths = tests\n")
+    sub = snapshot / "sub"
+    sub.mkdir(mode=0o700)
+    native_test = sub / "app.test.ts"
+    native_test.touch()
+
+    def run_tests(*args, **kwargs):
+        return test_executor.TestsRun(exit=0, collected=1, passed=1, complete=True)
+
+    monkeypatch.setattr(snapshot_tests, "testexec", SimpleNamespace(**{**vars(test_executor), "run_tests": run_tests}))
+    scratch.mkdir()
+    sub.chmod(0)
+    try:
+        refused, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+    finally:
+        sub.chmod(0o700)
+
+    assert_inventory_refusal(refused, logical, "snapshot test inventory cannot list: sub")
+    assert not (scratch / "python").exists()
+    native_test.unlink()
+    retry, _ = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+    assert retry.evidence
+
+    missing = snapshot / "missing"
+    for invalid_root in (missing, snapshot / "pytest.ini"):
+        refused, logical = snapshot_tests.run_snapshot_tests(workspace, invalid_root, scratch)
+        assert_inventory_refusal(refused, logical, "snapshot test inventory cannot list: .")
+
+    if rule_inventory.descriptor_supported() and os.scandir in os.supports_fd:
+        replacement = snapshot.parent / "replacement"
+        replacement.mkdir()
+        original = snapshot.parent / "original"
+        handles = set()
+
+        def open_directory(path, flags, *, dir_fd=None):
+            if path == sub.name and dir_fd is not None:
+                sub.rename(original)
+                replacement.rename(sub)
+            fd = os.open(path, flags, dir_fd=dir_fd)
+            handles.add(fd)
+            return fd
+
+        def close_directory(fd):
+            os.close(fd)
+            handles.remove(fd)
+
+        monkeypatch.setattr(snapshot_tests, "os", SimpleNamespace(
+            **{**vars(os), "open": open_directory, "close": close_directory}))
+        refused, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+        assert_inventory_refusal(refused, logical, "snapshot test inventory cannot list: sub")
+        assert original.is_dir()
+        assert not handles
+
+
+def test_snapshot_inventory_accepts_normalizable_root(inventory_paths, monkeypatch):
+    workspace, snapshot, scratch = inventory_paths
+    (snapshot / "pytest.ini").write_bytes(b"[pytest]\n")
+    scratch.mkdir()
+    (scratch / "normal").mkdir()
+    (scratch / "alias").mkdir()
+
+    def run_tests(*args, **kwargs):
+        return test_executor.TestsRun(exit=0, collected=1, passed=1, complete=True)
+
+    monkeypatch.setattr(snapshot_tests, "testexec", SimpleNamespace(**{**vars(test_executor), "run_tests": run_tests}))
+    normal, normal_recipe = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch / "normal")
+    alias = snapshot / ".." / snapshot.name
+    normalized, alias_recipe = snapshot_tests.run_snapshot_tests(workspace, alias, scratch / "alias")
+
+    assert normal.evidence
+    assert normalized.as_dict() == normal.as_dict()
+    assert alias_recipe == normal_recipe
+
+
+@pytest.fixture
+def snapshot_execution_calls(monkeypatch):
+    calls = []
+
+    def read_settings(path, *, root):
+        calls.append(("inventory", root))
+        return rule_inventory.read_rule_file(path, root=root)
+
+    def run_python(argv, cwd, *args, **kwargs):
+        calls.append(("python", cwd))
+        return test_executor.TestsRun(exit=0, collected=1, passed=1, complete=True)
+
+    def select_native(workspace, root, language, files, **kwargs):
+        calls.append(("select", root))
+        return native_selection.NativeSelection(LanguageTestPlan(language, files=tuple(files)))
+
+    def run_native(plan, root, workspace, scratch, **kwargs):
+        calls.append(("native", root))
+        return RunOutcome(plan.language, "fixture", 0,
+                          passed_ids=frozenset({("app.test.ts", "suite", "test")}))
+
+    monkeypatch.setattr(snapshot_tests, "read_rule_file", read_settings)
+    monkeypatch.setattr(test_executor, "run_tests", run_python)
+    monkeypatch.setattr(native_selection, "prepare_native_selection", select_native)
+    monkeypatch.setattr(language_runner, "run_language_snapshot", run_native)
+    return calls
+
+
+def test_snapshot_root_alias_through_symlinked_parent_matches_physical_snapshot(
+        inventory_paths, tmp_path, snapshot_execution_calls):
+    if os.name != "posix":
+        pytest.skip("requires POSIX symlink traversal before '..'")
+    workspace, lexical, scratch = inventory_paths
+    release = tmp_path / "releases" / "v1"
+    work, physical = release / "work", release / "snapshot"
+    work.mkdir(parents=True)
+    physical.mkdir()
+    (lexical / "pytest.ini").write_bytes(b"[pytest]\n")
+    (physical / "pytest.ini").write_bytes(b"[pytest]\n")
+    symlink_or_skip(lexical / "pytest.ini", physical / "linked.py")
+    current = tmp_path / "current"
+    symlink_or_skip(work, current, target_is_directory=True)
+    (scratch / "direct").mkdir(parents=True)
+    (scratch / "alias").mkdir()
+
+    direct = snapshot_tests.run_snapshot_tests(workspace, physical, scratch / "direct")
+    alias = snapshot_tests.run_snapshot_tests(workspace, current / ".." / "snapshot", scratch / "alias")
+
+    for result, logical in (direct, alias):
+        assert_inventory_refusal(result, logical, "snapshot test inventory refuses symbolic links: linked.py")
+    assert not snapshot_execution_calls
+
+
+def test_snapshot_root_unresolvable_spelling_is_refused(inventory_paths, snapshot_execution_calls, monkeypatch):
+    workspace, snapshot, scratch = inventory_paths
+    config = snapshot / "pytest.ini"
+    config.write_bytes(b"[pytest]\n")
+    scratch.mkdir()
+    for name in ("missing", config.name):
+        target = scratch / name
+        target.mkdir()
+        result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot / name / "..", target)
+        assert_inventory_refusal(result, logical, "snapshot test inventory cannot list: .")
+
+    original = snapshot.with_name("original")
+    replacement = snapshot.with_name("replacement")
+    replacement.mkdir()
+
+    def replace_during_resolution(path):
+        resolved = os.path.realpath(path)
+        snapshot.rename(original)
+        replacement.rename(snapshot)
+        return resolved
+
+    monkeypatch.setattr(snapshot_tests, "real_path", replace_during_resolution)
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+    assert_inventory_refusal(result, logical, "snapshot test inventory cannot list: .")
+    assert (original / config.name).is_file()
+    assert not snapshot_execution_calls
+
+
+def test_snapshot_root_every_execution_uses_the_inventoried_root(inventory_paths, snapshot_execution_calls):
+    workspace, snapshot, scratch = inventory_paths
+    (snapshot / "pytest.ini").write_bytes(b"[pytest]\n")
+    alias = snapshot / ".." / snapshot.name
+    native = snapshot / "app.test.ts"
+    (scratch / "python-only").mkdir(parents=True)
+    (scratch / "polyglot").mkdir()
+
+    result, _ = snapshot_tests.run_snapshot_tests(workspace, alias, scratch / "python-only")
+    root = snapshot.resolve()
+    assert result.evidence
+    assert snapshot_execution_calls == [("inventory", root), ("python", root)]
+    snapshot_execution_calls.clear()
+
+    native.touch()
+    result, _ = snapshot_tests.run_snapshot_tests(workspace, alias, scratch / "polyglot")
+    assert result.evidence
+    assert snapshot_execution_calls == [(stage, root) for stage in ("inventory", "python", "select", "native")]
+
+
+@pytest.mark.parametrize("tree", ["clean", "linked", "unreadable"])
+@pytest.mark.parametrize("spelling", ["direct", "plain-parent", "linked-parent",
+                                      "missing-component", "file-component", "root-link"])
+def test_snapshot_root_spelling_matrix(inventory_paths, tmp_path, snapshot_execution_calls, tree, spelling):
+    if tree == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("unreadable directory requires a non-root POSIX user")
+    workspace, snapshot, scratch = inventory_paths
+    if spelling == "linked-parent" and os.name == "posix":
+        snapshot = tmp_path / "release" / "snapshot"
+        snapshot.mkdir(parents=True)
+    (snapshot / "pytest.ini").write_bytes(b"[pytest]\n")
+    (snapshot / "app.test.ts").touch()
+    alias = snapshot
+    if spelling == "plain-parent":
+        alias = snapshot / ".." / snapshot.name
+    elif spelling == "linked-parent":
+        work = snapshot.parent / "work"
+        work.mkdir()
+        current = tmp_path / "current"
+        symlink_or_skip(work, current, target_is_directory=True)
+        alias = current / ".." / snapshot.name
+    elif spelling == "missing-component":
+        alias = snapshot / "missing" / ".."
+    elif spelling == "file-component":
+        alias = snapshot / "pytest.ini" / ".."
+    elif spelling == "root-link":
+        alias = tmp_path / "root-link"
+        symlink_or_skip(snapshot, alias, target_is_directory=True)
+
+    sub = snapshot / "sub"
+    if tree == "linked":
+        symlink_or_skip(snapshot / "pytest.ini", snapshot / "linked.py")
+    elif tree == "unreadable":
+        sub.mkdir(mode=0o700)
+    (scratch / "direct").mkdir(parents=True)
+    (scratch / "alias").mkdir()
+    if tree == "unreadable":
+        sub.chmod(0)
+    try:
+        direct, direct_recipe = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch / "direct")
+        direct_calls = list(snapshot_execution_calls)
+        snapshot_execution_calls.clear()
+        result, logical = snapshot_tests.run_snapshot_tests(workspace, alias, scratch / "alias")
+    finally:
+        if tree == "unreadable":
+            sub.chmod(0o700)
+
+    if spelling in ("missing-component", "file-component", "root-link"):
+        reason = "refuses symbolic links" if spelling == "root-link" else "cannot list"
+        assert_inventory_refusal(result, logical, "snapshot test inventory " + reason + ": .")
+        assert not snapshot_execution_calls
+    else:
+        assert {key: value for key, value in result.as_dict().items() if key != "duration_s"} == {
+            key: value for key, value in direct.as_dict().items() if key != "duration_s"}
+        assert logical == direct_recipe
+        expected = [(stage, snapshot.resolve()) for stage in ("inventory", "python", "select", "native")]
+        assert snapshot_execution_calls == direct_calls == (expected if tree == "clean" else [])
+
+
+def test_snapshot_inventory_keeps_version_in_refused_path(inventory_paths, tmp_path):
+    workspace, snapshot, scratch = inventory_paths
+    version = snapshot / "releases" / "1.2.3.4"
+    version.mkdir(parents=True)
+    target = tmp_path / "target"
+    target.touch()
+    symlink_or_skip(target, version / "link.py")
+
+    refused, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+
+    assert_inventory_refusal(refused, logical, "snapshot test inventory refuses symbolic links: releases/1.2.3.4/link.py")
+    root_link = tmp_path / "root-link"
+    symlink_or_skip(snapshot, root_link, target_is_directory=True)
+    refused, logical = snapshot_tests.run_snapshot_tests(workspace, root_link, scratch)
+    assert_inventory_refusal(refused, logical, "snapshot test inventory refuses symbolic links: .")
+
+
+def test_snapshot_inventory_refuses_unreadable_settings(inventory_paths, monkeypatch):
+    workspace, snapshot, scratch = inventory_paths
+    for name in ("pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml",
+                 ".pytest.ini", "pytest.toml", ".pytest.toml"):
+        settings = snapshot / name
+        settings.write_bytes(b"[pytest]\nx=\xff\n")
+        result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=1.0)
+        assert_inventory_refusal(result, logical, "snapshot test inventory cannot read: " + name)
+        settings.unlink()
+
+    settings = snapshot / "pytest.ini"
+    settings.write_bytes(b"[pytest]\nx=1\nx=2\n")
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=1.0)
+    assert_inventory_refusal(result, logical, "snapshot test inventory cannot read: pytest.ini")
+    settings.write_bytes(b"#" * (rule_inventory.MAX_RULE_BYTES + 1))
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=1.0)
+    assert_inventory_refusal(result, logical, "snapshot test inventory cannot read: pytest.ini")
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private operating system detail")
+
+    settings.write_bytes(b"[pytest]\n")
+    monkeypatch.setattr(snapshot_tests, "read_rule_file", denied)
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch, timeout=1.0)
+    assert_inventory_refusal(result, logical, "snapshot test inventory cannot read: pytest.ini")
+    assert not scratch.exists()
+
+
+@pytest.mark.parametrize("has_pytest", [False, True])
+@pytest.mark.parametrize("portable", [False, True])
+def test_snapshot_inventory_distinguishes_valid_settings(inventory_paths, monkeypatch, has_pytest, portable):
+    workspace, snapshot, scratch = inventory_paths
+    scratch.mkdir()
+    settings = snapshot / "pyproject.toml"
+    settings.write_bytes(b"\xef\xbb\xbf[project]\nname = 'demo'\n")
+    (snapshot / "app.test.ts").touch()
+    if has_pytest:
+        with settings.open("ab") as stream:
+            stream.write(b"[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+    if portable:
+        monkeypatch.setattr(rule_inventory, "descriptor_supported", lambda: False)
+
+    def run_tests(*args, **kwargs):
+        return test_executor.TestsRun(exit=0, collected=1, passed=1, complete=True)
+
+    monkeypatch.setattr(snapshot_tests, "testexec", SimpleNamespace(**{**vars(test_executor), "run_tests": run_tests}))
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+    expected = ["python", "ts"] if has_pytest else ["ts"]
+    assert [row["language"] for row in result.languages] == expected
+    assert [row["language"] for row in json.loads(logical[1])] == expected
+
+
+def test_snapshot_inventory_names_a_symbolic_link(inventory_paths, tmp_path):
+    workspace, snapshot, scratch = inventory_paths
+    target = tmp_path / "target"
+    target.touch()
+    symlink_or_skip(target, snapshot / "linked")
+
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+
+    assert_inventory_refusal(result, logical, "snapshot test inventory refuses symbolic links: linked")
+
+
+@pytest.mark.parametrize("replacement", ["link", "directory"])
+def test_snapshot_inventory_refuses_ancestor_replacement(inventory_paths, tmp_path, monkeypatch, replacement):
+    if os.name != "posix" or not rule_inventory.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    workspace, snapshot, scratch = inventory_paths
+    nested, outside = snapshot / "nested", tmp_path / "outside"
+    for directory in (nested, outside):
+        directory.mkdir()
+        (directory / "pytest.ini").write_bytes(b"[pytest]\n")
+    incoming, original = tmp_path / "incoming", tmp_path / "original"
+    if replacement == "link":
+        symlink_or_skip(outside, incoming, target_is_directory=True)
+    else:
+        outside.rename(incoming)
+    reads = []
+
+    def swap(name, flags, *, dir_fd=None):
+        if name == "nested" and dir_fd is not None:
+            nested.rename(original)
+            incoming.rename(nested)
+        return os.open(name, flags, dir_fd=dir_fd)
+
+    def read(fd, size):
+        reads.append(size)
+        return os.read(fd, size)
+
+    monkeypatch.setattr(rule_inventory, "os", SimpleNamespace(**{**vars(os), "open": swap, "read": read}))
+    result, logical = snapshot_tests.run_snapshot_tests(workspace, snapshot, scratch)
+
+    assert_inventory_refusal(result, logical, "snapshot test inventory cannot read: nested/pytest.ini")
+    assert original.is_dir()
+    assert reads == []
+
+
+def test_record_and_trailer_rerun_share_the_inventory_refusal(project):
+    (project.root / "pytest.ini").write_bytes(b"[pytest]\nx=\xff\n")
+    project.git("add", "pytest.ini")
+    tree = project.git("write-tree")
+    commit = project.commit("test: malformed inventory\n\n" + credit.format_trailer(tree, 2))
+
+    first = checkrun.record(project.root, tests=True, base="main")
+    retry = checkrun.record(project.root, tests=True, base="main")
+
+    for ordinal, outcome in enumerate((first, retry), 1):
+        assert outcome.status == "recorded"
+        row = outcome.row
+        assert (row["tree"], row["exit"], row["passed"], row["run_ordinal"]) == (tree, 2, False, ordinal)
+        tests = row["tests"]
+        assert tests["complete"] is False
+        suite, = tests["languages"]
+        assert suite["evidence"] is False
+        assert suite["reason"] == "snapshot test inventory cannot read: pytest.ini"
+    assert first.row["cmd_digest"] == retry.row["cmd_digest"]
+    assert checkrun.rerun_commit_snapshot(project.root, commit, "main") == {"tree": tree, "exit": 2}
+    verdict, = checkrun.verify_commit_trailers(project.root, "main")
+    assert (verdict["commit"], verdict["result"], verdict["failed"]) == (commit, "agree", False)
 
 
 def test_go_without_native_driver_is_explicit_and_starts_no_process(project, tmp_path, monkeypatch):

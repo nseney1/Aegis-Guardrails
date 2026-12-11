@@ -10,7 +10,13 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 from aegis_core.telemetry_engine import ledger
 from aegis_core.telemetry_engine.ledger import LEDGER_VERSION, LedgerView
 from aegis_core.treeid import tree_of
-from aegis_core.witness_receipt import assess_test_receipt, assess_test_run, receipt_suites
+from aegis_core.witness_receipt import (
+    TestRecovery,
+    assess_test_receipt,
+    assess_test_receipt_with_recovery,
+    assess_test_run,
+    receipt_suites,
+)
 
 __all__ = ["assess_test_run", "assess_test_receipt", "check_qualification", "flaky_keys",
            "projection_checks_usable", "receipt_suites", "status_qualification", "qualification_line",
@@ -47,31 +53,19 @@ _CI_ACTIONS = {
     ("awaiting_ci", "ci_unavailable"): "Restore access to the required CI run, then verify it with `aegis sync`.",
     ("voided", "ci_failed"): "Resolve the required CI failure, rerun the workflow, then verify it with `aegis sync`.",
 }
-_SUITE_NAMES = {"python": "Python", "go": "Go", "rust": "Rust", "ts": "TS/JS"}
 
 
-def _test_recovery(code: str, tests: object) -> Optional[str]:
-    if not isinstance(tests, Mapping):
+def _test_recovery(recovery: Optional[TestRecovery]) -> Optional[str]:
+    if recovery is None:
         return None
-    reason = "timeout" if code == "tests_incomplete" else "nonzero_exit"
-    if reason == "timeout" and "languages" not in tests and assess_test_run(tests).reason == "timeout":
-        return f"Investigate why the test runner timed out. {_RECORD}"
-    timeout_action = None
-    for suite in receipt_suites(tests):
-        if not isinstance(suite, Mapping):
-            continue
-        language = suite.get("language")
-        name = _SUITE_NAMES.get(language) if type(language) is str and len(language) <= len("python") else None
-        if name is None or assess_test_run(suite, suite=True).reason != reason:
-            continue
-        if reason == "nonzero_exit":
-            return f"Resolve the {name} test runner's nonzero exit (exit code {suite['exit']}). {_RECORD}"
-        errors = suite.get("incomplete_errors")
-        if isinstance(errors, list) and "deadline_exceeded" in errors:
-            return f"Investigate why the whole-check test deadline expired. {_RECORD}"
-        if timeout_action is None:
-            timeout_action = f"Investigate the {name} test suite timeout and review the runner's time budget. {_RECORD}"
-    return timeout_action
+    name = recovery.suite_name
+    if recovery.reason == "nonzero_exit":
+        return f"Resolve the {name} test runner's nonzero exit (exit code {recovery.exit_code}). {_RECORD}"
+    if recovery.reason == "deadline_exceeded":
+        return f"Investigate why the whole-check test deadline expired. {_RECORD}"
+    if name:
+        return f"Investigate the {name} test suite timeout and review the runner's time budget. {_RECORD}"
+    return f"Investigate why the test runner timed out. {_RECORD}"
 
 
 def _hex(value: object, *lengths: int) -> bool:
@@ -82,8 +76,6 @@ def _qualification(code: str, *, row: Optional[Mapping] = None, tree: Optional[s
                    credit: Any = None, incomplete_tests: bool = False, action: Optional[str] = None) -> Dict[str, str]:
     if action is None:
         action = _ACTIONS[code] if credit is None else _CI_ACTIONS.get((code, credit.reason), _ACTIONS[code])
-    if row is not None and code in ("tests_incomplete", "tests_runner_error"):
-        action = _test_recovery(code, row.get("tests")) or action
     if incomplete_tests:
         action += " Resolve the incomplete test evidence as well."
     result = {"code": code, "next_action": action}
@@ -105,22 +97,22 @@ def _is_check_event(row: Mapping) -> bool:
     return ledger.row_version(row) == LEDGER_VERSION and row.get("event") == "check"
 
 
-def _receipt_code(row: Mapping) -> tuple[str, bool]:
+def _receipt_code(row: Mapping) -> tuple[str, bool, Optional[TestRecovery]]:
     if row.get("partial"):
-        return "tree_unavailable", False
+        return "tree_unavailable", False, None
     layer1 = row.get("layer1")
     if isinstance(layer1, dict) and layer1.get("findings", 0) != 0:
-        return "check_failed", False
+        return "check_failed", False, None
     tests = row.get("tests")
     if tests is None:
-        return ("tests_omitted" if row.get("passed") is True else "check_failed"), False
-    assessed = assess_test_receipt(tests)
+        return ("tests_omitted" if row.get("passed") is True else "check_failed"), False, None
+    assessed, recovery = assess_test_receipt_with_recovery(tests)
     if assessed.reason in ("failed_tests", "nonzero_exit"):
         code = "tests_failed" if assessed.reason == "failed_tests" else "tests_runner_error"
-        return code, assessed.incomplete
+        return code, assessed.incomplete, recovery
     if assessed.reason:
-        return "tests_incomplete", False
-    return ("report_same_session" if row.get("passed") is True else "check_failed"), False
+        return "tests_incomplete", False, recovery
+    return ("report_same_session" if row.get("passed") is True else "check_failed"), False, None
 
 
 class WitnessSnapshot(LedgerView):
@@ -287,9 +279,9 @@ def _qualify_receipt(root: Path | str, check: Mapping, view: WitnessSnapshot, *,
     if check["id"] in voided:
         return _qualification("voided", row=check)
     flakes = view.flakes
-    code, incomplete = _receipt_code(check)
+    code, incomplete, recovery = _receipt_code(check)
     if _run_key(check) in flakes:
-        code, incomplete = "flaky", False
+        code, incomplete, recovery = "flaky", False, None
     links = _exact_links(view.credit_events, check["tree"])
     linked_ids = {check_id for check_id, _ in links}
     own = check["id"] in linked_ids
@@ -314,7 +306,7 @@ def _qualify_receipt(root: Path | str, check: Mapping, view: WitnessSnapshot, *,
     if observed is not None and observed.state == "voided":
         return _qualification("voided", row=check, credit=observed)
     if code != "report_same_session":
-        return _qualification(code, row=check, incomplete_tests=incomplete)
+        return _qualification(code, row=check, incomplete_tests=incomplete, action=_test_recovery(recovery))
     if observed is not None:
         code = _credit_code(root, check, observed, approval_lookup)
         return _qualification(code, row=check, credit=observed)
