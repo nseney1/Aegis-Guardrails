@@ -14,6 +14,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -864,12 +865,12 @@ def _index(report):
     return {row["lane"]: row for row in report["lanes"]}
 
 
-def _assert_refusal(report, reason, verb):
+def _assert_refusal(report, reason, verb, *, next_action=None):
     assert set(report) == REFUSAL_KEYS
     assert report["refused"] is True
     assert report["status"] == "refused"
     assert report["reason"] == reason
-    assert report["next_action"] == NEXT[reason]
+    assert report["next_action"] == (NEXT[reason] if next_action is None else next_action)
     assert report["exit_code"] == (2 if reason == "invalid_arguments" else 1)
     assert report["schema"] == "aegis.team.lane." + verb + "/v1"
     assert report["source"] == "aegis team lane " + verb
@@ -1986,62 +1987,138 @@ def test_loose_ref_scan_bounds_skipped_entries_before_blob_reads(make_repo, monk
     assert (_aegis_bytes(root), _refs(root), lock.read_bytes()) == before
 
 
+_STATUS_REFTABLE = "Use aegis team lane status <lane> to inspect a known lane."
+_INSPECT_REF_STORAGE = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
+
+
+def _observe_lease_reads(monkeypatch, events):
+    read_object = team_lane._read_lease_object
+
+    def read(path, oid, limit):
+        events.append(oid)
+        return read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+
+
 def test_lane_list_requires_files_ref_storage_before_blob_reads(make_repo, monkeypatch):
     root = make_repo()
     lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
-    bounded_git = team_lane._bounded_git
-    read_object = team_lane._read_lease_object
-    reads = []
-    censuses = []
+    events = []
+    fail_check = 0
     outcome = None
 
-    def observe_git(path, arguments, limit, **options):
-        if censuses and arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
-            if outcome == "unreadable":
-                config = root / ".git" / "config"
-                saved = config.with_name("config.saved")
-                config.rename(saved)
-                config.mkdir()
-                try:
-                    return bounded_git(path, arguments, limit, **options)
-                finally:
-                    config.rmdir()
-                    saved.rename(config)
-            if isinstance(outcome, gitsafe.GitError):
-                raise outcome
-            if outcome is not None:
+    def observe_git(arguments, path):
+        if arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
+            events.append("backend")
+            if events.count("backend") == fail_check:
+                if isinstance(outcome, gitsafe.GitError):
+                    raise outcome
                 return outcome
-        result = bounded_git(path, arguments, limit, **options)
-        if arguments[0] == "for-each-ref":
-            censuses.append(True)
-        return result
+        elif arguments[0] == "for-each-ref":
+            events.append("refs")
+        return gitsafe.run_checked(arguments, path)
 
-    def read(path, oid, limit):
-        reads.append(oid)
-        return read_object(path, oid, limit)
-
-    monkeypatch.setattr(team_lane, "_bounded_git", observe_git)
-    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+    monkeypatch.setattr(team_lane, "gitsafe", SimpleNamespace(
+        custody=gitsafe.custody, run_checked=observe_git, run=gitsafe.run, GitError=gitsafe.GitError))
+    _observe_lease_reads(monkeypatch, events)
     before = _aegis_bytes(root), _refs(root)
-    for outcome in (b"reftable\0", b"", b"files\nreftable\0",
-                    gitsafe.GitError("private diagnostic", code="git_output_limit"),
-                    gitsafe.GitError("private diagnostic", code="git_timeout")):
-        censuses.clear()
-        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
-        assert censuses == [True]
-        assert reads == []
+    cases = (
+        (subprocess.CompletedProcess([], 0, b"reftable\0", b""), _STATUS_REFTABLE),
+        (subprocess.CompletedProcess([], 0, b"files\0", b"private diagnostic"), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"reftable\0", b"private diagnostic"), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"", b""), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"files\nreftable\0", b""), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"files\0reftable\0", b""), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_failed", returncode=128), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_output_limit"), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_timeout"), _INSPECT_REF_STORAGE),
+    )
+    for fail_check, expected_events in ((1, ["backend"]), (2, ["backend", "refs", "backend"])):
+        for outcome, next_action in cases:
+            events.clear()
+            report = team_lane.list_lanes(root, now=105)
+            _assert_refusal(report, "queue_io_unavailable", "list", next_action=next_action)
+            assert "private diagnostic" not in json.dumps(report)
+            assert events == expected_events
+            events.clear()
+            exact = team_lane.status(root, "east", now=105)["lane"]
+            assert exact["lease_state"] == "live"
+            assert events == ["refs", lease.oid]
+            assert (_aegis_bytes(root), _refs(root)) == before
+
+    fail_check = 0
+    events.clear()
+    listed = _index(team_lane.list_lanes(root, now=105))["east"]
+    assert listed == exact
+    assert events == ["backend", "refs", "backend", lease.oid]
     assert (_aegis_bytes(root), _refs(root)) == before
 
-    outcome = "unreadable"
-    censuses.clear()
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
-    assert reads == []
-    outcome = None
-    listed = _index(team_lane.list_lanes(root, now=105))["east"]
-    exact = team_lane.status(root, "east", now=105)["lane"]
-    assert listed == exact
-    assert exact["lease_state"] == "live"
-    assert reads == [lease.oid, lease.oid]
+
+@pytest.mark.parametrize("declaration,reftable_value", [
+    pytest.param(b"reftable\n\trefStorage = files", False, id="reftable-files"),
+    pytest.param(b"files\n\trefStorage = reftable", True, id="files-reftable"),
+    pytest.param(b"files\0reftable", False, id="files-nul"),
+    pytest.param(b"reftable\0files", True, id="reftable-nul"),
+])
+@pytest.mark.parametrize("format_version", [0, 1])
+@pytest.mark.parametrize("placement", ["entry", "first-check", "second-check"])
+def test_lane_census_observes_real_ref_storage_config(
+        make_repo, monkeypatch, declaration, reftable_value, format_version, placement):
+    root = make_repo()
+    lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
+    control = team_lane.list_lanes(root, now=105)
+    assert _index(control)["east"]["lease_oid"] == lease.oid
+    assert team_lane.status(root, "east", now=105)["lane"] == _index(control)["east"]
+    before = _aegis_bytes(root), _refs(root)
+
+    config = root / ".git" / "config"
+    original = config.read_bytes()
+    version_field = b"repositoryformatversion = 0"
+    assert version_field in original
+    versioned = original.replace(version_field, b"repositoryformatversion = %d" % format_version, 1)
+    edited = versioned + b"\n[extensions]\n\trefStorage = " + declaration + b"\n"
+    config.write_bytes(edited)
+    # Git 2.43 ignores this extension in format 0 and rejects it in format 1.
+    # Ask Git whether it recognizes the fixture so newer Git can take its real path.
+    recognized = gitsafe.run(["rev-parse", "--show-toplevel"], root).returncode == 0
+    if placement != "entry":
+        config.write_bytes(original)
+
+    bounded_git = team_lane._bounded_git
+    events = []
+
+    def observe_git(path, arguments, limit, **options):
+        if arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
+            check = "second-check" if "backend" in events else "first-check"
+            if placement == check:
+                config.write_bytes(edited)
+            events.append("backend")
+        elif arguments[0] == "for-each-ref":
+            events.append("refs")
+        return bounded_git(path, arguments, limit, **options)
+
+    monkeypatch.setattr(team_lane, "_bounded_git", observe_git)
+    _observe_lease_reads(monkeypatch, events)
+    report = team_lane.list_lanes(root, now=105)
+    if not recognized and placement == "entry":
+        _assert_refusal(report, "workspace_mismatch", "list")
+        assert events == []
+    elif not recognized or reftable_value:
+        next_action = _STATUS_REFTABLE if recognized else _INSPECT_REF_STORAGE
+        _assert_refusal(report, "queue_io_unavailable", "list", next_action=next_action)
+        expected = ["backend", "refs", "backend"] if placement == "second-check" else ["backend"]
+        assert events == expected
+    else:
+        assert report == control
+        assert events == ["backend", "refs", "backend", lease.oid]
+    assert config.read_bytes() == edited
+
+    config.write_bytes(original)
+    monkeypatch.setattr(team_lane, "_bounded_git", bounded_git)
+    events.clear()
+    assert team_lane.list_lanes(root, now=105) == control
+    assert events == [lease.oid]
     assert (_aegis_bytes(root), _refs(root)) == before
 
 
@@ -2057,7 +2134,8 @@ def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
 
     monkeypatch.setattr(team_lane, "_read_lease_object", read)
     before = _aegis_bytes(root), _refs(root)
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                    next_action=_STATUS_REFTABLE)
     assert reads == []
     assert team_lane.status(root, "east", now=105)["lane"]["lease_oid"] == lease.oid
     assert reads == [lease.oid]
@@ -2068,13 +2146,15 @@ def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
         ref = team.lane_ref(lane)
         command = ["git", "-C", str(root), "symbolic-ref"]
         subprocess.run([*command, ref, target], check=True, timeout=20)
-        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                        next_action=_STATUS_REFTABLE)
         _assert_refusal(team_lane.status(root, lane, now=105), "queue_io_unavailable", "status")
         assert reads == []
         assert subprocess.check_output([*command, "--no-recurse", ref], timeout=20).strip() == target.encode()
         subprocess.run([*command, "--delete", ref], check=True, timeout=20)
 
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                    next_action=_STATUS_REFTABLE)
     assert reads == []
     assert team_lane.status(root, "north", now=105)["lane"]["lease_state"] == "absent"
     _assert_refusal(team_lane.status(root, "unconfigured", now=105), "lane_absent", "status")
