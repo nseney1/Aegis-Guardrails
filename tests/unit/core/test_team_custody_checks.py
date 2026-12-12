@@ -15,7 +15,8 @@ import pytest
 from aegis_core import gitsafe, gitsafe_run, team, team_git, team_gitops, team_qualify, team_queue
 from aegis_core import team_custody_checks as checks
 from tests.conftest import symlink_or_skip
-from tests.helpers_team_git import IDENTITY, copied_rig, git, make_store, rig_template, state
+from tests.helpers_team_git import IDENTITY, copied_rig, make_store, rig_template, state
+from tests.helpers_team_git import owned_git as git
 
 
 @pytest.fixture

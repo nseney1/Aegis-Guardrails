@@ -664,7 +664,7 @@ Append an audit outcome without fitness credit
 | `--config` | `CONFIG` |  | Explicit manager configuration path |
 | `--decision` | `DECISION` |  | Immutable decision reference returned by scan |
 | `--rules` | `[RULES ...]` | `[]` | Served manager rule IDs used in this decision |
-| `--outcome` | `OUTCOME` |  | Claimed outcome; acknowledgement grants no verified completion |
+| `--outcome` | `OUTCOME` |  | Claimed outcome. Accepted outcomes: fail, failure, fp, partial, pass, success, tp. Acknowledgement grants no verified completion |
 | `--evidence` | `EVIDENCE` | `"[]"` | Qualified evidence references as a JSON array |
 | `--idempotency-key` | `IDEMPOTENCY_KEY` |  | Stable key reused for identical outcome retries |
 

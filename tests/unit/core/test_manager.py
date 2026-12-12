@@ -535,11 +535,12 @@ def test_signed_statement_cannot_be_replayed_against_stale_activation(env):
 
 def test_pending_decision_blocks_revision_until_outcome_recorded(env):
     service = active(env)
-    scan = service.scan("handoff", env["context"])
     previous = service.status()["active_revision"]
     candidate = service.candidate(env["revision"])
+    approval = approve(env, candidate)
+    scan = service.scan("handoff", env["context"])
     with pytest.raises(ManagerError, match="^pending_decisions$"):
-        service.activate(env["revision"], previous, approve(env, candidate))
+        service.activate(env["revision"], previous, approval)
     service.report(scan["decision_ref"], ["manager-handoff"], "partial", [], "record-unverified")
     candidate = service.candidate(env["revision"])
     assert service.activate(env["revision"], previous, approve(env, candidate))["policy_approval"] == "approved"

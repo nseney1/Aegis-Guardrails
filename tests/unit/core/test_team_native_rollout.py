@@ -1472,6 +1472,46 @@ def test_root_index_and_omitted_hold_are_independent_across_threads():
         assert sorted(pool.map(check, range(12))) == sorted(index % 4 for index in range(12))
 
 
+def test_rollout_quoted_run_at_literal_record_cap_retries_after_size_refusal(make_store):
+    path = make_store / "record-cap.jsonl"
+    prefix, tail = b'{"payload":"', br'\"\\\u00e9"}' + b"\n"
+    length = core.MAX_RECORD_BYTES - len(prefix) - len(tail)
+    raw = prefix + b"x" * length + tail
+    path.write_bytes(b"!" + raw)
+    refused("too_large", records, path)
+
+    path.write_bytes(raw)
+    (_, line, source, record), = records(path)
+    assert line == 1 and len(source) == core.MAX_RECORD_BYTES
+    payload = record["payload"]
+    assert payload.count("x") == length
+    assert len(payload) == length + 3 and payload.endswith('"\\é')
+
+
+def test_rollout_quoted_run_refusals_and_mailbox_defaults_are_local_to_each_parse():
+    run = "é😀" * 512
+    plain = '{"a":"' + run + r'\"\\\u00e9"}'
+    surrogate = '{"a":"' + run + r'\ud800"}'
+    malformed = '{"a":"' + run + r'\u"[[["}'
+    start = Barrier(2, timeout=5)
+
+    def check(raw):
+        start.wait()
+        with pytest.raises(MailboxRefusal, match=r"\Amailbox refused: invalid_record\Z"):
+            strict_json(raw)
+        if raw == malformed:
+            with pytest.raises(MailboxRefusal, match=r"\Amailbox refused: invalid_record\Z"):
+                strict_json(raw, policy=core.ROLLOUT_JSON_POLICY)
+        else:
+            assert strict_json(raw, policy=core.ROLLOUT_JSON_POLICY) == {"a": run + "\ud800"}
+        assert strict_json(plain) == strict_json(plain, policy=core.ROLLOUT_JSON_POLICY) == {"a": run + '"\\é'}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(check, raw) for raw in (malformed, surrogate)]
+        for future in futures:
+            future.result(timeout=10)
+
+
 def test_rollout_policy_matches_source_text_and_stays_isolated():
     """Adapters select frozen policies; mail stays strict and rollout keeps source text."""
     assert core.ROLLOUT_JSON_POLICY is SOURCE_TEXT_JSON_POLICY
