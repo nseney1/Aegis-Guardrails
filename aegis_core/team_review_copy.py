@@ -44,6 +44,7 @@ MAX_HEADER_BYTES = 256
 MAX_WALK_DEPTH = 128
 _HEX = "0123456789abcdef"
 _BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_PROBLEM_REASONS = (" became a symlink", " is writable", " was added", " changed", " is missing")
 _KNOWN = {"manifest.json", "changes.diff", "commits.txt", ".git", "base", "candidate",
           "base.files.jsonl", "candidate.files.jsonl"}
 MEANING = ("Exact committed bytes. A symlink is a plain file holding its target, and a submodule is listed but not followed. "
@@ -121,7 +122,7 @@ def descriptor_support():
 
 def _broken(text):
     return any(char in text for char in _BREAKS)
-def _single_line(text):
+def _single_line(text, *, keep_reason=False):
     if type(text) is not str or _broken(text):
         raise ReviewRefusal("multiline_field")
     canonical = sanitize_display(text, max_len=None)
@@ -130,7 +131,15 @@ def _single_line(text):
     redacted = redact_insight_text(canonical, max_len=8 * max(len(canonical), 1))
     if type(redacted) is not str or _broken(redacted):
         raise ReviewRefusal("multiline_field")
-    return sanitize_display(redacted, max_len=200)
+    limit = 200
+    if keep_reason and len(redacted) > limit:
+        for reason in _PROBLEM_REASONS:
+            if text.endswith(reason):
+                # With the suffix reserved, clipping stops inside the path.
+                return sanitize_display(redacted, max_len=limit - len(reason)) + reason
+    return sanitize_display(redacted, max_len=limit)
+def _problem_line(text):
+    return _single_line(text, keep_reason=True)
 def _commit_text(value, *, optional=False):
     if optional and value is None:
         return None
@@ -813,7 +822,7 @@ def _verify_host():
         walk=_walk,
         held=_held,
         read_manifest=_read_manifest,
-        single_line=_single_line,
+        single_line=_problem_line,
         broken=_broken,
         scaffold_sha=_scaffold_sha,
         stat_leaf=_stat_leaf,

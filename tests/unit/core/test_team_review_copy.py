@@ -1775,6 +1775,91 @@ def test_problem_fields_are_canonicalized_then_redacted_then_truncated(monkeypat
     assert any(item[0] == "sanitize" and item[1].startswith("REDACTED ") and item[2] == 200 for item in calls)
 
 
+def test_verify_keeps_fixed_reasons_visible_for_long_paths(monkeypatch, request, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    request.addfinalizer(lambda: _chmod_tree(out, 0o755, 0o644))
+    long_mode_name = "z" * 220
+    for name in ("mode", long_mode_name):
+        (scaffold / name).write_bytes(b"mode")
+    for name in ("changes.diff", "commits.txt", "extra", "x" * 220):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    token = "ghp_" + "x" * 36
+    padding = "d" * 210
+    for side, parent, commit in (("base", "", "a"), ("candidate", f"{token}/{padding}/", "b")):
+        folder = out / side / parent
+        (folder / "src").mkdir(parents=True)
+        symlink_or_skip("target", folder / "link")
+        (folder / "src" / "edited").write_bytes(b"changed")
+        listing = b"".join(
+            json.dumps({"path": parent + name, "sha256": empty}).encode("ascii") + b"\n"
+            for name in ("src/edited", "gone")
+        )
+        (out / f"{side}.files.jsonl").write_bytes(listing)
+        manifest[side] = {"commit": commit * 40, "listing_sha256": hashlib.sha256(listing).hexdigest()}
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o755, 0o444)
+    for side in ("base", "candidate"):
+        _chmod_tree(out / side, 0o555, 0o644)
+    for name in ("mode", long_mode_name):
+        (scaffold / name).chmod(0o644)
+
+    def clipped(path, reason):
+        assert len(path + reason) > 200
+        return path[:200 - len(reason) - 3] + "..." + reason
+
+    long_side = f"candidate/[REDACTED_VCS_TOKEN]/{padding}/"
+    expected = [
+        ".git changed",
+        ".git is writable",
+        ".git/mode is writable",
+        clipped(f".git/{long_mode_name}", " is writable"),
+        "base/link became a symlink",
+        "base/link was added",
+        "base/src/edited is writable",
+        "base/src/edited changed",
+        "base/gone is missing",
+        clipped(long_side + "link", " became a symlink"),
+        clipped(long_side + "link", " was added"),
+        clipped(long_side + "src/edited", " is writable"),
+        clipped(long_side + "src/edited", " changed"),
+        clipped(long_side + "gone", " is missing"),
+        "extra was added",
+        clipped("x" * 220, " was added"),
+    ]
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(expected))
+    assert token not in json.dumps(body)
+    assert all(len(line) <= 200 for line in body["problems"])
+    assert body["problems"] == expected
+
+    for cap in (0, 1, 12):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        assert review_copy.verify(str(out)) == (3, {**body, "problems": expected[:cap]})
+
+    late = out / ("z" * 220 + "\nlate")
+    late.write_bytes(b"")
+    assert review_copy.verify(str(out)) == (2, {
+        "reason": "multiline_field",
+        "code": "multiline_field",
+        "next_action": "Refuse text that contains a line break; review fields stay single-line.",
+    })
+    late.unlink()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        checks = [executor.submit(review_copy.verify, str(out)) for _ in range(2)]
+        for check in checks:
+            assert check.result(timeout=5) == (3, {**body, "problems": expected[:12]})
+
+
 def test_listing_limit_is_enforced_before_parse(monkeypatch, tmp_path):
     _require_git_descriptors()
     monkeypatch.setattr(review_copy, "MAX_LISTING_BYTES", 8)
