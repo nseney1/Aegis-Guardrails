@@ -1591,6 +1591,45 @@ def test_a_stale_grant_appearing_during_current_kind_admission_runs_on_the_curre
     assert shop.states("job-1") == ["started", "completed"]
 
 
+@pytest.mark.usefixtures("jobs2_fresh_cache")
+def test_a_matching_peer_grant_preserves_census_evidence(kind_shop, monkeypatch, capsys):
+    shop = kind_shop
+    shop.recipes["census_outside_policy"] = "count"
+    shop.save_recipes()
+    shop.request_job("job-control", "heavy")
+    control = job_row(shop.run_open(census=[]), "job-control")
+    control_capacity = recorded(shop, "job-control")["capacity"]
+    request_kind_job(shop, "heavy")
+    jobs = jobs2_module
+    grant_next = jobs.grant_next
+    fixture = shop.tmp / "peer-census.json"
+    fixture.write_text("[]")
+
+    def peer_grants(store, kind, **kwargs):
+        peer = jobs.Store(store.path)
+        (request_id,) = requests_of(shop, kind)
+        assert requests_of(shop, kind) == {request_id: "queued"}
+        view = {}
+
+        def count(ledger):
+            view.update(jobs.census(peer.path, ledger, fixture, kind, "count"))
+            return view["external_roots"]
+
+        code, answer = grant_next(peer, kind, outside=count)
+        assert code == 0 and answer["granted"]["request_id"] == request_id
+        assert jobs.publish_grant_census(peer, answer["granted"], view) is None
+        return grant_next(store, kind, **kwargs)
+
+    monkeypatch.setattr(jobs2_module, "grant_next", peer_grants)
+    assert jobs.main(shop.argv("run-open", census=[], lock_wait=0)[3:]) == 0
+    row = job_row(json.loads(capsys.readouterr().out))
+    (request_id,) = requests_of(shop, "heavy")
+    assert row["state"] == "completed" and shop.sentinel.read_text() == "ran\n"
+    assert requests_of(shop, "heavy") == {request_id: "released"}
+    assert (recorded(shop).get("capacity"), row.get("z_census")) == (
+        control_capacity, {**control["z_census"], "request_id": request_id})
+
+
 @pytest.mark.parametrize("kind, other", KIND_CHANGES)
 @pytest.mark.parametrize("current_first", [True, False], ids=["current-first", "other-first"])
 def test_a_current_kind_grant_runs_despite_another_heavy_grant(kind_shop, kind, other, current_first):
@@ -3453,8 +3492,8 @@ def after_own_record(folder, action):
             "    except (OSError, ValueError):\n        pass\n    time.sleep(0.01)\n%s\n" % (str(folder / "process.json"), action))
 
 
-def start_runner(shop, **options):
-    return subprocess.Popen(shop.argv("run-open", census=[]), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+def start_runner(shop, *, lock_wait=None, **options):
+    return subprocess.Popen(shop.argv("run-open", census=[], lock_wait=lock_wait), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=shop.env(), start_new_session=True, **options)
 
 
@@ -9020,3 +9059,121 @@ def test_jobs2_2m_publication_loser_distinguishes_uncertainty_from_an_observed_n
 @pytest.mark.parametrize("entry", ["closed", "existing"])
 def test_jobs2_2m_observed_nonregular_result_still_attempts_settlement(kind_shop, capsys, entry):
     jobs2_2l_check_result_row(kind_shop, capsys, entry, "directory", True)
+
+
+def test_exact_job_control(shop, capsys):
+    shop.workspace.run("set-limits", {"source": "owner test", "heavy_limit": 1})
+    shop.request_job("first", "touch")
+    selected = shop.request_job("selected", "ok")
+    disposition = hashlib.sha256(b"authorized withdrawal").hexdigest()
+
+    def flags(name, attempt):
+        return ("--job", "pilot/" + name, "--attempt", attempt, "--disposition", disposition)
+
+    # Exercise both new public command shapes on the original tip.
+    outcomes = []
+    for command, arguments in (("run-open", ("--job", "pilot/selected")),
+                               ("withdraw", flags("missing", selected["sha256"]))):
+        try:
+            status = jobs2_module.main(shop.argv(command, *arguments, census=[])[3:])
+        except SystemExit as exc:
+            status = exc.code
+        output = capsys.readouterr()
+        outcomes.append((status, json.loads(output.out) if output.out else output.err))
+    assert [status for status, _ in outcomes] == [0, 2], outcomes
+    assert [(row["job"], row["state"], row["attempt"]) for row in outcomes[0][1]["rows"]] == [
+        ("pilot/selected", "completed", selected["sha256"])]
+    assert outcomes[1][1] == {"error": "job_not_found"}
+    assert shop.open_jobs() == ["first"] and not shop.sentinel.exists()
+    assert shop.run_open("--job", "pilot/missing", expect=2) == {"error": "job_not_found"}
+    assert shop.run_open("--job", "pilot/first", lock_wait=float("nan"), expect=2) == {"error": "invalid_lock_wait"}
+    assert shop.run_open("--job", "pilot/selected", expect=2) == {"error": "job_already_claimed"}
+    assert shop.jobs("withdraw", *flags("selected", selected["sha256"]), expect=2) == {"error": "job_finished"}
+    assert shop.run_open()["rows"][0]["job"] == "pilot/first"
+    assert shop.sentinel.read_text() == "ran\n"
+
+    ready, proceed = shop.tmp / "withdraw-ready", shop.tmp / "withdraw-proceed"
+    script = ("import time\nfrom pathlib import Path\nPath(%r).touch()\n"
+              "while not Path(%r).exists():\n    time.sleep(.02)\n" % (str(ready), str(proceed)))
+    shop.recipes["recipes"]["controlled"] = shop.command(["$python", "-c", script], heavy=True, timeout_seconds=15)
+    shop.save_recipes()
+    live = shop.request_job("live", "controlled")
+    runner = start_runner(shop, lock_wait=0)
+    try:
+        wait_for(ready, seconds=8)
+        wait_until(lambda: shop.states("live") == ["started"] and not (shop.root / ".write.lock").exists(),
+                   8, "missing started receipt")
+        queued = shop.request_job("queued", "heavy")
+        before = shop.events()
+        assert shop.run_open("--job", "pilot/live", expect=2) == {"error": "job_already_claimed"}
+        assert shop.jobs("withdraw", *flags("live", queued["sha256"]), expect=2) == {
+            "error": "withdrawal_attempt_mismatch"}
+        assert shop.events() == before
+        row = shop.run_open("--job", "pilot/queued", expect=3)["rows"][0]
+        assert (row["job"], row["state"], row["reason"]) == ("pilot/queued", "waiting", "capacity_full")
+        result = shop.jobs("withdraw", *flags("queued", queued["sha256"]))
+        assert result["state"] == "settled" and result["slot"] == "withdrawn"
+        assert result["receipt"] == shop.receipts("queued")[0]["message_id"]
+        assert result == shop.jobs("withdraw", *flags("queued", queued["sha256"]))
+
+        arguments = flags("live", live["sha256"])
+        directory = shop.workspace.store / "jobs" / "pilot" / "live"
+        moved = directory.with_name("moved-live")
+        directory.rename(moved)
+        try:
+            assert shop.jobs("withdraw", *arguments, expect=2) == {"error": "withdrawal_claim_unverified"}
+            assert not directory.exists() and shop.heavy()["used"] == 1
+        finally:
+            moved.rename(directory)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(shop.jobs, "withdraw", *arguments) for _ in range(2)]
+            pending, replay = [future.result(timeout=10) for future in futures]
+        assert pending == replay == {"job": "pilot/live", "attempt": live["sha256"], "disposition": disposition,
+                                     "state": "pending", "receipt": None, "slot": "retained"}
+        other_disposition = (*arguments[:-1], hashlib.sha256(b"second disposition").hexdigest())
+        assert shop.jobs("withdraw", *other_disposition, expect=2) == {"error": "withdrawal_conflict"}
+        assert shop.jobs("withdraw", *arguments[:-1], disposition + "\nignored", expect=2) == {
+            "error": "invalid_withdrawal"}
+        marker = directory / "withdrawal.json"
+        original = marker.with_suffix(".saved")
+        marker.rename(original)
+        try:
+            marker.write_bytes(b" " * (jobs2_module.WITHDRAWAL_BYTES + 1))
+            assert shop.jobs("withdraw", *arguments, expect=2) == {"error": "invalid_withdrawal_record"}
+        finally:
+            original.replace(marker)
+        assert shop.states("live") == ["started"] and release_count(shop) == 0 and shop.heavy()["used"] == 1
+        assert shop.run_open(expect=3)["rows"][0]["state"] == "running"
+        with jobs2_mailbox.writer_lock(shop.root):
+            proceed.touch()
+            stdout, stderr = runner.communicate(timeout=10)
+            assert runner.returncode == 3 and not stderr, (stdout, stderr)
+        assert shop.states("live") == ["started"] and release_count(shop) == 0 and shop.heavy()["used"] == 1
+        assert shop.run_open()["rows"][0]["state"] == "completed"
+        result = shop.jobs("withdraw", *arguments)
+        assert result == shop.jobs("withdraw", *arguments)
+        assert result == {**pending, "state": "settled", "receipt": shop.receipts("live")[-1]["message_id"],
+                          "slot": "released"}
+        assert shop.states("live") == ["started", "completed"] and release_count(shop) == 1
+        assert shop.heavy()["used"] == 0 and shop.open_jobs() == []
+    finally:
+        proceed.touch(exist_ok=True)
+        stop_runner(runner)
+
+    shop.request_job("earlier", "heavy")
+    assert shop.run_open("--job", "pilot/earlier", census=[101], expect=3)["rows"][0]["reason"] == "capacity_full"
+    shop.request_job("later", "heavy")
+    assert shop.run_open("--job", "pilot/later", expect=3)["rows"][0]["reason"] == "earlier_reservation"
+    assert shop.states("earlier") == shop.states("later") == [] and shop.heavy()["used"] == 0
+
+
+def test_exact_job_control_refuses_unsupported_descriptor_capability(tmp_path, monkeypatch, capsys):
+    def unavailable():
+        raise ValueError("descriptor support unavailable")
+
+    monkeypatch.setattr(jobs2_fresh_brief, "require_secure_publication", unavailable)
+    store = tmp_path / "store"
+    argv = ["--store", str(store), "--recipes", str(tmp_path / "recipes"), "run-open", "--job", "pilot/job-1"]
+    assert jobs2_module.main(argv) == 2
+    assert json.loads(capsys.readouterr().out) == {"error": "job_control_unsupported"}
+    assert not store.exists()
