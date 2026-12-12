@@ -173,6 +173,18 @@ Tier A takes the approval out of the agent's reach: a human code owner other tha
 ## What no tier covers
 
 - Teams role sessions, leases, tested-tree custody and delivery receipts do not change the tier. Separate sessions enforce the registry's independence rule. Processes sharing the trusted owner UID still share an OS identity. Human merge approval and hosted CI confirmation are separate from a publisher permit or successful local qualification. See [Teams setup and activation limits](teams.md#setup-and-limits-of-each-surface) and the [Teams trust model](../SECURITY.md#teams-trust-model).
+- A manager audit acknowledgement records a claimed outcome. It reports
+  `fitness_credit` as `0`, `execution` as `unverified`, `human_approval` as
+  `not_established` and `verified_completion` as `false`. Registered-host
+  qualification excludes direct-wire runs, historical CLI audits and skipped test
+  legs, even when a direct-wire scan is joined to its acknowledgement. Use the
+  shipped-command workflow with separate owner observation of each serving
+  thread's effective launch and tool policy. Record the observed registration
+  and transport, the claimed client name, and the action and decision reference
+  joined to its report.
+  [Acknowledgement fields](../aegis_core/manager.py#L776-L783) ·
+  [Observation classifier](../tests/helpers_manager_wire.py#L75-L98) ·
+  [Registered-host qualification](manager-workspaces.md#use-the-manager-session-at-decision-time).
 - Automatic landing is still unwired. The merge-queue library relies on the caller's trusted `read_mode` callback to read the effective target policy. Preparation checks the mode for the lane head and, if it proceeds, for the candidate commit. A reported `review` or `signature` returns `awaiting-owner-review` or `awaiting-owner-signature`, respectively. The library reruns preparation before issuing a candidate for the exact landing tree. See [Architecture](architecture.md#git-delivery) for the checkpoint and the fixed recovery text returned on refusal.
 - Hooks fail open. Agent hooks are guardrails, not a security boundary: an Aegis error, a timeout, or an edit made through a shell command passes them. CI on the exact commit is the floor.
 - `refs/remotes/origin/*` is writable by the agent, so tier detection and the approval ancestry test are only as strong as that ref.
