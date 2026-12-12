@@ -29,7 +29,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import Optional, Sequence, Tuple, Union
 
-from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git_snapshot
+from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git_snapshot, team_landing_registry
 from aegis_core.errors import AegisError
 from aegis_core.team_git_snapshot import (
     GitRefusal, conversion_settings as _conversion_settings, decode_worktree as _decode_worktree,
@@ -308,6 +308,13 @@ class GitStore:
         return _runner.read_private_object(self.repo, oid, kind=kind, max_bytes=limit)
 
     @_lane_operation
+    def _object_missing(self, oid: str, *, _runner=None) -> bool:
+        """Only an explicit absence from the validated metadata reader counts."""
+        _require_runner(_runner)
+        oid = validate_oid(oid)
+        return _runner.private_object_headers(self.repo, [oid])[oid] is None
+
+    @_lane_operation
     def read_blob(self, tree: str, path: str, *, _runner=None) -> bytes:
         """Read an exact tree path from private objects, without filesystem opens."""
         _require_runner(_runner)
@@ -327,6 +334,16 @@ class GitStore:
         if len(fields) != 3 or fields[1] != b"blob":
             raise GitRefusal("invalid_object")
         return self.object(fields[2].decode("ascii"), "blob")
+
+    @_lane_operation
+    def landing_git(self, *, _runner=None):
+        """Bind landing proof operations to this store, without a ref writer."""
+        return team_landing_registry.LandingGit(
+            self.object, lambda ref: ref_oid(self, ref), self._run,
+            lambda tip, head: _merge(self, tip, head, conflict_tree=True),
+            lambda entries: _write_snapshot(self, entries, _runner), self._snapshot_lock,
+            lambda *args: commit_tested(self, *args), object_missing=self._object_missing,
+        )
 
 
 def _require_active(store):
@@ -871,36 +888,21 @@ def cas_fast_forward(store: GitStore, ref: str, expected: Optional[str], new: st
     return "updated"
 
 
-def _merge_flags(store: GitStore) -> tuple:
-    """Version gate only; the runner owns the external-program checks."""
-    raw = store._run(["version"], stdout_limit=256).stdout
-    version = re.match(rb"git version ([0-9]{1,6})\.([0-9]{1,6})(?:\.|\s|$)", raw)
-    if version is None or tuple(map(int, version.groups())) < gitsafe.MERGE_TREE_MIN_VERSION[:2]:
-        raise GitRefusal("merge_unavailable")
-    return ()
-
-
-def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None) -> Plan:
+def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None, *, conflict_tree=False) -> Plan:
     validate_oid(tip)
     validate_oid(head)
     if base is not None:
         validate_oid(base)
-    flags = _merge_flags(store)
-    args = ["merge-tree", "--write-tree", "--name-only", "-z"]
-    if base is not None:
-        args.append("--merge-base=" + base)
-    args.extend((tip, head))
-    result = store._run(args, options=flags, allowed=(0, 1, 129))
-    if result.returncode == 129:
-        raise GitRefusal("merge_unavailable", exit_status=result.returncode)
-    if len(result.stdout) > MAX_RESPONSE_BYTES:
-        raise GitRefusal("size_limit")
+    result = team_landing_registry.merge_tree_result(
+        store._run, tip, head, base, minimum_version=gitsafe.MERGE_TREE_MIN_VERSION,
+        response_limit=MAX_RESPONSE_BYTES)
     oid, start = team_git_snapshot.merge_tree_oid(result.stdout)
     tree = validate_oid(oid)
     if result.returncode == 0:
         return Plan("clean", tree)
     labels, exact = team_git_snapshot.conflict_paths(result.stdout, start, _display, MAX_PATHS, MAX_PATH_BYTES)
-    return Plan("conflict", conflicts=labels, paths=exact, origin="conflict", certainty="confirmed")
+    return Plan("conflict", tree if conflict_tree else None, conflicts=labels, paths=exact,
+                origin="conflict", certainty="confirmed")
 
 
 @_lane_operation
