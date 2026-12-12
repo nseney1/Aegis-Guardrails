@@ -133,7 +133,7 @@ def test_board_invocation_usage_at_each_parser_level(capsys, verb, where):
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
 
 
@@ -247,7 +247,7 @@ def assert_fixed_usage(capsys, argv):
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
     return captured
 

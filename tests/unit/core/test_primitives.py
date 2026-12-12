@@ -177,6 +177,55 @@ def test_strict_loads_lets_recursion_error_through():
         strict_loads("[" * 100000)
 
 
+def test_json_preflight_quoted_runs_preserve_budgets_and_refusal_order():
+    run = "é😀" * 512
+    length = len(run)
+    cases = (
+        ('"' + run + r'\"\\\u0061' + run + '"', 2 * length + 3, 2 * length + 11),
+        ('"' + run + "\x00" + run + '"', 2 * length + 1, 2 * length + 2),
+        ('"' + run + r'\u12', length + 1, length + 4),
+        ('"' + run + "\\", length + 1, length + 1),
+        ('"' + run, length, length),
+        ('""', 0, 1),
+    )
+    limits = dict(max_depth=2, max_nodes=4, max_items=2, max_atom=4)
+    for raw, escaped, source in cases:
+        wire = raw.encode("utf-8")
+        for value in (raw, wire):
+            for units, cap in (("escaped", escaped), ("source", source)):
+                with pytest.raises(ValueError, match=r"\Astring\Z"):
+                    primitives.json_preflight(value, max_bytes=len(wire), max_string=cap - 1,
+                                              string_units=units, **limits)
+                assert primitives.json_preflight(value, max_bytes=len(wire), max_string=cap,
+                                                 string_units=units, **limits) == raw
+
+    # Escaped units ignore the next four characters after \u, even when
+    # malformed. Source units end the string at the quote and see the bracket.
+    malformed = '"' + run + r'\u"[[[' + run
+    size = len(malformed.encode("utf-8"))
+    shallow = dict(limits, max_depth=0, max_bytes=size)
+    assert primitives.json_preflight(malformed, max_string=2 * length + 1, **shallow) == malformed
+    with pytest.raises(ValueError, match=r"\Anesting\Z"):
+        primitives.json_preflight(malformed, max_string=length + 3, string_units="source", **shallow)
+    with pytest.raises(ValueError, match=r"\Astring\Z"):
+        primitives.json_preflight(malformed, max_string=length + 2, string_units="source", **shallow)
+
+    raw = ('["' + run + '",12345]').encode("utf-8")
+    defaults = dict(limits, max_bytes=len(raw), max_string=0)
+    far_below_zero = -(10 ** 100)
+    for reason, overrides in (
+        ("size", dict(max_bytes=len(raw) - 1, max_items=0)),
+        ("invalid", dict(string_units="unknown", max_items=0)),
+        ("container", dict(max_items=0, max_nodes=1)),
+        ("nodes", dict(max_nodes=1, max_string=0)),
+        ("string", dict(max_string=far_below_zero)),
+        ("string", dict(max_string=length - 1)),
+        ("atom", dict(max_string=length)),
+    ):
+        with pytest.raises(ValueError, match=r"\A" + reason + r"\Z"):
+            primitives.json_preflight(raw, **dict(defaults, **overrides))
+
+
 # ── UTC timestamps (T20) ─────────────────────────────────────────────────────
 
 NAIVE = datetime(2026, 10, 19, 12, 0)
