@@ -88,7 +88,8 @@ const label = <b>{"(1) item"}</b>;
 show(label);
 ```
 
-Save the change and rerun `aegis check`.
+Save the change and run `aegis check src/Label.tsx`, substituting the path to
+the file you repaired. You can check the named file before staging it.
 
 Literal computed members such as `obj['exec']()` are recognized. Arbitrary computed
 targets, assignment-based aliasing, `getattr`, `eval.call`, `eval.apply`,
