@@ -8,11 +8,13 @@ from typing import Any
 
 from aegis_cli.base import AegisCommand, CommandCategory
 from aegis_core.config import env_workspace
+from aegis_core.manager_policy import OUTCOMES
 from aegis_core.primitives import strict_loads
 
 __all__ = ["WorkspaceCommand"]
 
 _MAX_JSON = 65536
+_OUTCOME_CHOICES = ", ".join(sorted(OUTCOMES))
 
 
 def _json_input(text: str):
@@ -69,7 +71,9 @@ class WorkspaceCommand(AegisCommand):
         report = sub.add_parser("report", parents=[common], help="Append an audit outcome without fitness credit")
         report.add_argument("--decision", required=True, help="Immutable decision reference returned by scan")
         report.add_argument("--rules", nargs="*", default=[], help="Served manager rule IDs used in this decision")
-        report.add_argument("--outcome", required=True, help="Claimed outcome; acknowledgement grants no verified completion")
+        report.add_argument("--outcome", required=True,
+                            help=f"Claimed outcome. Accepted outcomes: {_OUTCOME_CHOICES}. "
+                                 "Acknowledgement grants no verified completion")
         report.add_argument("--evidence", default="[]", help="Qualified evidence references as a JSON array")
         report.add_argument("--idempotency-key", required=True, help="Stable key reused for identical outcome retries")
 
@@ -79,6 +83,8 @@ class WorkspaceCommand(AegisCommand):
         config = getattr(args, "config", None)
         if not config:
             raise ValueError("manager mode requires --config")
+        if args.workspace_action == "report" and args.outcome not in OUTCOMES:
+            raise ValueError(f"invalid_outcome: choose --outcome from {_OUTCOME_CHOICES}")
         # Parse request data before loading configuration; data never selects a scope.
         context = _json_object(args.context) if args.workspace_action == "scan" else None
         evidence = _json_input(args.evidence) if args.workspace_action == "report" else None
