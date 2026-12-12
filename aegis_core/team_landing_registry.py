@@ -13,7 +13,7 @@ from aegis_core import approval_shape
 from aegis_core.gitsafe_policy import full_oid, ref_name
 from aegis_core.merge_queue_types import Review
 from aegis_core.storage import confined_descriptor_supported as descriptor_supported
-from aegis_core.team_git_snapshot import GitRefusal
+from aegis_core.team_git_snapshot import GitRefusal, parse_commit_header
 from aegis_core.workspace.git_objects import object_id
 
 __all__ = ["LandingGit", "LandingProof", "RegistryRow", "StackEntry", "authenticate_delivery",
@@ -259,29 +259,10 @@ def _commit(git, oid, *, attempt_id=None, read_message=False):
         refusal = GitRefusal("object_missing", next_action="aegis team land plan")
         refusal.oid, refusal.attempt_id = oid, attempt_id
         raise refusal from None
-    end = content.find(b"\n\n", 0, 65538)
-    if end < 0:
-        raise GitRefusal("invalid_object")
-    lines = content[:end].split(b"\n")
-    if len(lines[0]) != 5 + len(oid) or not lines[0].startswith(b"tree "):
-        raise GitRefusal("invalid_object")
-    tree = _oid(lines[0][5:].decode("ascii", "replace"), "invalid_object", length=len(oid))
-    parents = []
-    parent_block = True
-    for line in lines[1:]:
-        if not line.startswith(b"parent "):
-            parent_block = False
-            continue
-        if not parent_block:
-            raise GitRefusal("invalid_object")
-        if len(parents) == 8:
-            raise GitRefusal("wrong_parent")
-        if len(line) != 7 + len(oid):
-            raise GitRefusal("invalid_object")
-        parents.append(_oid(line[7:].decode("ascii", "replace"), "invalid_object", length=len(oid)))
+    tree, parents, end = parse_commit_header(content, len(oid), scan_limit=65538, max_parents=8)
     message = (content[end + 2:] if read_message and len(content) - end - 2 <= approval_shape.MAX_MESSAGE_BYTES
                else None)
-    return tree, tuple(parents), message
+    return tree, parents, message
 
 
 def _check_reviews(reviews, oid_length):
