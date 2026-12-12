@@ -95,11 +95,38 @@ class WorkspaceCommand(AegisCommand):
         if args.workspace_action == "init":
             result = initialize(config, workspace_id=args.workspace_id, control_root=args.control_repo,
                                 store_root=args.store, trusted_signers=args.trusted_signers)
+        elif args.workspace_action == "activate":
+            result = self._activation_result(config, args)
         else:
             service = ManagerService(config, provenance={"transport": "cli", "native_identity": None})
             result = self._dispatch(service, args, context, evidence)
         print(json.dumps(result, indent=2, allow_nan=False))
-        return 0
+        return int(args.workspace_action == "activate" and result["status"] == "hold")
+
+    def _activation_result(self, config, args):
+        from aegis_core import gitsafe
+        from aegis_core.manager import ManagerService
+        from aegis_core.manager_policy import ManagerError
+
+        action = "resolve_refusal_and_preview_again"
+        try:
+            service = ManagerService(config, provenance={"transport": "cli", "native_identity": None})
+            return self._dispatch(service, args, None, None)
+        except ManagerError as exc:
+            hold = getattr(exc, "activation_hold", None)
+            if hold is not None:
+                return hold
+            reason = str(exc)
+            if reason == "audit_conflict":
+                action = "regenerate_activation_proposal"
+        except gitsafe.GitError:
+            reason = "git_unavailable"
+        except OSError:
+            reason = "activation_io_error"
+            action = "inspect_status_and_preview_again"
+        except (ValueError, RecursionError):
+            reason = "invalid_approval"
+        return {"status": "hold", "reason": reason, "next_action": action}
 
     @staticmethod
     def _dispatch(service: Any, args: argparse.Namespace, context, evidence):
@@ -111,10 +138,7 @@ class WorkspaceCommand(AegisCommand):
             return service.report(args.decision, args.rules, args.outcome, evidence, args.idempotency_key)
         expected = None if args.expect == "none" else args.expect
         if not args.approval:
-            candidate = service.candidate(args.revision)
-            if candidate["approval_statement"]["expected_activation"] != expected:
-                raise ValueError("stale expected activation")
-            return candidate
+            return service.candidate(args.revision, expected=expected)
         approval_path = Path(args.approval)
         with approval_path.open("r", encoding="utf-8") as stream:
             approval = _json_object(stream.read(_MAX_JSON + 1))
