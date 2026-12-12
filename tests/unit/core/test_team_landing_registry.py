@@ -1,4 +1,5 @@
 """Landing proofs exercised against independent Git history and resolved policy."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 import shutil
@@ -340,6 +341,58 @@ def test_late_parent_header_refused(tmp_path, check):
         else:
             _refuses("invalid_object", landing.recompute_proof, store, replace(proof, commit=malformed),
                      landing=policy, rows=rows, reviews=reviews)
+        assert (git(repo, "rev-parse", "HEAD", env=env), git(repo, "show-ref", env=env)) == before
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_pick_and_revert_use_well_formed_parents(tmp_path):
+    repo, env, _, ref, base, tip, head, _, _ = _seed(
+        tmp_path, encoding="whole_file", separator="|", path="data/registry",
+        key="row", target="release",
+    )
+    before = git(repo, "show-ref", env=env)
+    head_tree = _commit_tree(repo, env, head)
+    tip_tree = _commit_tree(repo, env, tip)
+    with make_store(repo) as store:
+        with pytest.raises(team_git.GitRefusal) as refused:
+            team_git.plan_revert(store, head, head)
+        assert (refused.value.code, refused.value.next_action) == ("not_merge", None)
+        merge = team_git.commit_tested(store, head_tree, (tip, head), "merge", IDENTITY)
+        picked = team_git.plan_pick(store, base, (head,), IDENTITY)
+        assert (picked.status, picked.tree) == ("clean", head_tree)
+        fresh, = picked.commits
+        assert fresh != head
+        header, message = store.object(fresh, "commit").split(b"\n\n", 1)
+        assert header.split(b"\n")[1] == b"parent " + base.encode("ascii")
+        assert message.endswith(b"\n\n(cherry picked from commit " + head.encode("ascii") + b")\n")
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            pick_retry = workers.submit(team_git.plan_pick, store, base, (head,), IDENTITY)
+            revert = workers.submit(team_git.plan_revert, store, merge, merge)
+            assert pick_retry.result(timeout=20) == picked
+            assert revert.result(timeout=20) == team_git.Plan("clean", tip_tree)
+        assert team_git.ref_oid(store, ref) == tip
+    assert git(repo, "show-ref", env=env) == before
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("planner", ["revert", "pick"])
+def test_plan_revert_and_plan_pick_refuse_late_parent(tmp_path, planner):
+    repo, env, _, _, base, tip, head, _, _ = _seed(
+        tmp_path, encoding="whole_file", separator="|", path="data/registry",
+        key="row", target="release",
+    )
+    head_tree = _commit_tree(repo, env, head)
+    with make_store(repo) as store:
+        merge = team_git.commit_tested(store, head_tree, (tip, head), "merge", IDENTITY)
+        malformed = _late_parent(repo, env, store, merge, tip, head)
+        before = (git(repo, "rev-parse", "HEAD", env=env), git(repo, "show-ref", env=env))
+        with pytest.raises(team_git.GitRefusal) as refused:
+            if planner == "revert":
+                team_git.plan_revert(store, tip, malformed)
+            else:
+                team_git.plan_pick(store, base, (malformed,), IDENTITY)
+        assert (refused.value.code, refused.value.next_action) == ("invalid_object", None)
         assert (git(repo, "rev-parse", "HEAD", env=env), git(repo, "show-ref", env=env)) == before
 
 
