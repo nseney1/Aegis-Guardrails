@@ -85,6 +85,8 @@ _NEXT = {
     "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
     "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
 }
+_REFTABLE_NEXT = "Use aegis team lane status <lane> to inspect a known lane."
+_REF_STORAGE_NEXT = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
 _sanitize = primitives.sanitize_display
 _read_assignments = team_queue.read_assignments
 _read_lease_object = gitsafe.read_object
@@ -93,10 +95,11 @@ _read_lease_object = gitsafe.read_object
 class LaneRefusal(ValueError):
     """Fixed reason code. The message is the code, never caller input."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, next_action=None):
         if type(reason) is not str or reason not in _NEXT:
             reason = "invalid_arguments"
         self.reason = reason
+        self.next_action = next_action
         super().__init__(reason)
 
 
@@ -211,12 +214,13 @@ def _lane_envelope(verb, moment):
     return payload
 
 
-def _refused(verb, moment, reason):
+def _refused(verb, moment, reason, *, next_action=None):
     if type(reason) is not str or reason not in _NEXT:
         reason = "invalid_arguments"
     payload = _lane_envelope(verb, moment)
     payload.update(
-        refused=True, status="refused", reason=reason, next_action=_NEXT[reason],
+        refused=True, status="refused", reason=reason,
+        next_action=_NEXT[reason] if next_action is None else next_action,
         exit_code=2 if reason == "invalid_arguments" else 1)
     return payload
 
@@ -239,7 +243,7 @@ def _run(verb, root, lane, now):
         path, lane_name = _inputs(verb, root, lane)
         policy_state, withheld_count, rows = _observe(path, moment, lane_name)
     except LaneRefusal as refusal:
-        return _refused(verb, moment, refusal.reason)
+        return _refused(verb, moment, refusal.reason, next_action=refusal.next_action)
     if verb == "status" and not rows:
         return _refused(verb, moment, "lane_absent")
     return _accepted(verb, moment, policy_state, withheld_count, rows)
@@ -333,9 +337,11 @@ def _require_files_ref_storage(path):
             path, ["config", "--local", "--no-includes", "--null", "--default", "files",
                    "--get", "extensions.refStorage"], 64, require_quiet=True)
     except (gitsafe.GitError, OSError, ValueError, RuntimeError):
-        raise LaneRefusal("queue_io_unavailable") from None
-    if raw != b"files\x00":
-        raise LaneRefusal("queue_io_unavailable")
+        raise LaneRefusal("queue_io_unavailable", next_action=_REF_STORAGE_NEXT) from None
+    if raw == b"files\x00":
+        return
+    next_action = _REFTABLE_NEXT if raw == b"reftable\x00" else _REF_STORAGE_NEXT
+    raise LaneRefusal("queue_io_unavailable", next_action=next_action)
 
 
 def _reject_exact_symbolic_ref(path, ref):

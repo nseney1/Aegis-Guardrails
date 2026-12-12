@@ -543,7 +543,7 @@ def test_sibling_policy_bytes_survive_qualify_registration(capsys, argv):
     captured = capsys.readouterr()
     assert caught.value.code == 2
     assert (captured.out, captured.err) == (
-        '{"exit_code": 2, "next_action": "Use aegis team mail or board --help and supply the required options.", '
+        '{"exit_code": 2, "next_action": "Use aegis team --help and supply the required options.", '
         '"reason": "invalid_arguments", "status": "refused"}\n',
         "",
     )

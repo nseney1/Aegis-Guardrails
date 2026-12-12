@@ -61,7 +61,7 @@ def test_selected_mail_and_board_own_errors_with_composed_policies(capsys, actio
     assert caught.value.code == 2 and captured.err == ""
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
 
 
