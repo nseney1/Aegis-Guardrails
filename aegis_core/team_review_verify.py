@@ -182,7 +182,7 @@ def _git_problems(dir_fd, manifest, prefix, host):
     if stat.S_IMODE(info.st_mode) & 0o222:
         prefix.add(".git is writable", proved=True)
     for text, shown in rendered:
-        prefix.add(text, validated=True, rendered=shown)
+        prefix.add_rendered(text, shown)
 
 
 def _added_problems(dir_fd, prefix, host):
