@@ -53,9 +53,9 @@ from aegis_core.rules import Rule, RuleCache, RuleSet, load_rules, workspace_roo
 from aegis_core.skills.slots import SlotRegistry
 from aegis_core.scan_simulation import (
     COLD_LIST_LIMIT as _COLD_LIST_LIMIT,
+    ColdMatchBudget,
     ColdRule as _ColdRule, SIMULATION_FAIL_STATUS as _STATUS_FAIL,
-    SimulationBudget as _SimulationBudget,
-    SimulationHooks,
+    SimulationCache, SimulationHooks,
     simulate_rule_selection as simulate_selection,
 )
 from aegis_core.taxonomy import (
@@ -599,9 +599,16 @@ def _scan(workspace: Any, changed_files: Optional[List[str]], budget: Optional[i
         exact_scope = _exposure_paths(raw_files, files)
     stale = stale_rules(ruleset, read_derived(workspace))
     # Labels are read only by decision callers: scan ranks without them and spawns no git for them.
-    return select_guidance(ruleset, files, budget, token_budget, stale,
-                   lambda served: for_rules(workspace, served, adjudications=Adjudications(), effective_view=view),
-                   _integrity_extras(view), registry, exposure_paths=exact_scope)
+    if isinstance(cache, SimulationCache):
+        cache.effective_view = view
+
+    def fitness_of(served: List[Rule]) -> Dict[str, Fitness]:
+        if isinstance(cache, SimulationCache):
+            return cache.fitness(workspace, for_rules)
+        return for_rules(workspace, served, adjudications=Adjudications(), effective_view=view)
+
+    return select_guidance(ruleset, files, budget, token_budget, stale, fitness_of,
+                           _integrity_extras(view), registry, exposure_paths=exact_scope)
 
 
 def simulate_rule_selection(workspace: Any, inventory: RuleInventory, ruleset: RuleSet) -> Dict[str, str]:
@@ -611,12 +618,10 @@ def simulate_rule_selection(workspace: Any, inventory: RuleInventory, ruleset: R
     return simulate_selection(workspace, inventory, ruleset, hooks)
 
 
-def _cold_rules(rules: Tuple[Rule, ...], remaining: List[int]) -> Tuple[Rule, ...]:
+def _cold_rules(rules: Tuple[Rule, ...], budget: ColdMatchBudget) -> Tuple[Rule, ...]:
     outcomes, targets = {}, {(r.id, r.path, r.digest): (r.skips_tests, tuple(dict.fromkeys(r.target_paths))) for r in rules}
     def evaluate(pattern: str, path: str, exact: bool) -> bool:
-        if remaining[0] <= 0:
-            raise _SimulationBudget
-        remaining[0] -= 1  # Every step costs one, including cached negatives and ranking.
+        budget.charge()  # Every step costs one, including cached negatives and ranking.
         key = pattern, path, exact
         if key not in outcomes:
             outcomes[key] = normalize_path(pattern) == normalize_path(path) if exact else rule_match.matches(pattern, path)
