@@ -463,6 +463,43 @@ def test_core_rejects_double_encoded_matching_inspection():
         {"status": "mismatch", "mismatches": ["inspect"]})
 
 
+def test_check_walks_container_inspection_once(monkeypatch):
+    value, raw, image = _matching_inspections()
+    document = json.loads(raw)
+    walks = []
+    bounded_value = mounts.bounded_value
+
+    def track(candidate):
+        if candidate == document or candidate == document[0]:
+            walks.append(candidate)
+        bounded_value(candidate)
+
+    monkeypatch.setattr(mounts, "bounded_value", track)
+    monkeypatch.setattr(verifier, "bounded_value", track)
+    assert check(value, inspect=lambda: raw, inspector=lambda _: image) == {"status": "ok", "mismatches": []}
+    assert walks == [document]
+
+
+def test_concurrent_checks_compare_their_own_inspection():
+    value, raw, image = _matching_inspections()
+    changed = json.loads(raw)
+    changed[0]["Name"] += "-different"
+    admitted = Barrier(2, timeout=5)
+
+    def inspector(_argv):
+        admitted.wait()
+        return image
+
+    def compare(document):
+        return check(value, inspect=lambda: document, inspector=inspector)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(compare, (raw, json.dumps(changed)))) == [
+            {"status": "ok", "mismatches": []},
+            {"status": "mismatch", "mismatches": ["name"]},
+        ]
+
+
 @pytest.mark.parametrize("encode", [lambda value: value, json.dumps, lambda value: json.dumps(value).encode()],
                          ids=["decoded", "text", "bytes"])
 def test_verifier_stages_input_limits_and_bounds_each_inspection_once(encode, monkeypatch):

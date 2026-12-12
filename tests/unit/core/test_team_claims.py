@@ -1,11 +1,15 @@
 """Recoverable unclaim transitions through the public queue service."""
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from dataclasses import replace
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path, PureWindowsPath
 import shlex
 import shutil
+import signal
 import subprocess
 from threading import Barrier, Event, get_ident
 import time
@@ -16,8 +20,82 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_core import events, gitsafe, storage, team, team_claims, team_queue as queue
 from aegis_core import team_writer_binding as binding
+from aegis_core.pathlookup import git_fence
+from aegis_core.pathlookup_gitcache import bound_ordinary_root
 from aegis_core.workspace.binding import resolve_cli_root
+from tests.helpers_unclaim_refusal_reference import (
+    ExpectedState, ObservedState, Phase, RefusalObservation, RefusalReference, unclaim_regression,
+)
 from tests.helpers_writer_binding import install_passwd_home, prepare_passwd_home, root_binding_case
+from tests.unit.core.test_team_queue import _PipeControls, _spawn_race
+
+
+FIRST_CALL = ExpectedState("claimed", intent=False, receipt=False)
+HELD_CLAIM = replace(FIRST_CALL, lease=True)
+PENDING_WITH_LEASE = replace(HELD_CLAIM, intent=True)
+COMMITTED = ExpectedState("queued", intent=False, lease=False, receipt=False)
+PRESERVED = ("queue", "refs", "receipts")
+RECOVERY_REQUIRED = "unclaim_recovery_required"
+RETRY_AFTER_IO = "Check the trusted workspace and retry the recorded unclaim."
+FIRST_LEASE_REFUSAL = RefusalReference(
+    FIRST_CALL, Phase.LEASE_PREFLIGHT, "unclaim_lease_refused",
+    "Inspect the named lease and its release command; reconcile ownership, then retry unclaim with the unchanged queue revision.",
+    replace(FIRST_CALL, unchanged=PRESERVED),
+)
+FIRST_LEASE_CASES = dict.fromkeys(("foreign-owner", "foreign-lane", "unreadable"), FIRST_LEASE_REFUSAL)
+FIRST_RECEIPT_REFUSAL = RefusalReference(
+    HELD_CLAIM, Phase.INITIAL_RECEIPT, "unclaim_event_unavailable",
+    "Ask the coordinator to reconcile unreadable or inconsistent private unclaim receipts in .aegis/state/unclaim-receipts from trusted evidence, then retry the queue operation.",
+    replace(HELD_CLAIM, unchanged=PRESERVED),
+)
+FIRST_RECEIPT_CASES = {None: FIRST_RECEIPT_REFUSAL}
+PUBLICATION_REFUSALS = {
+    phase.value[0]: RefusalReference(HELD_CLAIM, phase, RECOVERY_REQUIRED, RETRY_AFTER_IO, state,
+                                    cause="queue_io_unavailable")
+    for phase, state in (
+        (Phase.BEFORE_PUBLICATION, replace(HELD_CLAIM, unchanged=PRESERVED)),
+        (Phase.AFTER_PUBLICATION, PENDING_WITH_LEASE),
+    )
+}
+CRASH_REFUSALS = {
+    phase.value[0]: RefusalReference(HELD_CLAIM, phase, RECOVERY_REQUIRED, RETRY_AFTER_IO, state,
+                                    cause="queue_io_unavailable")
+    for phase, state in (
+        (Phase.BEFORE_RELEASE, PENDING_WITH_LEASE),
+        (Phase.AFTER_RELEASE, replace(PENDING_WITH_LEASE, lease=False)),
+        (Phase.AFTER_RECEIPT, replace(PENDING_WITH_LEASE, lease=False, receipt=True)),
+    )
+}
+PENDING_LEASE_REFUSAL = RefusalReference(
+    replace(FIRST_CALL, intent=True), Phase.RETRY_LEASE,
+    RECOVERY_REQUIRED, "Inspect the covering lease before retrying: aegis team release",
+    replace(FIRST_CALL, intent=True, unchanged=PRESERVED),
+    cause="unclaim_lease_refused", action_prefix=True,
+)
+PENDING_RECEIPT_REFUSAL = RefusalReference(
+    replace(PENDING_WITH_LEASE, receipt=True), Phase.RETRY_RECEIPT, RECOVERY_REQUIRED,
+    "Ask the coordinator to reconcile the unreadable or inconsistent private unclaim receipt from trusted evidence before retrying unclaim.",
+    replace(PENDING_WITH_LEASE, receipt=True, unchanged=PRESERVED),
+    cause="unclaim_event_unavailable",
+)
+PENDING_REFUSALS = {
+    **dict.fromkeys(("foreign", "unreadable"), PENDING_LEASE_REFUSAL),
+    **dict.fromkeys(("missing-newline", "torn-row", "malformed", "duplicate"), PENDING_RECEIPT_REFUSAL),
+}
+CLEANUP_REFUSALS = {
+    phase.value[0]: RefusalReference(
+        HELD_CLAIM, phase, "queue_io_unavailable",
+        "Check the trusted workspace and queue paths, then list before retrying a mutation.",
+        replace(COMMITTED, receipt=receipt),
+    )
+    for phase, receipt in ((Phase.CLEANUP_UNLINK, True), (Phase.CLEANUP_FSYNC, False))
+}
+CONCURRENT_REFUSAL = RefusalReference(
+    HELD_CLAIM, Phase.CONCURRENT_LOSER,
+    "stale_revision", "List the item again and decide whether to retry with its current revision.",
+    replace(COMMITTED, winners=1, events=1),
+)
+CONCURRENT_CASES = {None: CONCURRENT_REFUSAL}
 
 
 @pytest.fixture
@@ -53,6 +131,21 @@ def unclaim(root, revision, **kwargs):
 
 def unclaim_metric_rows(root):
     return [row for row in events.read(root).rows if row["detail"].get("action") == "unclaim"]
+
+
+def observe_unclaim_state(root, *, winners=None):
+    state_dir = root / ".aegis/state"
+    raw = (state_dir / "team-queue.json").read_bytes()
+    state = json.loads(raw)
+    refs = tuple(sorted(gitsafe.list_refs(root, team.LANES_REF)))
+    directory = state_dir / "unclaim-receipts"
+    receipts = tuple((path.name, path.read_bytes()) for path in sorted(directory.iterdir())) if directory.is_dir() else ()
+    return ObservedState(
+        state["items"]["ONE"]["state"], "unclaim" in state,
+        any(name == team.lane_ref("alpha") for name, _ in refs),
+        raw, refs, receipts, winners=winners,
+        events=len(unclaim_metric_rows(root)) if winners is not None else None,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -98,20 +191,22 @@ def test_unclaim_preserves_queue_workspace_contract(make_store, binding_home, mo
     make_store.rename(root)
     assert queue.valid_workspace_spelling(str(root))
     assert not (Path(binding_home) / ".config/aegis" / binding.NAME).exists()
+    # Reuse the ordinary Git fence while the disposable repository stays at one path.
     if shape == "depth-256":
         # Exercise the binding seam at 256; depth 129 keeps the full transition.
-        with storage.locked(root):
+        with bound_ordinary_root(git_fence(root, descriptors=False)), storage.locked(root):
             with binding.claim_exclusion(root, validated_workspace=True):
                 state = json.loads((root / ".aegis/state/team-queue.json").read_bytes())
                 team_claims.check_writer(root, state, "ONE", "alpha", True)
         # Retain the completion assertions without repeated Git work at 256.
         root.rename(make_store)
         root = make_store
-    result = unclaim(root, revision)
-    assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
-    assert team.read_leases(root).get("alpha") is None
-    assert len(unclaim_metric_rows(root)) == 1
-    assert "unclaim" not in json.loads((root / ".aegis/state/team-queue.json").read_bytes())
+    with bound_ordinary_root(git_fence(root, descriptors=False)):
+        result = unclaim(root, revision)
+        assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
+        assert team.read_leases(root).get("alpha") is None
+        assert len(unclaim_metric_rows(root)) == 1
+        assert "unclaim" not in json.loads((root / ".aegis/state/team-queue.json").read_bytes())
 
 
 @pytest.mark.parametrize("recovering", [False, True])
@@ -271,13 +366,13 @@ def test_binding_judgements_share_the_workspace_exclusion(make_store, binding_ho
     else:
         revision, _ = held(make_store)
     writer_root = linked_writer(make_store) if linked else make_store
-    original, attempts = binding.judge, []
+    original, attempts = binding.observe, []
     with ThreadPoolExecutor(max_workers=1) as pool:
         def checked(home, found, summary):
             attempt = pool.submit(binding.bind, binding_home, writer_root, "alpha", os.getpid())
             attempts.append(attempt.result(timeout=5))
             return original(home, found, summary)
-        monkeypatch.setattr(binding, "judge", checked)
+        monkeypatch.setattr(binding, "observe", checked)
         result = unclaim(make_store, revision)
     assert attempts and all((row["status"], row.get("code")) == ("refused", "state_locked") for row in attempts), attempts
     assert result["exit_code"] == 0, result
@@ -445,12 +540,13 @@ def test_binding_verdict_precedes_acknowledgement(make_store, binding_home, monk
     before = path.read_bytes()
     calls = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         calls.append((home, found))
-        return {"state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
-                "reason": verdict, "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "dead" if verdict in ("writer_absent", "writer_replaced") else "unknown",
+            "reason": verdict, "leases": summary}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102,
                            caller="owner", writer_stopped=ack)
     expected = ("writer_live" if verdict == "writer_bound" else
@@ -471,16 +567,18 @@ def test_binding_live_refusal_retries_and_concurrent_callers(make_store, monkeyp
     revision, oid = held(make_store)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(unclaim, make_store, revision) for _ in range(2)]
         results = [future.result(timeout=15) for future in pending]
     results.append(unclaim(make_store, revision))
     assert all(row["reason"] == "writer_live" and row["exit_code"] == 1 for row in results), results
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -493,10 +591,11 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
     before = path.read_bytes()
     live = [False]
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         assert found.get("alpha").oid == oid
-        return {"state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
-                "leases": summary}
+        return {"binding": "ready", "verdict": {
+            "state": "unknown", "reason": "writer_bound" if live[0] else "no_bound_liveness_source",
+            "leases": summary}}
 
     def publish(root, state, **kwargs):
         if (phase == "before-release" and "unclaim" in state) or (
@@ -504,7 +603,7 @@ def test_binding_appearing_during_unclaim_blocks_completion(make_store, monkeypa
             live[0] = True
         return original(root, state, **kwargs)
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     monkeypatch.setattr(queue, "_publish", publish)
     result = unclaim(make_store, revision)
     assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
@@ -538,15 +637,17 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
     monkeypatch.setattr(queue, "_publish", original)
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "unknown", "reason": "writer_bound", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "unknown", "reason": "writer_bound", "leases": summary}})
     for _ in range(2):
         result = unclaim(make_store, revision)
         assert result["reason"] == "writer_live" and result["exit_code"] == 1, result
         assert path.read_bytes() == before
     assert (team.read_leases(make_store).get("alpha") is None) is released
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                        {"state": "dead", "reason": "writer_absent", "leases": summary})
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                        {"binding": "ready", "verdict": {
+                            "state": "dead", "reason": "writer_absent", "leases": summary}})
     assert unclaim(make_store, revision)["exit_code"] == 0
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -554,7 +655,7 @@ def test_binding_live_blocks_pending_recovery(make_store, monkeypatch, released)
 @pytest.mark.parametrize("verdict", [None, {}, {"reason": []}, {"reason": "private-value\ntrailer"}])
 def test_binding_malformed_verdict_is_typed_and_private(make_store, binding_home, monkeypatch, verdict):
     revision, oid = held(make_store)
-    monkeypatch.setattr(binding, "judge", lambda *args: verdict)
+    monkeypatch.setattr(binding, "observe", lambda *args: {"binding": "ready", "verdict": verdict})
     result = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", now=102, caller="owner")
     assert result["reason"] == "bindings_unavailable" and result["exit_code"] == 1, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)
@@ -670,8 +771,8 @@ def test_unclaim_reason_is_bounded_single_line_and_private(make_store, reason, c
     assert path.read_bytes() == before and team.read_leases(make_store).get("alpha").oid == oid
 
 
-@pytest.mark.parametrize("case", ["foreign-owner", "foreign-lane", "unreadable"])
-def test_unclaim_lease_preflight_refuses_without_changes(make_store, case):
+@unclaim_regression(FIRST_LEASE_CASES, "case")
+def test_unclaim_lease_preflight_refuses_without_changes(make_store, case, record_property):
     revision, oid = held(make_store)
     if case == "foreign-owner":
         team.transfer(make_store, "alpha", oid, owner="someone-else", now=102)
@@ -683,8 +784,10 @@ def test_unclaim_lease_preflight_refuses_without_changes(make_store, case):
         gitsafe.update_ref(make_store, team.lane_ref("alpha"), bad, oid)
     path = make_store / ".aegis" / "state" / "team-queue.json"
     before, refs = path.read_bytes(), gitsafe.list_refs(make_store, team.LANES_REF)
+    entry = observe_unclaim_state(make_store)
     for _ in range(2):
         result = unclaim(make_store, revision)
+        yield RefusalObservation(result, Phase.LEASE_PREFLIGHT, entry, observe_unclaim_state(make_store))
         assert result["reason"] == "unclaim_lease_refused" and result["exit_code"] == 1
         assert result["blockers"][0]["lease_oid"] and "aegis team release" in result["blockers"][0]["next_action"]
         assert path.read_bytes() == before and gitsafe.list_refs(make_store, team.LANES_REF) == refs
@@ -715,18 +818,26 @@ def test_unclaim_moved_oid_is_refused_before_any_change(make_store, monkeypatch)
     assert unclaim_metric_rows(make_store) == []
 
 
-@pytest.mark.parametrize("phase", ["before-release", "after-release", "after-receipt"])
-def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, monkeypatch, phase):
-    revision, _ = held(make_store)
+@unclaim_regression(CRASH_REFUSALS, "phase")
+def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, monkeypatch, phase, record_property):
+    revision, oid = held(make_store)
+    path = make_store / ".aegis/state/team-queue.json"
+    before = json.loads(path.read_bytes())
+    entry = observe_unclaim_state(make_store)
     original_release, original_publish = team_claims._release_lease, queue._publish
+    reached = []
 
     def crash_release(*args, **kwargs):
         if phase == "after-release":
             original_release(*args, **kwargs)
+            reached.append(Phase.AFTER_RELEASE)
+        else:
+            reached.append(Phase.BEFORE_RELEASE)
         raise OSError("private-value")
 
     def crash_publish(root, state, **kwargs):
         if "unclaim" not in state:
+            reached.append(Phase.AFTER_RECEIPT)
             raise OSError("private-value")
         return original_publish(root, state, **kwargs)
 
@@ -737,6 +848,18 @@ def test_crash_recovery_blocks_other_transitions_and_records_once(make_store, mo
     result = unclaim(make_store, revision)
     monkeypatch.setattr(queue, "_publish", original_publish)
     monkeypatch.setattr(team_claims, "_release_lease", original_release)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
+    saved = json.loads(path.read_bytes())
+    assert saved["items"] == before["items"]
+    assert saved["unclaim"]["revision"] == revision
+    receipt = receipt_path(make_store, saved["unclaim"]["to_revision"])
+    assert receipt.exists() is (phase == "after-receipt")
+    lease = team.read_leases(make_store).get("alpha")
+    if phase == "before-release":
+        assert lease.oid == oid
+    else:
+        assert lease is None
     assert result["reason"] == "unclaim_recovery_required" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result) and "unclaim" in result["next_action"]
     for verb in ("claim", "release", "done"):
@@ -757,22 +880,68 @@ def race_unclaim(arguments):
         restore()
 
 
-def probe_unclaim_home(arguments):
-    """No-ack unclaim used to prove a spawned worker observed the installed home."""
-    root, revision, home = arguments
-    restore = install_passwd_home(home)
-    try:
-        return queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
-                             caller="owner", writer_stopped=False)
-    finally:
-        restore()
+def probe_unclaim_homes(arguments):
+    """Probe both homes sequentially in one spawned worker."""
+    root, revision, homes = arguments
+    results = []
+    for home in homes:
+        restore = install_passwd_home(home)
+        try:
+            results.append(queue.unclaim(root, "ONE", expect=revision, lane="alpha", now=102,
+                                         caller="owner", writer_stopped=False))
+        finally:
+            restore()
+    return results
 
 
-def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home):
+def _run_claim_race_job(job):
+    worker, arguments = job
+    return worker(arguments)
+
+
+def _spawn_claim_race(jobs, *, timeout=30, ready=None):
+    return _spawn_race(_run_claim_race_job, jobs, timeout=timeout, ready=ready)
+
+
+def _block_claim_race(arguments):
+    entered, release, returned = arguments
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    entered.set()
+    release.wait(8)  # Let a regressed shutdown fail without stranding this child.
+    returned.touch()
+
+
+def test_blocked_unclaim_race_worker_is_reaped_before_retry(make_store, passwd_home):
     revision, _ = held(make_store)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    children_before = set(multiprocessing.active_children())
+    returned = make_store.parent / "blocked-worker-returned"
+    with _PipeControls(multiprocessing.get_context("spawn")) as controls:
+        job = (_block_claim_race, (controls.entered, controls.worker_release, returned))
+        with pytest.raises(FutureTimeoutError):
+            _spawn_claim_race([job], timeout=1, ready=controls.entered)
+        assert controls.entered.is_set(), "the worker did not enter the blocked operation"
+        assert not returned.exists(), "shutdown waited for the blocked worker to return"
+        assert set(multiprocessing.active_children()) == children_before
+
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
+    assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
+    assert len(unclaim_metric_rows(make_store)) == 1
+    assert set(multiprocessing.active_children()) == children_before
+
+
+@unclaim_regression(CONCURRENT_CASES)
+def test_concurrent_unclaims_have_one_recorded_winner(make_store, passwd_home, record_property):
+    revision, _ = held(make_store)
+    entry = observe_unclaim_state(make_store)
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
+    assert sorted(row["refused"] for row in results) == [False, True]
+    after = observe_unclaim_state(make_store, winners=sum(not row["refused"] for row in results))
+    loser = next(row for row in results if row["refused"])
+    yield RefusalObservation(loser, Phase.CONCURRENT_LOSER, entry, after)
     assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
     assert len(unclaim_metric_rows(make_store)) == 1
 
@@ -808,19 +977,34 @@ def test_metrics_failure_leaves_no_private_receipt_after_unclaim(make_store, mon
 
 
 
-@pytest.mark.parametrize("phase", ["before-publication", "after-publication"])
-def test_intent_publication_failure_returns_recovery_step(make_store, monkeypatch, phase):
+@unclaim_regression(PUBLICATION_REFUSALS, "phase")
+def test_intent_publication_failure_returns_recovery_step(make_store, monkeypatch, phase, record_property):
     revision, oid = held(make_store)
+    path = make_store / ".aegis/state/team-queue.json"
+    before = path.read_bytes()
+    entry = observe_unclaim_state(make_store)
     original = queue._publish
+    reached = []
 
     def failed(root, state, **kwargs):
         if phase == "after-publication":
             original(root, state, **kwargs)
+            reached.append(Phase.AFTER_PUBLICATION)
+        else:
+            reached.append(Phase.BEFORE_PUBLICATION)
         raise OSError("private-value")
 
     monkeypatch.setattr(queue, "_publish", failed)
     result = unclaim(make_store, revision)
     monkeypatch.setattr(queue, "_publish", original)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
+    saved = path.read_bytes()
+    if phase == "after-publication":
+        assert json.loads(saved)["items"] == json.loads(before)["items"]
+        assert json.loads(saved)["unclaim"]["revision"] == revision
+    else:
+        assert saved == before
     assert result["reason"] == "unclaim_recovery_required" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result)
     assert team.read_leases(make_store).get("alpha").oid == oid
@@ -1662,13 +1846,17 @@ def cause_of(result):
     return result["blockers"][1]
 
 
-def test_initial_receipt_refusal_restores_queue_bytes(make_store):
+@unclaim_regression(FIRST_RECEIPT_CASES)
+def test_initial_receipt_refusal_restores_queue_bytes(make_store, record_property):
     revision, oid = held(make_store)
     target = make_store / ".aegis/state/unclaim-receipts"
     target.write_bytes(b"not a directory")
     path = make_store / ".aegis/state/team-queue.json"
     before = path.read_bytes()
+    entry = observe_unclaim_state(make_store)
     result = unclaim(make_store, revision)
+    yield RefusalObservation(result, Phase.INITIAL_RECEIPT, entry, observe_unclaim_state(make_store))
+    assert target.read_bytes() == b"not a directory"
     assert result["reason"] == "unclaim_event_unavailable" and result["exit_code"] == 1
     assert "private-value" not in json.dumps(result)
     assert path.read_bytes() == before and "unclaim" not in json.loads(before)
@@ -1762,8 +1950,8 @@ def _refusal_reason(call):
     ("ready", "writer_bound", True, "writer_live"),
     ("ready", "writer_bound", False, "writer_live"),
 ])
-def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
-                                                     stopped, expected):
+def test_verdict_uses_the_paired_observation_once(tmp_path, monkeypatch, kind, verdict_reason,
+                                                  stopped, expected):
     """Absence is remapped only from this call's observation. The lease is reused."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
     seen = []
@@ -1791,8 +1979,8 @@ def test_verdict_uses_the_published_observation_once(tmp_path, monkeypatch, kind
     assert len(seen) == 2
 
 
-def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkeypatch):
-    """A replacement judge owns its reason, including a missing config directory."""
+def test_bare_observation_is_not_remapped_from_a_previous_observation(tmp_path, monkeypatch):
+    """A replacement returning a bare verdict supplies no evidence of config absence."""
     root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
 
     def observe(user_root, found, summary):
@@ -1801,12 +1989,12 @@ def test_patched_judge_is_not_remapped_from_a_stale_observation(tmp_path, monkey
 
     monkeypatch.setattr(binding, "observe", observe)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "writer_not_stopped"
-    monkeypatch.setattr(binding, "judge", lambda home, found, summary: {
+    monkeypatch.setattr(binding, "observe", lambda home, found, summary: {
         "state": "unknown", "reason": "bindings_unavailable", "leases": summary})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: {"reason": ("private-value", "trailer")})
+    monkeypatch.setattr(binding, "observe", lambda *args: {"reason": ("private-value", "trailer")})
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
-    monkeypatch.setattr(binding, "judge", lambda *args: None)
+    monkeypatch.setattr(binding, "observe", lambda *args: None)
     assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid, oid]
 
@@ -1824,6 +2012,31 @@ def test_non_string_verdict_is_not_joined_or_treated_as_absence(tmp_path, monkey
         "binding": "no_binding_config", "verdict": {"reason": "private-value\ntrailer"}})
     assert _refusal_reason(lambda: team_claims._check_writer(root, "alpha", oid, False)) == "bindings_unavailable"
     assert reads == [oid, oid, oid]
+
+
+def test_unclaim_pairs_each_verdict_with_only_its_own_binding_evidence(tmp_path, monkeypatch):
+    root, state, oid, reads = _covering_double(tmp_path, monkeypatch, _lease_raw())
+    absence = {"binding": "no_binding_config", "verdict": {"reason": "bindings_unavailable"}}
+    outer_results = iter((
+        {"reason": "writer_bound"},
+        {"reason": "bindings_unavailable"},
+        {"binding": "no_binding_config", "verdict": None, "reason": "writer_bound"},
+        absence,
+    ))
+    seen = []
+
+    def observe(home, found, summary):
+        if not found.leases:
+            return absence
+        seen.append(found.leases[0].oid)
+        assert binding.judge(home, team.LeaseSet((), ()), {}) == absence["verdict"]
+        return next(outer_results)
+
+    monkeypatch.setattr(binding, "observe", observe)
+    for stopped, expected in ((True, "writer_live"), (False, "bindings_unavailable"),
+                              (False, "bindings_unavailable"), (False, "writer_not_stopped")):
+        assert _refusal_reason(lambda: team_claims.check_writer(root, state, "ONE", "alpha", stopped)) == expected
+    assert seen == reads == [oid] * 4
 
 
 def test_unsupported_binding_probe_stays_unavailable(tmp_path, monkeypatch):
@@ -1969,22 +2182,31 @@ def test_unclaim_early_exit_preserves_state_and_retry_reads_again(make_store, mo
     def read(root, parts, limit=queue.MAX_BYTES):
         if parts[-1] == "team-queue.json":
             queue_reads.append(parts)
-            if len(queue_reads) == 2 and exit_at == "snapshot":
+            if len(queue_reads) == 1 and exit_at == "snapshot":
                 raise OSError("private-value")
         return read_file(root, parts, limit)
 
     monkeypatch.setattr(queue, "_read", read)
     first = queue.unclaim(make_store, "ONE", expect=revision, lane="alpha", caller="owner", now=102,
                           writer_stopped=exit_at != "ack", reason="private-value\ntrailer" if exit_at == "input" else "")
-    monkeypatch.setattr(queue, "_read", read_file)
+    if exit_at != "snapshot":
+        monkeypatch.setattr(queue, "_read", read_file)
     assert first["reason"] == reason and first["refused"], first
     assert "private-value" not in json.dumps(first)
-    assert reads == [oid]
+    if exit_at == "snapshot":
+        assert reads == []
+        assert len(queue_reads) == 1
+    else:
+        assert reads == [oid]
     assert path.read_bytes() == before and unclaim_metric_rows(make_store) == []
     assert gitsafe.read_ref(make_store, ref) == oid
     retried = unclaim(make_store, revision)
     assert retried["exit_code"] == 0 and retried["released_lease_ids"] == [oid], retried
-    assert reads == [oid, oid]
+    if exit_at == "snapshot":
+        assert reads == [oid]
+        assert len(queue_reads) == 2
+    else:
+        assert reads == [oid, oid]
     assert gitsafe.read_ref(make_store, ref) is None and len(unclaim_metric_rows(make_store)) == 1
 
 
@@ -2256,13 +2478,13 @@ def test_repeated_malformed_verdicts_share_one_parsed_lease(make_store, binding_
     reads = _spy_covering_reads(monkeypatch)
     seen = []
 
-    def judge(home, found, summary):
+    def observe(home, found, summary):
         seen.append(found.leases[0])
         if defect == "malformed":
-            return ["private-value", "trailer"]
-        return {"reason": ("private-value", "trailer")}
+            return {"binding": "ready", "verdict": ["private-value", "trailer"]}
+        return {"binding": "ready", "verdict": {"reason": ("private-value", "trailer")}}
 
-    monkeypatch.setattr(binding, "judge", judge)
+    monkeypatch.setattr(binding, "observe", observe)
     result = unclaim(make_store, revision)
     assert result["exit_code"] == 0, result
     assert "private-value" not in json.dumps(result) and "trailer" not in json.dumps(result)
@@ -2402,9 +2624,8 @@ def test_spawned_unclaim_observes_the_initialized_home(make_store, passwd_home, 
     """A worker installs and restores its home. A missing home is not the host passwd home."""
     revision, oid = held(make_store)
     missing = tmp_path / "no-such-passwd-home"
-    with ProcessPoolExecutor(max_workers=1) as pool:
-        absent = pool.submit(probe_unclaim_home, (make_store, revision, str(missing))).result(timeout=30)
-        ordinary = pool.submit(probe_unclaim_home, (make_store, revision, str(passwd_home))).result(timeout=30)
+    job = (probe_unclaim_homes, (make_store, revision, (str(missing), str(passwd_home))))
+    [(absent, ordinary)] = _spawn_claim_race([job])
     assert absent["reason"] == "bindings_unavailable" and absent["exit_code"] == 1, absent
     assert ordinary["reason"] == "writer_not_stopped" and ordinary["exit_code"] == 1, ordinary
     assert team.read_leases(make_store).get("alpha").oid == oid
@@ -2420,9 +2641,8 @@ def test_initial_duplicate_rows_are_not_a_receipt_conflict(make_store):
     assert not unclaim(make_store, revision)["refused"]
 
 
-@pytest.mark.parametrize("blocker", ["foreign", "unreadable", "missing-newline", "torn-row",
-    "malformed", "duplicate"])
-def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, blocker):
+@unclaim_regression(PENDING_REFUSALS, "blocker")
+def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, blocker, record_property):
     revision, oid, path = plant_pending(make_store, monkeypatch)
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
@@ -2447,21 +2667,29 @@ def test_recovery_cause_names_the_blocker_and_retries(make_store, monkeypatch, b
             "unclaim_id": pending["to_revision"], "note": "private-value"}},
             separators=(",", ":")).encode("ascii") + b"\n")
         log.write_bytes(original_log + receipt + receipt)
+    refs = gitsafe.list_refs(make_store, team.LANES_REF)
+    receipt_bytes = log.read_bytes() if log.exists() else None
+    entry = observe_unclaim_state(make_store)
     for _ in range(2):
         result = unclaim(make_store, revision)
         cause = cause_of(result)
         assert path.read_bytes() == before
+        assert gitsafe.list_refs(make_store, team.LANES_REF) == refs
         assert "private-value" not in json.dumps(result)
         assert "\n" not in json.dumps(cause)
         if blocker in ("foreign", "unreadable"):
+            step = Phase.RETRY_LEASE
             assert cause["reason"] == "unclaim_lease_refused"
             assert cause["lane"] == "beta" and cause["lease_oid"]
             release = cause["next_action"].split(": ", 1)[1]
             assert release.startswith("aegis team release beta --expect " + cause["lease_oid"] + " --workspace ")
             assert str(make_store) in release
         else:
+            step = Phase.RETRY_RECEIPT
+            assert log.read_bytes() == receipt_bytes
             assert cause["reason"] == "unclaim_event_unavailable"
             assert set(cause) == {"refused", "reason", "next_action"}
+        yield RefusalObservation(result, step, entry, observe_unclaim_state(make_store))
     if blocker == "foreign":
         foreign = team.read_leases(make_store).get("beta")
         team.release(make_store, "beta", foreign.oid, caller="someone-else")
@@ -2523,8 +2751,8 @@ def test_concurrent_recovery_retries_keep_one_lease_cause(make_store, passwd_hom
     before = path.read_bytes()
     team.release(make_store, "alpha", oid, caller="external")
     team.claim(make_store, "beta", ["src/**"], owner="someone-else", now=100)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -2622,8 +2850,8 @@ def test_concurrent_receipt_conflicts_keep_the_recovery_cause(make_store, passwd
     before = path.read_bytes()
     pending = json.loads(before)["unclaim"]
     log, original = _write_correlated_receipt(make_store, pending, writer_stopped=False)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert path.read_bytes() == before
     assert [result["reason"] for result in results] == ["unclaim_recovery_required"] * 2
     for result in results:
@@ -3091,22 +3319,25 @@ def test_finalized_receipt_recovery_consumes_only_its_transaction(make_store, pa
         assert unclaim(make_store, revision)["reason"] == "stale_revision"
         assert len(unclaim_metric_rows(make_store)) == 1
         return
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(race_unclaim, [(make_store, revision, str(passwd_home))] * 2, timeout=30))
+    jobs = [(race_unclaim, (make_store, revision, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
     assert sorted(row["refused"] for row in results) == [False, True]
     recovered = next(row for row in results if not row["refused"])
     assert recovered["released_lease_ids"] == [oid]
     assert not target.exists() and len(unclaim_metric_rows(make_store)) == 1
 
 
-@pytest.mark.parametrize("failure", ["unlink", "fsync"])
-def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, monkeypatch, failure):
+@unclaim_regression(CLEANUP_REFUSALS, "failure")
+def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, monkeypatch, failure, record_property):
     revision, oid = held(make_store)
+    entry = observe_unclaim_state(make_store)
     removed = []
+    reached = []
 
     def unlink(path, **kwargs):
         selected = path.endswith(".json")
         if selected and failure == "unlink":
+            reached.append(Phase.CLEANUP_UNLINK)
             raise OSError("token=private-value\nunlink failed")
         result = os.unlink(path, **kwargs)
         if selected:
@@ -3115,11 +3346,14 @@ def test_cleanup_failure_is_typed_after_commit_and_can_be_retried(make_store, mo
 
     def fsync(fd):
         if removed and failure == "fsync":
+            reached.append(Phase.CLEANUP_FSYNC)
             raise OSError("token=private-value\nfsync failed")
         return os.fsync(fd)
 
     monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "unlink": unlink, "fsync": fsync}))
     result = unclaim(make_store, revision)
+    assert len(reached) == 1
+    yield RefusalObservation(result, reached[0], entry, observe_unclaim_state(make_store))
     assert result["reason"] == "queue_io_unavailable" and result["exit_code"] == 1, result
     assert "private-value" not in json.dumps(result)
     state = json.loads((make_store / ".aegis/state/team-queue.json").read_bytes())
@@ -3351,19 +3585,21 @@ def test_revision_reconciliation_refuses_bad_receipt_without_changing_queue(make
 
 
 def race_completed_claim(arguments):
-    root, token = arguments
-    return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    root, token, home = arguments
+    restore = install_passwd_home(home)
+    try:
+        return queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    finally:
+        restore()
 
 
 @pytest.mark.parametrize("competitor", ["claim", "unclaim"])
 def test_revision_reconciliation_serializes_concurrent_mutations(make_store, passwd_home, monkeypatch, competitor):
     revision, _ = held(make_store)
     token, target = interrupt_final_publication(make_store, revision, monkeypatch)
-    with ProcessPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(race_completed_claim, (make_store, token))
-        second = (pool.submit(race_completed_claim, (make_store, token)) if competitor == "claim"
-                  else pool.submit(race_unclaim, (make_store, revision, str(passwd_home))))
-        results = [first.result(timeout=30), second.result(timeout=30)]
+    claim_job = (race_completed_claim, (make_store, token, str(passwd_home)))
+    competitor_job = claim_job if competitor == "claim" else (race_unclaim, (make_store, revision, str(passwd_home)))
+    results = _spawn_claim_race([claim_job, competitor_job])
     if competitor == "claim":
         assert sorted(row["refused"] for row in results) == [False, True]
         assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
@@ -3397,3 +3633,14 @@ def test_unclaim_guidance_names_private_receipt_store(reason):
     assert result["reason"] == reason and result["exit_code"] == 1
     assert ".aegis/state/unclaim-receipts" in result["next_action"]
     assert "events" not in result["next_action"] and "16 MiB" not in result["next_action"]
+
+
+UNCLAIM_REFUSAL_REGRESSIONS = (
+    test_unclaim_lease_preflight_refuses_without_changes,
+    test_initial_receipt_refusal_restores_queue_bytes,
+    test_intent_publication_failure_returns_recovery_step,
+    test_crash_recovery_blocks_other_transitions_and_records_once,
+    test_recovery_cause_names_the_blocker_and_retries,
+    test_cleanup_failure_is_typed_after_commit_and_can_be_retried,
+    test_concurrent_unclaims_have_one_recorded_winner,
+)

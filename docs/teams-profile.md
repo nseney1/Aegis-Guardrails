@@ -545,3 +545,58 @@ Each decision includes its reason and next action. Writer decisions identify
 `selected_host` and that host's `write_scope` and `write_boundary`, including a
 fallback's weaker boundary: Claude reports `permission rules, not OS-enforced`.
 Status and doctor retain the same destination boundary information.
+
+### Attempt-bound route advice
+
+Repositories can opt into `model_settings.route_policy` for the Python
+`aegis_core.team_hosts.route_advice` API. The existing `hosts check`, `status`
+and `usage` commands continue to use host-level advice.
+
+| Key | Meaning |
+| --- | --- |
+| `bindings` | Inline `aegis.model-bindings/v1` registry. Rows use declared host aliases. The model-binding validator checks the registry and each selected tier must reference a selectable row with an admitted effort. |
+| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers require a measured `window`. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
+| `chains` | Ordered tier names keyed by canonical roles or lenses. The tier hosts follow the existing role plan, including its terminal and pin. A pinned chain considers its first tier only. |
+| `aliases` | Optional names for configured chains. An alias cannot shadow a job name, refer to another alias or redefine a built-in alias. |
+| `overrides` | Optional array of preferences with a canonical `role` and a `tier` already in its chain. A preference applies from `starts_at` through the second before `expires_at`. Both timestamps use integer UTC epoch seconds. |
+
+The registry is repository-only. Loading refuses malformed inputs, missing
+references, unsupported or unadmitted efforts, and tiers outside the role plan.
+Writer, research and doc chains use the registry's `implementer` declaration.
+Correctness and security reviewers, the extra lens and custom review lenses
+use `reviewer`, including non-voting lenses. Aliases use the declaration of
+their target chain. Every tier in a chain must match that declaration's model
+class and inclusive semantic effort band. A mismatch refuses at the chain
+entry during profile load, before any preference or capacity fallback.
+An override cannot bypass a pin. The weight accompanies the chosen binding for
+accounting and leaves chain order and capacity thresholds intact.
+
+Call `route_advice(resolved, role, capacity, attempt, now=...)` with a resolved
+profile, a mapping from tier names to normalized-input usage snapshots, and an
+attempt with `id`, `status` and `deadline`. Status is `current`, `settled` or
+`expired`. The caller supplies status and UTC epoch seconds for `now` and
+`deadline`. Supply `writer_family` for independent votes and `blind=True` to
+require a voting role and independence. The supplied family must belong to
+the current writer plan. An independent vote excludes every family the
+writer can use, including admitted writer destinations reached from another
+legal start. A pinned writer plan contributes only the first destination
+from each admitted start.
+
+A subscription reading must include the tier's own named window and a reset
+later than `now`. The host's thresholds for that window apply. A credit tier
+uses its own `credits_left` reading. Measured capacity is keyed by tier so a
+hold on one tier leaves another tier's reading available.
+
+| Decision | Meaning |
+| --- | --- |
+| `route` | Current attempt with an eligible binding and usable capacity. Includes the registry's base model, native effort, encoding, selected usage and profile source paths. |
+| `hold` | The consulted eligible tiers include exhausted capacity. `held_tiers` lists only tiers observed at their limit. |
+| `refused` | The attempt shape, role, route or voting policy disallows the request. |
+| `unavailable` | An eligible route lacks usable current capacity evidence. |
+| `historical` | A settled or expired attempt, including a current status at or past its deadline. There is no binding or route. |
+
+Decision text is fixed. The advice uses caller-supplied snapshots and reports
+profile provenance for the selected fields. A source whose copied value differs
+from the current profile is reported as unknown. The advice performs no host
+or storage operations. Integration with review reservations and exact-host
+model selection is planned for TP-6b-b-4.

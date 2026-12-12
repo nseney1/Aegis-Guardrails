@@ -13,6 +13,7 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_cli.cli import main
 from aegis_cli import team_mail
+from aegis_core import team_mailbox_host_ports as host_ports
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_profile
 from aegis_core.model_select import MAX_INPUT_BYTES
@@ -524,6 +525,69 @@ def test_r1b_brief_pages_record_only_fully_shown_messages(mailbox, capsys):
     assert box.delivery(delivery, endpoint="a/root")["endpoints"]["a/root"]["read"] == 20
 
 
+def test_read_reuses_display_fields_without_changing_pages_or_receipts(mailbox, capsys, monkeypatch):
+    shared = "Ｆirst\nsecond\tthird"
+    raw = shared.encode("utf-8")
+    path = mailbox.parent / "brief.md"
+    path.write_bytes(raw)
+    reference = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+    box = legacy.Mailbox(mailbox)
+    for identifier, body in (("z-first", shared), ("a-second", "ｔｏｋｅｎ＝PRIVATE_DISPLAY"), ("m-next", shared)):
+        box.publish(request(**{"message_id": identifier, "body": body, "brief": reference,
+                               "from": "a/orchestrator", "to": "a/root", "session": "a/orchestrator"}))
+    full = box.inbox("a/root", include_briefs=True, limit=20)
+    expected = team_mail.cli_line({**full, "messages": full["messages"][:2], "remaining": 1,
+                                   "next_after": "a-second"})
+    bounded_inbox = team_mail.bounded_inbox
+    monkeypatch.setattr(team_mail, "bounded_inbox",
+                        lambda result, render: bounded_inbox(result, render, max_response_bytes=len(expected)))
+
+    prepared_modes = []
+    display_text = team_mail.display_text
+
+    def prepare(value, *, whole=False):
+        if value == shared:
+            prepared_modes.append(whole)
+        return display_text(value, whole=whole)
+
+    monkeypatch.setattr(team_mail, "display_text", prepare)
+    delivery = mailbox.parent / "delivery"
+    delivery.mkdir()
+    read = ["--workspace", str(mailbox.parent), "team", "mail", "read", "--root", str(mailbox),
+            "--endpoint", "a/root", "--include-briefs", "--json"]
+    mark = [*read, "--mark-read", "--delivery-dir", str(delivery), "--host", "primary",
+            "--session", "a/root", "--generation", "1"]
+    errors = io.StringIO()
+    flushed = []
+
+    def flush():
+        flushed.append(capsys.readouterr().out.encode("ascii"))
+        assert snapshot(delivery) == {}
+        if len(flushed) == 1:
+            # Another invocation runs while the marked read is still at the flush boundary.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(main, read).result(timeout=10) == 0
+            overlapping = capsys.readouterr()
+            assert overlapping.out.encode("ascii") == expected and overlapping.err == ""
+            raise OSError("PRIVATE_FLUSH_FAILURE")
+
+    monkeypatch.setattr(team_mail, "sys", SimpleNamespace(stdout=SimpleNamespace(flush=flush), stderr=errors))
+    assert main(mark) == 1
+    assert snapshot(delivery) == {}
+    refusal = json.loads(errors.getvalue())
+    assert refusal["reason"] == "io" and refusal["next_action"]
+    assert "PRIVATE_FLUSH_FAILURE" not in errors.getvalue()
+    assert main(mark) == 0
+    assert flushed == [expected, expected]
+    receipt, = snapshot(delivery).values()
+    assert json.loads(receipt)["message_ids"] == ["z-first", "a-second"]
+    page = json.loads(expected)
+    assert page["messages"][0]["message"]["body"] == "First second third"
+    assert all(row["brief_text"] == "First\nsecond\tthird" for row in page["messages"])
+    assert b"PRIVATE_DISPLAY" not in expected
+    assert prepared_modes.count(False) == prepared_modes.count(True) == 3
+
+
 def test_r1b_oversized_checkpoint_briefs_refuse_before_receipts(mailbox, capsys):
     raw = b"v" * MAX_BYTES
     references = []
@@ -544,3 +608,180 @@ def test_r1b_oversized_checkpoint_briefs_refuse_before_receipts(mailbox, capsys)
                           "--generation", "2")
     assert code == 1 and result["reason"] == "too_large" and result["next_action"]
     assert snapshot(delivery) == {} and snapshot(mailbox) == before
+
+
+def test_profile_error_is_invalid_profile_without_effect(mailbox, capsys, monkeypatch):
+    def broken(root):
+        raise team_profile.ProfileError("SECRET\nsecond")
+
+    def ports():
+        raise AssertionError("observation ports must not be built")
+
+    monkeypatch.setattr(team_profile, "load", broken)
+    monkeypatch.setattr(host_ports, "HostPorts", ports)
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "invalid_profile"
+    assert result["next_action"] == "Review the team profile with aegis team config show --json, then retry."
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def test_profile_shape_refuses_before_ports(mailbox, capsys, monkeypatch):
+    def ports():
+        raise AssertionError("observation ports must not be built")
+
+    monkeypatch.setattr(host_ports, "HostPorts", ports)
+    monkeypatch.setattr(team_profile, "load", lambda root: {"profile": {"model_settings": {"hosts": {}}}})
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "unknown_host" and result["next_action"]
+    monkeypatch.setattr(team_profile, "load", lambda root: {"profile": {"model_settings": {"hosts": ["SECRET"]}}})
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 1 and result["reason"] == "invalid_profile"
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monkeypatch):
+    manifest = json.loads((mailbox / "manifest.json").read_text(encoding="utf-8"))
+    manifest["endpoints"]["a/lane/work"] = {"kind": "implementer"}
+    (mailbox / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    legacy.Mailbox(mailbox).bind({"endpoint": "a/lane/work", "host": "primary", "session": "a/lane/work",
+                                  "expected_generation": 0})
+    # initialize only creates folders for endpoints present at that time.
+    (mailbox / "a" / "lane").mkdir(mode=0o700)
+    brief = mailbox.parent / "brief.md"
+    brief.write_bytes(b"bounded brief\n")
+    reference = {"path": str(brief), "sha256": hashlib.sha256(brief.read_bytes()).hexdigest()}
+    path = mailbox.parent / "request.json"
+    path.write_text(json.dumps(request(**{"message_id": "dispatch", "from": "a/orchestrator",
+                                          "to": "a/lane/work", "session": "a/orchestrator",
+                                          "type": "dispatch", "brief": reference})), encoding="utf-8")
+    assert invoke(mailbox, capsys, "send", "--request", str(path))[0] == 0
+    worktree = mailbox.parent / "SECRET-worktree"
+    worktree.mkdir()
+    readiness = {"worktree": str(worktree), "branch": "lane", "base_revision": "a" * 40,
+                 "lease_ref": "refs/aegis/lanes/work", "lease_oid": "c" * 40,
+                 "lease_expires_at": "2099-01-01T00:00:00Z", "owned_paths": ["owned.py"],
+                 "scan_workspace": str(worktree), "scan_evidence": "scan",
+                 "enforcement_tier": "advisory", "hook_evidence": "hook"}
+    acceptance = request(**{"message_id": "accepted", "from": "a/lane/work", "to": "a/orchestrator",
+                            "session": "a/lane/work", "type": "ack", "acknowledgment": "accepted",
+                            "in_reply_to": "dispatch", "readiness": readiness})
+
+    def observe(*args, **kwargs):
+        pytest.fail("CLI acceptance reached host observation")
+
+    monkeypatch.setattr(host_ports, "run_observation", observe)
+    path.write_text(json.dumps(acceptance), encoding="utf-8")
+    before = snapshot(mailbox)
+    code, result = invoke(mailbox, capsys, "send", "--request", str(path))
+    assert code == 1 and result["reason"] == "host_unavailable" and result["next_action"]
+    assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def legacy_outcome(function, capsys, argv):
+    """Run one pinned parser and return its code, captured streams, and JSON object."""
+    try:
+        code = function(argv)
+    except SystemExit as error:
+        return error.code, capsys.readouterr(), None
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out) if captured.out.strip() else None
+    return code, captured, payload
+
+
+def assert_fixed_usage(capsys, argv):
+    with pytest.raises(SystemExit) as caught:
+        main(argv)
+    assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert_mail_board_usage(captured)
+    return captured
+
+
+def test_read_integer_spellings_match_legacy_parser(mailbox, capsys):
+    """In-range read integers follow legacy type=int inside the argument budget.
+
+    Semantic limits and the fixed usage envelope stay. A unique option prefix
+    remains the recorded full-name refusal. Reads do not write, and a refusal
+    retries as a canonical read.
+    """
+    box = legacy.Mailbox(mailbox)
+    for index in range(3):
+        box.publish(request(**{"message_id": "m%d" % index}))
+    before = snapshot(mailbox)
+    endpoint = "a/orchestrator"
+    root = str(mailbox)
+    padded = "0" * 32 + "1"
+    over = "0" * MAX_BYTES + "1"
+
+    def legacy_limit(spelling, *extra):
+        return legacy_outcome(legacy.main, capsys, ["--root", root, "inbox", "--endpoint", endpoint,
+                                                    "--limit", spelling, *extra])
+
+    def core_argv(*options):
+        return ["--workspace", str(mailbox.parent), "team", "mail", "read", "--root", root, "--json",
+                "--endpoint", endpoint, *options]
+
+    code, captured, canonical = legacy_limit("1")
+    assert code == 0 and captured.err == "" and len(canonical["messages"]) == 1
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+    for spelling in ("000000001", padded):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 0 and captured.err == "" and page == canonical
+        assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", spelling) == (0, canonical)
+    assert snapshot(mailbox) == before
+
+    for spelling in ("101", "0", "-1", "000000101"):
+        code, captured, page = legacy_limit(spelling)
+        assert code == 2 and captured.err == "" and page == {"error": "invalid inbox limit"}
+        code, result = invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", spelling)
+        assert code == 1 and result["status"] == "refused" and result["reason"] == "invalid_record"
+        assert result["next_action"] and snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    for spelling in ("NOT_AN_INT", "1\n2"):
+        code, _captured, page = legacy_limit(spelling)
+        assert code == 2 and page is None
+        captured = assert_fixed_usage(capsys, core_argv("--limit", spelling))
+        assert spelling not in captured.out + captured.err and snapshot(mailbox) == before
+    # Past MAX_BYTES the read budget refuses before conversion. type=int may
+    # still accept this padded 1 where the interpreter has no digit cap.
+    code, _captured, page = legacy_limit(over)
+    if code == 0:
+        assert page == canonical
+    else:
+        assert code == 2 and page is None
+    captured = assert_fixed_usage(capsys, core_argv("--limit", over))
+    assert over not in captured.out + captured.err and snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    code, captured, page = legacy_outcome(
+        legacy.main, capsys, ["--root", root, "inbox", "--endpoint", endpoint, "--lim", "1"])
+    assert code == 0 and captured.err == "" and page == canonical
+    prefix = assert_fixed_usage(capsys, core_argv("--lim", "1"))
+    assert "--lim" not in prefix.out + prefix.err and snapshot(mailbox) == before
+
+    code, captured, page = legacy_outcome(
+        legacy.main, capsys, ["--root", root, "inbox", "--endpoint", "a/root", "--generation", "000000001"])
+    assert code == 2 and captured.err == "" and page == {
+        "error": "--host, --session and --generation go only with --mark-read"}
+    code, result = invoke(mailbox, capsys, "read", "--endpoint", "a/root", "--generation", "000000001")
+    assert code == 1 and result["reason"] == "invalid_record" and result["next_action"]
+    assert snapshot(mailbox) == before
+    assert invoke(mailbox, capsys, "read", "--endpoint", endpoint, "--limit", "1") == (0, canonical)
+
+    def read_padded(_index):
+        try:
+            return main(core_argv("--limit", padded))
+        except SystemExit as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(read_padded, (0, 1), timeout=10))
+    assert codes == [0, 0]
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = [line for line in captured.out.splitlines() if line]
+    assert len(lines) == 2 and all(json.loads(line) == canonical for line in lines)
+    assert snapshot(mailbox) == before

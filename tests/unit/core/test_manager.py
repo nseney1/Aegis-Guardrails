@@ -2,15 +2,16 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from threading import Barrier, local
 from types import SimpleNamespace
 
 import pytest
 
 from aegis_core import gitsafe as git_discovery
-from aegis_core import gitsafe_run
+from aegis_core import gitsafe_run, manager_store
 from aegis_core.manager import ManagerService
-from aegis_core.manager_policy import ManagerError
+from aegis_core.manager_policy import ManagerError, digest
 from tests.helpers_manager import active, approve, git, manager_root, prepare
 
 
@@ -408,6 +409,121 @@ def test_reconnect_replays_once_and_conflicting_key_refuses(env):
     assert restarted.status()["outcomes"] == 1
 
 
+def test_status_projects_manager_times_and_legacy_reconciliation(env, monkeypatch):
+    service = active(env)
+    served = datetime(2026, 11, 30, 1, 0, tzinfo=timezone.utc)
+    reported = served + timedelta(minutes=2)
+    clock = served
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            calls.append(clock)
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(manager_store, "datetime", Clock)
+    context = {**env["context"], "phase": "cutover"}
+    scan = service.scan("handoff", context)
+    ref = scan["decision_ref"]
+    store = manager_store.ManagerStore(env["store"])
+    dated = store.read()[-1]
+    assert dated["served_at"] == served.isoformat(timespec="microseconds")
+    pending = {"action": "handoff", "context": context, "served_at": dated["served_at"],
+               "legacy": False, "needs_reconciliation": False, "outcome_state": "pending", "reported_at": None}
+    clock = served + timedelta(minutes=10)
+    assert service.status()["decisions"][ref] == pending
+
+    clock = reported
+    args = (ref, ["manager-handoff"], "success", [], "timed-report")
+    receipt = service.report(*args)
+    outcome = store.read()[-1]
+    assert outcome["reported_at"] == reported.isoformat(timespec="microseconds")
+    clock = served + timedelta(minutes=15)
+    assert service.report(*args) == receipt
+    with pytest.raises(ManagerError, match="^idempotency_conflict$"):
+        service.report(ref, ["manager-handoff"], "failure", [], "timed-report")
+    assert calls == [served, reported]
+    assert store.read()[-1] == outcome
+    assert service.status()["decisions"][ref] == {
+        **pending, "outcome_state": "reported", "reported_at": outcome["reported_at"]}
+
+    legacy_scan = service.scan("handoff", context)
+    legacy_ref = legacy_scan["decision_ref"]
+    historical_ref = service.scan("handoff", context)["decision_ref"]
+    service.report(historical_ref, [], "success", [], "legacy-report")
+    rows = store.read()
+    previous = "0" * 64
+    for row in rows:
+        row.pop("hash")
+        if row.get("decision_ref") in (legacy_ref, historical_ref):
+            row.pop("served_at")
+        if row.get("request", {}).get("decision_ref") == historical_ref:
+            row.pop("reported_at")
+        row["prev"] = previous
+        row["hash"] = previous = digest(row)
+    audit = env["store"] / "audit.jsonl"
+    audit.write_bytes("".join(json.dumps(row) + "\n" for row in rows).encode("ascii"))
+
+    projected = service.status()["decisions"]
+    assert projected[legacy_ref] == {**pending, "served_at": None, "legacy": True, "needs_reconciliation": True}
+    assert projected[historical_ref] == {
+        **pending, "served_at": None, "legacy": True, "outcome_state": "reported"}
+
+    def fresh_at(now):
+        return {key for key, row in projected.items() if row["served_at"] is not None
+                and timedelta(0) <= now - datetime.fromisoformat(row["served_at"]) <= timedelta(minutes=30)}
+
+    assert fresh_at(served + timedelta(minutes=10)) == {ref}
+    assert fresh_at(served + timedelta(minutes=30)) == {ref}
+    assert fresh_at(served + timedelta(minutes=30, microseconds=1)) == set()
+    assert fresh_at(served - timedelta(microseconds=1)) == set()
+
+    service.report(legacy_ref, [], "success", [], "reconcile")
+    assert service.status()["decisions"][legacy_ref] == {
+        **projected[legacy_ref], "needs_reconciliation": False, "outcome_state": "reported",
+        "reported_at": clock.isoformat(timespec="microseconds")}
+
+
+@pytest.mark.parametrize("key", ["phase", "role", "risk"])
+@pytest.mark.parametrize("value", ["cutover-20261130-wave5-gate1", "release-1.2.3.4"])
+def test_status_preserves_decision_selectors(env, key, value):
+    service = active(env)
+    context = {**env["context"], key: value}
+    ref = service.scan("handoff", context)["decision_ref"]
+    assert service.status()["decisions"][ref]["context"] == context
+
+
+def test_status_preserves_worktree_id(env):
+    worktree_id = "worktree-1234567890-abcdefgh"
+    path = env["control"] / "manager-policy" / "membership.json"
+    membership = json.loads(path.read_text())
+    membership["repositories"][0]["worktrees"][0]["id"] = worktree_id
+    path.write_text(json.dumps(membership))
+    git(env["control"], "add", "manager-policy/membership.json")
+    git(env["control"], "commit", "-qm", "Enroll worktree identifier")
+    env["revision"] = git(env["control"], "rev-parse", "HEAD")
+    service = active(env)
+    context = {**env["context"], "worktree_id": worktree_id}
+    ref = service.scan("handoff", context)["decision_ref"]
+    assert service.status()["decisions"][ref]["context"] == context
+
+
+def test_status_preserves_context_redaction(env):
+    service = active(env)
+    context = {
+        **env["context"],
+        "summary": "cutover release-1.2.3.4 demo@example.invalid 192.0.2.7 cutover-20261130-wave5-gate1",
+        "phase": "ghp_" + "x" * 36,
+    }
+    ref = service.scan("handoff", context)["decision_ref"]
+    assert service.status()["decisions"][ref]["context"] == {
+        **env["context"],
+        "summary": "cutover release-[REDACTED_IP] [REDACTED_EMAIL] [REDACTED_IP] [REDACTED_HIENT]",
+        "phase": "[REDACTED_VCS_TOKEN]",
+    }
+
+
 def test_signed_statement_cannot_be_replayed_against_stale_activation(env):
     service = ManagerService(env["config"])
     candidate = service.candidate(env["revision"])
@@ -570,7 +686,7 @@ def test_outcome_retry_cannot_promote_forged_audit_acknowledgement(env):
     scan = service.scan("handoff", env["context"])
     service.report(scan["decision_ref"], ["manager-handoff"], "success", [], "honest")
     forged = ManagerStore(env["store"]).read()[-1]
-    for key in ("seq", "prev", "hash"):
+    for key in ("seq", "prev", "hash", "reported_at"):
         forged.pop(key)
     forged["request"]["idempotency_key"] = "forged"
     forged["result"].update(fitness_credit=99, execution="verified", human_approval="approved", verified_completion=True)
@@ -584,7 +700,7 @@ def test_forged_served_rules_cannot_bypass_manager_selection(env):
     service = active(env)
     scan = service.scan("handoff", env["context"])
     forged = ManagerStore(env["store"]).read()[-1]
-    for key in ("seq", "prev", "hash"):
+    for key in ("seq", "prev", "hash", "served_at"):
         forged.pop(key)
     forged["decision_ref"] = "f" * 64
     forged["result"]["decision_ref"] = "f" * 64
@@ -655,6 +771,7 @@ def test_malformed_audit_json_fails_with_explicit_corruption(env, mutation):
     forged = rows[-1] if mutation != "candidate" else rows[1]
     for key in ("seq", "prev", "hash"):
         forged.pop(key)
+    forged.pop("reported_at", None)
     if mutation == "kind":
         forged["kind"] = []
     elif mutation == "rules":
@@ -721,3 +838,226 @@ def test_deleted_source_remains_dirty_evidence(env):
     (env["member"] / "source.txt").unlink()
     receipt = service.report(scan["decision_ref"], [rule["id"]], "partial", [evidence], "deleted")
     assert receipt["evidence"][0]["source_status"] == "dirty"
+
+
+def _activate_compact_policy(env):
+    payload = env["control"] / "manager-policy" / "policy.json"
+    policy = {
+        "schema": "aegis.manager-policy/v1",
+        "workspace_id": "test-manager",
+        "rules": [
+            {
+                "id": "handoff-with-why",
+                "actions": ["handoff"],
+                "match": {},
+                "text": "Verify handoff evidence before closing. Why: audit requires proof. Why: second reason.",
+            },
+            {
+                "id": "handoff-no-why",
+                "actions": ["handoff"],
+                "match": {},
+                "text": "Keep the decision reference with the report.",
+            },
+            {
+                "id": "handoff-leading-why",
+                "actions": ["handoff"],
+                "match": {},
+                "text": "Why: leading text without a preceding space stays unchanged.",
+            },
+            {
+                "id": "checkpoint-only",
+                "actions": ["checkpoint"],
+                "match": {},
+                "text": "Record checkpoint state. Why: resumability.",
+            },
+        ],
+    }
+    payload.write_text(json.dumps(policy), encoding="utf-8")
+    git(env["control"], "add", "manager-policy/policy.json")
+    git(env["control"], "commit", "-qm", "compact serving policy")
+    env["revision"] = git(env["control"], "rev-parse", "HEAD")
+    return active(env)
+
+
+def test_scan_compact_serving_matrix_preserves_default_and_audit_replay(env):
+    service = _activate_compact_policy(env)
+    store = manager_store.ManagerStore(env["store"])
+
+    default_scan = service.scan("handoff", env["context"])
+    assert "serve" not in default_scan
+    full_rules = default_scan["rules"]
+    assert [rule["id"] for rule in full_rules] == [
+        "handoff-with-why", "handoff-no-why", "handoff-leading-why",
+    ]
+    assert " Why: " in full_rules[0]["text"]
+    default_row = store.read()[-1]
+    assert "serve" not in default_row
+    assert default_row["result"] == default_scan
+    expected_revisions = {rule["id"]: rule["revision"] for rule in full_rules}
+    policy_digest = default_scan["policy_digest"]
+
+    no_why = service.scan("handoff", env["context"], serve={"why": False})
+    assert no_why["serve"] == {"why": False, "rules": "full"}
+    assert [rule["text"] for rule in no_why["rules"]] == [
+        "Verify handoff evidence before closing.",
+        "Keep the decision reference with the report.",
+        "Why: leading text without a preceding space stays unchanged.",
+    ]
+    assert [{k: v for k, v in rule.items() if k != "text"} for rule in no_why["rules"]] == [
+        {k: v for k, v in rule.items() if k != "text"} for rule in full_rules
+    ]
+    no_why_row = store.read()[-1]
+    assert no_why_row["serve"] == {"why": False, "rules": "full"}
+    assert no_why_row["result"]["rules"] == full_rules
+
+    ids_only = service.scan("handoff", env["context"], serve={"known_policy_digest": policy_digest})
+    assert ids_only["serve"] == {"why": False, "rules": "ids"}
+    assert ids_only["rules"] == [{"id": rule["id"], "revision": rule["revision"]} for rule in full_rules]
+    ids_row = store.read()[-1]
+    assert ids_row["serve"] == {"why": False, "rules": "ids"}
+    assert ids_row["result"]["rules"] == full_rules
+
+    ids_no_why = service.scan(
+        "handoff", env["context"], serve={"why": False, "known_policy_digest": policy_digest},
+    )
+    assert ids_no_why["serve"] == {"why": False, "rules": "ids"}
+    assert ids_no_why["rules"] == ids_only["rules"]
+
+    stale_digest = "0" * 64 if policy_digest != "0" * 64 else "1" * 64
+    stale_full = service.scan("handoff", env["context"], serve={"known_policy_digest": stale_digest})
+    assert stale_full["serve"] == {"why": True, "rules": "full"}
+    assert stale_full["rules"] == full_rules
+
+    stale_no_why = service.scan(
+        "handoff", env["context"], serve={"why": False, "known_policy_digest": stale_digest},
+    )
+    assert stale_no_why["serve"] == {"why": False, "rules": "full"}
+    assert stale_no_why["rules"] == no_why["rules"]
+
+    empty_serve = service.scan("handoff", env["context"], serve={})
+    assert empty_serve["serve"] == {"why": True, "rules": "full"}
+    assert empty_serve["rules"] == full_rules
+
+    empty_match = service.scan("escalation", env["context"], serve={"known_policy_digest": policy_digest})
+    assert empty_match["serve"] == {"why": False, "rules": "ids"}
+    assert empty_match["rules"] == []
+
+    for index, decision in enumerate((no_why, ids_only, stale_full, stale_no_why)):
+        with pytest.raises(ManagerError, match="^unserved_rules$"):
+            service.report(decision["decision_ref"], ["checkpoint-only"], "success", [], f"bad-{index}")
+        receipt = service.report(
+            decision["decision_ref"], ["handoff-with-why"], "success", [], f"compact-{index}",
+        )
+        assert receipt["rule_revisions"] == expected_revisions
+
+    # Replaying a pre-change audit log (decision rows without 'serve' or 'served_at') alongside compact rows stays valid.
+    rows = store.read()
+    previous = "0" * 64
+    for row in rows:
+        row.pop("hash")
+        if row.get("decision_ref") == default_scan["decision_ref"]:
+            row.pop("served_at", None)
+            assert "serve" not in row
+        row["prev"] = previous
+        row["hash"] = previous = digest(row)
+    (env["store"] / "audit.jsonl").write_bytes("".join(json.dumps(row) + "\n" for row in rows).encode("ascii"))
+
+    restarted = ManagerService(env["config"])
+    assert default_scan["decision_ref"] in restarted.status()["pending_decisions"]
+    replayed = restarted.report(default_scan["decision_ref"], ["handoff-no-why"], "success", [], "legacy-after-compact")
+    assert replayed["rule_revisions"] == expected_revisions
+
+
+@pytest.mark.parametrize("bad_serve", [
+    [],
+    "ids",
+    True,
+    123,
+    {"unknown": True},
+    {"why": False, "extra": 1},
+    {"why": None},
+    {"why": 0},
+    {"why": 1},
+    {"why": "false"},
+    {"known_policy_digest": None},
+    {"known_policy_digest": ""},
+    {"known_policy_digest": "a" * 63},
+    {"known_policy_digest": "a" * 65},
+    {"known_policy_digest": "A" * 64},
+    {"known_policy_digest": "g" * 64},
+    {"known_policy_digest": "a" * 64 + "\n"},
+    {"known_policy_digest": 123},
+])
+def test_scan_compact_serving_refuses_malformed_options_before_recording(env, bad_serve):
+    from aegis_mcp.manager import validate_call
+
+    service = _activate_compact_policy(env)
+    audit = env["store"] / "audit.jsonl"
+    before = audit.read_bytes()
+    head = service.status()["audit_head"]
+
+    with pytest.raises(ManagerError, match="^invalid_arguments$"):
+        service.scan("handoff", env["context"], serve=bad_serve)
+    with pytest.raises(ValueError):
+        validate_call("aegis_scan", {"action": "handoff", "context": env["context"], "serve": bad_serve})
+
+    assert audit.read_bytes() == before
+    assert service.status()["audit_head"] == head
+    assert service.status()["pending_decisions"] == []
+
+
+@pytest.mark.parametrize("bad_field", [
+    "ids",
+    {"why": True, "rules": "ids"},
+    {"why": 1, "rules": "full"},
+    {"why": False, "rules": "summary"},
+    {"why": False, "rules": "full", "extra": True},
+    {"why": False},
+])
+def test_audit_replay_rejects_tampered_decision_serve_metadata(env, bad_field):
+    service = _activate_compact_policy(env)
+    service.scan("handoff", env["context"], serve={"why": False})
+    store = manager_store.ManagerStore(env["store"])
+    forged = store.read()[-1]
+    for key in ("seq", "prev", "hash", "served_at"):
+        forged.pop(key, None)
+    forged["decision_ref"] = "e" * 64
+    forged["result"]["decision_ref"] = "e" * 64
+    forged["serve"] = bad_field
+    store.append(forged)
+    with pytest.raises(ManagerError, match="^audit_corrupt$"):
+        ManagerService(env["config"]).status()
+
+
+def test_audit_replay_rejects_serve_field_on_outcome_row(env):
+    service = _activate_compact_policy(env)
+    scan = service.scan("handoff", env["context"], serve={"why": False})
+    service.report(scan["decision_ref"], ["handoff-with-why"], "success", [], "ok-outcome")
+    store = manager_store.ManagerStore(env["store"])
+    forged = store.read()[-1]
+    for key in ("seq", "prev", "hash", "reported_at"):
+        forged.pop(key, None)
+    forged["request"]["idempotency_key"] = "forged-serve-on-outcome"
+    forged["serve"] = {"why": False, "rules": "full"}
+    store.append(forged)
+    with pytest.raises(ManagerError, match="^audit_corrupt$"):
+        ManagerService(env["config"]).status()
+
+
+def test_concurrent_compact_and_default_scans_preserve_audit_integrity(env):
+    service = _activate_compact_policy(env)
+    digest_value = service.status()["policy_digest"]
+    options = [None, {"why": False}, {"known_policy_digest": digest_value}, {"why": False, "known_policy_digest": "0" * 64}]
+
+    def run_scan(option):
+        return ManagerService(env["config"]).scan("handoff", env["context"], serve=option)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(run_scan, options))
+
+    assert len({item["decision_ref"] for item in results}) == 4
+    assert "serve" not in results[0]
+    assert results[1]["serve"] == {"why": False, "rules": "full"}
+    assert results[2]["serve"] == {"why": False, "rules": "ids"}
+    assert results[3]["serve"] == {"why": False, "rules": "full"}
+    assert len(ManagerService(env["config"]).status()["pending_decisions"]) == 4

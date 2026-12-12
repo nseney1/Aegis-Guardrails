@@ -1,6 +1,20 @@
 """Recovery guidance for public queue refusal codes."""
 
-__all__ = ["NEXT_ACTIONS"]
+__all__ = ["CLAIM_BRANCH_ACTIONS", "CLAIM_DRIFT_ACTIONS", "NEXT_ACTIONS"]
+
+CLAIM_BRANCH_ACTIONS = {
+    "done": "Complete any unfinished dependents, then run aegis team queue compact; completed IDs remain reserved.",
+    "claimed": "Run aegis team queue release with this item's current --expect revision and --lane from list, then re-claim with a supported local --branch.",
+    "queued": "Claim this queued item with its current --expect revision and a supported local --branch.",
+}
+
+CLAIM_DRIFT_ACTIONS = {
+    "queue": "Queue bytes changed. List the queue and reload the item and its current revision before retrying.",
+    "lanes": "Lane configuration changed. Inspect the team lanes before retrying.",
+    "policy": "Claim policy changed. Inspect the team profile before retrying.",
+    "leases": "Lease refs changed. Reconcile Git custody before retrying.",
+    "branch": "Branch tip changed. Reconcile Git custody before retrying.",
+}
 
 NEXT_ACTIONS = {
     "invalid_item": "Supply a bounded queue item with the documented fields and single-line values.",

@@ -19,6 +19,7 @@ from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES, scan_registry
 __all__ = [
     "COLD_LIST_LIMIT",
     "COLD_SAMPLE_LIMIT",
+    "ColdMatchBudget",
     "ColdRule",
     "SIMULATION_FAIL_STATUS",
     "SimulationBudget",
@@ -54,7 +55,7 @@ class SimulationHooks:
     result_type: type
     select_guidance: Optional[Callable[..., Any]]
     fitness_of: Callable[..., Dict[str, Fitness]]
-    cold_rules: Callable[[Tuple[Rule, ...], List[int]], Tuple[Rule, ...]]
+    cold_rules: Callable[[Tuple[Rule, ...], ColdMatchBudget], Tuple[Rule, ...]]
     output_limit: int
     match_budget: int
     fail_status: str = SIMULATION_FAIL_STATUS
@@ -139,6 +140,8 @@ class SimulationCache(RuleCache):
         self.captured = inventory, ruleset
         self.different_candidates: frozenset[str] = frozenset()
         self.effective: Optional[RuleSet] = None
+        self.effective_view: Any = None
+        self._fitness: Optional[Dict[str, Fitness]] = None
 
     def compare_candidates(self, effective: RuleSet) -> None:
         """Compare the full effective snapshot before any file matching occurs."""
@@ -154,6 +157,18 @@ class SimulationCache(RuleCache):
     def base_rules(self, root: str, inventory: RuleInventory, load: Callable[[], RuleSet]) -> RuleSet:
         _check_simulation_inventory(inventory)
         return super().base_rules(root, inventory, load)
+
+    def fitness(self, workspace: Any, calculate: Callable[..., Dict[str, Fitness]]) -> Dict[str, Fitness]:
+        """Score the effective rules once, including rules that only match cold samples."""
+        if self._fitness is None:
+            if self.effective is None:
+                raise ValueError(_REASON_UNAVAILABLE)
+            rules = self.effective.served
+            fits = calculate(workspace, rules, adjudications=Adjudications(), effective_view=self.effective_view)
+            if not isinstance(fits, dict) or any(rule.id not in fits for rule in rules):
+                raise ValueError(_REASON_UNAVAILABLE)
+            self._fitness = fits
+        return self._fitness
 
 
 def simulate_rule_selection(workspace: Any, inventory: RuleInventory, ruleset: RuleSet, hooks: SimulationHooks) -> Dict[str, str]:
@@ -247,6 +262,19 @@ class SimulationBudget(ValueError):
     pass
 
 
+class ColdMatchBudget:
+    """Shared charge across sampling, matching and profile replay for every draft."""
+
+    def __init__(self, limit: int) -> None:
+        self.remaining = limit
+
+    def charge(self, steps: int = 1) -> None:
+        if steps > self.remaining:
+            self.remaining = 0
+            raise SimulationBudget
+        self.remaining -= steps
+
+
 @dataclass(frozen=True)
 class ColdRule(Rule):
     """A frozen source rule sharing the lint run's bounded, memoized matcher."""
@@ -275,18 +303,31 @@ def _cold_sample(draft: Rule, paths: Tuple[str, ...]) -> List[str]:
     return sample
 
 
-def _cold_select(workspace: Any, captured: Any, ruleset: RuleSet, files: List[str], fitness_of: Callable[[List[Rule]], Dict[str, Fitness]], select_guidance: Callable[..., Any], fail_status: str) -> Optional[Dict[str, set]]:
+def _cold_select(workspace: Any, captured: Any, ruleset: RuleSet, files: List[str],
+                 fitness_of: Callable[[List[Rule]], Dict[str, Fitness]], hooks: SimulationHooks,
+                 budget: ColdMatchBudget) -> Optional[Dict[str, set]]:
     selected: Dict[str, set] = {}
+    samples: List[Tuple[GuidanceResult, int]] = []
     projection = captured._projection
     # Unaccepted sibling diagnostics are outside this as-if-accepted selection.
     extras = {key: value for key, value in projection.extras.items() if key not in ("unreviewed_rules", "unreviewed_total")}
-    for profile in PLATFORM_SLOT_PROFILES:
+    for index, profile in enumerate(PLATFORM_SLOT_PROFILES):
         selected[profile] = set()
         registry = scan_registry(profile, workspace)
-        for path in files:
-            result = select_guidance(ruleset, [path], projection.budget, projection.token_budget, list(projection.stale), fitness_of, dict(extras), registry)
-            if _projection_failed(result, fail_status, status_first=False):
+        for sample, path in enumerate(files):
+            if index == 0:
+                before = budget.remaining
+                result = hooks.select_guidance(ruleset, [path], projection.budget, projection.token_budget,
+                                               list(projection.stale), fitness_of, dict(extras), registry)
+            else:
+                source, steps = samples[sample]
+                # Charge where the old match would run, before rendering this path.
+                budget.charge(steps)
+                result = source.with_registry(registry)
+            if _projection_failed(result, hooks.fail_status, status_first=False):
                 return None
+            if index == 0:
+                samples.append((result, before - budget.remaining))
             selected[profile].update(result.exposure_rule_ids())
     return selected
 
@@ -296,14 +337,13 @@ def _cold_verdicts(workspace: Any, cache: SimulationCache, captured: Any, drafts
     effective = cache.effective
     if listed is None or effective is None:
         return _not_evaluated(drafts, _REASON_UNAVAILABLE)
-    installed = [rule for rule in effective.rules if rule.served]
-    fits = hooks.fitness_of(workspace, installed, adjudications=Adjudications())
-    remaining = [hooks.match_budget]
-    bounded = hooks.cold_rules(effective.rules + drafts, remaining)
+    fits = cache.fitness(workspace, hooks.fitness_of)
+    budget = ColdMatchBudget(hooks.match_budget)
+    bounded = hooks.cold_rules(effective.rules + drafts, budget)
     messages = {}
     for index, rule in enumerate(bounded[len(effective.rules):]):
         try:
-            if remaining[0] <= 0:
+            if budget.remaining <= 0:
                 raise SimulationBudget
             rules = tuple(installed for installed in bounded[:len(effective.rules)] if installed.id != rule.id) + (rule,)
             files = _cold_sample(rules[-1], listed)
@@ -312,7 +352,8 @@ def _cold_verdicts(workspace: Any, cache: SimulationCache, captured: Any, drafts
                 continue
             scored = {**fits, rule.id: Fitness(rule=rule.id, score=0.0)}
             ruleset = RuleSet(rules, effective.ignored, effective.fingerprint)
-            selected = _cold_select(workspace, captured, ruleset, files, lambda served: {r.id: scored[r.id] for r in served}, hooks.select_guidance, hooks.fail_status)
+            selected = _cold_select(workspace, captured, ruleset, files,
+                                    lambda served: {r.id: scored[r.id] for r in served}, hooks, budget)
             if selected is None:
                 messages[rule.id] = _NOT_EVALUATED + _REASON_PROJECTION
                 continue

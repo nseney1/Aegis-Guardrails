@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional
 
 AEGIS_DIRNAME = ".aegis"
-LEGACY_SOMA_DIRNAME = ".soma"
+LEGACY_SOMA_DIRNAME = RETIRED_WORKSPACE_DIRNAME = ".soma"
 # The rules directory as a repo-relative POSIX path (what inventories and manifests record).
 RULES_RELDIR = f"{AEGIS_DIRNAME}/rules"
 
@@ -229,6 +229,7 @@ __all__ = [
     "LEGACY_STATE_ENTRIES",
     "LEGACY_STEERING_CONF",
     "LEGACY_UPGRADE_MARKERS",
+    "RETIRED_WORKSPACE_DIRNAME",
     "RULES_RELDIR",
     "UserLayout",
     "WorkspaceLayout",

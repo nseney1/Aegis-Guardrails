@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import team_meter as meter
+from aegis_core import team_meter_reducers as reducers
 from tests.conftest import symlink_or_skip
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
@@ -54,6 +55,30 @@ def test_codex_parity(tmp_path, rows):
     path = transcript(tmp_path, rows)
     assert meter.measure("codex-cli", SESSION, path, home=tmp_path) == legacy.measure("codex-cli", SESSION, path)
     assert meter.find_transcript("codex-cli", SESSION, home=tmp_path) == path
+
+
+def test_codex_reducers_keep_unnamed_starts_and_track_each_read_independently():
+    named_start = event(0, "task_started")
+    named_start["payload"]["turn_id"] = "current"
+    unnamed_start = event(0, "task_started")
+    end = event(10, "task_complete")
+    end["payload"]["turn_id"] = "prior"
+    unknown = [{"started_at": named_start["timestamp"], "last_record_at": end["timestamp"]}]
+    for reduce_turns in (reducers.codex_turns, legacy.codex_turns):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            named = pool.submit(reduce_turns, [named_start, end])
+            unnamed = pool.submit(reduce_turns, [unnamed_start, end])
+            assert named.result(timeout=5) == (0.0, 0, unknown, True)
+            assert unnamed.result(timeout=5) == (10.0, 1, [], False)
+
+
+def test_codex_reducers_treat_structured_start_ids_as_unnamed():
+    start = event(0, "task_started")
+    start["payload"]["turn_id"] = {"value": "prior"}
+    end = event(10, "task_complete")
+    end["payload"]["turn_id"] = "current"
+    for reduce_turns in (reducers.codex_turns, legacy.codex_turns):
+        assert reduce_turns([start, end]) == (10.0, 1, [], False)
 
 
 @pytest.mark.parametrize("limit", [90, 100, 5400])

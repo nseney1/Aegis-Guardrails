@@ -1941,6 +1941,57 @@ def test_moved_lifecycle_schema_names_keep_original_objects(core):
     assert core.ZERO is schema_module.ZERO
 
 
+def test_shared_lifecycle_permissions_are_immutable(core):
+    permissions = core.PERMISSIONS
+    assert permissions is schema_module.PERMISSIONS
+    assert permissions == legacy.PERMISSIONS
+    assert permissions["succeed"] is core.ROLES is schema_module.ROLES
+    assert core.OPTIONAL_ROLES is schema_module.OPTIONAL_ROLES
+    assert core.ROLES == legacy.ROLES
+    assert core.OPTIONAL_ROLES == legacy.OPTIONAL_ROLES
+
+    start = Barrier(2, timeout=5)
+
+    def check_admission():
+        p = policy()
+        state = core.initial_state(p)
+        expected = legacy.initial_state(p)
+        denied = event("publish", "operator-1", request=raw(request()))
+        allowed = event("publish", request=raw(request()))
+        start.wait()
+        for _ in range(2):
+            with pytest.raises(core.LifecycleRefusal, match="^lifecycle refused: invalid_record$") as caught:
+                core.reduce_event(p, state, denied, NOW)
+            assert caught.value.code == "invalid_record"
+            assert state == expected
+        assert core.reduce_event(p, state, allowed, NOW) == legacy.reduce_event(p, expected, allowed, NOW)
+        assert state == expected
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        admission = pool.submit(check_admission)
+        start.wait()
+        original = permissions["publish"]
+        try:
+            with pytest.raises(TypeError):
+                permissions["publish"] = {"operator"}
+        finally:
+            if permissions["publish"] is not original:
+                permissions["publish"] = original
+
+        for roles in (*schema_module.PERMISSIONS.values(), schema_module.OPTIONAL_ROLES):
+            assert "temporary-role" not in roles
+            try:
+                with pytest.raises(AttributeError, match="has no attribute 'add'"):
+                    roles.add("temporary-role")
+            finally:
+                if "temporary-role" in roles:
+                    roles.remove("temporary-role")
+        admission.result(timeout=5)
+
+    assert permissions == legacy.PERMISSIONS
+    assert core.OPTIONAL_ROLES == legacy.OPTIONAL_ROLES
+
+
 def test_schema_labels_remain_valid_actor_and_request_identifiers(core):
     """Identifier-map keys are data, even when they spell schema field names."""
     labels = set(policy()) | set(request()) | set(policy()["actors"]["root-1"]) | set(legacy.initial_state(policy()))

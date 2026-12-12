@@ -22,7 +22,7 @@ from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
 from aegis_core.team_claims import valid_revision
-from aegis_core.team_queue_next import NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -68,29 +68,28 @@ def descriptor_supported():
     return storage.confined_descriptor_supported()
 
 
-def _shown(value):
-    if type(value) is _QueueLabel:
-        # Redact each source field before adding the label's punctuation. The
-        # generated colon must not turn an ordinary id such as BL-AUTH into a
-        # credential assignment and redact its separately validated title.
-        label = _shown(value.identifier) + ": " + _shown(value.title)
-        lane = _shown(value.lane)
-        if lane is not None:
-            label = lane + " [" + label + "]"
-        return primitives.sanitize_display(label, max_len=MAX_TEXT)
+def _shown(value, memo=None):
     if type(value) is str:
+        if memo is not None and value in memo:
+            return memo[value]
         clean = primitives.sanitize_display(value, max_len=None)
-        return primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        shown = primitives.sanitize_display(redact_command_secrets(clean), max_len=MAX_TEXT)
+        if memo is not None and len(memo) < MAX_JSON_NODES:
+            memo[value] = shown
+        return shown
+    if type(value) is _QueueLabel:
+        # Screen fields before adding punctuation that could look like credentials.
+        label = f"{_shown(value.identifier, memo)}: {_shown(value.title, memo)}"
+        lane = _shown(value.lane, memo)
+        return primitives.sanitize_display(f"{lane} [{label}]" if lane is not None else label, max_len=MAX_TEXT)
     if type(value) is dict:
-        return {_shown(key): _shown(item) for key, item in value.items()}
-    if type(value) in (array, tuple):
-        return [_shown(item) for item in value]
-    return value
+        return {_shown(key, memo): _shown(item, memo) for key, item in value.items()}
+    return [_shown(item, memo) for item in value] if type(value) in (array, tuple) else value
 
 
-def _require(condition, reason="invalid_item"):
+def _require(condition, reason="invalid_item", *, next_action=None):
     if not condition:
-        raise QueueRefusal(reason)
+        raise QueueRefusal(reason, next_action=next_action)
 
 
 def valid_key(value):
@@ -437,19 +436,14 @@ def _claim_constraints(row, state, lanes, found, now, queue_paths, index, overla
     return {"blockers": blockers, "overlaps": overlaps, "covering": covering}
 
 
-def _change(state, verb, now, comparisons, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, policy=None, queue_paths=None):
+def _change(state, verb, now, row, *, item=None, lane=None, ttl_s=3600, branch=None):
     if verb == "add":
         _require(item["id"] not in state["items"] and item["id"] not in state["completed"], "item_exists")
         _require(sum(row["state"] != "done" for row in state["items"].values()) < MAX_ITEMS, "queue_live_limit")
         row = {"item": item, "state": "queued", "revision": secrets.token_hex(32), "lane": None, "expires_at": None}
         state["items"][item["id"]] = row
         return row
-    _require(identifier not in state["completed"], "item_done")
-    _require(identifier in state["items"], "item_missing")
-    row = state["items"][identifier]
-    _require(row["revision"] == expect, "stale_revision")
     if verb == "claim":
-        _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons)
         row.update(state="claimed", lane=lane, expires_at=now + ttl_s, branch=branch)
     else:
         _require(row["state"] == "claimed", "not_claimed")
@@ -527,13 +521,19 @@ def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
     return command if clean == command and redact_command_secrets(clean) == command else fallback
 
 
-def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons):
-    """Claims and fingerprints share item constraints and lane predicates."""
+def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch, ttl_s):
+    """Validate the locked claim and return the branch and policy snapshots for publication."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
     index = _claim_index(state, found, now)
     _require(lane not in index["busy"], "lane_busy")
     _require(set(row["item"]["capabilities"]) <= set(capabilities), "capability_mismatch")
+    branch_error = None
+    try:
+        tip = team.branch_tip(root, branch)
+    except gitsafe.GitError as error:
+        branch_error = error
+    policy = _claim_policy(root)
     constraints = _claim_constraints(row, state, lanes, found, now, queue_paths, index, comparisons.overlap)
     blockers = constraints["blockers"]
     overlaps = _foreign_lease(constraints["covering"], lane, found, now)
@@ -555,6 +555,9 @@ def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths,
     _require(policy["valid"], "profile_unavailable")
     _require(not comparisons.matches_any(queue_paths[row["item"]["id"]], _registry_paths(policy)), "registry_conflict")
     _require(not found.unreadable and _capacity(index, lane, policy), "capacity_full")
+    if branch_error is not None:
+        raise branch_error
+    return tip, policy
 
 
 def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons):
@@ -562,7 +565,6 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
     if not leases_checked or not policy["valid"]:
         return result
     index = _claim_index(state, found, moment)
-    registries = _registry_paths(policy)
     eligible = {lane for lane in (lanes or {})
                 if lane not in index["busy"] and _capacity(index, lane, policy)}
     for identifier, row in sorted(state["items"].items()):
@@ -570,8 +572,7 @@ def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked,
             continue
         constraints = _claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
                                          item_blockers[identifier])
-        if (constraints["blockers"] or constraints["overlaps"] or found.unreadable
-                or comparisons.matches_any(queue_paths[identifier], registries)):
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
             continue
         # No covering lease permits any eligible lane; one requires that lane.
         # Multiple covering lanes always imply a foreign lease for every lane.
@@ -621,11 +622,12 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
     write_started = False
 
     def verify(expected):
-        _require(_queue_bytes(root) == expected and _lanes(root) == lanes and _claim_policy(root) == policy,
-                 "claim_inputs_changed")
+        _require(_queue_bytes(root) == expected, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["queue"])
+        _require(_lanes(root) == lanes, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["lanes"])
+        _require(_claim_policy(root) == policy, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["policy"])
         with gitsafe.custody(scratch=Path(root.anchor), stdout_limit=MAX_BYTES):
-            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed")
-        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed")
+            _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["leases"])
+        _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["branch"])
 
     def before_publish():
         nonlocal saved_receipt, write_started
@@ -653,17 +655,19 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
         raise
 
 
-def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons):
-    """Publish the validated transition and append its receipt under the caller's lock."""
-    previous = state["items"].get(arguments.get("identifier"))
-    previous = dict(previous) if previous is not None else None
-    branch = arguments.get("branch")
-    tip = team.branch_tip(root, branch) if verb == "claim" else None
-    policy = _claim_policy(root) if verb == "claim" else None
-    row = _change(state, verb, moment, comparisons, lanes=lanes, found=found, policy=policy, queue_paths=queue_paths, **arguments)
-
+def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, identifier=None, expect=None, capabilities=None, **arguments):
+    """Validate preconditions, publish the transition and append its receipt under the caller's lock."""
+    row = state["items"].get(identifier)
+    if verb != "add":
+        _require(identifier not in state["completed"], "item_done")
+        _require(row is not None, "item_missing")
+        _require(row["revision"] == expect, "stale_revision")
+    previous = dict(row) if row is not None else None
     if verb == "claim":
-        _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip)
+        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons, capabilities=capabilities, **arguments)
+    row = _change(state, verb, moment, row, **arguments)
+    if verb == "claim":
+        _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
     elif previous is not None and previous["state"] == "queued":
         _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
     else:
@@ -695,13 +699,7 @@ def _lease_findings(state, found, moment):
         fields = {"item_id": identifier, "lane": row["lane"]}
         supported, expected = _branch_evidence(row.get("branch"))
         if not supported:
-            if row["state"] == "done":
-                action = "Complete any unfinished dependents, then run aegis team queue compact; completed IDs remain reserved."
-            elif row["state"] == "claimed":
-                action = "Run aegis team queue release with this item's current --expect revision and --lane from list, then re-claim with a supported local --branch."
-            else:
-                action = "Claim this queued item with its current --expect revision and a supported local --branch."
-            findings.append({**fields, "code": "CLAIM-BRANCH-UNSUPPORTED", **_block("claim_branch_unsupported", action)})
+            findings.append({**fields, "code": "CLAIM-BRANCH-UNSUPPORTED", **_block("claim_branch_unsupported", CLAIM_BRANCH_ACTIONS[row["state"]])})
             expected = None
         if not _live(row, moment):
             continue
@@ -734,10 +732,13 @@ def _lease_findings(state, found, moment):
 
 def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons):
     rows, findings, item_blockers = [], [], {}
-    for identifier in sorted(state["items"]):
-        row = state["items"][identifier]
+    policy = _claim_policy(root) if verb == "list" else {}
+    registries = _registry_paths(policy)
+    for identifier, row in sorted(state["items"].items()):
         blockers = (_blockers(row["item"], state, lanes, found, moment, queue_paths, overlap=comparisons.overlap,
                              leases_checked=leases_checked) if row["state"] != "done" else [])
+        if registries and row["state"] != "done" and comparisons.matches_any(queue_paths[identifier], registries):
+            blockers.append(_block("registry_conflict", _NEXT["registry_conflict"]))
         item_blockers[identifier] = blockers
         if row["state"] == "done" and not include_done:
             continue
@@ -745,7 +746,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
             continue
         if view == "full":
             rows.append(_view(row, moment, blockers))
-        if row["state"] == "done" or _live(row, moment):
+        if verb != "audit" or row["state"] == "done" or _live(row, moment):
             continue
         if blockers and all(block["reason"] == "coordinator" for block in blockers):
             findings.append({"item_id": identifier, "code": "WAITING_ONLY_COORDINATOR", **_block("coordinator", "Ask the coordinator to resolve the listed conditions.")})
@@ -767,7 +768,6 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
                         "affected_items": len(identifiers)}, omitted=["items"],
                 next_action="Run aegis team queue list --include-done --view full --json and read full constraints before changing holds or work.")
     if verb == "list":
-        policy = _claim_policy(root)
         claimable = _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons)
         result["claimable_fingerprint"] = team_claims.fingerprint(
             state, found, moment, claimable, dict(lanes) if lanes is not None else None, policy, leases_checked)
@@ -777,8 +777,7 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     return result
 
 
-def _unclaim(root, state, moment, caller, arguments, covering, warn_metrics):
-    original = _queue_bytes(root)
+def _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics):
     def restore():
         _publish(root, state, raw=original)
     try:
@@ -824,7 +823,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             root = _root(root)
             stack.enter_context(locked(root, timeout=5.0))
             stack.enter_context(team_writer_binding.claim_exclusion(root, validated_workspace=True))
-            state = _state(root)
+            state, original = _state(root, with_bytes=True)
             covering = team_claims.check_writer(root, state, arguments["identifier"],
                                                 arguments["lane"], arguments["writer_stopped"])
         except team_claims.ClaimRefusal:
@@ -835,7 +834,7 @@ def _run_unclaim(root, moment, caller, arguments, payload):
             raise
         if input_error is not None:
             raise input_error
-        return _unclaim(root, state, moment, caller, arguments, covering, warn_metrics)
+        return _unclaim(root, state, original, moment, caller, arguments, covering, warn_metrics)
 
 
 def _arguments(verb, valid_clock, caller, arguments):
@@ -880,14 +879,15 @@ def _arguments(verb, valid_clock, caller, arguments):
 def _project(payload, error=None):
     """Render the fixed envelope after an operation or its documented refusal."""
     if isinstance(error, (QueueRefusal, team_claims.ClaimRefusal)):
-        payload.update(refused=True, status="refused", reason=error.reason, next_action=_NEXT[error.reason],
+        payload.update(refused=True, status="refused", reason=error.reason,
+                       next_action=error.next_action if error.reason == "claim_inputs_changed" else _NEXT[error.reason],
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
         if error.blockers is not None:
             payload["blockers"] = error.blockers
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
             # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload), "next_action": error.next_action}
+            return {**_shown(payload, {}), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (
@@ -895,7 +895,7 @@ def _project(payload, error=None):
         payload.update(refused=True, status="refused", reason="queue_lock_timeout", next_action=_NEXT["queue_lock_timeout"], exit_code=1)
     elif error is not None:
         payload.update(refused=True, status="refused", reason="queue_io_unavailable", next_action=_NEXT["queue_io_unavailable"], exit_code=1)
-    return _shown(payload)
+    return _shown(payload, {})
 
 
 def _run(root, verb, now=None, caller=None, **arguments):
@@ -913,7 +913,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
         root = _root(root)
         with locked(root, timeout=5.0) if write else nullcontext(), (
                 team_writer_binding.claim_exclusion(root, validated_workspace=True) if verb == "claim" else nullcontext()):
-            state, original = _state(root, with_bytes=True)
+            state, original = _state(root, with_bytes=True) if verb == "claim" else (_state(root), None)
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
             if verb == "compact":
@@ -930,7 +930,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons))
+                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, **arguments))
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,

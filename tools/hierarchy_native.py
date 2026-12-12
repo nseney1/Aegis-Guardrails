@@ -133,7 +133,8 @@ def inspect_codex(rollout, cid, requested_tier="default", tolerant=False):
             pending = None
             continue
         if event in ("task_complete", "turn_aborted"):
-            running = False
+            if started_turn is None or payload.get("turn_id") in (None, started_turn):
+                running = False
             continue
         if event == "thread_settings_applied":
             values = payload.get("thread_settings")

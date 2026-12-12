@@ -212,6 +212,71 @@ diagnostics out of the declaration. The file limit is 128 KiB. Duplicate
 keys, undeclared pairs, denied-call coverage gaps, and declarations that would
 grant capabilities associated with a denied call are refused.
 
+### Example owner declaration
+
+Copy the complete JSON object into `~/.config/aegis/team-isolation.json` in
+the server account's home. Replace `/srv/aegis-workspaces/demo` with the exact
+canonical workspace pin. The host settings and MCP labels below are synthetic.
+Set them to the settings and public tool labels for your installation, including
+the tools that implement each prohibited call.
+
+```json
+{
+  "version": 1,
+  "workspaces": {
+    "/srv/aegis-workspaces/demo": {
+      "hosts": {
+        "codex-cli": {
+          "file_tools": {
+            "Read": "read",
+            "Glob": "read",
+            "Grep": "read",
+            "Edit": "write-scope",
+            "Write": "write-scope"
+          },
+          "reader_shell": true,
+          "writer_shell": true,
+          "session_helpers": false
+        }
+      },
+      "profiles": {
+        "reviewer": {
+          "codex-cli": {
+            "mcp_tools": ["mcp:board/status"],
+            "prohibited_call_tools": {
+              "mailbox:dispatch": ["mcp:denied/mailbox:dispatch"],
+              "job:run": ["mcp:denied/job:run"],
+              "merge": ["mcp:denied/merge"],
+              "publish_release": ["mcp:denied/publish_release"]
+            },
+            "file_tools": null
+          }
+        },
+        "implementer": {
+          "codex-cli": {
+            "mcp_tools": [],
+            "prohibited_call_tools": {
+              "mailbox:dispatch": ["mcp:denied/mailbox:dispatch"],
+              "job:run": ["mcp:denied/job:run"],
+              "merge": ["mcp:denied/merge"],
+              "publish_release": ["mcp:denied/publish_release"]
+            },
+            "file_tools": ["Grep", "Edit"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The reviewer resolves to the default file tools `Read`, `Glob` and `Grep`.
+Changing the reviewer's `file_tools` from `null` to `[]` empties the file-tool
+inventory. The implementer resolves to `Grep` and `Edit` in that order. Removing
+the `merge` mapping from either profile yields `uncovered_prohibited_calls` for
+that pair. Selecting `decider` with `codex-cli` yields `pair_not_configured`
+until that pair is declared.
+
 The core reader returns fixed refusal codes and operator actions. Common
 codes include `missing_config`, `unsafe_config`, `unsupported_platform`,
 `invalid_document`, `ambiguous`, `oversized`, `workspace_not_configured`,

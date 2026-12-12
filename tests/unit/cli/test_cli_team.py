@@ -665,6 +665,31 @@ def test_absent_and_expired_refusals(ws: Path, capsys):
     assert rc == 1 and "expired: lane docs" in err
 
 
+def test_transfer_expiry_precedes_unreadable_branch(ws: Path, capsys):
+    branch_ref = "refs/heads/docs-work"
+    _git(ws, "symbolic-ref", branch_ref, "refs/heads/main")
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=60, now=NOW)
+    before = events.read(ws).rows
+
+    code, payload, err = _json(capsys, "transfer", "docs", "--expect", old.oid, "--owner", "b@h")
+    assert (code, err, payload["status"], payload.get("reason")) == (1, "", "refused", "expired")
+    assert payload["current"] == old.oid
+    assert _ref(ws, "docs") == old.oid and events.read(ws).rows == before
+
+    live = team.renew(ws, "docs", old.oid, ttl_s=3600)
+    before = events.read(ws).rows
+    argv = ("transfer", "docs", "--expect", live.oid, "--owner", "b@h")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["error"]) == (1, "", "error", "branch evidence unavailable")
+    assert _ref(ws, "docs") == live.oid and events.read(ws).rows == before
+
+    _git(ws, "symbolic-ref", "--delete", branch_ref)
+    _git(ws, "branch", "docs-work", "main")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["previous"]) == (0, "", "transferred", live.oid)
+    assert _ref(ws, "docs") == payload["oid"]
+
+
 def test_gc_collects_expired_leases(ws: Path, capsys):
     team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
     _run(capsys, "claim", "web", "--paths", "web/**", "--owner", "b@h")
