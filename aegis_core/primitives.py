@@ -176,6 +176,9 @@ def _json_text(raw: Union[str, bytes], max_bytes: int) -> str:
     return raw
 
 
+_JSON_STRING_RUN = re.compile(r'[^"\\]+')
+
+
 def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
                    max_nodes: int, max_items: int, max_string: int,
                    string_units: str = "escaped", max_atom: Optional[int] = None) -> str:
@@ -193,7 +196,10 @@ def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
     depth, nodes, chars, unicode_left, atom_chars = 0, 0, 0, 0, 0
     quoted, escaped, atom = False, False, False
     containers = []  # [entry count, awaiting first token of the next entry]
-    for char in text:
+    index, length = 0, len(text)
+    while index < length:
+        char = text[index]
+        index += 1
         if not quoted and containers and containers[-1][1] and char not in " \t\r\n]}":
             containers[-1][0] += 1
             containers[-1][1] = False
@@ -201,26 +207,26 @@ def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
                 raise ValueError("container")
         if quoted:
             if string_units == "source":
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    quoted = False
                 chars += 1
-            elif unicode_left:
+            if unicode_left:
                 unicode_left -= 1
             elif escaped:
                 escaped = False
-                if char == "u":
+                if string_units == "escaped" and char == "u":
                     unicode_left = 4
             elif char == "\\":
                 escaped = True
-                chars += 1
+                if string_units == "escaped":
+                    chars += 1
             elif char == '"':
                 quoted = False
             else:
-                chars += 1
+                if string_units == "escaped":
+                    chars += 1
+                run = _JSON_STRING_RUN.match(text, index, max(index, min(length, index + max_string - chars + 1)))
+                if run:
+                    chars += run.end() - index
+                    index = run.end()
             if chars > max_string:
                 raise ValueError("string")
         elif char == '"':
