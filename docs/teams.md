@@ -173,10 +173,13 @@ recorded `expires_at`: an expired claim can be replaced using its current revisi
 but cannot complete work. Stale revisions always refuse, including concurrent
 claims of the same item. List displays claimed lanes as `lane [ITEM: title]`.
 Each lane may hold one live queue claim; another claim refuses with `lane_busy`.
-Release and done accept `--lane`; live claims require their matching lane
-(`lane_required` when the lane is omitted, and the claim's own lane when another
-lane is supplied). Lane labels are cooperative caller
-assertions, not authenticated identities or OS permissions.
+Release and done require `--lane` for a live claim. Omitting it returns
+`lane_required`. Supplying a different lane returns `lane_mismatch`. For either
+refusal, run `aegis team queue list` and use the current claim lane as `--lane`
+and its current revision as `--expect` before retrying. Lane labels are cooperative
+caller assertions, not authenticated identities or OS permissions.
+[Queue refusal checks](../aegis_core/team_queue.py#L449-L459) ·
+[Queue command reference](reference.md#aegis-team-queue).
 
 <!-- BEGIN GENERATED UNCLAIM REFUSALS -->
 **Recovering an unclaim**
@@ -490,6 +493,13 @@ or the owner-bound connection.
   combined with another blocker, such as an unmet prerequisite or `lease_free`
   condition, also causes a hold. Resolve the listed blockers, then list the queue
   and retry with the current item revision as `expect`.
+
+If the claim returns `claim_inputs_changed`, follow `next_action` for the first
+changed input in the publication check. The action directs you to reload the
+queue revision, inspect the lane configuration or team profile, or reconcile
+Git custody for changed lease refs or a branch tip before retrying.
+[Claim publication checks](../aegis_core/team_queue.py#L620-L626) ·
+[Recovery actions](../aegis_core/team_queue_next.py#L5-L11).
 
 If the registration or session record becomes unreadable at either authority
 check (before acquiring the queue lock or while holding it), the claim returns
