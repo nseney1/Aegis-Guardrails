@@ -917,13 +917,7 @@ def _parents(store: GitStore, commit: str, *, records=None) -> Tuple[str, ...]:
     if records is not None and commit in records:
         return records[commit][0]
     data = store.object(commit, "commit")
-    end = data.find(b"\n\n", 0, MAX_MESSAGE_BYTES + 1)
-    if end < 0:
-        raise GitRefusal("invalid_object")
-    try:
-        parents = tuple(validate_oid(line[7:].decode("ascii")) for line in data[:end].splitlines() if line.startswith(b"parent "))
-    except UnicodeError:
-        raise GitRefusal("invalid_object") from None
+    _, parents, end = team_git_snapshot.parse_commit_header(data, len(commit), scan_limit=MAX_MESSAGE_BYTES + 1)
     if records is not None:
         # Keep only bounded message bytes; refusal remains after the merge/conflict.
         limit = MAX_MESSAGE_BYTES - len("\n\n(cherry picked from commit " + commit + ")\n")

@@ -18,7 +18,7 @@ __all__ = ["GitRefusal", "OID_PATTERN", "STAT_CLEAN", "baseline_requests", "bina
            "clean_eol", "conversion_settings", "decode_worktree", "eol_rule", "filter_drivers", "index_clean", "index_matches",
            "index_records", "is_attribute_path", "preserved_paths", "snapshot_attributes", "snapshot_entries", "snapshot_rules",
            "attribute_version", "attribute_entries", "attribute_fallbacks", "deleted_attribute_rules",
-           "conflict_paths", "failure_cause", "failure_observation", "merge_tree_oid"]
+           "conflict_paths", "failure_cause", "failure_observation", "merge_tree_oid", "parse_commit_header"]
 
 OID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 # Captured row state: payload reading was skipped under the index stat proof.
@@ -529,6 +529,40 @@ def failure_cause(exc, ambient=None):
     if status is not None:
         return {"exit_status": status}
     return {}
+
+
+def _header_oid(line, prefix_size, oid_length):
+    if len(line) != prefix_size + oid_length:
+        raise GitRefusal("invalid_object")
+    oid = line[prefix_size:].decode("ascii", "replace")
+    if not OID_PATTERN.fullmatch(oid):
+        raise GitRefusal("invalid_object")
+    return oid
+
+
+def parse_commit_header(content, oid_length, *, scan_limit, max_parents=None):
+    """Return the tree, ordered parents, and end of a bounded commit header."""
+    if type(content) is not bytes:
+        raise GitRefusal("invalid_object")
+    end = content.find(b"\n\n", 0, scan_limit)
+    if end < 0:
+        raise GitRefusal("invalid_object")
+    lines = content[:end].split(b"\n")
+    if not lines[0].startswith(b"tree "):
+        raise GitRefusal("invalid_object")
+    tree = _header_oid(lines[0], 5, oid_length)
+    parents = []
+    parent_block = True
+    for line in lines[1:]:
+        if not line.startswith(b"parent "):
+            parent_block = False
+            continue
+        if not parent_block:
+            raise GitRefusal("invalid_object")
+        if max_parents is not None and len(parents) == max_parents:
+            raise GitRefusal("wrong_parent")
+        parents.append(_header_oid(line, 7, oid_length))
+    return tree, tuple(parents), end
 
 
 def merge_tree_oid(out):
