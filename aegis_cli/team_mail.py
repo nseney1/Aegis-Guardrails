@@ -112,7 +112,7 @@ def emit(value, *, rendered=False, stream=None, render=cli_line):
 
 def usage():
     return {"status": "refused", "reason": "invalid_arguments",
-            "next_action": "Use aegis team mail or board --help and supply the required options.", "exit_code": 2}
+            "next_action": "Use aegis team --help and supply the required options.", "exit_code": 2}
 
 
 class _MailBoardParseRefusal(BaseException):
