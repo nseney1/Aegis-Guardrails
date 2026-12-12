@@ -8290,7 +8290,7 @@
                 "flags": [
                   "--outcome"
                 ],
-                "help": "Claimed outcome; acknowledgement grants no verified completion",
+                "help": "Claimed outcome. Accepted outcomes: fail, failure, fp, partial, pass, success, tp. Acknowledgement grants no verified completion",
                 "kind": "store",
                 "metavar": null,
                 "nargs": null,
