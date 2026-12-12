@@ -11,6 +11,7 @@ from aegis_core import team_status as profile_status
 from aegis_core import team_hosts as profile_hosts
 from aegis_core import config as profile_config
 from aegis_cli import team as profile_cli
+from tests.helpers_team_git import owned_git as git
 
 
 @pytest.mark.parametrize("surface", ["validate_resolved", "display_profile"])
@@ -2513,13 +2514,14 @@ def test_two_unrelated_profiles_resolve_landing_policy():
 
 
 def _landing_git_root(path, *, initial_branch=None):
+    return build_landing_repo(make_store(path), initial_branch=initial_branch)
+
+
+def build_landing_repo(root, *, initial_branch=None):
     import os
     from pathlib import Path
     import shutil
 
-    from tests.helpers_team_git import git
-
-    root = make_store(path)
     if shutil.which("git") is None:
         pytest.skip("needs git")
     root.mkdir()
