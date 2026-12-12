@@ -22,7 +22,7 @@ from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
 from aegis_core.team_claims import valid_revision
-from aegis_core.team_queue_next import CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -436,19 +436,14 @@ def _claim_constraints(row, state, lanes, found, now, queue_paths, index, overla
     return {"blockers": blockers, "overlaps": overlaps, "covering": covering}
 
 
-def _change(state, verb, now, comparisons, *, item=None, identifier=None, expect=None, lane=None, capabilities=None, ttl_s=3600, branch=None, lanes=None, found=None, policy=None, queue_paths=None):
+def _change(state, verb, now, row, *, item=None, lane=None, ttl_s=3600, branch=None):
     if verb == "add":
         _require(item["id"] not in state["items"] and item["id"] not in state["completed"], "item_exists")
         _require(sum(row["state"] != "done" for row in state["items"].values()) < MAX_ITEMS, "queue_live_limit")
         row = {"item": item, "state": "queued", "revision": secrets.token_hex(32), "lane": None, "expires_at": None}
         state["items"][item["id"]] = row
         return row
-    _require(identifier not in state["completed"], "item_done")
-    _require(identifier in state["items"], "item_missing")
-    row = state["items"][identifier]
-    _require(row["revision"] == expect, "stale_revision")
     if verb == "claim":
-        _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons)
         row.update(state="claimed", lane=lane, expires_at=now + ttl_s, branch=branch)
     else:
         _require(row["state"] == "claimed", "not_claimed")
@@ -526,13 +521,19 @@ def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
     return command if clean == command and redact_command_secrets(clean) == command else fallback
 
 
-def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths, branch, ttl_s, policy, comparisons):
-    """Claims and fingerprints share item constraints and lane predicates."""
+def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch, ttl_s):
+    """Validate the locked claim and return the branch and policy snapshots for publication."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
     index = _claim_index(state, found, now)
     _require(lane not in index["busy"], "lane_busy")
     _require(set(row["item"]["capabilities"]) <= set(capabilities), "capability_mismatch")
+    branch_error = None
+    try:
+        tip = team.branch_tip(root, branch)
+    except gitsafe.GitError as error:
+        branch_error = error
+    policy = _claim_policy(root)
     constraints = _claim_constraints(row, state, lanes, found, now, queue_paths, index, comparisons.overlap)
     blockers = constraints["blockers"]
     overlaps = _foreign_lease(constraints["covering"], lane, found, now)
@@ -554,6 +555,9 @@ def _check_claim(state, row, lane, capabilities, lanes, found, now, queue_paths,
     _require(policy["valid"], "profile_unavailable")
     _require(not comparisons.matches_any(queue_paths[row["item"]["id"]], _registry_paths(policy)), "registry_conflict")
     _require(not found.unreadable and _capacity(index, lane, policy), "capacity_full")
+    if branch_error is not None:
+        raise branch_error
+    return tip, policy
 
 
 def _claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons):
@@ -651,17 +655,19 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
         raise
 
 
-def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons):
-    """Publish the validated transition and append its receipt under the caller's lock."""
-    previous = state["items"].get(arguments.get("identifier"))
-    previous = dict(previous) if previous is not None else None
-    branch = arguments.get("branch")
-    tip = team.branch_tip(root, branch) if verb == "claim" else None
-    policy = _claim_policy(root) if verb == "claim" else None
-    row = _change(state, verb, moment, comparisons, lanes=lanes, found=found, policy=policy, queue_paths=queue_paths, **arguments)
-
+def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, identifier=None, expect=None, capabilities=None, **arguments):
+    """Validate preconditions, publish the transition and append its receipt under the caller's lock."""
+    row = state["items"].get(identifier)
+    if verb != "add":
+        _require(identifier not in state["completed"], "item_done")
+        _require(row is not None, "item_missing")
+        _require(row["revision"] == expect, "stale_revision")
+    previous = dict(row) if row is not None else None
     if verb == "claim":
-        _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip)
+        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons, capabilities=capabilities, **arguments)
+    row = _change(state, verb, moment, row, **arguments)
+    if verb == "claim":
+        _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
     elif previous is not None and previous["state"] == "queued":
         _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
     else:
@@ -693,13 +699,7 @@ def _lease_findings(state, found, moment):
         fields = {"item_id": identifier, "lane": row["lane"]}
         supported, expected = _branch_evidence(row.get("branch"))
         if not supported:
-            if row["state"] == "done":
-                action = "Complete any unfinished dependents, then run aegis team queue compact; completed IDs remain reserved."
-            elif row["state"] == "claimed":
-                action = "Run aegis team queue release with this item's current --expect revision and --lane from list, then re-claim with a supported local --branch."
-            else:
-                action = "Claim this queued item with its current --expect revision and a supported local --branch."
-            findings.append({**fields, "code": "CLAIM-BRANCH-UNSUPPORTED", **_block("claim_branch_unsupported", action)})
+            findings.append({**fields, "code": "CLAIM-BRANCH-UNSUPPORTED", **_block("claim_branch_unsupported", CLAIM_BRANCH_ACTIONS[row["state"]])})
             expected = None
         if not _live(row, moment):
             continue
@@ -930,7 +930,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, arguments, original, comparisons))
+                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, **arguments))
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
