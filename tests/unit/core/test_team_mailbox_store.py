@@ -60,6 +60,87 @@ def test_parent_anchor_unsupported_platform_refuses_before_io(tmp_path, monkeypa
     assert storage.descriptor_supported() is False
 
 
+def test_missing_prefix_unsupported_platform_refuses_before_io(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "descriptor_supported", lambda: False)
+    with pytest.raises(MailboxRefusal, match="^mailbox refused: unsupported_platform$"):
+        storage.Store.from_parent(tmp_path / "missing" / "nested", allow_missing=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch):
+    prefix = parent / "prefix"
+    prefix.mkdir(mode=0o700)
+    original = prefix.stat()
+    missing, detached = Event(), Event()
+
+    def open_missing(name, *args, **kwargs):
+        try:
+            return os.open(name, *args, **kwargs)
+        except FileNotFoundError:
+            if name == "absent":
+                missing.set()
+            raise
+
+    def fstat(fd):
+        info = os.fstat(fd)
+        if missing.is_set() and not detached.is_set() and os.path.samestat(info, original):
+            prefix.rmdir()
+            detached.set()
+        return info
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "fstat": fstat}))
+    with storage.Store.from_parent(prefix / "absent", allow_missing=True) as store:
+        assert detached.is_set() and not prefix.exists()
+        assert store.root == parent and os.path.samestat(os.fstat(store.fd), parent.stat())
+
+
+@pytest.mark.parametrize("problem", ["non_private", "symlink", "io"])
+def test_prefix_walk_refuses_unsafe_ancestor_and_closes_descriptors(parent, monkeypatch, problem):
+    prefix = parent / "prefix"
+    if problem == "symlink":
+        target = parent / "target"
+        target.mkdir(mode=0o700)
+        symlink_or_skip(target, prefix, target_is_directory=True)
+    else:
+        prefix.mkdir(mode=0o700)
+        if problem == "non_private":
+            prefix.chmod(0o770)
+
+    opened = set()
+
+    def track_open(name, *args, **kwargs):
+        if problem == "io" and name == "missing":
+            raise OSError(errno.EIO, "private prefix detail")
+        fd = os.open(name, *args, **kwargs)
+        opened.add(fd)
+        return fd
+
+    def track_close(fd):
+        os.close(fd)
+        opened.remove(fd)
+
+    requested = prefix / "missing" / "nested"
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": track_open, "close": track_close}))
+    reason = "io" if problem == "io" else "unsafe_path"
+    with pytest.raises(MailboxRefusal, match="^mailbox refused: " + reason + "$"):
+        storage.Store.from_parent(requested, allow_missing=True)
+    assert opened == set()
+    monkeypatch.setattr(storage, "os", os)
+
+    if problem == "symlink":
+        prefix.unlink()
+        prefix.mkdir(mode=0o700)
+    else:
+        prefix.chmod(0o700)
+    with storage.Store.from_parent(requested, allow_missing=True) as store:
+        held = store.fd
+        assert store.root == prefix and os.path.samestat(os.fstat(held), prefix.stat())
+        assert list(prefix.iterdir()) == []
+    with pytest.raises(OSError) as caught:
+        os.fstat(held)
+    assert caught.value.errno == errno.EBADF
+
+
 def test_proof_free_capability_admission_and_no_clobber_publish(parent, monkeypatch):
     assert not hasattr(storage, "publication_proof")
     assert not hasattr(storage, "fcntl")
