@@ -284,11 +284,9 @@ def _path(value):
 
 def _directory_check(path, *, missing=False):
     try:
-        with Store.from_parent(path):
+        with Store.from_parent(path, allow_missing=missing):
             return
     except MailboxRefusal as error:
-        if missing and error.reason == "missing":
-            return _directory_check(path.parent, missing=True)
         cause = _DESCRIPTOR_CAPABILITY if error.reason == "unsupported_platform" else None
         raise BridgeRefusal("unsafe_path", _cause=cause) from None
     except OSError:
@@ -317,20 +315,20 @@ def _launch_directory(fd):
     return alias
 
 
-def _anchor(path):
-    """Select an existing held root; Store owns the no-follow ancestor walk."""
+def _anchor(path, before_retry):
+    """Rebind the evidence prefix and retry if a held directory disappeared."""
     try:
-        return Store.from_parent(path)
+        return Store.from_parent(path, allow_missing=True, before_retry=before_retry)
     except MailboxRefusal as error:
-        if error.reason == "missing" and path != path.parent:
-            return _anchor(path.parent)
+        if error.reason == "missing":
+            raise _CreationParentRemoved() from None
         raise
 
 
 @contextmanager
-def _evidence_child(store, path, parent, *, exclusive=False):
+def _evidence_child(store, path, parent, *, exclusive=False, known_missing=False):
     """Bind a shared ancestor or create a private leaf beneath the held parent."""
-    if not exclusive:
+    if not exclusive and not known_missing:
         with ExitStack() as existing:
             try:
                 fd = existing.enter_context(store.directory(path, parent=parent))
@@ -604,6 +602,22 @@ class ProcessBridge:
             raise BridgeRefusal("unsafe_evidence_path", _cause="unsafe_evidence_path")
         return path, spelling
 
+    def _existing_evidence(self, store, prefix, path, parent, deadline):
+        for name in self.evidence_dir.relative_to(path).parts:
+            self._check_creation(deadline)
+            child_path = path / name
+            with ExitStack() as child:
+                try:
+                    child_fd = child.enter_context(store.directory(child_path, parent=parent))
+                except MailboxRefusal as error:
+                    if error.reason != "missing":
+                        raise
+                    break
+                prefix.close()
+                prefix.enter_context(child.pop_all())
+            path, parent = child_path, child_fd
+        return path, parent
+
     def _prepare_call(self, stack, cwd_store, deadline):
         """Reserve one evidence directory and retain its descriptor for the call."""
         try:
@@ -611,15 +625,19 @@ class ProcessBridge:
                 self._check_creation(deadline)
                 try:
                     with ExitStack() as creating:
-                        store = (cwd_store if self.evidence_dir.is_relative_to(self.cwd)
-                                 else creating.enter_context(_anchor(self.evidence_dir)))
+                        store = cwd_store
+                        if not self.evidence_dir.is_relative_to(self.cwd):
+                            store = creating.enter_context(_anchor(self.evidence_dir,
+                                                                  lambda: self._check_creation(deadline)))
                         path = store.root
-                        parent = creating.enter_context(store.directory(path))
+                        prefix = creating.enter_context(ExitStack())
+                        parent = prefix.enter_context(store.directory(path))
                         folder_path, folder = self._evidence_candidate()
-                        for name in self.evidence_dir.relative_to(path).parts:
+                        path, parent = self._existing_evidence(store, prefix, path, parent, deadline)
+                        for index, name in enumerate(self.evidence_dir.relative_to(path).parts):
                             self._check_creation(deadline)
                             path /= name
-                            parent = creating.enter_context(_evidence_child(store, path, parent))
+                            parent = creating.enter_context(_evidence_child(store, path, parent, known_missing=index == 0))
                         while True:
                             self._check_creation(deadline)
                             try:
