@@ -102,7 +102,8 @@ Read [How Aegis works](https://github.com/nseney1/Aegis-Guardrails/blob/main/doc
 
 ## What's included
 
-- **A CLI** with 15 commands (`init`, `uninstall`, `doctor`, `migrate`, `check`, `approve`, `scan`, `status`, `rule`, `sync`, `hook`, `team`, `skills`, `benchmark`, `package`) and **an MCP server** with 5 tools (`aegis_scan`, `aegis_report_outcome`, `aegis_create_rule`, `aegis_list_rules`, `aegis_capture_insight`).
+- **A CLI** with 17 commands (`init`, `uninstall`, `doctor`, `migrate`, `check`, `approve`, `scan`, `status`, `rule`, `sync`, `hook`, `team`, `skills`, `benchmark`, `package`, `workspace`, `msg`) and **an MCP server** with 10 tools (`aegis_scan`, `aegis_report_outcome`, `aegis_create_rule`, `aegis_list_rules`, `aegis_capture_insight`, `aegis_msg_read`, `aegis_msg_write`, `aegis_team_config`, `aegis_team_model`, `aegis_team_queue`).
+- **Opt-in manager audit prototype:** `aegis workspace` prepares a separate manager registration with owner-approved management policy and zero fitness credit. It grants no native Teams enforcement or delegation authority. See [v5.0](https://github.com/nseney1/Aegis-Guardrails/blob/main/README.md#v50) and the [team surface chooser](https://github.com/nseney1/Aegis-Guardrails/blob/main/README.md#agent-teams).
 - **12 starter [rules](https://github.com/nseney1/Aegis-Guardrails/tree/main/rules)**: grounding claims in code, dry runs before destructive commands, behavioral tests, TDD, git hygiene and more (`aegis init --rules minimal|standard|full` seeds 2, 5 or all 12; set `target_paths` to activate them).
 - **15 [skills](https://github.com/nseney1/Aegis-Guardrails/tree/main/skills)**: `SKILL.md` playbooks synced by `aegis skills sync` (or `aegis init --skills`) into `.claude/skills/` and `.agents/skills/`.
 - **Built-in security checks**: language security packs and a known-format secret scan check what your change introduces; explicit allow comments record suppressions.
@@ -117,11 +118,35 @@ Read [How Aegis works](https://github.com/nseney1/Aegis-Guardrails/blob/main/doc
 
 Go parsing needs Go ≥1.21. JS/TS and Rust parsing need no Node or Rust toolchain; executing their tests needs installed tools and dependencies. See [Language checks](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/languages.md) for extraction limits, configuration, unavailable evidence and receipt requirements.
 
+## v5.0
+
+Use `aegis team claim` for a repository path lease and `aegis team queue` for work items. Queue claims grant no path lease and start no agent. Follow [Teams setup and limits](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md#setup-and-limits-of-each-surface) for the queue, management audit and source-checkout runtime tools. The package version remains 4.5.0 until the release cut.
+
+```bash
+aegis team claim docs --paths 'docs/**'
+aegis team queue list --json
+aegis rule lint
+```
+
+`aegis team mail` sends, reads and diagnoses mail. `aegis team board` configures, reads and inspects boards. Both require [mailbox descriptor support](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md#mail-and-board). `aegis team isolation check` plans from an absolute team-run file or compares an engine inspection. It starts no container. `aegis msg` reads and writes `aegis.msg/1` records. Windows codec support is deferred. `aegis team model` previews an admitted choice, and `--record` appends it. It launches no host. Unprobed or rejected levels refuse with `binding_not_admitted`. See [Model selection](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/model-selection.md).
+
+`aegis rule lint` reports findings and exits 0. Proposal sources include `mine`, and merging proposals installs no rule. Source-checkout hierarchy tools such as `tools/hierarchy_team.py` are outside the wheel. Lane Git delivery and qualification are libraries. Publisher activation is still unwired. See [Git delivery](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#git-delivery) and the [Teams library index](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#where-to-read-next).
+
+Worktree snapshots, supplied-object Git plans and tested commits, the work queue and the proposal store are unavailable on Windows. Plans and tested commits skip the snapshot check and still require descriptor procfs (`/proc/self/fd`) and native Git. Linux subreaper support is required for qualification writes and merge-queue admission, candidate preparation, issued checks, landing observation and reconciliation. Automatic landing remains separate work. Processes sharing the trusted owner UID can access owner records despite file modes. See [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities).
+
 ## Agent teams
 
-When parallel agents work in separate worktrees (lanes), declare each lane's path scope with `aegis team claim docs --paths 'docs/**' README.md`. A lease is cooperative conflict input — not a lock, not an identity, and not proof an agent is still running — and overlapping live claims are refused.
+Choose the surface for your task:
 
-Verify containment with `aegis check --lane docs`: every path changed since the merge base must stay inside the lane's scope, and no Python test may disappear or gain a skip. With a lease or `--paths` the check is self-attested; with `--base-policy` it reads `.aegis/team.json` from the base branch and is witnessed. In CI it is advisory (not a required check). See [Agent teams](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md) for lease refs and `aegis team metrics`.
+- [Repository lanes](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md) — `aegis team` leases and `aegis check --lane` for committed path scopes.
+- [Management audit](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/manager-workspaces.md) — `aegis workspace` serves management rules and records decision claims.
+- [Runtime team prototype](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/agent-hierarchies.md) — source-checkout tools set up runs and start or stop supported CLI sessions.
+
+See [setup and limits](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md#setup-and-limits-of-each-surface) for installation, authority and runtime prerequisites.
+
+Declare a lane with `aegis team claim docs --paths 'docs/**'`. A lease is cooperative conflict input, not a lock, identity or proof of liveness; overlapping live claims are refused. Root-file work needs coordination: a bare `README.md` pattern conservatively overlaps every scope.
+
+Verify containment with `aegis check --lane docs`: changed paths must stay within scope, and no Python test may disappear or gain a skip. With a lease or `--paths` the check is self-attested; with `--base-policy` it reads `.aegis/team.json` from the base branch and is witnessed. In CI it is advisory (not a required check).
 
 ## Limits and trust
 

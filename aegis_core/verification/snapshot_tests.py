@@ -5,15 +5,21 @@ retain independent evidence: one passing suite cannot certify another language.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import time
 from typing import Any
 
-from aegis_core import testexec
+from aegis_core import rule_inventory, testexec
+from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.lane_ast import pytest_settings
+from aegis_core.primitives import real_path
+from aegis_core.rule_inventory import RuleInventoryError, read_rule_file
 from aegis_core.testplans import rebase_snapshot_arguments
 
 _ERRORS = ('build_errors', 'collection_errors', 'incomplete_errors', 'conflict_errors', 'mapping_errors')
@@ -35,29 +41,142 @@ class SnapshotTests(testexec.TestsRun):
         return {**super().as_dict(), 'languages': list(self.languages)}
 
 
-def _python(workspace, snapshot, scratch, command, timeout):
-    scratch.mkdir()
-    junit, home, tmp = scratch / 'junit.xml', scratch / 'home', scratch / 'tmp'
-    home.mkdir(mode=0o700)
-    tmp.mkdir(mode=0o700)
-    argv, logical = testexec.plan_command(command, junit)
-    argv = rebase_snapshot_arguments(argv, workspace, snapshot)
-    run = (testexec.run_tests(argv, snapshot, testexec.hermetic_env(home, tmp), timeout, junit,
-                              scratch / 'output.txt') if timeout > 0 else
-           testexec.TestsRun(exit=124, timed_out=True, complete=False))
-    return run, logical
+def _python(workspace, snapshot, scratch, command, timeout, *, deadline=None):
+    logical = None
+    try:
+        scratch.mkdir()
+        junit, home, tmp = scratch / 'junit.xml', scratch / 'home', scratch / 'tmp'
+        home.mkdir(mode=0o700)
+        tmp.mkdir(mode=0o700)
+        argv, logical = testexec.plan_command(command, junit)
+        argv = rebase_snapshot_arguments(argv, workspace, snapshot)
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+        if timeout > 0:
+            return testexec.run_tests(argv, snapshot, testexec.hermetic_env(home, tmp), timeout, junit,
+                                      scratch / 'output.txt'), logical
+    except (OSError, ValueError):
+        if deadline is None or time.monotonic() < deadline:
+            raise
+    return testexec.TestsRun(exit=124, timed_out=True, complete=False), logical or list(testexec.DEFAULT_COMMAND)
+
+
+class _InventoryRefusal(ValueError):
+    def __init__(self, reason, file):
+        name = receipt_value(file, limit=240, identifier=True) or '.'
+        super().__init__(f'snapshot test inventory {reason}: {name}')
+
+
+def _inventory_stat(path, file, parent=None, *, reason='cannot inspect'):
+    try:
+        info = path.lstat() if parent is None else os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    except (OSError, ValueError):
+        raise _InventoryRefusal(reason, file) from None
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+        raise _InventoryRefusal('refuses symbolic links', file)
+    return info
+
+
+def _same_directory(expected, current):
+    return (stat.S_ISDIR(current.st_mode) and os.path.samestat(expected, current)
+            and (expected.st_mtime_ns, expected.st_ctime_ns) == (current.st_mtime_ns, current.st_ctime_ns))
+
+
+def _validated_snapshot_root(snapshot):
+    raw = _inventory_stat(snapshot, '.', reason='cannot list')
+    if not stat.S_ISDIR(raw.st_mode):
+        raise _InventoryRefusal('cannot list', '.')
+    try:
+        if os.name == 'nt':
+            # Win32 can collapse a parent component before looking up its prefix.
+            parts = snapshot.parts
+            for index, component in enumerate(parts):
+                if index and component == '..' and not Path(*parts[:index]).is_dir():
+                    raise _InventoryRefusal('cannot list', '.')
+        root = Path(real_path(snapshot))
+    except (OSError, ValueError):
+        raise _InventoryRefusal('cannot list', '.') from None
+    resolved = _inventory_stat(root, '.', reason='cannot list')
+    if not stat.S_ISDIR(resolved.st_mode) or not os.path.samestat(raw, resolved):
+        raise _InventoryRefusal('cannot list', '.')
+    return root
+
+
+def _inventory_directory(path, file, expected, parent, anchored):
+    try:
+        with ExitStack() as owned:
+            fd = None
+            if anchored:
+                spelling = path if parent is None else path.name
+                fd = os.open(spelling, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                owned.callback(os.close, fd)
+                current = os.fstat(fd)
+            else:
+                current = _inventory_stat(path, file, reason='cannot list')
+            if not _same_directory(expected, current):
+                raise _InventoryRefusal('cannot list', file)
+            with os.scandir(path if fd is None else fd) as entries:
+                # Match Path ordering, including its case-insensitive ordering on Windows.
+                names = iter(sorted(Path(entry.name) for entry in entries))
+            return path, file, expected, fd, names, owned.pop_all()
+    except OSError:
+        raise _InventoryRefusal('cannot list', file) from None
+
+
+def _inventory_paths(root):
+    anchored = rule_inventory.descriptor_supported() and os.scandir in os.supports_fd
+    info = _inventory_stat(root, '.', reason='cannot list')
+    if not stat.S_ISDIR(info.st_mode):
+        raise _InventoryRefusal('cannot list', '.')
+    pending = [_inventory_directory(root, '.', info, None, anchored)]
+    files = []
+    try:
+        while pending:
+            path, file, expected, fd, names, owner = pending[-1]
+            name = next(names, None)
+            if name is None:
+                parent = pending[-2][3] if len(pending) > 1 else None
+                if not _same_directory(expected, _inventory_stat(path, file, parent, reason='cannot list')):
+                    raise _InventoryRefusal('cannot list', file)
+                pending.pop()
+                owner.close()
+                continue
+            child = path / name
+            relative = child.relative_to(root).as_posix()
+            info = _inventory_stat(child, relative, fd)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(_inventory_directory(child, relative, info, fd, anchored))
+            elif stat.S_ISREG(info.st_mode):
+                files.append(child)
+    except OSError:
+        raise _InventoryRefusal('cannot list', file) from None
+    finally:
+        # Attempt every remaining close if a scan fails partway down the tree.
+        try:
+            with ExitStack() as cleanup:
+                for *_, owner in pending:
+                    cleanup.callback(owner.close)
+        except OSError:
+            raise _InventoryRefusal('cannot list', file) from None
+    return files
+
+
+def _has_pytest_settings(snapshot, path):
+    try:
+        # The existing inventory reader checks the byte cap on the file and bounds
+        # growth before decoding. It uses the snapshot as the trusted read root.
+        data = read_rule_file(path, root=snapshot)
+        return pytest_settings(path.name, data) is not None
+    except (OSError, RuleInventoryError, ValueError):
+        raise _InventoryRefusal('cannot read', path.relative_to(snapshot).as_posix()) from None
 
 
 def _inventory(snapshot):
     groups, python = {}, False
-    for path in sorted(snapshot.rglob('*')):
-        if path.is_symlink():
-            raise ValueError('snapshot test inventory refuses symbolic links')
-        if not path.is_file():
-            continue
+    for path in _inventory_paths(snapshot):
         file = path.relative_to(snapshot).as_posix()
-        python |= path.suffix == '.py' or (path.name in _PYTEST_CONFIG and
-                                          pytest_settings(path.name, path.read_bytes()) is not None)
+        python |= path.suffix == '.py' or (path.name in _PYTEST_CONFIG and _has_pytest_settings(snapshot, path))
         if path.suffix in _NATIVE:
             from aegis_core.verification.regression_identity import test_language
 
@@ -114,6 +233,13 @@ def _aggregate(rows, duration, pytest_missing):
                          complete=all(row['complete'] for row in rows), languages=tuple(rows))
 
 
+def _refused(started, recipe, *, reason=None):
+    refused = testexec.TestsRun(exit=2, complete=False)
+    row = {'language': 'global', 'witness': 'aegis', **refused.as_dict(),
+           'evidence': False, 'reason': reason or recipe}
+    return _aggregate([row], time.monotonic() - started, False), [recipe]
+
+
 def run_snapshot_tests(workspace: Path, snapshot: Path, scratch: Path, *, timeout: float | None = None):
     """Run a global wrapper or all supported test languages under one aggregate deadline.
 
@@ -123,36 +249,46 @@ def run_snapshot_tests(workspace: Path, snapshot: Path, scratch: Path, *, timeou
     started = time.monotonic()
     limit = testexec.DEFAULT_TIMEOUT_S if timeout is None else timeout
     deadline = started + limit
-    command = testexec.user_test_command(workspace)
+    try:
+        command = testexec.user_test_command(workspace)
+    except ValueError:
+        return _refused(started, 'invalid tests.command')
     if command is not None:
         return _python(workspace, snapshot, scratch / 'wrapper', command, limit)
-    groups, python = _inventory(snapshot)
+    try:
+        root = _validated_snapshot_root(snapshot)
+        groups, python = _inventory(root)
+    except _InventoryRefusal as error:
+        return _refused(started, 'snapshot test inventory refused', reason=str(error))
     if not groups:
-        return _python(workspace, snapshot, scratch / 'python', None, limit)
+        return _python(workspace, root, scratch / 'python', None, limit)
     rows, recipes, pytest_missing = [], [], False
     if python:
-        run, logical = _python(workspace, snapshot, scratch / 'python', None, deadline - time.monotonic())
+        run, logical = _python(workspace, root, scratch / 'python', None, limit, deadline=deadline)
         # Only actual complete discovery can establish that Python has no suite.
         # An empty run supplies no passing evidence; missing pytest or a bad report still fails.
         empty = (run.exit == 5 and run.complete and not run.timed_out and
                  not any((run.collected, run.passed, run.failed, run.skipped, run.deselected)))
         if not empty:
-            rows.append({'language': 'python', 'witness': 'aegis', **run.as_dict(), 'evidence': run.evidence,
-                         'reason': 'ok' if run.evidence else 'incomplete_report' if not run.complete else 'failed_tests'})
+            row = {'language': 'python', 'witness': 'aegis', **run.as_dict(), 'evidence': run.evidence,
+                   'reason': 'ok' if run.evidence else 'incomplete_report' if not run.complete else 'failed_tests'}
+            if run.timed_out:
+                row['incomplete_errors'] = ['deadline_exceeded']
+            rows.append(row)
         recipes.append({'language': 'python', 'command': logical})
         pytest_missing = run.pytest_missing
     from aegis_core.verification.language_tests import run_language_snapshot
     from aegis_core.verification.regression_identity import prepare_native_selection
 
     for language, files in sorted(groups.items()):
-        selection = prepare_native_selection(workspace, snapshot, language, files,
+        selection = prepare_native_selection(workspace, root, language, files,
                                              scratch=scratch / (language + '-selection'), deadline=deadline)
         if language == 'go' and selection.plan.available and _recipe(workspace, selection)['command'] == 'default':
             command = list(selection.plan.command)
             index = command.index('-run')
             del command[index:index + 2]
             selection = replace(selection, plan=replace(selection.plan, command=tuple(command)))
-        outcome = run_language_snapshot(selection.plan, snapshot, workspace, scratch / (language + '-run'),
+        outcome = run_language_snapshot(selection.plan, root, workspace, scratch / (language + '-run'),
                                         deadline=deadline)
         rows.append(_native_row(selection, outcome))
         recipes.append(_recipe(workspace, selection))
