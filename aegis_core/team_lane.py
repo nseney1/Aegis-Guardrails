@@ -1,4 +1,4 @@
-"""Read-only join of stable lane identity, the current queue item, and the observed lease.
+"""Read-only lane observations and writer briefs bound to admitted claims.
 
 Values from the queue, policy file, and lease records are untrusted. A refusal
 or a successful read leaves queue bytes and lease refs unchanged. Displayed
@@ -13,13 +13,14 @@ import re
 import stat
 import time
 
-from aegis_core import gitsafe, primitives, storage, team, team_queue
+from aegis_core import gitsafe, primitives, storage, team, team_lane_brief, team_profile, team_queue
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage_confined import ConfinedFile
 
 __all__ = [
     "MAX_LANES",
     "MAX_TEXT",
+    "brief",
     "descriptor_supported",
     "display_field",
     "list_lanes",
@@ -73,6 +74,16 @@ _NEXT = {
     "workspace_mismatch": "Select the physical Git worktree root and retry.",
     "evidence_changed": "Retry after the lane assignment stops changing.",
     "unclaim_recovery_required": "Run aegis team queue list for unclaim recovery instructions before retrying.",
+    "claim_mismatch": "Read the current admitted claim and confirm its revision and lane.",
+    "profile_unavailable": "Check the current team profile and its writer gates.",
+    "invalid_writer_round": "Supply a complete authorized writer round record.",
+    "round_mismatch": "Use the round authorized for the current claim and its identified prior round.",
+    "pending_disposition": "Record the current finding disposition before preparing the writer brief.",
+    "brief_scope_mismatch": "Reconcile the round's exact writes with the admitted claim and reserved paths.",
+    "invalid_brief_selector": "Use distinct workspace-relative test selectors with valid file and node names.",
+    "brief_selector_unavailable": "Restore the declared test path in the workspace before rendering.",
+    "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
+    "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
 }
 _sanitize = primitives.sanitize_display
 _read_assignments = team_queue.read_assignments
@@ -155,6 +166,19 @@ def _lane_name(lane):
     if type(lane) is not str or len(lane) > 64 or _broken(lane) or not _stable_lane(lane):
         raise LaneRefusal("invalid_arguments")
     return lane
+
+
+def _non_root_artifact(artifact_root):
+    """A well-formed artifact root whose anchor is not one slash."""
+    if isinstance(artifact_root, Path):
+        spelling = str(artifact_root)
+    elif type(artifact_root) is str:
+        spelling = artifact_root
+    else:
+        return False
+    if not team_queue.valid_workspace_spelling(spelling):
+        return False
+    return Path(spelling).anchor != "/" or spelling.startswith("//")
 
 
 def _workspace(root):
@@ -642,3 +666,79 @@ def _observe(path, moment, lane):
         return policy_state, 0, rows
     names, held = _collect(configured, found, groups)
     return policy_state, len(held), _rows(names, configured, groups, found, moment)
+
+
+def _live_brief_claim(root, lane, revision, moment):
+    observed = team_queue.list(root, now=moment)
+    if observed["refused"]:
+        reason = observed["reason"]
+        raise LaneRefusal(reason if reason in _QUEUE_REASONS else "queue_io_unavailable")
+    matches = [row for row in observed["items"] if row["lane"] == lane and row["state"] == "claimed"]
+    if len(matches) != 1 or matches[0]["revision"] != revision or not matches[0]["conditions_met"]:
+        raise LaneRefusal("claim_mismatch")
+    return matches[0]
+
+
+def _brief_policy(root):
+    try:
+        return team_profile.load(root)["profile"]["policy"]
+    except team_profile.ProfileError:
+        raise LaneRefusal("profile_unavailable") from None
+
+
+def _verify_brief_directory(path, parts, observed):
+    try:
+        _verify_ref_directory(path, parts, _ref_directory_stamp(observed))
+    except LaneRefusal as error:
+        raise team_lane_brief.BriefRefusal(error.reason) from None
+
+
+@gitsafe.scrubbed()
+def _compose_brief(root, lane, revision, number, base, round_path, round_sha256, moment):
+    with storage.confined_file(root, (".git",)) as directory:
+        identity = _workspace_identity(root, directory)
+        _verify_worktree(root)
+        _verify_root(root, identity)
+        claim = _live_brief_claim(root, lane, revision, moment)
+        policy = _brief_policy(root)
+        fields = team_lane_brief.compose(root, claim, policy, workspace_identity=identity[0],
+                                        number=number, base=base, round_path=round_path,
+                                        round_sha256=round_sha256, verify_directory=_verify_brief_directory)
+        if claim != _live_brief_claim(root, lane, revision, moment) or policy != _brief_policy(root):
+            raise LaneRefusal("evidence_changed")
+        _verify_root(root, identity)
+    return fields
+
+
+def brief(root, lane, *, claim_revision, writer_round, artifact_root, round_path, round_sha256, now=None):
+    """Render the coordinator-selected round without publishing files or running a host.
+
+    The caller supplies single-root workspace and artifact paths and the current
+    authorization (round number and digest). The digest covers the closed JSON
+    round record, including its claim identity, exact writes, selectors, citations,
+    disposition and handoff. Body and optional prior references carry their own
+    digests and are confined to the workspace or artifact root they name.
+    """
+    moment = 0
+    try:
+        moment = _clock(now)
+        path, lane_name = _inputs("status", root, lane)
+        if _non_root_artifact(artifact_root):
+            raise LaneRefusal("invalid_writer_round")
+        base = _workspace(artifact_root)
+        if not (team_queue.valid_revision(claim_revision) and team_queue.valid_revision(round_sha256)
+                and type(writer_round) is int and 1 <= writer_round <= 1000000):
+            raise LaneRefusal("invalid_arguments")
+        root_text = root if type(root) is str else str(root)
+        base_text = artifact_root if type(artifact_root) is str else str(artifact_root)
+        if path.anchor != "/" or base.anchor != "/" or root_text.startswith("//") or base_text.startswith("//"):
+            raise LaneRefusal("invalid_writer_round")
+        fields = _compose_brief(path, lane_name, claim_revision, writer_round, base, round_path, round_sha256, moment)
+    except team_lane_brief.ArtifactRefusal as error:
+        return {**_refused("brief", moment, error.reason), "artifact_base": error.base}
+    except (LaneRefusal, team_lane_brief.BriefRefusal) as error:
+        return _refused("brief", moment, error.reason)
+    except (storage.ConfinedFileError, OSError, gitsafe.GitError):
+        return _refused("brief", moment, "workspace_mismatch")
+    payload = _lane_envelope("brief", moment)
+    return {**payload, "refused": False, "status": "done", "exit_code": 0, **fields}
