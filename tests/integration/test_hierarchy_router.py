@@ -1585,6 +1585,114 @@ def _publish_route(root, value, target, body):
         "host": "host-one", "session": "engine-router", "binding_generation": 1, "type": "info", "body": body})
 
 
+def test_replay_reports_independent_delivery_history(loop, monkeypatch, capsysbinary):
+    import hierarchy_mailbox as hm
+
+    router = _router()
+    if not router.shadow_descriptor_supported():
+        pytest.skip("replay requires directory descriptors")
+    value = loop.approved(request("replay-first"))
+    second = loop.approved(request("replay-second"))
+    target = raw_request(value)
+    root = loop.mailboxes["engine"]
+    body = router.route_body(value["id"], target)
+    _publish_route(root, value, target, body)
+    history = hm.Mailbox(root).messages()
+    path = Path(history[router.route_id(target["sha256"])]["path"])
+    original = path.read_bytes()
+    before = mailbox_snapshot(root)
+    baseline = loop.run("replay")
+    assert baseline["schema"] == "aegis.router-replay/v1"
+    expected = {
+        "team_sha256": hm.digest("engine"),
+        "requests": sorted([target["sha256"], raw_request(second)["sha256"]]),
+        "pinned": {"state": "observed", "records": 1},
+        "index": {"state": "matched"},
+        "divergences": [],
+    }
+    assert baseline["mailboxes"] == [expected]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lambda _: loop.run("replay"), range(2))) == [baseline, baseline]
+    assert mailbox_snapshot(root) == before
+
+    args = ["--lifecycle", str(loop.ledger.path), "--store", str(loop.workspace.store), "replay"]
+
+    def replay(exit_code):
+        assert router.main(args) == exit_code
+        captured = capsysbinary.readouterr()
+        assert captured.err == b""
+        assert str(path).encode() not in captured.out
+        assert b"fixture changed delivery" not in captured.out
+        return json.loads(captured.out)["mailboxes"][0]
+
+    index = router.MailboxIndex
+    mutations = []
+
+    def changed_index(mailbox, *, mode):
+        mutations.append(mode)
+        path.write_bytes(original.replace(body.encode("utf-8"), b"fixture changed delivery"))
+        return index(mailbox, mode=mode)
+
+    monkeypatch.setattr("hierarchy_router.MailboxIndex", changed_index)
+    changed = replay(0)
+    assert mutations == ["shadow"]
+    assert changed["pinned"] == expected["pinned"]
+    assert changed["index"] == {"state": "diverged"}
+    assert changed["divergences"][0]["pinned_sha256"] == hm.digest({"result": history})
+    assert changed["divergences"][0]["index_sha256"] == hm.digest({"result": hm.Mailbox(root).messages()})
+
+    def refused_index(mailbox, *, mode):
+        mutations.append(mode)
+        path.write_bytes(b"fixture malformed history")
+        return index(mailbox, mode=mode)
+
+    path.write_bytes(original)
+    monkeypatch.setattr("hierarchy_router.MailboxIndex", refused_index)
+    refused = replay(0)
+    assert refused["pinned"] == expected["pinned"]
+    assert refused["index"] == {"state": "refused", "reason": "mailbox_index_error"}
+    assert mutations == ["shadow", "shadow"]
+    pinned_failure = replay(2)
+    assert pinned_failure["pinned"] == {"state": "refused", "reason": "pinned_mailbox_unreadable"}
+    assert pinned_failure["index"] == {"state": "skipped"}
+    assert mutations == ["shadow", "shadow"]
+    monkeypatch.setattr("hierarchy_router.MailboxIndex", index)
+    path.write_bytes(original)
+    restored = mailbox_snapshot(root)
+    assert replay(0) == expected
+    assert mailbox_snapshot(root) == restored
+
+    refusal = {"schema": "aegis.router-replay/v1", "execution_enabled": False,
+               "state": "hold", "reason": "replay_input_unreadable"}
+    policy = loop.ledger.path / "policy.json"
+    policy_bytes = policy.read_bytes()
+    malformed = json.loads(policy_bytes)
+    malformed["actors"]["router-1"]["role"] = ["fixture policy text"]
+    policy.write_text(json.dumps(malformed), encoding="utf-8")
+    assert loop.run("replay", expect=2) == refusal
+    policy.write_bytes(policy_bytes)
+
+    loop.ledger.event("meter", actor="operator-1", subject="operator-1", active_seconds=0, open_since=None)
+    event_path = max((loop.ledger.path / "events").glob("*.json"))
+    event = json.loads(event_path.read_bytes())
+    event["envelope"]["event"]["active_seconds"] = 10 ** 400
+    event["event_sha256"] = hm.digest(event["envelope"])
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    assert loop.run("replay", expect=2) == refusal
+
+
+def test_replay_refuses_without_descriptor_support(monkeypatch, capsysbinary):
+    router = _router()
+    monkeypatch.setattr("hierarchy_router.shadow_descriptor_supported", lambda: False)
+    assert router.main(["--lifecycle", "fixture-invalid", "--store", "fixture-invalid", "replay"]) == 2
+    captured = capsysbinary.readouterr()
+    assert captured.err == b""
+    assert json.loads(captured.out) == {
+        "schema": "aegis.router-replay/v1", "execution_enabled": False,
+        "state": "hold", "reason": "replay_descriptors_unavailable",
+    }
+
+
 def test_router_shadow_reader_matches_pinned_across_reads(loop):
     """D-U2: the shadow reader for a mailbox authority returns the pinned lookup."""
     import hierarchy_mailbox as hm
