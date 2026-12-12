@@ -19,9 +19,11 @@ import pytest
 
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, gitops_fds, team_git as tg, team_git_snapshot
 from aegis_core import team, team_lease_custody
-from tests.helpers_team_git import (IDENTITY, LANE_MODULES, commit, filter_git_env, git,
+from tests.helpers_reviewed_sources import git_environment, run_isolated_test
+from tests.helpers_team_git import (IDENTITY, LANE_MODULES, filter_git_env,
                                     make_store, new_store, shared_bytes, strict_program,
                                     strict_program_guard)
+from tests.helpers_team_git import owned_commit as commit, owned_git as git
 from tools import hierarchy_git as legacy_git
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -1234,13 +1236,78 @@ def patch_lane_objects(monkeypatch, replacement):
 
 
 
-@pytest.fixture
-def repo(tmp_path):
-    path = tmp_path / "repo"
+def build_snapshot_repo(path):
     path.mkdir()
     git(path, "init", "-q", "-b", "main")
     commit(path, "x", b"base\n")
     return path
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return build_snapshot_repo(tmp_path / "repo")
+
+
+@pytest.mark.parametrize(("caller", "build"), [
+    ("team_git", "build_snapshot_repo"),
+    ("team_jobs_source", "build_job_source_repo"),
+    ("team_profile", "build_landing_repo"),
+    ("team_source", "build_source_repo"),
+], ids=["snapshot", "job-source", "profile", "source"])
+def test_fixture_git_ignores_launcher_environment(tmp_path, caller, build):
+    launcher = tmp_path / "launcher"
+    template_hooks = launcher / "template" / "hooks"
+    template_hooks.mkdir(parents=True)
+    hook = template_hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    if os.name == "posix":
+        hook.chmod(0o755)
+    config = launcher / ".gitconfig"
+    config.write_text("[core]\n\thooksPath = launcher-hooks\n[user]\n\tname = Launcher\n", encoding="ascii")
+    elsewhere = launcher / "elsewhere"
+    elsewhere.mkdir()
+    redirected = launcher / "redirected.git"
+    clean = git_environment()
+    clean.update(HOME=str(tmp_path / "clean-home"), XDG_CONFIG_HOME=str(tmp_path / "clean-config"))
+    hostile = dict(clean, HOME=str(launcher), GIT_DIR=str(redirected), GIT_WORK_TREE=str(elsewhere),
+                   GIT_CONFIG_GLOBAL=str(config), GIT_TEMPLATE_DIR=str(template_hooks.parent))
+    program = """
+from importlib import import_module
+from pathlib import Path
+from tests.helpers_reviewed_sources import git_environment
+
+caller, build, directory, config = sys.argv[2:]
+consumer = import_module('tests.unit.core.test_' + caller)
+repo = Path(directory).resolve()
+getattr(consumer, build)(repo)
+git = consumer.git
+if caller == 'team_profile':
+    git(repo, 'commit', '--allow-empty', '-qm', 'fixture')
+assert not (repo / '.git/hooks/pre-commit').exists()
+override = dict(git_environment(), GIT_CONFIG_GLOBAL=config)
+assert git(repo, 'config', '--get', 'core.hooksPath', env=override).strip() == b'launcher-hooks'
+answers = [
+    git(repo, 'symbolic-ref', '--short', 'HEAD').strip().decode(),
+    git(repo, 'rev-parse', 'HEAD^{tree}').strip().decode(),
+    git(repo, 'config', '--get-all', 'user.name').decode().splitlines(),
+    git(repo, 'status', '--porcelain').decode(),
+]
+assert git(repo, 'rev-parse', 'HEAD^{tree}').strip().decode() == answers[1]
+print(json.dumps(answers))
+"""
+    # The job-source module imports conftest directly, which pytest loads in the parent.
+    import_path = [*sys.path, str(Path(__file__).resolve().parents[2])]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left = pool.submit(run_isolated_test, program, caller, build, tmp_path / "clean", config,
+                           env=clean, import_path=import_path)
+        right = pool.submit(run_isolated_test, program, caller, build, tmp_path / "hostile", config,
+                            env=hostile, import_path=import_path)
+        baseline, actual = left.result(), right.result()
+    clean_status, hostile_status = baseline.returncode, actual.returncode
+    assert clean_status == 0, "fixture Git failed in a clean child"
+    assert hostile_status == 0, "fixture Git failed with inherited Git settings"
+    assert json.loads(actual.stdout) == json.loads(baseline.stdout)
+    assert not redirected.exists() and not list(elsewhere.iterdir())
 
 
 def refs(repo):
@@ -2095,6 +2162,7 @@ def test_repository_programs_never_run(repo, tmp_path):
     script.write_text("#!/bin/sh\necho ran > '" + str(marker) + "'\ncat\n", encoding="utf-8")
     script.chmod(0o700)
     hooks = repo / ".git/hooks"
+    hooks.mkdir(exist_ok=True)
     for name in ("pre-commit", "post-commit", "reference-transaction"):
         hook = hooks / name
         hook.write_bytes(script.read_bytes())
@@ -2583,6 +2651,7 @@ def test_snapshot_observed_external_filter_state_refuses_with_any_driver(repo, f
     run = filter_git(filter_home)
     context = make_store(repo)
     attr = repo / ".git/info/attributes" if source == "info" else filter_home / "attributes"
+    attr.parent.mkdir(exist_ok=True)
     attr.write_bytes(b"*.bin filter=" + driver.encode() + b"\n")
     if source == "configured-file":
         run(repo, "config", "--file", str(repo / ".git/config"), "core.attributesFile", str(attr))
@@ -5138,7 +5207,9 @@ def test_snapshot_source_tree_is_exact_and_user_attributes_are_inert(repo, monke
         run(repo, "add", "--", "nested/.gitattributes")
         (repo / "nested/.gitattributes").unlink()
     if info_override:
-        (repo / ".git/info/attributes").write_bytes(b"*.bin -text\n")
+        info = repo / ".git/info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_bytes(b"*.bin -text\n")
     queries = []
     def source(real, args, *rest, **kwargs):
         if args[:1] == ["check-attr"]:
