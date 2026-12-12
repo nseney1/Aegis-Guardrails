@@ -1,6 +1,7 @@
 """Public stdio manager registration is separate from repository governance."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -9,18 +10,25 @@ import sys
 
 import pytest
 
-from tests.helpers_manager import manager_root
+from tests.helpers_manager import manager_environment, manager_root
 
 REPO = Path(__file__).resolve().parents[3]
 
 
-def exchange(tmp_path, calls=(), environment=None):
-    env = dict(os.environ, PYTHONPATH=str(REPO))
-    env.pop("AEGIS_WORKSPACE", None)
-    env.pop("AEGIS_MANAGER_CONFIG", None)
-    env.update(environment or {})
+def _child_environment(tmp_path, environment=None, *, source=None):
+    env = manager_environment(tmp_path / "mcp-home", source=source, overrides={
+        "PYTHONPATH": str(REPO),
+        "PYTHONNOUSERSITE": "1",
+        "GIT_CEILING_DIRECTORIES": str(tmp_path.parent.resolve()),
+        **(environment or {}),
+    })
     if "AEGIS_MANAGER_CONFIG" in env:
         env.setdefault("AEGIS_MANAGER_CONFIG_SHA256", "0" * 64)
+    return env
+
+
+def exchange(tmp_path, calls=(), environment=None, *, source=None):
+    env = _child_environment(tmp_path, environment, source=source)
     messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "clientInfo": {"name": "pytest", "version": "test"}, "capabilities": {"roots": {}}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
@@ -102,7 +110,8 @@ def test_manager_rejects_conflicting_startup_scope(tmp_path):
 
 
 def test_repository_registration_keeps_original_surface_and_parent_refusal(tmp_path):
-    responses = exchange(tmp_path, [("aegis_scan", {"files": ["unknown.py"]})])
+    source = dict(os.environ, AEGIS_MANAGER_CONFIG=str(tmp_path / "unrelated.json"), AEGIS_WORKSPACE=str(REPO))
+    responses = exchange(tmp_path, [("aegis_scan", {"files": ["unknown.py"]})], source=source)
     definitions = {item["name"]: item for item in responses[1]["result"]["tools"]}
     contract = json.loads((REPO / "tests" / "contract" / "mcp_tools.json").read_text(encoding="utf-8"))
     assert set(definitions) == {tool["name"] for tool in contract["tools"]}
@@ -111,6 +120,27 @@ def test_repository_registration_keeps_original_surface_and_parent_refusal(tmp_p
     assert payload["status"] == "not_governed"
     assert not (tmp_path / ".git").exists()
     assert not (tmp_path / ".aegis").exists()
+
+
+def test_manager_child_environment_isolates_concurrent_and_retried_launches(tmp_path):
+    source = dict(os.environ, MANAGER_AMBIENT_SENTINEL="ambient-value", MANAGER_SCENARIO_SENTINEL="ambient-value",
+                  PYTHONUTF8="invalid-mode")
+    script = (
+        "import json, os; from pathlib import Path; "
+        "print(json.dumps([os.getenv('MANAGER_AMBIENT_SENTINEL'), "
+        "os.getenv('MANAGER_SCENARIO_SENTINEL'), str(Path.home())]))"
+    )
+
+    def launch(marker):
+        env = _child_environment(tmp_path, {"MANAGER_SCENARIO_SENTINEL": marker}, source=source)
+        result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env,
+                                check=True, capture_output=True, text=True, timeout=30)
+        return json.loads(result.stdout)
+
+    markers = ("first", "second", "first")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(launch, markers))
+    assert results == [[None, marker, str(tmp_path / "mcp-home")] for marker in markers]
 
 
 @pytest.mark.parametrize("arguments", [
@@ -152,9 +182,7 @@ def test_manager_requires_digest_pinned_registration(tmp_path, digest):
     '{"jsonrpc":"2.0","id":3,"method":"ping","params":{"value":1e999}}',
 ])
 def test_manager_protocol_rejects_ambiguous_json_and_continues(tmp_path, bad):
-    env = dict(os.environ, PYTHONPATH=str(REPO), AEGIS_MANAGER_CONFIG=str(tmp_path / "draft.json"),
-               AEGIS_MANAGER_CONFIG_SHA256="0" * 64)
-    env.pop("AEGIS_WORKSPACE", None)
+    env = _child_environment(tmp_path, {"AEGIS_MANAGER_CONFIG": str(tmp_path / "draft.json")})
     ping = json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping"})
     result = subprocess.run([sys.executable, "-m", "aegis_mcp"], cwd=tmp_path, env=env,
                             input=bad + "\n" + ping + "\n", capture_output=True,
@@ -163,6 +191,64 @@ def test_manager_protocol_rejects_ambiguous_json_and_continues(tmp_path, bad):
     frames = [json.loads(line) for line in result.stdout.splitlines()]
     assert frames[0]["error"]["code"] == -32700
     assert frames[1] == {"jsonrpc": "2.0", "id": 4, "result": {}}
+
+
+def _check_manager_git_environment(root):
+    from tests.helpers_manager import active, prepare
+
+    root = Path(root)
+    parent = os.environ.copy()
+    observed = []
+
+    def observe_launch(event, args):
+        if event != "subprocess.Popen":
+            return
+        _, _, _, environment = args
+        effective = os.environ if environment is None else environment
+        observed.append(
+            effective.get("HOME") == str(root / "fixture-home")
+            and effective.get("GIT_CONFIG_GLOBAL") == os.devnull
+            and effective.get("GIT_CONFIG_NOSYSTEM") == "1"
+            and "GIT_CONFIG_COUNT" not in effective
+        )
+
+    sys.addaudithook(observe_launch)
+    try:
+        prepared = prepare(root)
+    except pytest.skip.Exception:
+        print("ssh-keygen unavailable")
+        return
+    assert observed and all(observed), "prepare Git children must use the fixture environment"
+    assert os.environ == parent, "prepare must restore the parent environment"
+
+    observed.clear()
+    active(prepared)
+    assert observed and all(observed), "active Git children must use the fixture environment"
+    assert os.environ == parent, "active must restore the parent environment"
+
+
+def test_manager_fixture_git_ignores_hostile_parent_config(manager_root, monkeypatch):
+    home = manager_root / "hostile-home"
+    home.mkdir()
+    config = home / ".gitconfig"
+    config.write_text("[core\nbroken key\n", encoding="utf-8")
+    monkeypatch.setitem(os.environ, "HOME", str(home))
+    monkeypatch.setitem(os.environ, "GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setitem(os.environ, "GIT_CONFIG_COUNT", "invalid-count")
+    environment = _child_environment(manager_root, {
+        key: os.environ[key] for key in ("HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT")
+    })
+
+    # The audit hook stays in this disposable interpreter because it cannot be removed.
+    script = (
+        "import sys; from tests.unit.mcp.test_mcp_manager import _check_manager_git_environment; "
+        "_check_manager_git_environment(sys.argv[1])"
+    )
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(manager_root)],
+                            cwd=manager_root, env=environment, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    if result.stdout.strip() == "ssh-keygen unavailable":
+        pytest.skip("SSH approval verification requires ssh-keygen")
 
 
 def test_real_manager_scan_report_and_reconnect_keep_claims_separate(manager_root):
@@ -198,8 +284,7 @@ def test_real_manager_scan_report_and_reconnect_keep_claims_separate(manager_roo
 
 
 def test_repository_registration_imports_no_manager_implementation(tmp_path):
-    env = dict(os.environ, PYTHONPATH=str(REPO))
-    env.pop("AEGIS_MANAGER_CONFIG", None)
+    env = _child_environment(tmp_path)
     script = "import json,sys; import aegis_mcp.server; print(json.dumps([m for m in sys.modules if m.startswith('aegis_core.manager')]))"
     result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30, check=False)

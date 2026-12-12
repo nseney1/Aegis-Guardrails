@@ -7,6 +7,7 @@ import pytest
 
 from aegis_core.manager_policy import OUTCOMES, digest
 from aegis_core.manager_store import ManagerStore
+from tests.helpers_manager import manager_environment
 from tests.helpers_manager import manager_root as manager_root
 from tests.helpers_manager_wire import (
     ADAPTER_SELECTION,
@@ -17,11 +18,9 @@ from tests.helpers_manager_wire import (
     checkout_runtime as checkout_runtime,
     connect,
     disposable_host,
-    host_environment,
     is_registered_observation,
     make_non_ascii_child,
     probe_git_ssh,
-    signing_environment,
     signing_result,
     signing_tools,
 )
@@ -38,7 +37,7 @@ from tests.integration.test_manager_decision_serving import (
 @pytest.fixture
 def report_workflow(manager_root, checkout_runtime):
     root = make_non_ascii_child(NativePath.from_parent(manager_root), "r\u00e9view-report")
-    environment = signing_environment(root.child("signing-home"), host_environment())
+    environment = manager_environment(root.child("signing-home").path)
     tools = signing_tools(root, environment)
     control = root.child("control")
     member = root.child("member")
@@ -102,7 +101,7 @@ def assert_outcome_advice(cli, decision, rule_id, key):
 
 def test_workspace_report_lists_outcomes_before_loading_configuration(tmp_path, checkout_runtime):
     config = tmp_path / "absent-manager.json"
-    cli = WorkspaceCLI(checkout_runtime, config, host_environment())
+    cli = WorkspaceCLI(checkout_runtime, config, checkout_runtime.environment)
     assert_outcome_advice(cli, "0" * 64, "review-handoff", "review-report")
     assert not config.exists()
 
