@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -19,8 +20,9 @@ LANE_MODULES = frozenset({"aegis_core/team_git.py", "aegis_core/team_git_snapsho
 
 __all__ = [
     "IDENTITY", "LANE_MODULES", "commit", "copy_immutable_repo", "copied_rig",
-    "filter_git_env", "git", "make_store", "new_store", "queue_seed_env",
-    "rig_template", "shared_bytes", "state", "strict_program", "strict_program_guard",
+    "custody_git_readers", "filter_git_env", "git", "init_custody_repo", "make_store",
+    "new_store", "owned_commit", "owned_git", "queue_seed_env", "rig_template",
+    "shared_bytes", "state", "strict_program", "strict_program_guard",
 ]
 
 # Single-line pins. Launcher values are replaced whole and never joined in.
@@ -55,26 +57,29 @@ def filter_git_env(home, *, source=None):
     return {**base, "GIT_CONFIG_NOSYSTEM": "1", "XDG_CONFIG_HOME": str(home / ".config"), "LC_ALL": "C"}
 
 
-def queue_seed_env(repo, source=None):
-    """Keep OS inputs and supply Git controls owned by this seed's fixture."""
+def _fixture_git_env(home, source, *, identity=()):
     base = os.environ if source is None else source
-    repo = Path(repo).absolute()
-    home = repo.with_name(repo.name + "-seed-home")
-    xdg = home / ".config"
-    xdg.mkdir(parents=True, exist_ok=True)
     env = {key: value for key, value in base.items()
            if not key.casefold().startswith("git_")
            and key.casefold() not in {"home", "xdg_config_home", "lc_all"}}
+    env.update(identity)
+    # Older Git discovers global configuration through HOME and XDG directly.
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), LC_ALL="C",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_DEFAULT_HASH="sha1")
+    return env
+
+
+def queue_seed_env(repo, source=None):
+    """Keep OS inputs and supply Git controls owned by this seed's fixture."""
+    repo = Path(repo).absolute()
+    home = repo.with_name(repo.name + "-seed-home")
+    (home / ".config").mkdir(parents=True, exist_ok=True)
     pinned = dict(_QUEUE_SEED_IDENTITY)
     for value in pinned.values():
         if type(value) is not str or not value or "\n" in value or "\r" in value:
             raise AssertionError("queue seed identity must be a single line")
-    env.update(pinned)
-    # Older Git discovers global configuration through HOME and XDG directly.
-    env.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), LC_ALL="C",
-               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
-               GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_DEFAULT_HASH="sha1")
-    return env
+    return _fixture_git_env(home, source, identity=pinned)
 
 
 def git(repo, *args, data=None, env=None):
@@ -86,12 +91,24 @@ def git(repo, *args, data=None, env=None):
         capture_output=True, check=True, env=env).stdout
 
 
+def owned_git(repo, *args, data=None, env=None):
+    """Run fixture Git with an isolated default and honor explicit environments."""
+    if env is None:
+        path = Path(repo).absolute()
+        env = _fixture_git_env(path.with_name(path.name + "-git-home"), None)
+        env["GIT_TEMPLATE_DIR"] = ""
+    return git(repo, *args, data=data, env=env)
+
+
 def commit(repo, name, content, *, env=None, run_git=None):
     run_git = git if run_git is None else run_git
     (repo / name).write_bytes(content)
     run_git(repo, "add", "--", name, env=env)
     run_git(repo, "commit", "-qm", "change " + name, env=env)
     return run_git(repo, "rev-parse", "HEAD", env=env).decode().strip()
+
+
+owned_commit = partial(commit, run_git=owned_git)
 
 
 def make_store(repo):
@@ -129,10 +146,7 @@ def rig_template(tmp_path_factory):
     context = make_store(repo)
     if not team_qualify.descriptor_supported():
         pytest.skip("qualification requires descriptor custody")
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "lane/work")
-    (repo / "src").mkdir()
-    head = commit(repo, "src/a.py", b"base\n")
+    head = init_custody_repo(repo)
     lease = team.claim(repo, "work", ["/src/**", "/shared.txt"], owner="team-1",
                        branch="lane/work", now=100, ttl_s=60)
     (repo / "src/a.py").write_bytes(b"tested\n")
@@ -149,6 +163,25 @@ def rig_template(tmp_path_factory):
     assert state(template) == template.baseline
 
 
+def init_custody_repo(repo):
+    """Create the initial checkout used to build the shared custody template."""
+    repo.mkdir()
+    owned_git(repo, "init", "-q", "-b", "lane/work")
+    # Custody tests append rules to info/exclude on a copy of this repository.
+    info = repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "exclude").write_bytes(b"")
+    (repo / "src").mkdir()
+    return owned_commit(repo, "src/a.py", b"base\n")
+
+
+def custody_git_readers(repo):
+    return {
+        "read_branch": lambda: owned_git(repo, "symbolic-ref", "--short", "HEAD").decode().strip(),
+        "read_head": lambda: owned_git(repo, "rev-parse", "HEAD").decode().strip(),
+    }
+
+
 @contextmanager
 def copied_rig(template, directory, *, copy_file=None):
     context = make_store(Path(directory) / "repo")
@@ -163,9 +196,7 @@ def copied_rig(template, directory, *, copy_file=None):
                                                 env=store.env).split(b"\0") if p)
         options = dict(lane="work", owner="team-1", expected_head=template.head, tested_tree=template.tree,
                        required_legs=("unit",), message="Implement work\n\nDetails.\n", now=101,
-                       read_branch=lambda: git(repo, "symbolic-ref", "--short", "HEAD").decode().strip(),
-                       read_head=lambda: git(repo, "rev-parse", "HEAD").decode().strip(),
-                       read_paths=paths, read_policy=lambda: policy)
+                       read_paths=paths, read_policy=lambda: policy, **custody_git_readers(repo))
         yield SimpleNamespace(repo=repo, store=store, options=options, lease=template.lease, policy=policy)
 
 
