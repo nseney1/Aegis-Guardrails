@@ -13,7 +13,8 @@ from aegis_core import gitsafe, storage, team, team_git, team_gitops, team_lease
 from aegis_core import team_custody as custody
 from aegis_core.errors import LockTimeoutError
 from tests.conftest import symlink_or_skip
-from tests.helpers_team_git import IDENTITY, copied_rig, git, make_store, rig_template, state
+from tests.helpers_team_git import IDENTITY, copied_rig, make_store, rig_template, state
+from tests.helpers_team_git import owned_git as git
 
 
 @pytest.fixture
