@@ -51,17 +51,79 @@ def _close_all(descriptors):
         except OSError:
             pass
 
-def _open_absolute(path):
-    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+class _DetachedPrefix(Exception):
+    """The held prefix was removed. The argument is its lexical parent."""
+
+
+def _verify_prefix(path, fd, parent, ancestors):
+    """Borrow the selected fd and consume the parent fd while checking names back to the root."""
+    selected = fd
+    try:
+        for expected_parent in reversed(ancestors):
+            if parent is None:
+                parent, _ = _open_absolute(Path(".."), relative_to=fd)
+            require(os.path.samestat(os.fstat(parent), expected_parent), reason="unsafe_path")
+            named = _optional_stat(parent, path.name)
+            held = os.fstat(fd)
+            if named is not None:
+                require(os.path.samestat(named, held), reason="unsafe_path")
+            if held.st_nlink == 0:
+                raise _DetachedPrefix(path.parent)
+            require(named is not None, reason="unsafe_path")
+            previous, fd, parent = fd, parent, None
+            if previous != selected:
+                os.close(previous)
+            path = path.parent
+    finally:
+        _close_all(owned for owned in (fd, parent) if owned is not None and owned != selected)
+
+
+def _open_absolute(path, *, allow_missing=False, relative_to=None):
+    """Open from the filesystem root, or take the fixed parent step used by verification."""
+    ancestors = []
+    parent = None
+    fd = os.open(path.parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=relative_to)
     try:
         for component in path.parts[1:]:
-            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            parent, fd = fd, child
-            os.close(parent)
-        return fd
+            try:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not allow_missing:
+                    raise
+                break
+            previous, parent, fd = parent, fd, child
+            if previous is not None:
+                os.close(previous)
+            if allow_missing:
+                ancestors.append(os.fstat(parent))
+            else:
+                os.close(parent)
+                parent = None
+        if allow_missing:
+            path = Path(*path.parts[:len(ancestors) + 1])
+            held_parent, parent = parent, None
+            _verify_prefix(path, fd, held_parent, ancestors)
+            if _private_directory(fd).st_nlink == 0:
+                require(path != path.parent, reason="missing")
+                raise _DetachedPrefix(path.parent)
+        return fd, path
     except BaseException:
         os.close(fd)
         raise
+    finally:
+        if parent is not None:
+            _close_all((parent,))
+
+
+def _open_prefix(path, before_retry):
+    while True:
+        try:
+            return _open_absolute(path, allow_missing=True)
+        except _DetachedPrefix as detached:
+            # Each retry removes at least one component from the bounded input path.
+            path = detached.args[0]
+            if before_retry is not None:
+                before_retry()
 
 def _regular(info):
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason="unsafe_path")
@@ -123,6 +185,7 @@ def _private_directory(fd, *, mode=None):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
             and not info.st_mode & 0o022 and (mode is None or stat.S_IMODE(info.st_mode) == mode),
             reason="unsafe_path")
+    return info
 
 def _account_home():
     require(pwd is not None, reason="missing")
@@ -173,12 +236,15 @@ class Store:
     def __init__(self, root, *, delivery_roots=()):
         self._initialize(root, delivery_roots=delivery_roots, parent_anchor=False)
     @classmethod
-    def from_parent(cls, parent):
-        """Bind an initializer's selected parent without trusting its grandparent."""
+    def from_parent(cls, parent, *, allow_missing=False, before_retry=None):
+        """Bind a parent or its existing prefix, checking before each detached-prefix retry."""
+        require(type(allow_missing) is bool)
+        require(before_retry is None or allow_missing and callable(before_retry))
         store = cls.__new__(cls)
-        store._initialize(parent, delivery_roots=(), parent_anchor=True)
+        store._initialize(parent, delivery_roots=(), parent_anchor=True, allow_missing=allow_missing,
+                          before_retry=before_retry)
         return store
-    def _initialize(self, root, *, delivery_roots, parent_anchor):
+    def _initialize(self, root, *, delivery_roots, parent_anchor, allow_missing=False, before_retry=None):
         require(descriptor_supported(), reason="unsupported_platform")
         self.root, self._parent_anchor = safe_path(root), parent_anchor
         require(type(delivery_roots) in (tuple, list) and len(delivery_roots) <= 256)
@@ -187,17 +253,20 @@ class Store:
         self._local, self.warnings, self._warnings_guard, self._warning_reservations = local(), [], Lock(), 0
         try:
             with refusals():
-                self.parent_fd = _open_absolute(self.root if parent_anchor else self.root.parent)
-                _private_directory(self.parent_fd)
-                if parent_anchor:
-                    before = os.fstat(self.parent_fd)
-                    self.fd = _open_absolute(self.root)
-                    after = os.fstat(self.fd)
-                    require((before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), reason="unsafe_path")
+                if allow_missing:
+                    self.fd, self.root = _open_prefix(self.root, before_retry)
                 else:
-                    self.fd = os.open(self.root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd)
-                _private_directory(self.fd)
-            self._finalizer = weakref.finalize(self, _close_all, (self.fd, self.parent_fd))
+                    self.parent_fd, _ = _open_absolute(self.root if parent_anchor else self.root.parent)
+                    _private_directory(self.parent_fd)
+                    if parent_anchor:
+                        before = os.fstat(self.parent_fd)
+                        self.fd, _ = _open_absolute(self.root)
+                        require(os.path.samestat(before, os.fstat(self.fd)), reason="unsafe_path")
+                    else:
+                        self.fd = os.open(self.root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.parent_fd)
+                    _private_directory(self.fd)
+            owned = (self.fd,) if self.parent_fd is None else (self.fd, self.parent_fd)
+            self._finalizer = weakref.finalize(self, _close_all, owned)
         except BaseException:
             _close_all(fd for fd in (self.fd, self.parent_fd) if fd is not None)
             self.fd = self.parent_fd = None
@@ -530,7 +599,7 @@ class Store:
     def owner_lock(self, transaction):
         path = safe_path(UserLayout(_account_home()).aegis_dir)
         with refusals():
-            parent = _open_absolute(path)
+            parent, _ = _open_absolute(path)
             try:
                 _private_directory(parent, mode=0o700)
                 self._local.directories = getattr(self._local, "directories", set()) | {parent}
