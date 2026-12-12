@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import aegis_core.scan as scan_service
+import aegis_core.scan_simulation as simulation_service
 from aegis_core import sync
 from aegis_core.scan import MANDATORY_SLOT_CAP, NO_CHANGES_TEXT, RULE_CACHE, scan
 from aegis_core.telemetry_engine import ledger
@@ -468,6 +469,116 @@ def _simulate(root):
     return scan_service.simulate_rule_selection(root, inventory, ruleset)
 
 
+def _partial_cold_budget(select, arguments, root):
+    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES, scan_registry
+
+    ruleset, paths, slots, _, stale, fitness, extras, _ = arguments
+
+    def minimum_budget(profile):
+        registry = scan_registry(profile, root)
+        lower, upper = 120, 390
+        while lower < upper:
+            budget = (lower + upper) // 2
+            result = select(ruleset, paths, slots, budget, stale, fitness, extras, registry)
+            if "cold" in result.exposure_rule_ids():
+                upper = budget
+            else:
+                lower = budget + 1
+        return lower
+
+    costs = {profile: minimum_budget(profile) for profile in PLATFORM_SLOT_PROFILES}
+    first = costs["claude-code"]
+    next_profile = min(cost for profile, cost in costs.items() if profile != "claude-code")
+    assert first < next_profile, costs
+    return (first + next_profile - 1) // 2
+
+
+@pytest.mark.parametrize("file_count", [1, 3])
+@pytest.mark.parametrize("all_profiles", [False, True])
+@pytest.mark.parametrize("budget_case", ["omitted", "partial", "selected"])
+def test_cold_simulation_selects_each_file_and_reads_fitness_once(
+        tmp_path, monkeypatch, file_count, all_profiles, budget_case):
+    import json
+    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
+
+    repo = _git_repo(tmp_path)
+    files = [f"src/a{index}.py" for index in range(file_count)]
+    _write_rule(repo, "kept")
+    _write_rule(repo, "sample-only", targets=("src/a*.py",))
+    for path in [*files, "src/changed.py"]:
+        repo.write(path, "value = 1\n")
+    repo.commit("base")
+    repo.branch("work")
+    _write_rule(repo, "cold", "invariant", targets=("src/a*.py",), do="Use ${SLOT.TOOL_READ}. " * 10)
+    repo.write("src/changed.py", "value = 2\n")
+    profiles = PLATFORM_SLOT_PROFILES if all_profiles else {"codex-cli": PLATFORM_SLOT_PROFILES["codex-cli"]}
+    monkeypatch.setattr(simulation_service, "PLATFORM_SLOT_PROFILES", profiles)
+    cold_paths, fitness_calls, ledger_reads = [], [], []
+    selection_args = []
+    real_select, real_fitness, real_read = scan_service.select_guidance, scan_service.for_rules, ledger.read
+
+    def select(ruleset, paths, *args, **kwargs):
+        if any(rule.id == "cold" for rule in ruleset.rules):
+            cold_paths.append(tuple(paths))
+            if not selection_args:
+                selection_args.append((ruleset, paths, *args))
+        return real_select(ruleset, paths, *args, **kwargs)
+
+    def fitness(workspace, rules, **kwargs):
+        fitness_calls.append(tuple(rule.id for rule in rules))
+        return real_fitness(workspace, rules, **kwargs)
+
+    def read(workspace):
+        ledger_reads.append(workspace)
+        return real_read(workspace)
+
+    monkeypatch.setattr(scan_service, "select_guidance", select)
+    monkeypatch.setattr(scan_service, "for_rules", fitness)
+    monkeypatch.setattr(ledger, "read", read)
+    token_budget = 120 if budget_case == "omitted" else 390
+    if budget_case == "partial":
+        repo.write(".aegis/config.json", json.dumps({"jit": {"max_tokens": token_budget}}))
+        _simulate(repo.root)
+        assert selection_args
+        token_budget = _partial_cold_budget(real_select, selection_args[0], repo.root)
+    repo.write(".aegis/config.json", json.dumps({"jit": {"max_tokens": token_budget}}))
+    omitted = f"scan simulation: never served at cold start (0/{file_count})"
+    if budget_case == "selected":
+        expected = "scan simulation: would be selected in all profiles at cold start"
+    elif budget_case == "partial" and all_profiles:
+        expected = omitted + " in profiles: antigravity, codex-cli, gemini-cli, generic"
+    else:
+        expected = omitted
+    for _ in range(2):
+        cold_paths.clear()
+        fitness_calls.clear()
+        ledger_reads.clear()
+        assert _simulate(repo.root)["cold"] == expected
+        assert (cold_paths, fitness_calls, ledger_reads) == (
+            [(path,) for path in files], [("kept", "sample-only")], [repo.root])
+
+
+def test_cold_simulation_ranks_installed_rules_that_match_only_its_sample(tmp_path):
+    repo = _git_repo(tmp_path)
+    _write_rule(repo, "a-kept", "gate")
+    _write_rule(repo, "z-sample-only", "gate", targets=("src/a*.py",))
+    repo.write("src/a.py", "value = 1\n")
+    repo.write("src/changed.py", "value = 1\n")
+    repo.commit("base")
+    repo.branch("work")
+    _write_rule(repo, "m-draft", "gate", targets=("src/a*.py",))
+    repo.write("src/changed.py", "value = 2\n")
+    before = "scan simulation: would be selected in all profiles at cold start"
+    assert _simulate(repo.root)["m-draft"] == before
+    ledger.append(repo.root, [
+        {"rule": "z-sample-only", "outcome": "tp", "source": "ci", "key": f"k{index}"}
+        for index in range(25)
+    ])
+    after = "scan simulation: never served at cold start (0/1)"
+    assert _simulate(repo.root)["m-draft"] == after
+    assert _simulate(repo.root)["m-draft"] == after
+
+
 @pytest.mark.parametrize("reviewed_target,candidate_target", [
     ("legacy/**", "src/**"), ("src/**", "src/**"), ("src/**", "legacy/**")],
                          ids=["reviewed_unmatched", "reviewed_matched", "candidate_unmatched"])
@@ -613,7 +724,7 @@ def test_cold_selection_fidelity_matrix(tmp_path, monkeypatch, shape, file_count
     if shape == "amendment":
         assert calls == []
     elif shape != "budget":
-        assert calls == [(path,) for _ in PLATFORM_SLOT_PROFILES for path in sample]
+        assert calls == [(path,) for path in sample]
     assert _simulate(repo.root) == first
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: _simulate(repo.root), range(3), timeout=30)) == [first] * 3
@@ -769,7 +880,6 @@ def test_cold_drafts_each_receive_their_own_sample(tmp_path):
 
 def test_broad_cold_draft_gets_its_own_sample_after_ten_narrow_drafts(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
 
     repo = _git_repo(tmp_path)
     for index in range(10):
@@ -791,10 +901,10 @@ def test_broad_cold_draft_gets_its_own_sample_after_ten_narrow_drafts(tmp_path, 
     first = _simulate(repo.root)
     assert set(first.values()) == {"scan simulation: would be selected in all profiles at cold start"}
     calls = [(ids, files) for ids, files in seen if files]
-    assert len(calls) == 20 * len(PLATFORM_SLOT_PROFILES)
+    assert len(calls) == 20
     assert all(len(ids) == 1 and len(files) == 1 for ids, files in calls)
     assert [files for ids, files in calls if ids == ("z-broad",)] == [
-        (f"src/aaa{index:02d}.py",) for _ in PLATFORM_SLOT_PROFILES for index in range(10)]
+        (f"src/aaa{index:02d}.py",) for index in range(10)]
     assert _simulate(repo.root) == first
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(lambda _: _simulate(repo.root), range(3), timeout=30))
@@ -850,14 +960,29 @@ def test_cold_matching_budget_bounds_every_stage_and_recovers(tmp_path, monkeypa
 
 
 def _profile_simulation(root):
-    import cProfile
-    import pstats
+    import sys
 
-    profiler = cProfile.Profile()
-    result = profiler.runcall(_simulate, root)
-    calls = sum(stats[1] for (filename, _line, name), stats in pstats.Stats(profiler).stats.items()
-                if Path(filename).name == "scan.py" and name == "evaluate")
-    return result, calls
+    counts = {"charged": 0, "evaluations": 0}
+    charge_code = simulation_service.ColdMatchBudget.charge.__code__
+
+    def record(frame, event, _arg):
+        if event != "call":
+            return
+        code = frame.f_code
+        if code is charge_code:
+            values = frame.f_locals
+            # The old matcher observed at most one denied step before returning.
+            counts["charged"] += min(values["steps"], values["self"].remaining + 1)
+        elif code.co_name == "evaluate" and Path(code.co_filename).name == "scan.py":
+            counts["evaluations"] += 1
+
+    previous = sys.getprofile()
+    sys.setprofile(record)
+    try:
+        result = _simulate(root)
+    finally:
+        sys.setprofile(previous)
+    return result, counts["charged"], counts["evaluations"]
 
 
 @pytest.mark.parametrize("pressure", ["shared_rules", "profiles", "exact_ranking"])
@@ -894,13 +1019,14 @@ def test_cold_global_budget_counts_cached_steps_and_exact_ranking(tmp_path, monk
 
     monkeypatch.setattr(scan_service, "select_guidance", select)
     monkeypatch.setattr(scan_service, "rule_match", SimpleNamespace(**{**vars(match_service), "matches": match}))
-    result, steps = _profile_simulation(repo.root)
+    result, charged_steps, evaluations = _profile_simulation(repo.root)
     assert {result[f"cold{index}"] for index in range(3)} == {
         "not evaluated: simulation budget exceeded"}
-    # One denied step is observed, and no later draft/profile starts selection.
-    assert steps == 16385
+    # Charge cached steps and the first denial in profile order.
+    assert charged_steps == 16385
+    assert evaluations <= charged_steps
     assert len(matches) < 16384, "cache misses were confused with total evaluation steps"
-    assert calls == [("cold0",)] * (9 if pressure == "shared_rules" else 17)
+    assert calls == [("cold0",)] * (9 if pressure == "shared_rules" else 10)
     assert {result[f"installed{index:02d}"] for index in range(count)} == {
         "not evaluated: no changed files"}
 
@@ -920,8 +1046,10 @@ def test_cold_step_budget_is_shared_across_drafts_and_resets_per_run(tmp_path, m
         "cold1": "not evaluated: simulation budget exceeded",
         "cold2": "not evaluated: simulation budget exceeded",
     }
-    assert _profile_simulation(repo.root) == (expected, observed_steps)
-    assert _profile_simulation(repo.root) == (expected, observed_steps)
+    for _ in range(2):
+        result, charged_steps, evaluations = _profile_simulation(repo.root)
+        assert (result, charged_steps) == (expected, observed_steps)
+        assert evaluations <= charged_steps
     monkeypatch.setattr(scan_service, "_COLD_MATCH_BUDGET", 1000)
     assert set(_simulate(repo.root).values()) == {"scan simulation: would be selected in all profiles at cold start"}
 
@@ -1015,7 +1143,6 @@ def test_cold_draft_at_fitness_zero_loses_to_higher_ranked_rules(tmp_path, monke
     from aegis_core.fitness import for_rules
     from aegis_core.rule_inventory import inventory_rules
     from aegis_core.rules import load_rules
-    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
 
     repo = _git_repo(tmp_path)
     _write_rule(repo, "a-gate", "gate")
@@ -1052,7 +1179,7 @@ def test_cold_draft_at_fitness_zero_loses_to_higher_ranked_rules(tmp_path, monke
     assert _simulate(repo.root)["m-cold"] == expected
     assert _simulate(repo.root)["m-cold"] == expected
     cold_calls = [files for ids, files in seen if "m-cold" in ids]
-    assert len(cold_calls) == len(PLATFORM_SLOT_PROFILES) * 2
+    assert len(cold_calls) == 2
     assert cold_calls
     assert all(0 < len(files) <= 10 for files in cold_calls)
     assert all("m-cold" not in ids for ids in asked)
@@ -1200,8 +1327,6 @@ def test_cold_listing_is_bounded_before_parsing_and_recovers(tmp_path, monkeypat
 
 
 def test_cold_sample_is_capped_and_drops_unsafe_paths(tmp_path, monkeypatch):
-    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
-
     repo = _git_repo(tmp_path)
     _write_rule(repo, "kept")
     repo.write("src/a.py", "value = 1\n")
@@ -1224,7 +1349,7 @@ def test_cold_sample_is_capped_and_drops_unsafe_paths(tmp_path, monkeypatch):
     assert result["cold"] == "scan simulation: would be selected in all profiles at cold start"
     assert "secret" not in repr(result).lower()
     cold_files = [files for ids, files in seen if "cold" in ids]
-    assert cold_files == [(path,) for _ in PLATFORM_SLOT_PROFILES for path in good[:10]]
+    assert cold_files == [(path,) for path in good[:10]]
 
 
 def test_cold_sample_does_not_read_symlink_targets(tmp_path):
