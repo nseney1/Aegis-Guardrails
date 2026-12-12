@@ -187,7 +187,7 @@ caller assertions, not authenticated identities or OS permissions.
 Read the top-level `reason` and `next_action` in the JSON response. When
 `blockers` includes a recovery command, resolve the reported cause and use
 the recorded caller, item, lane and revision. The command can include an
-explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2771).
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2820).
 
 | State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -26,7 +26,7 @@ from aegis_cli import team_isolation as isolation_cli
 from aegis_cli import team_qualify as qualify_cli
 from aegis_cli import team_lease_output as lease_output
 from aegis_cli import team_mail as mail_cli, team_board as board_cli
-from aegis_cli.base import AegisCommand, CommandCategory
+from aegis_cli.base import AegisCommand, CommandCategory, ParserActionError
 from aegis_core import gitsafe, team
 from aegis_core.primitives import utc_stamp
 from aegis_core.redaction import redact_command_secrets
@@ -159,7 +159,7 @@ def model_result(arguments, root=None):
         return {"error": "model_io_unavailable"}
 
 
-class ModelArgumentError(ValueError):
+class ModelArgumentError(ParserActionError):
     """Parser signal without the parser's input-reflecting diagnostic."""
 
 
