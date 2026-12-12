@@ -5,6 +5,7 @@ import argparse
 from functools import partial
 import json
 
+from aegis_cli.base import ParserActionError
 from aegis_core import team
 
 EXIT_OK = 0
@@ -18,7 +19,7 @@ def _emit(payload):
     print(json.dumps(payload, indent=2))
 
 
-class QueueArgumentError(ValueError):
+class QueueArgumentError(ParserActionError):
     """Parser signal that never retains untrusted diagnostic text."""
 
     def __init__(self, category=None, names=(), verb=None):
