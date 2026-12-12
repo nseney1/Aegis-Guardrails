@@ -180,6 +180,90 @@ def _config_file(path, signers, control):
     path.chmod(0o600)
 
 
+def test_public_file_accepts_the_cap_and_refuses_one_byte_over(tmp_path):
+    path = tmp_path / "signers"
+    raw = b"x" * 65_536
+    path.write_bytes(raw)
+    assert manager_config.public_file(path) == raw
+
+    path.write_bytes(raw + b" ")
+    with pytest.raises(ManagerError, match="^unsafe_config$"):
+        manager_config.public_file(path)
+
+
+@pytest.mark.parametrize("operation", ["public_file", "load_config", "initialize"])
+def test_manager_read_refuses_growth_after_fstat(manager_root, monkeypatch, operation):
+    signers = manager_root / "signers"
+    signers.write_bytes(b"public signer fixture\n")
+    config = manager_root / "registration" / "config.json"
+    control = manager_root / "control"
+    audit = manager_root / "audit"
+    source = signers
+    if operation == "load_config":
+        config = manager_root / "config.json"
+        _config_file(config, signers, control)
+        source = config
+    elif operation == "initialize":
+        control.mkdir()
+        git(control, "init", "-q")
+
+    capped = source.read_bytes().ljust(65_536, b" ")
+    source.write_bytes(capped)
+    real_os = manager_config.os
+    checked = []
+    closed = []
+
+    def grow_after_fstat(fd):
+        info = real_os.fstat(fd)
+        if not checked:
+            assert info.st_size == len(capped)
+            checked.append(fd)
+            with source.open("ab") as writer:
+                writer.write(b" ")
+        return info
+
+    def close(fd):
+        real_os.close(fd)
+        closed.append(fd)
+
+    def read():
+        if operation == "load_config":
+            return manager_config.load_config(config)
+        if operation == "initialize":
+            return manager_config.initialize(config, workspace_id="placement-test", control_root=control,
+                                             store_root=audit, trusted_signers=signers)
+        return manager_config.public_file(source)
+
+    monkeypatch.setattr(manager_config, "os", SimpleNamespace(**{
+        **vars(real_os), "fstat": grow_after_fstat, "close": close,
+    }))
+    try:
+        with pytest.raises(ManagerError, match="^unsafe_config$"):
+            read()
+        [checked_fd] = checked
+        assert closed == [checked_fd]
+        with pytest.raises(OSError) as error:
+            real_os.fstat(checked_fd)
+        assert error.value.errno == errno.EBADF
+    finally:
+        if checked and checked[0] not in closed:
+            real_os.close(checked[0])
+
+    assert source.read_bytes() == capped + b" "
+    assert not audit.exists()
+    if operation == "initialize":
+        assert not config.parent.exists()
+
+    source.write_bytes(capped)
+    result = read()
+    if operation == "load_config":
+        assert result[0]["workspace_id"] == "placement-test"
+    elif operation == "initialize":
+        assert result["status"] == "prepared"
+    else:
+        assert result == capped
+
+
 @pytest.mark.parametrize("marker", ["directory", "gitfile"])
 def test_load_config_refuses_repository_hidden_by_ceiling(tmp_path, monkeypatch, marker):
     workspace = _ceiling_workspace(tmp_path, monkeypatch, marker)

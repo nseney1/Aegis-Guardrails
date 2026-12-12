@@ -763,15 +763,18 @@ def transfer(root: Any, lane: str, expect: str, owner: str, role: Optional[str] 
     try:
         with team_lease_lock.transfer_exclusion(repo, timeout=_TRANSFER_LOCK_TIMEOUT_S) as (repo, cleanup):
             current = _expected(repo, read_leases(repo), lane, expect)
+            def require_live():
+                if current.expired(_now(now)):
+                    message = f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead"
+                    raise LeaseRefused(message, "expired", lane, current=current.oid, lease=current)
+
+            require_live()
             tip = branch_tip(repo, current.branch)
-            if current.expired(_now(now)):
-                raise LeaseRefused(
-                    f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead",
-                    "expired", lane, current=current.oid, lease=current)
             branch_changed = LeaseRefused("branch_changed", "branch_changed", display_lane,
                                           next_action="Reconcile the recorded branch before retrying the transfer.")
             if branch_tip(repo, current.branch) != tip:
                 raise branch_changed
+            require_live()
             landed, holder, lease = _write(repo, lane, role or current.role, owner, current.claim_id,
                                            current.gen + 1, current.branch, current.path_set, current.ts,
                                            current.ttl_s, expect)
