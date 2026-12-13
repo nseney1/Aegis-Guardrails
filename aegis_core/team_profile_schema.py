@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 
+from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
+
 __all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "SupervisorError", "route_policy_schema", "validate_input"]
 
 MAX_ROUTE_TIERS = 32
@@ -48,12 +50,9 @@ def _landing_path(value, kind):
             # Confined storage allows 128 components including the attempt filename.
             return "\\" not in value and value.count("/") < 127 and all(
                 _marker_component(part) for part in value.split("/"))
-        # Match the exact tree-path grammar used by GitStore.read_blob.
-        if len(value.encode("utf-8")) > 4096:
+        if len(value.encode("utf-8")) > MAX_PATH_BYTES:
             return False
-        raw = os.fsencode(value)
-        return (len(raw) <= 4096 and not {b"", b".", b".git"}.intersection(raw.split(b"/"))
-                and (os.name != "nt" or (b"\\" not in raw and b":" not in raw)))
+        return tree_path_components(os.fsencode(value)) is not None
     except UnicodeError:
         return False
 

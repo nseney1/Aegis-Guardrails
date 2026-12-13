@@ -51,6 +51,7 @@ _RESULT_OVERFLOW = "process bridge screened result exceeds wire limit"
 _OBSERVATION_FAILED = "process bridge observation failed"
 _LAUNCH_FAILED = "process bridge launch failed"
 _EVIDENCE_UNAVAILABLE = "process bridge evidence unavailable"
+_EVIDENCE_RELOCATE = "Locate the retained evidence before retrying."
 _STOP_REQUESTED = "process bridge stop requested"
 _DEADLINE_REACHED = "process bridge deadline reached"
 _PLATFORM_REQUIRED = "process provider requires POSIX waitid WNOWAIT"
@@ -379,12 +380,42 @@ def _write(fd, raw):
         view = view[count:]
 
 
+def _mark_evidence_path(result, status):
+    result.update(evidence_dir=None, evidence_path_status=status, next_action=_EVIDENCE_RELOCATE)
+
+
+def _check_evidence_path(result, folder_fd):
+    status = Store.directory_name_status(result["evidence_dir"], folder_fd)
+    if status != "verified":
+        _mark_evidence_path(result, status)
+
+
+def _receipt_wire(result, overflow):
+    try:
+        return _wire(result)
+    except BridgeRefusal as error:
+        if error.reason != "too_large":
+            raise
+        failure = overflow()
+        if "evidence_path_status" in result:
+            _mark_evidence_path(failure, result["evidence_path_status"])
+        result.clear()
+        result.update(failure)
+        return _wire(result)
+
+
 @contextmanager
-def _file(directory, name):
+def _file(directory, name, *, correction=None):
     # Integer descriptors have a single closer; fdopen cannot leak ownership.
+    # A non-empty correction replaces the leaf through this same descriptor
+    # before close, so a moved path is not what the retained bytes advertise.
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     try:
         yield fd
+        if correction:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            _write(fd, correction[0])
     finally:
         os.close(fd)
 
@@ -575,6 +606,7 @@ class ProcessBridge:
             if type(diagnostic) is not str or not 0 < len(diagnostic) <= _DISPLAY_LIMIT:
                 return None, "invalid process bridge refusal reason"
         shown = {**_shown_tree(result), "process": details, "evidence_dir": folder}
+        shown.pop("evidence_path_status", None)
         if refused:
             if not shown["reason"].strip():
                 return None, "invalid process bridge refusal reason"
@@ -677,45 +709,55 @@ class ProcessBridge:
         reason = self._interruption(deadline)
         if reason:
             return self._failure(method, provider, False, reason, None, None)
-        spawned, details, folder = False, None, None
-        try:
-            with ExitStack() as stack:
-                cwd_store = stack.enter_context(Store.from_parent(self.cwd))
-                folder_fd, folder, reason = self._prepare_call(stack, cwd_store, deadline)
-                if reason:
-                    return self._failure(method, provider, False, reason, None, None)
-                stdin = stack.enter_context(_file(folder_fd, "request.json"))
-                stdout = stack.enter_context(_file(folder_fd, "stdout"))
-                stderr = stack.enter_context(_file(folder_fd, "stderr"))
-                _write(stdin, raw)
-                os.lseek(stdin, 0, os.SEEK_SET)
-                reason = self._interruption(deadline)
-                cause = None
-                if reason is None:
-                    spawned, details, reason, cause = self._run(stdin, (stdout, stderr), cwd_store.fd, deadline)
-                result = None
-                if spawned and reason is None:
-                    if details["returncode"] != 0:
-                        reason = "process bridge exited unsuccessfully"
-                    else:
-                        result, reason = self._response(stdout, request, method, provider, details, folder)
-                if reason:
-                    result = self._failure(method, provider, spawned, reason, details, folder, cause=cause)
-                try:
-                    result_raw = _wire(result)
-                except BridgeRefusal as error:
-                    if error.reason != "too_large":
-                        raise
-                    result = self._failure(method, provider, spawned, _RESULT_OVERFLOW, details, folder)
-                    result_raw = _wire(result)
-                with _file(folder_fd, "result.json") as output:
-                    _write(output, result_raw)
-                return result
-        except (MailboxRefusal, OSError, BridgeRefusal) as error:
-            cause = error._cause if isinstance(error, BridgeRefusal) else None
-            if isinstance(error, MailboxRefusal) and error.reason == "unsupported_platform":
-                cause = _DESCRIPTOR_CAPABILITY
-            return self._failure(method, provider, spawned, _EVIDENCE_UNAVAILABLE, details, folder, cause=cause)
+        spawned, details, folder, folder_fd, result = False, None, None, None, None
+        with ExitStack() as directories:
+            try:
+                with ExitStack() as stack:
+                    cwd_store = directories.enter_context(Store.from_parent(self.cwd))
+                    folder_fd, folder, reason = self._prepare_call(directories, cwd_store, deadline)
+                    if reason:
+                        return self._failure(method, provider, False, reason, None, None)
+                    stdin = stack.enter_context(_file(folder_fd, "request.json"))
+                    stdout = stack.enter_context(_file(folder_fd, "stdout"))
+                    stderr = stack.enter_context(_file(folder_fd, "stderr"))
+                    _write(stdin, raw)
+                    os.lseek(stdin, 0, os.SEEK_SET)
+                    reason = self._interruption(deadline)
+                    cause = None
+                    if reason is None:
+                        spawned, details, reason, cause = self._run(stdin, (stdout, stderr), cwd_store.fd, deadline)
+                    if spawned and reason is None:
+                        if details["returncode"] != 0:
+                            reason = "process bridge exited unsuccessfully"
+                        else:
+                            result, reason = self._response(stdout, request, method, provider, details, folder)
+                    if reason:
+                        result = self._failure(method, provider, spawned, reason, details, folder, cause=cause)
+                    overflow = lambda: self._failure(method, provider, spawned, _RESULT_OVERFLOW, details, folder)
+                return self._publish_result(folder_fd, result, overflow)
+            except (MailboxRefusal, OSError, BridgeRefusal) as error:
+                cause = error._cause if isinstance(error, BridgeRefusal) else None
+                if isinstance(error, MailboxRefusal) and error.reason == "unsupported_platform":
+                    cause = _DESCRIPTOR_CAPABILITY
+                failure = self._failure(method, provider, spawned, _EVIDENCE_UNAVAILABLE, details, folder, cause=cause)
+                status = result.get("evidence_path_status") if result is not None else None
+                if status:
+                    _mark_evidence_path(failure, status)
+                elif folder is not None:
+                    _check_evidence_path(failure, folder_fd)
+                return failure
+
+    def _publish_result(self, folder_fd, result, overflow):
+        raw = _receipt_wire(result, overflow)
+        # Filled only after the candidate bytes are on the held descriptor.
+        # _file applies that correction, if any, before it closes the descriptor.
+        correction = []
+        with _file(folder_fd, "result.json", correction=correction) as output:
+            _write(output, raw)
+            _check_evidence_path(result, folder_fd)
+            if result["evidence_dir"] is None:
+                correction.append(_receipt_wire(result, overflow))
+        return result
 
     def observe(self, request_id, request_sha256):
         return self._call("observe", request_id, request_sha256)

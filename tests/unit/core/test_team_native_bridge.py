@@ -532,6 +532,156 @@ def test_ancestor_swap_during_launch_uses_held_cwd_and_evidence(build, tmp_path,
             saved.rename(root)
 
 
+@pytest.mark.parametrize("phase", ["before-name-check", "before-creation", "after-creation", "during-write"])
+@pytest.mark.parametrize("component", ["prefix", "parent", "higher"])
+@pytest.mark.parametrize("location", ["inside", "outside"])
+@pytest.mark.parametrize("replacement", ["directory", "symlink", "absent"])
+def test_evidence_path_is_withheld_after_namespace_change(build, tmp_path, monkeypatch, phase,
+                                                        component, location, replacement):
+    cwd = tmp_path / "working"
+    cwd.mkdir(mode=0o700)
+    base = cwd if location == "inside" else tmp_path
+    evidence = base / "higher" / "parent" / "prefix"
+    evidence.mkdir(parents=True, mode=0o700)
+    selected = {"prefix": evidence, "parent": evidence.parent, "higher": evidence.parent.parent}[component]
+    saved = selected.with_name("saved")
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=cwd, evidence_dir=evidence,
+                                   timeout_seconds=2, stop_grace=0.01, evidence_only=True)
+    receipt_fd = []
+
+    def swap():
+        selected.rename(saved)
+        if replacement == "directory":
+            selected.mkdir(mode=0o700)
+        if replacement == "symlink":
+            symlink_or_skip(saved, selected, target_is_directory=True)
+
+    def open_directory(name, flags, *args, **kwargs):
+        fd = os.open(name, flags, *args, **kwargs)
+        if phase == "before-name-check" and name == evidence.name and not saved.exists():
+            try:
+                swap()
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+
+    def mkdir(name, mode, *, dir_fd):
+        if phase == "before-creation" and not saved.exists():
+            swap()
+        os.mkdir(name, mode, dir_fd=dir_fd)
+
+    def open_result(name, flags, mode, *, dir_fd):
+        fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        if name == "result.json":
+            receipt_fd.append(fd)
+            if phase == "after-creation" and not saved.exists():
+                try:
+                    swap()
+                except BaseException:
+                    os.close(fd)
+                    raise
+        return fd
+
+    def write_result(fd, raw):
+        written = os.write(fd, raw)
+        if phase == "during-write" and receipt_fd and fd == receipt_fd[0] and not saved.exists():
+            swap()
+        return written
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory}))
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "mkdir": mkdir, "open": open_result,
+                                                       "write": write_result}))
+    result = adapter.observe("work-one", HASH)
+    monkeypatch.setattr(storage, "os", os)
+    monkeypatch.setattr(bridge, "os", os)
+    assert saved.is_dir()
+    if replacement == "directory":
+        assert list(selected.iterdir()) == []
+    retained = saved / evidence.relative_to(selected)
+    receipts = list(retained.glob("*/result.json"))
+    if phase == "before-name-check" and location == "outside":
+        assert (result["state"], result["reason"], result["process"], result["evidence_dir"]) == (
+            "hold", "process bridge evidence unavailable", None, None)
+        assert receipts == []
+    else:
+        assert result["state"] == "eligible" and result["process"]["reaped"]
+        assert result["evidence_dir"] is None
+        assert result["evidence_path_status"] == "moved"
+        assert result["next_action"] == "Locate the retained evidence before retrying."
+        assert len(receipts) == 1 and json.loads(receipts[0].read_bytes()) == result
+
+    if replacement == "directory":
+        selected.rmdir()
+    if replacement == "symlink":
+        selected.unlink()
+    saved.rename(selected)
+    retry = adapter.observe("work-one", HASH)
+    assert retry["state"] == "eligible" and "evidence_path_status" not in retry
+    assert json.loads((Path(retry["evidence_dir"]) / "result.json").read_bytes()) == retry
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("problem", ["moved", "unverified", "receipt-io", "during-write"])
+def test_evidence_path_verification_preserves_outcome_and_retry(build, tmp_path, monkeypatch, call_form, problem):
+    cwd, evidence, call = checked_setup(tmp_path, call_form)
+    saved = evidence.with_name("saved")
+    publishing = Event()
+    receipt_fd = []
+
+    def open_result(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            publishing.set()
+            if problem in {"moved", "receipt-io"}:
+                evidence.rename(saved)
+            if problem == "receipt-io":
+                raise OSError(errno.ENOSPC, "private receipt detail")
+        fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        if name == "result.json":
+            receipt_fd.append(fd)
+        return fd
+
+    def write_result(fd, raw):
+        written = os.write(fd, raw)
+        if problem == "during-write" and receipt_fd and fd == receipt_fd[0] and not saved.exists():
+            evidence.rename(saved)
+        return written
+
+    def open_directory(name, *args, **kwargs):
+        if publishing.is_set() and name == evidence.name and problem == "unverified":
+            raise OSError(errno.EIO, "private verification detail")
+        return os.open(name, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_result, "write": write_result}))
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory}))
+    result = call()
+    monkeypatch.setattr(bridge, "os", os)
+    monkeypatch.setattr(storage, "os", os)
+    assert publishing.is_set() and (cwd / "ran").is_file()
+    assert result["process"]["reaped"] and result["evidence_dir"] is None
+    assert result["next_action"] == "Locate the retained evidence before retrying."
+    assert result["evidence_path_status"] == ("unverified" if problem == "unverified" else "moved")
+    assert "private " not in json.dumps(result)
+    failed = problem == "receipt-io"
+    if call_form == "provider":
+        assert result["transport"] == ("uncertain" if failed else "received")
+        assert result["reason"] == ("process bridge evidence unavailable" if failed else "")
+    else:
+        assert (result["state"], result["effect"]) == (("unknown", "possible") if failed else ("completed", "confirmed"))
+    receipts = list((saved if saved.exists() else evidence).glob("*/result.json"))
+    if failed:
+        assert receipts == []
+    else:
+        assert len(receipts) == 1 and json.loads(receipts[0].read_bytes()) == result
+    if saved.exists():
+        saved.rename(evidence)
+    retry = call()
+    assert "evidence_path_status" not in retry
+    assert json.loads((Path(retry["evidence_dir"]) / "result.json").read_bytes()) == retry
+
+
 def test_result_wire_limit_is_checked_before_result_file_creation(build):
     program = ("import json,sys;r=json.load(sys.stdin);print(json.dumps(dict(r,result="
                "{'state':'eligible','native_qualified':False,'payload':[chr(233)*4096]*100}),ensure_ascii=False))")
@@ -1521,13 +1671,20 @@ def test_evidence_prefix_uses_one_absolute_walk_per_binding(build, tmp_path, mon
     working = tmp_path / "working"
     working.mkdir(mode=0o700)
     opens = []
+    binding_opens = []
 
     def track_open(name, flags, *args, **kwargs):
         if flags & os.O_DIRECTORY:
             opens.append((name, kwargs.get("dir_fd") is None))
         return os.open(name, flags, *args, **kwargs)
 
+    def open_evidence(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            binding_opens[:] = opens
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
     monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": track_open}))
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence}))
     program = ("import json,sys;r=json.load(sys.stdin);"
                "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
     counts = {}
@@ -1544,7 +1701,7 @@ def test_evidence_prefix_uses_one_absolute_walk_per_binding(build, tmp_path, mon
             result = adapter.observe("work-one", HASH)
             assert result["state"] == "eligible"
             assert Path(result["evidence_dir"]).parent == evidence
-            binding = (sum(absolute for _, absolute in opens), opens.count((prefix.name, False)))
+            binding = (sum(absolute for _, absolute in binding_opens), binding_opens.count((prefix.name, False)))
             counts[base.name, missing] = validation, binding
 
     assert counts == {
@@ -1567,12 +1724,13 @@ def test_outside_evidence_prefix_is_revalidated_before_creation(build, tmp_path,
     adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=working,
                                    evidence_dir=evidence, evidence_only=True)
     changed = Event()
+    publishing = Event()
     reopening = []
     deadline = change in {"deadline", "deadline-eio"}
     stop = change == "stop-eio"
 
     def open_during_change(name, *args, **kwargs):
-        if changed.is_set() and kwargs.get("dir_fd") is None:
+        if changed.is_set() and not publishing.is_set() and kwargs.get("dir_fd") is None:
             reopening.append(name)
             if change.endswith("-eio"):
                 raise OSError(errno.EIO, "test reopen failure")
@@ -1592,6 +1750,13 @@ def test_outside_evidence_prefix_is_revalidated_before_creation(build, tmp_path,
             raise
 
     monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_during_change}))
+
+    def open_evidence(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            publishing.set()
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence}))
     call = adapter
     if deadline:
         monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: 2.0 if changed.is_set() else 0.0))

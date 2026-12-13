@@ -67,6 +67,57 @@ def test_missing_prefix_unsupported_platform_refuses_before_io(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
+def test_directory_name_status_without_descriptor_support(tmp_path, monkeypatch):
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("name verification performed descriptor I/O on an unsupported platform")
+
+    monkeypatch.setattr(storage, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": unexpected_io, "fstat": unexpected_io}))
+    assert storage.Store.directory_name_status(tmp_path / "missing", 0) == "unverified"
+    assert storage.Store.directory_name_status(r"C:\missing", 0) == "unverified"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["replaced", "io"])
+def test_directory_name_status_rechecks_opened_ancestors_and_closes_descriptors(parent, monkeypatch, change):
+    ancestor = parent / "ancestor"
+    selected = ancestor / "selected"
+    selected.mkdir(parents=True, mode=0o700)
+    saved = parent / "saved"
+    opened = set()
+
+    def open_directory(name, *args, **kwargs):
+        if name == selected.name and change == "io":
+            raise OSError(errno.EIO, "private input")
+        fd = os.open(name, *args, **kwargs)
+        opened.add(fd)
+        if name == selected.name:
+            ancestor.rename(saved)
+            ancestor.mkdir(mode=0o700)
+        return fd
+
+    def close_directory(fd):
+        os.close(fd)
+        opened.remove(fd)
+
+    with storage.Store.from_parent(selected) as store:
+        held = store.fd
+        assert storage.Store.directory_name_status(selected, held) == "verified"
+        monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory,
+                                                               "close": close_directory}))
+        try:
+            status = storage.Store.directory_name_status(selected, held)
+        finally:
+            monkeypatch.setattr(storage, "os", os)
+        assert status == ("unverified" if change == "io" else "moved")
+        assert not opened
+        if change == "replaced":
+            assert list(ancestor.iterdir()) == []
+            ancestor.rmdir()
+            saved.rename(ancestor)
+        assert storage.Store.directory_name_status(selected, held) == "verified"
+
+
 def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch):
     prefix = parent / "prefix"
     prefix.mkdir(mode=0o700)
