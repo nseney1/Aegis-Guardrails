@@ -2192,13 +2192,6 @@ def _ban_identity(key):
 # Each group lists zero-based occurrences of identical syntax within its lexical scope.
 # Registrations certify today's otherwise unprovable uses, never a wildcard.
 PROOF_REGISTRATION_GROUPS = {
-    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'Apply fixture-owned Git paths and switches for the product call.'),
-    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.delenv', False): ((0,), 'Allow a supplied fixture system config when the fixture requests it.'),
-    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_linked_hooks_control_ignores_launcher_global_config', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Supply the scratch launcher home and global hooks configuration to the control.'),
-    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_global_config_write_stays_in_fixture_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Point the global-write regression at its scratch launcher HOME and XDG paths.'),
-    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_fixture_normalizes_crlf_without_system_config', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Disable the system Git configuration for the normalization control.'),
-    ('tests/unit/core/test_gitsafe.py', 'launcher_attributes', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Supply a scratch XDG attributes file through the test environment.'),
-    ('tests/unit/core/test_gitsafe.py', 'fixture_linked_hooks_path', 'fixture', 'monkeypatch.context', False): ((0,), 'Scope the linked worktree Git environment to the resolver and restore it afterward.'),
     ('tests/unit/core/test_scan.py', 'isolated_scan_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'The fixture points HOME and USERPROFILE at its test-owned temporary home so user slot overrides cannot change the scan profile comparisons. Pytest restores both variables at teardown.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.setattr', 'callable', 'self.patcher.setattr', False):
         ((0,), 'This direct method call uses the public MonkeyPatch object supplied by owned_module_patch; _check_target restricts the target to an import-baseline governed module and successful strict replacements are individually recorded for the live context.'),
@@ -4564,6 +4557,13 @@ PROOF_REGISTRATION_GROUPS = {
         ((0,), 'present at tip 4959830f before RF-11b landed; added by 841f477085a4; Fixture delenv operation; environment, path or restoration API outside the module-attribute census.'),
     ('tests/unit/core/test_gitsafe.py', 'fake_home', 'fixture', 'monkeypatch.setenv', False):
         ((0, 1), 'present at tip 4959830f before RF-11b landed; added by 841f477085a4; Fixture setenv operation; environment, path or restoration API outside the module-attribute census.'),
+    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'Apply fixture-owned Git paths and switches for the product call.'),
+    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.delenv', False): ((0,), 'Allow a supplied fixture system config when the fixture requests it.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_linked_hooks_control_ignores_launcher_global_config', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Supply the scratch launcher home and global hooks configuration to the control.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_global_config_write_stays_in_fixture_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Point the global-write regression at its scratch launcher HOME and XDG paths.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_fixture_normalizes_crlf_without_system_config', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Disable the system Git configuration for the normalization control.'),
+    ('tests/unit/core/test_gitsafe.py', 'launcher_attributes', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Supply a scratch XDG attributes file through the test environment.'),
+    ('tests/unit/core/test_gitsafe.py', 'fixture_linked_hooks_path', 'fixture', 'monkeypatch.context', False): ((0,), 'Scope the linked worktree Git environment to the resolver and restore it afterward.'),
     ('tests/unit/core/test_gitsafe.py', 'test_a_cached_git_never_outlives_a_path_that_only_holds_a_relative_entry', 'fixture', 'monkeypatch.chdir', False):
         ((0,), 'present at tip 4959830f before RF-11b landed; added by 7822b6c88f5f; Fixture chdir operation; environment, path or restoration API outside the module-attribute census.'),
     ('tests/unit/core/test_gitsafe.py', 'test_a_cached_git_never_outlives_a_path_that_only_holds_a_relative_entry', 'fixture', 'monkeypatch.setenv', False):
