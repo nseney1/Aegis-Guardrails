@@ -140,6 +140,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_landing_runs": 2,
     "aegis_core.team_lane": 3,
     "aegis_core.team_lane_brief": 2,
+    "aegis_core.team_lease_branch_read": 0,
     "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
     "aegis_core.team_lease_lock": 0,
