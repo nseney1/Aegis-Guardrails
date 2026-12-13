@@ -2072,3 +2072,57 @@ def test_refusal_view_failure_follows_action_contract(ws, monkeypatch, mode, act
         assert out == "" and err.startswith(expected + "\n")
         assert "paths: docs/**" in err
     assert _ref(ws, "docs") == held.oid
+
+
+@pytest.mark.parametrize("mode", ["text", "json"])
+@pytest.mark.parametrize("error", [rendering_git.GitError, OSError, team.TeamUsageError, ValueError],
+                         ids=["git", "os", "repository", "value"])
+def test_expired_transfer_refusal_survives_view_failure(ws, mode, error):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    if mode == "json":
+        argv.append("--json")
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+    fault = "token=synthetic-view-failure"
+
+    def assert_refusal(code, out, err):
+        assert code == 1
+        if mode == "json":
+            payload = json.loads(out) if out else {}
+            assert (payload.get("status"), payload.get("reason"), payload.get("message")) == (
+                "refused", "expired", expected)
+            assert (payload["current"], payload["lease"], err) == (held.oid, None, "")
+        else:
+            assert (out, err) == ("", expected + "\n")
+        assert fault not in out + err
+
+    with patch.object(team, "describe", side_effect=error(fault)) as describe:
+        for _ in range(2):
+            assert_refusal(*_invoke(ws, *argv))
+            assert _ref(ws, "docs") == held.oid
+    assert describe.call_count == 2
+
+    if error is rendering_git.GitError and mode == "json":
+        for result in _concurrent_refusal_cli(ws, argv, unavailable_view=True):
+            assert_refusal(result.returncode, result.stdout, result.stderr)
+        assert _ref(ws, "docs") == held.oid
+
+
+def test_expired_transfer_refusal_with_readable_view_shows_details(ws):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+
+    code, out, err = _invoke(ws, *argv)
+    _assert_expired_transfer_view(code, out, err, False, held.oid)
+    assert err.splitlines()[0] == expected
+    assert "    paths: docs/**\n" in err
+
+    code, out, err = _invoke(ws, *argv, "--json")
+    _assert_expired_transfer_view(code, out, err, True, held.oid)
+    payload = json.loads(out)
+    assert payload["message"] == expected
+    assert payload["lease"]["paths"] == ["docs/**"]
+    assert _ref(ws, "docs") == held.oid
