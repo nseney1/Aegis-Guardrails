@@ -1,6 +1,9 @@
 """Workspace display and fixed refusal envelopes never echo hostile diagnostics."""
+import hashlib
+
 import pytest
 
+from aegis_core import redaction_patterns
 from aegis_core import team_workspace_display as display
 from tools import hierarchy_workspace_display as legacy
 
@@ -12,6 +15,64 @@ from tools import hierarchy_workspace_display as legacy
                               "bytes", "surrogate"])
 def test_raw_value_screening_preserves_legacy_decisions(raw):
     assert display.display(raw) == legacy._display(raw)
+
+
+def test_named_dispatch_preserves_order_within_each_route_and_refuses_unhandled_families():
+    family = redaction_patterns.CredentialFamily
+    rows = (
+        (family.TOKEN, "token-one", "hook", "text"),
+        (family.ASSIGNMENT, "key=value", "hook", "text"),
+        (family.BEARER, "bearer value", "hook", "text"),
+        (family.URL_USERINFO, "user@host", "hook", "text"),
+        (family.PROSE, "prose value", "hook", "text"),
+        (family.PEM, "pem value", "hook", "text"),
+    )
+    routes = {
+        "token": (family.TOKEN,),
+        "assignment": (family.ASSIGNMENT,),
+        "url": (family.URL_USERINFO,),
+        "space": (family.PEM, family.BEARER, family.PROSE),
+    }
+    inserted = (family.TOKEN, "token-two", "hook", "text")
+    rules = redaction_patterns._build_credential_rules((inserted, *reversed(rows)))
+    assert [(kind, pattern.pattern) for kind, pattern, _, _ in rules] == [
+        (kind, source) for kind, source, _, _ in (inserted, *reversed(rows))]
+    groups = display._build_credential_dispatch(rules, routes)
+    assert {name: tuple(pattern.pattern for pattern in patterns) for name, patterns in groups.items()} == {
+        "token": ("token-two", "token-one"),
+        "assignment": ("key=value",),
+        "url": ("user@host",),
+        "space": ("pem value", "prose value", "bearer value"),
+    }
+    with pytest.raises(ValueError, match="^unhandled_credential_family$"):
+        display._build_credential_dispatch(rules, {**routes, "space": (family.PEM, family.PROSE)})
+    with pytest.raises(ValueError, match="^duplicate_credential_handler$"):
+        display._build_credential_dispatch(rules, {**routes, "space": (*routes["space"], family.TOKEN)})
+    assert display._build_credential_dispatch(rules, routes) == groups
+
+
+def test_raw_display_fingerprints_and_detector_decisions_match_standalone_oracle():
+    token = "ghp_" + "a" * 20
+    assignment = "x" * 33 + "token=SYNTHETIC"
+    matched = (
+        "leading" + token + "trailing", "leading" + assignment + "trailing",
+        "https://user:SYNTHETIC@example.test", "leadingBearer\t" + "A" * 16,
+        "leadingpassword\nis SYNTHETIC", "-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC",
+        "Negotiate SYNTHETIC", "Basic SYNTHETIC", "Digest SYNTHETIC", "Token SYNTHETIC",
+    )
+    clean = ("src/**", "docs/ghp_short", "src/authorship:clean", "src/token:abc", "a" * 256)
+    for raw in matched:
+        assert display._credential_match(raw) is legacy._credential_match(raw) is True
+    for raw in clean:
+        assert display._credential_match(raw) is legacy._credential_match(raw) is False
+        assert display.display(raw) == display.display(raw.encode("ascii")) == legacy._display(raw) == raw
+
+    refused = (*matched, "src/token=abc", token.encode("ascii"), "a" * 257, "a" * 4096 + token,
+               b"a" * 4096 + b"\xff", "a" * 4096 + "\ud800")
+    for raw in refused:
+        original = raw if isinstance(raw, bytes) else raw.encode("utf-8", "surrogatepass")
+        expected = "<redacted len=%d sha256=%s>" % (len(raw), hashlib.sha256(original).hexdigest()[:12])
+        assert display.display(raw) == legacy._display(raw) == expected
 
 
 def test_fixed_refusal_ignores_untrusted_diagnostic():
