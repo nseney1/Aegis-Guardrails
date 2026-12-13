@@ -10,6 +10,7 @@ Tokens are assembled at run time so push protection never sees a literal.
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import json
 import os
@@ -1479,6 +1480,74 @@ def test_redaction_is_one_definition_at_l0():
     assert all(hasattr(redaction, name) for name in redaction.__all__)
     assert hook_redaction.SECRET_REPLACEMENTS is redaction.SECRET_REPLACEMENTS
     assert insights.redact_insight_text is redaction.redact_insight_text
+
+
+def test_ordered_credential_projections_match_pre_family_bytes():
+    from aegis_cli import hooks
+    from aegis_core import redaction_patterns as patterns
+
+    # Pattern source, numeric flags and replacement bytes at b86d10e5, in row order.
+    pre_family = {
+        "SECRET_REDACTIONS": (tuple, "162a11f47cc950c20fd8fc5f6d02595fd40b006687e5e75c8d9b284e8c0decd0"),
+        "SECRET_REPLACEMENTS": (list, "56cf9b40db65b51d95d2d9e998fda1b3f6e95786df9fe3b7088619736e701178"),
+        "TEXT_REDACTIONS": (tuple, "c73415fd5dfb9a80a026daba0ba0266c1338fcb959ab53281bc3a6cf6d7f7927"),
+        "TOKEN_REDACTIONS": (tuple, "8329a43ddf16a8fa09c690618bda9b152b537e2be533d73ad95bfb3a06544b81"),
+        "PII_REDACTIONS": (tuple, "a76d001a8458667ca8b9ab1235102eee725e49f43fc3bd62f183ec1e1137229a"),
+    }
+    for name, (container, digest) in pre_family.items():
+        projection = getattr(patterns, name)
+        assert type(projection) is container
+        assert all(type(row) is tuple for row in projection)
+        rows = [(pattern.pattern, int(pattern.flags), *values) for pattern, *values in projection]
+        baseline_bytes = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        assert hashlib.sha256(baseline_bytes).hexdigest() == digest, name
+
+    assert hooks.SECRET_REPLACEMENTS is patterns.SECRET_REPLACEMENTS
+    for family_row, triple, hook, text in zip(patterns.CREDENTIAL_RULES, patterns.SECRET_REDACTIONS,
+                                              patterns.SECRET_REPLACEMENTS, patterns.TEXT_REDACTIONS):
+        assert family_row[1] is triple[0] is hook[0] is text[0]
+    bearer, = [pattern for family, pattern, _, _ in patterns.CREDENTIAL_RULES
+               if family is patterns.CredentialFamily.BEARER]
+    assert any(pattern is bearer and text == "Bearer [REDACTED]" for pattern, text in patterns.TOKEN_REDACTIONS)
+    assert any(pattern is patterns.URL_USERINFO_RE for pattern, _, _ in patterns.SECRET_REDACTIONS)
+
+
+def test_credential_rule_construction_refuses_invalid_assignments_and_allows_retry():
+    from concurrent.futures import ThreadPoolExecutor
+    from aegis_core import redaction_patterns as patterns
+
+    family = patterns.CredentialFamily
+    rows = tuple((member, member.name, "hook", "text") for member in family)
+    bad_rows = (
+        (rows[1:], "missing_credential_family"),
+        ((*rows, ("SYNTHETIC", "example", "hook", "text")), "unknown_credential_family"),
+        ((*rows, ((family.TOKEN, family.BEARER), "example", "hook", "text")), "unknown_credential_family"),
+        ((*rows, rows[0]), "duplicate_credential_pattern"),
+        ((*rows, (family.TOKEN, family.PEM.name, "hook", "text")), "duplicate_credential_pattern"),
+    )
+
+    def refuse_then_retry(case):
+        invalid, reason = case
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            patterns._build_credential_rules(invalid)
+        return tuple(member for member, _, _, _ in patterns._build_credential_rules(rows))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(refuse_then_retry, bad_rows)) == [tuple(family)] * len(bad_rows)
+
+
+def test_hook_bytes_preserve_family_order_and_display_only_scheme():
+    cases = (
+        ("-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC\n-----END " + "PRIVATE KEY-----", "[REDACTED_PEM]"),
+        ("https://user:SYNTHETIC@example.test", "https://user:[REDACTED]@example.test"),
+        ("ghp_" + "A" * 20, "ghp_REDACTED"),
+        ("Authorization: Bearer " + "A" * 20, "Authorization: REDACTED REDACTED"),
+        ("password=SYNTHETIC", "password=REDACTED"),
+        ("the password is SYNTHETIC", "the password is REDACTED"),
+        ("Basic SYNTHETIC", "Basic SYNTHETIC"),
+    )
+    for raw, expected in cases:
+        assert redact_secrets(f"deploy {raw} --next").encode() == f"deploy {expected} --next".encode()
 
 
 def test_scanners_defines_no_redaction_table_and_no_redactor():
