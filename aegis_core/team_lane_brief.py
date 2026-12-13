@@ -28,7 +28,7 @@ _WRITE_HEADER = re.compile(r"\s*Writes\s*:\s*(.*)", re.IGNORECASE)
 _HTML_START = re.compile(r" {0,3}<[A-Za-z/!?]")
 _SETEXT = re.compile(r" {0,3}(?:=+|-+) *")
 _THEMATIC = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})")
-_INDENTED_FENCE = re.compile(r" {1,3}(?:`{3,}|~{3,})")
+_INDENTED_FENCE = re.compile(r" +(?:`{3,}|~{3,})")
 _WRITE_TAIL = re.compile(r"\s*Writes\s*:", re.IGNORECASE)
 _REQUESTED_FENCE = "```aegis-requested-tests"
 _ROUND_FIELDS = frozenset({
@@ -219,6 +219,7 @@ def _disposition(record):
         return status
     _require_brief(status in ("FIX", "DEFER", "DISMISS") and record.keys() == {"status", "detail"}, reason)
     detail = _brief_line(record["detail"], reason)
+    _require_brief(_INDENTED_FENCE.match(detail) is None, reason)
     if status == "DEFER":
         _require_brief(team_queue.valid_key(detail), reason)
     return status + " " + detail
