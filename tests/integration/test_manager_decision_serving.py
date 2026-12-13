@@ -25,6 +25,7 @@ import pytest
 from aegis_core.config import ENV_MANAGER_CONFIG, ENV_MANAGER_CONFIG_SHA256
 from aegis_core.manager_policy import ACTIONS, digest
 from tests import helpers_manager
+from tests.helpers_manager import manager_environment, platform_environment
 from tests.helpers_manager_wire import (
     ADAPTER_SELECTION,
     CLIENT,
@@ -51,7 +52,6 @@ from tests.helpers_manager_wire import (
     disposable_host,
     finish_stdio_process,
     guard_direct_only,
-    host_environment,
     is_registered_observation,
     make_non_ascii_child,
     probe_git_ssh,
@@ -63,7 +63,6 @@ from tests.helpers_manager_wire import (
     run_tool,
     shipped_manager_actions,
     shipped_manager_schemas,
-    signing_environment,
     signing_result,
     signing_tools,
     verify_json_identity,
@@ -144,7 +143,7 @@ def direct_manager(manager_root, checkout_runtime):
     assert len(rule_actions) == len(ACTIONS) and set(rule_actions) == set(ACTIONS)
     root_id = NativePath.from_parent(manager_root)
     root_id.require_existing("manager root", kind="dir")
-    environment = signing_environment(root_id.child("signing-home"), host_environment())
+    environment = manager_environment(root_id.child("signing-home").path)
     tools = signing_tools(root_id, environment)
     control_id = root_id.child("control")
     member_id = root_id.child("member")
@@ -474,7 +473,7 @@ def test_isolated_checkout_identity_under_native_non_ascii_paths(manager_root):
             ignore=shutil.ignore_patterns("__pycache__"),
         )
 
-    environment = signing_environment(ancestor.child("r\u00e9view-signing-home"), host_environment())
+    environment = manager_environment(ancestor.child("r\u00e9view-signing-home").path)
     runtime = LegacyContextRuntime(checkout_id, environment=environment)
     runtime.create(runtime_root)
 
@@ -700,7 +699,10 @@ def test_direct_launch_enforces_exact_args_env_config_digest_and_existing_identi
     payload = b'{"schema":"aegis.manager-config/v1"}\n'
     config_id.path.write_bytes(payload)
     pinned = hashlib.sha256(payload).hexdigest()
-    sentinel_env = {**host_environment(), "MANAGER_PARENT_SENTINEL": "exact-parent-value"}
+    source = dict(os.environ, MANAGER_AMBIENT_SENTINEL="ambient-value")
+    sentinel_env = manager_environment(root_id.child("child-home").path, source=source, overrides={
+        "MANAGER_PARENT_SENTINEL": "exact-parent-value",
+    })
     registration = {
         SERVER: {
             "command": checkout_runtime.command_id.cli_serialized(),
@@ -738,10 +740,13 @@ def test_direct_launch_enforces_exact_args_env_config_digest_and_existing_identi
     launched_cmd, launched_env, launched_cwd = recorded_spawns[0]
     assert launched_cmd == [checkout_runtime.command_id.process_text(), "-I", *checkout_runtime.flags, "-m", "aegis_mcp"]
     assert launched_cwd == explicit_cwd.process_text()
+    ambient_marker_present = "MANAGER_AMBIENT_SENTINEL" in launched_env
+    assert not ambient_marker_present
     assert launched_env["MANAGER_PARENT_SENTINEL"] == "exact-parent-value"
     assert launched_env[ENV_MANAGER_CONFIG] == config_id.process_text()
     assert launched_env[ENV_MANAGER_CONFIG_SHA256] == pinned
     assert "AEGIS_WORKSPACE" not in {k.upper() for k in launched_env}
+    assert launched_env["HOME"] == root_id.child("child-home").process_text()
 
     # Verify Windows case-insensitive environment key replacement in build_direct_environment.
     win_merged = build_direct_environment(
@@ -1161,7 +1166,7 @@ def _make_stub_server_host(
         home_id,
         sessions_id,
         entry,
-        {**host_environment(), "MANAGER_STUB_MODE": mode},
+        manager_environment(home_id.path, overrides={"MANAGER_STUB_MODE": mode}),
         config_id=config_id,
         command_id=runtime.command_id,
     )
@@ -1586,7 +1591,7 @@ def test_signing_lookup_refuses_unsuitable_tool_locations(tmp_path, checkout_run
         "relative": "bin",
         "inside-control": str(bin_dir),
     }[path_kind]
-    environment = {**host_environment(), "PATH": path}
+    environment = manager_environment(tmp_path / "lookup-home", overrides={"PATH": path})
     program = (
         "import json, os; from aegis_core.pathlookup import which; "
         "print(json.dumps([which(name, outside=os.getcwd()) for name in ('git', 'ssh-keygen')]))"
@@ -1605,14 +1610,25 @@ def test_signing_lookup_refuses_unsuitable_tool_locations(tmp_path, checkout_run
         signing_tools(root, environment, release=True)
 
 
+def test_manager_platform_environment_uses_windows_key_casing():
+    source = {"PATH": "first", "Path": "last", "SystemRoot": "system", "pAtHeXt": ".EXE",
+              "Temp": "temp", "lc_all": "C", "Home": "ambient", "GIT_CONFIG_GLOBAL": "ambient"}
+    assert platform_environment(source, is_windows=True) == {
+        "PATH": "last", "SYSTEMROOT": "system", "PATHEXT": ".EXE", "TEMP": "temp", "LC_ALL": "C",
+    }
+    assert platform_environment(source, is_windows=False) == {"PATH": "first"}
+
+
 def test_git_ssh_probe_and_approval_ignore_ambient_signer(manager_root, checkout_runtime):
     ambient = manager_root / "ambient-home"
     ambient.mkdir()
     ambient_git = ambient / ".gitconfig"
     ambient_git.write_text('[gpg "ssh"]\n\tprogram = unavailable-signing-program\n', encoding="ascii")
-    ambient_env = signing_environment(ambient / "unrelated-home", host_environment())
+    ambient_env = manager_environment(ambient / "unrelated-home")
     ambient_env.update(HOME=str(ambient), USERPROFILE=str(ambient), GIT_CONFIG_GLOBAL=str(ambient_git))
-    environment = signing_environment(manager_root / "disposable-home", ambient_env)
+    ambient_env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="gpg.ssh.program",
+                       GIT_CONFIG_VALUE_0="unavailable-signing-program")
+    environment = manager_environment(manager_root / "disposable-home", source=ambient_env)
     tools = signing_tools(manager_root, environment)
     control = manager_root / "control"
     control.mkdir()
@@ -1622,3 +1638,192 @@ def test_git_ssh_probe_and_approval_ignore_ambient_signer(manager_root, checkout
     probe_git_ssh(tools, control, checkout_runtime)
     assert tools.git_result(control, "config", "--get", "gpg.ssh.program").returncode == 1
     signing_result(tools.sign(control, "owner approval control"), "sign owner approval")
+
+    basic_root = manager_root / "basic"
+    basic_root.mkdir()
+    prepared = helpers_manager.prepare(basic_root, source=ambient_env)
+    approval = helpers_manager.approve(prepared, {"approval_statement": {"revision": prepared["revision"]}})
+    assert Path(prepared["signer"]).is_absolute()
+    assert helpers_manager.git(
+        prepared["control"], "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=" + prepared["signer"],
+        "-c", "gpg.ssh.allowedSignersFile=" + str(prepared["signers"]),
+        "log", "-1", "--format=%G?%n%GS", approval["commit"],
+    ) == "G\nowner"
+
+
+def _raw_tool_error(client: StdioClient, name: str, arguments: dict) -> dict:
+    client.request_id += 1
+    client.send({"jsonrpc": "2.0", "id": client.request_id, "method": "tools/call",
+                 "params": {"name": name, "arguments": arguments}})
+    line = client.responses.get(timeout=30)
+    assert line is not None
+    response = read_json(line)
+    assert response["id"] == client.request_id
+    assert "error" in response and "result" not in response
+    return response["error"]
+
+
+def test_direct_manager_compact_serving_over_mcp_wire(manager_root, checkout_runtime):
+    guard_direct_only()
+    rules = [
+        {
+            "id": "compact-with-why",
+            "actions": ["handoff"],
+            "match": {"phase": "cutover"},
+            "text": "Review handoff record before closing. Why: preserves audit trace. Why: second clause.",
+        },
+        {
+            "id": "compact-no-why",
+            "actions": ["handoff"],
+            "match": {"phase": "cutover"},
+            "text": "Retain decision_ref for outcome reporting.",
+        },
+        {
+            "id": "compact-checkpoint",
+            "actions": ["checkpoint"],
+            "match": {"phase": "cutover"},
+            "text": "Confirm checkpoint state. Why: enables resume.",
+        },
+    ]
+    root_id = NativePath.from_parent(manager_root)
+    environment = manager_environment(root_id.child("signing-home").path)
+    tools = signing_tools(root_id, environment)
+    control_id = root_id.child("control")
+    member_id = root_id.child("member")
+    for repo in (control_id, member_id):
+        repo.mkdir()
+        tools.git_text(repo, "init", "-q")
+    probe_git_ssh(tools, control_id, checkout_runtime)
+    tools.git_text(member_id, "commit", "--allow-empty", "-qm", "baseline")
+    revision = write_cutover_policy(tools, control_id, member_id, rules)
+    config_id = root_id.child("compact-config.json")
+    audit_dir = root_id.child("compact-audit")
+    cli = WorkspaceCLI(checkout_runtime, config_id, environment)
+    proposal = cli.call(
+        "init",
+        "--workspace-id",
+        WORKSPACE,
+        "--control-repo",
+        control_id,
+        "--store",
+        audit_dir,
+        "--trusted-signers",
+        tools.signers_id,
+    )
+    host = disposable_host(root_id, proposal["registration"], checkout_runtime, environment, config_id)
+    env = {"control": control_id, "member": member_id, "revision": revision, "tools": tools}
+    activate(env, cli)
+
+    expected_handoff = [dict(rule, revision=digest(rule)) for rule in rules[:2]]
+    expected_revisions = {rule["id"]: rule["revision"] for rule in expected_handoff}
+    policy_digest = cli.status()["policy_digest"]
+    stale_digest = "0" * 64 if policy_digest != "0" * 64 else "1" * 64
+
+    with connect(host) as client:
+        assert_direct_connection(client)
+
+        default_scan = scan(client, "handoff")
+        assert "serve" not in default_scan
+        assert default_scan["rules"] == expected_handoff
+
+        no_why = client.call("aegis_scan", {"action": "handoff", "context": SUBJECT, "serve": {"why": False}})
+        assert no_why["serve"] == {"why": False, "rules": "full"}
+        assert [rule["text"] for rule in no_why["rules"]] == [
+            "Review handoff record before closing.",
+            "Retain decision_ref for outcome reporting.",
+        ]
+        assert {rule["id"]: rule["revision"] for rule in no_why["rules"]} == expected_revisions
+
+        ids_only = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"known_policy_digest": policy_digest}},
+        )
+        assert ids_only["serve"] == {"why": False, "rules": "ids"}
+        assert ids_only["rules"] == [{"id": rule["id"], "revision": rule["revision"]} for rule in expected_handoff]
+
+        stale_no_why = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"why": False, "known_policy_digest": stale_digest}},
+        )
+        assert stale_no_why["serve"] == {"why": False, "rules": "full"}
+        assert stale_no_why["rules"] == no_why["rules"]
+
+        stale_full = client.call(
+            "aegis_scan",
+            {"action": "handoff", "context": SUBJECT, "serve": {"known_policy_digest": stale_digest}},
+        )
+        assert stale_full["serve"] == {"why": True, "rules": "full"}
+        assert stale_full["rules"] == expected_handoff
+
+        head_before_bad = cli.status()["audit_head"]
+        pending_before_bad = cli.status()["pending_decisions"]
+        for bad_serve in (
+            None,
+            {"extra": True},
+            {"why": "false"},
+            {"known_policy_digest": "A" * 64},
+            {"known_policy_digest": "short"},
+        ):
+            error = _raw_tool_error(
+                client, "aegis_scan", {"action": "handoff", "context": SUBJECT, "serve": bad_serve},
+            )
+            assert error["code"] == -32602
+        assert cli.status()["audit_head"] == head_before_bad
+        assert cli.status()["pending_decisions"] == pending_before_bad
+
+        compact_decisions = (no_why, ids_only, stale_no_why)
+        for index, decision in enumerate(compact_decisions):
+            assert (
+                report(
+                    client,
+                    {
+                        "decision_ref": decision["decision_ref"],
+                        "rules_used": ["compact-checkpoint"],
+                        "outcome": "success",
+                        "idempotency_key": f"wire-bad-{index}",
+                    },
+                    refused=True,
+                )["error"]
+                == "unserved_rules"
+            )
+
+    stored_decisions = [
+        json.loads(line)
+        for line in (audit_dir.path / "audit.jsonl").read_text(encoding="ascii").splitlines()
+        if json.loads(line)["kind"] == "decision"
+    ]
+    assert len(stored_decisions) == 5
+    assert "serve" not in stored_decisions[0]
+    assert [row["serve"] for row in stored_decisions[1:]] == [
+        {"why": False, "rules": "full"},
+        {"why": False, "rules": "ids"},
+        {"why": False, "rules": "full"},
+        {"why": True, "rules": "full"},
+    ]
+    assert all(row["result"]["rules"] == expected_handoff for row in stored_decisions)
+
+    with connect(host) as reconnected:
+        assert_direct_connection(reconnected)
+        for index, decision in enumerate(compact_decisions):
+            ack = report(
+                reconnected,
+                {
+                    "decision_ref": decision["decision_ref"],
+                    "rules_used": ["compact-with-why"],
+                    "outcome": "success",
+                    "idempotency_key": f"wire-compact-{index}",
+                },
+            )
+            assert ack["acknowledgement"] == "recorded"
+            assert ack["rule_revisions"] == expected_revisions
+
+        ack = report(
+            reconnected,
+            {
+                "decision_ref": default_scan["decision_ref"],
+                "rules_used": ["compact-no-why"],
+                "outcome": "success",
+                "idempotency_key": "wire-default-after-compact",
+            },
+        )
+        assert ack["rule_revisions"] == expected_revisions

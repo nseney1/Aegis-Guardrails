@@ -1,7 +1,8 @@
 """Shared manifest parsing and bounded diagnostic retention for review copies.
 
-Verification counts every problem and keeps the ordered visible prefix. Rendering
-past that prefix is skipped only for a proved single-line constant.
+Verification counts every problem and keeps the ordered visible prefix. Dynamic
+diagnostics are rendered even past the prefix. Scaffold details rendered during
+the walk can be inserted later, after the summaries.
 """
 from __future__ import annotations
 
@@ -37,19 +38,22 @@ class ProblemPrefix:
         self.kept = []
         self.count = 0
 
-    def add(self, text, *, proved=False, validated=False, rendered=None):
+    def add(self, text, *, proved=False):
         self.count += 1
         if len(self.kept) < self.limit:
-            shown = rendered if rendered is not None else self._render(text)
-            self.kept.append(shown)
+            self.kept.append(self._render(text))
             return
-        if validated or (proved and self._proof(text)):
+        if proved and self._proof(text):
             return
         self._render(text)
 
-    def observe_past_cap(self, text, *, proved=False, validated=False):
+    def add_rendered(self, _text, rendered):
+        """Count a scaffold detail already rendered during the walk."""
+        self.count += 1
+        if len(self.kept) < self.limit:
+            self.kept.append(rendered)
+
+    def observe_past_cap(self, text):
         """Count a diagnostic that cannot fit even before later summaries."""
         self.count += 1
-        if validated or (proved and self._proof(text)):
-            return
         self._render(text)

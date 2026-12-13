@@ -25,6 +25,7 @@ _KEYS = {"schema", "workspace_id", "control_root", "store_root", "trusted_signer
 _TOKEN = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _OWNER_LINE = re.compile(r"^Aegis-Manager-Approve: ([0-9a-f]{64})$", re.MULTILINE)
+_PUBLIC_FILE_CAP = 65536
 
 
 def _path(value, *, unsafe_code="unsafe_config", repository_code=None):
@@ -57,11 +58,14 @@ def public_file(value, *, private=False):
         try:
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _PUBLIC_FILE_CAP:
                     raise ManagerError("unsafe_config")
                 if private and os.name == "posix" and info.st_mode & 0o077:
                     raise ManagerError("unsafe_config")
-                return stream.read(65537)
+                raw = stream.read(_PUBLIC_FILE_CAP + 1)
+                if len(raw) > _PUBLIC_FILE_CAP:
+                    raise ManagerError("unsafe_config")
+                return raw
         finally:
             os.close(fd)
     except OSError as exc:

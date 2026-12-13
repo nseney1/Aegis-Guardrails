@@ -8067,6 +8067,7 @@ def test_ruling_additional_allowed_fixture_and_dictionary_shapes(source):
 # Initial shared-module baseline re-measured at tip b11638bf, before RF-11b lands.
 # After landing, reductions require lowering the recorded value.
 PROCESS_PATCH_LIMITS = {
+    'tests/unit/mcp/test_mcp_manager.py': 3,
     'tests/unit/cli/test_cli_team.py': 1,
     'tests/integration/test_hierarchy_launcher_stop_ownership.py': 18,
     'tests/contract/test_mailbox_index_rollout.py': 5,
