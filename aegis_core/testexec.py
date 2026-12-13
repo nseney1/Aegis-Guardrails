@@ -314,12 +314,16 @@ def _inspect_junit(path: Path) -> Optional[_JunitReport]:
             return None
         flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
-        with os.fdopen(os.open(path, flags), "rb") as source:
-            opened = os.fstat(source.fileno())
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
-                return None
-            raw = source.read(_MAX_JUNIT_BYTES + 1)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                opened = os.fstat(fd)
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
+                    return None
+                raw = source.read(_MAX_JUNIT_BYTES + 1)
+        finally:
+            os.close(fd)
         if len(raw) > _MAX_JUNIT_BYTES:
             return None
         parser = ET.XMLPullParser(events=("start", "end"))
