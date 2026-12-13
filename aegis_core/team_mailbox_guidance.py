@@ -3,12 +3,10 @@
 The adapter supplies its renderer; validation order and storage stay with it.
 """
 
-from aegis_core.team_mailbox_primitives import MailboxRefusal, render_mailbox_refusal
+from aegis_core.team_mailbox_refusals import MAX_CHARS, NEXT_ACTIONS, error_result
 
 __all__ = ["MAX_CHARS", "NEXT_ACTIONS", "pinned_record_error", "error_result",
            "render_digest", "measured_refusal", "tool_specs"]
-
-MAX_CHARS = 60000
 
 _PINNED_MAILBOX_ERRORS = {
     "scope": ("E_AUTH", "scope"),
@@ -25,79 +23,8 @@ def pinned_record_error(codec, reason):
         return codec.CodecError(code, detail=detail)
     return None
 
-NEXT_ACTIONS = {
-    "binding": "refresh the connection from the current acknowledged endpoint binding",
-    "reference": "cite only records sent, received or delegated to this endpoint",
-    "cited_reference": "select fields without refs (e.g. body) or ask the sender to delegate the cited records",
-    "lock": "inspect <parent>/.records-store.lock and <store>/.publish.lock for abandoned reservations before retrying",
-    "mailbox_lock": "inspect the mailbox .write.lock before retrying",
-    "scope": "choose a permitted route and message role for this endpoint",
-    "identity": "restore the complete .root-id from a trusted backup; initialize a fresh root separately",
-    "attribution": "read the original code-published stub for this record",
-    "message_id": "choose a new message_id for this sender binding",
-}
-# Cursor advice is only for a later inbox row that does not fit. A single ordinary row,
-# a record view, a ref, an invalid option, and a history limit each name their own repair.
-DIGEST_PAGE_NEXT = ("reduce limit, keep after_message_id, and read an individually oversized "
-                    "ordinary message through the inbox path")
-DIGEST_INBOX_NEXT = "read the ordinary message through the inbox path"
 DIGEST_INBOX_RESTART_NEXT = ("restart mailbox_inbox from the start without after_message_id; "
                              "read oldest-first pages and follow their next_after cursors until the message is retrieved")
-DIGEST_VIEW_NEXT = ("request fewer refs, or narrow fields (for example body) or outline, "
-                    "or use mailbox_read_record with narrower fields")
-# The codec measures this envelope before any selected field, so a narrower
-# selector cannot satisfy it. The repair is a larger max_chars.
-DIGEST_VIEW_MINIMUM_NEXT = ("pass max_chars large enough for the record view, as an integer from 0 to "
-                            + str(MAX_CHARS))
-
-
-def error_result(error, *, tool, max_chars):
-    if isinstance(error, MailboxRefusal):
-        return render_mailbox_refusal(error, record=True)
-    publishing = tool == "mailbox_publish_record"
-    result = error.as_dict()
-    if error.code == "E_AUTH" and error.detail in NEXT_ACTIONS:
-        result["error"]["message"] = {
-            "binding": "endpoint binding refused", "reference": "record authorization refused",
-            "lock": "publication lock timed out", "scope": "mailbox route or role refused",
-            "mailbox_lock": "mailbox writer lock timed out",
-            "identity": "record root identity unavailable or invalid",
-            "attribution": "record attribution does not match mailbox message",
-            "message_id": "message_id belongs to another sender binding; choose a new message_id",
-            "cited_reference": "cited record access refused",
-        }[error.detail]
-        result["error"]["next_action"] = NEXT_ACTIONS[error.detail]
-    if tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_limit":
-        result["error"]["message"] = "invalid limit"
-        result["error"]["next_action"] = "pass limit as an integer from 1 to 100"
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_max_chars":
-        result["error"]["message"] = "invalid max_chars"
-        result["error"]["next_action"] = "pass max_chars as an integer from 0 to " + str(max_chars)
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_page":
-        result["error"]["message"] = "digest output limit exceeded"
-        result["error"]["next_action"] = DIGEST_PAGE_NEXT
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_inbox":
-        result["error"]["message"] = "digest output limit exceeded"
-        result["error"]["next_action"] = DIGEST_INBOX_NEXT
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_view":
-        result["error"]["message"] = "digest output limit exceeded"
-        result["error"]["next_action"] = DIGEST_VIEW_NEXT
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_view_minimum":
-        result["error"]["message"] = "digest output limit exceeded"
-        result["error"]["next_action"] = DIGEST_VIEW_MINIMUM_NEXT
-    elif tool == "mailbox_digest" and error.code == "E_LIMIT" and error.detail == "digest_floor":
-        result["error"]["message"] = "digest output limit exceeded"
-        result["error"]["next_action"] = ("pass max_chars large enough for the digest page, as an integer from 0 to "
-                                          + str(max_chars))
-    elif error.code == "E_LIMIT" and error.detail != "record" and (publishing or error.detail in ("grants", "history")):
-        message, action = {
-            "grants": ("record grant limit exceeded", "reduce delegated references or ask the owner to inspect the grant index"),
-            "history": ("mailbox history limit reached", "ask the owner to resolve the mailbox history limit"),
-        }.get(error.detail, ("record publication limit exceeded", "split the record or reduce its body or references"))
-        result["error"].update(message=message, next_action=action)
-    if tool == "mailbox_digest" and error.code == "E_LIMIT" and hasattr(error, "budget_advice"):
-        result["error"].update(error.budget_advice)
-    return result
 
 
 class _DigestSize:

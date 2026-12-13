@@ -536,6 +536,55 @@ def test_queue_parser_actionable_safe_categories(capsys, arguments, category, na
     assert "usage:" in capsys.readouterr().out
 
 
+def test_model_and_queue_parser_actions_share_refusal_type(capsys):
+    from aegis_cli.cli import _build_parser, _DefaultErrorPolicy
+    from aegis_cli.team import ModelArgumentError
+    from aegis_cli.team_queue import QueueArgumentError
+
+    model = ["team", "model", "--bindings", "bindings.json", "--policy", "policy.json",
+             "--history", "history.jsonl", "--task-kind", "T1", "--role-kind", "implementer",
+             "--subject", "writer"]
+    queue = ["team", "queue", "list"]
+    model_limit = model + ["--host-kind", "private-value" * 10]
+    queue_limit = queue + ["--capability", "private-value" * 5]
+    queue_invalid = queue + ["--view", "token=x\n"]
+
+    for argv in (model, model_limit):
+        assert main(argv) == 2
+        output = capsys.readouterr()
+        assert (output.out, output.err) == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+    for argv, category, name in ((queue_invalid, "invalid_value", "--view"),
+                                 (queue_limit, "limit_exceeded", "--capability")):
+        expected = {"category": category, "arguments": [name], "help_command": "aegis team queue list --help"}
+        code, payload = run(capsys, ".", *argv[2:])
+        assert code == 2 and payload["reason"] == "invalid_arguments"
+        assert payload["argument_error"] == expected
+        assert "private-value" not in json.dumps(payload) and "token=x" not in json.dumps(payload)
+    assert main(queue + ["--help"]) == 0
+    assert "--capability" in capsys.readouterr().out
+
+    from aegis_cli.base import ParserActionError
+
+    parser = _build_parser(error_policy=_DefaultErrorPolicy())
+    with pytest.raises(ParserActionError) as model_error:
+        parser.parse_args(model_limit)
+    assert type(model_error.value) is ModelArgumentError and model_error.value.args == ()
+    with pytest.raises(ParserActionError) as queue_error:
+        parser.parse_args(queue_limit)
+    assert type(queue_error.value) is QueueArgumentError and queue_error.value.args == ()
+    assert queue_error.value.details == {"category": "limit_exceeded", "arguments": ["--capability"],
+                                         "help_command": "aegis team queue list --help"}
+    assert capsys.readouterr() == ("", "")
+
+    assert issubclass(ParserActionError, ValueError)
+    assert not isinstance(ValueError(), ParserActionError)
+    with pytest.raises(SystemExit) as usage:
+        parser.parse_args(model)
+    assert usage.value.code == 2 and "--host-kind" in capsys.readouterr().err
+    assert parser.parse_args(model + ["--host-kind", "codex-cli"]).host_kinds == ["codex-cli"]
+    assert parser.parse_args(queue + ["--capability", "review"]).capabilities == ["review"]
+
+
 def test_queue_parser_without_invocation_policy_uses_fixed_help(capsys):
     from aegis_cli.cli import _build_parser
 

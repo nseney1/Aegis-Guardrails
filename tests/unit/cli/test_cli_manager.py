@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from aegis_core import manager
 from tests.helpers_manager import manager_root
 
 REPO = Path(__file__).resolve().parents[3]
@@ -119,3 +120,133 @@ def test_owner_reviews_and_activates_exact_policy_through_cli(manager_root):
                     "--revision", prepared["revision"], "--expect", "none", "--approval", str(approval_path))
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["policy_approval"] == "approved"
+
+
+def test_activation_handoff_rechecks_current_proposal(manager_root, monkeypatch, capsys):
+    from aegis_cli.cli import main
+    from tests.helpers_manager import approve, git, prepare
+
+    env = prepare(manager_root)
+    audit = env["store"] / "audit.jsonl"
+    config = ("--config", str(env["config"]), "--json")
+
+    def call(operation, *arguments, exit_code=0):
+        result = invoke(manager_root, operation, *config, *arguments)
+        assert result.returncode == exit_code, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def activation(expected, *arguments, revision=None, exit_code=0):
+        return call("activate", "--revision", revision or env["revision"], "--expect", expected,
+                    *arguments, exit_code=exit_code)
+
+    def sign(proposal):
+        path = manager_root / "approval.json"
+        path.write_text(json.dumps(approve(env, proposal)), encoding="utf-8")
+        return "--approval", str(path)
+
+    def scan():
+        return call("scan", "--action", "handoff", "--context", json.dumps(env["context"]))["decision_ref"]
+
+    def assert_hold(result, reason, next_action):
+        assert result["status"] == "hold"
+        assert result["reason"] == reason
+        assert result["next_action"] == next_action
+        assert {"approval_statement", "approval_digest", "required_trailer"}.isdisjoint(result)
+
+    initial = activation("none")
+    previous = activation("none", *sign(initial))["active_revision"]
+    before = audit.read_bytes()
+    ready = activation(previous)
+    assert activation(previous) == ready
+    assert call("status") == call("status")
+    assert audit.read_bytes() == before
+    stale = sign(ready)
+
+    read_candidate = manager.read_candidate
+    concurrent = []
+    concurrent_audit = []
+
+    def read_with_append(*args, **kwargs):
+        candidate = read_candidate(*args, **kwargs)
+        if not concurrent and kwargs.get("verify_membership") is False:
+            concurrent.append(scan())
+            concurrent_audit.append(audit.read_bytes())
+        return candidate
+
+    monkeypatch.setattr(manager, "read_candidate", read_with_append)
+    result = main(["workspace", "activate", *config, "--revision", env["revision"], "--expect", previous])
+    output = capsys.readouterr()
+    assert result == 1, (output.out, output.err)
+    race = json.loads(output.out)
+    assert_hold(race, "pending_decisions", "reconcile_pending_decisions_and_preview_again")
+    assert race["pending_decisions"] == concurrent
+
+    pending = audit.read_bytes()
+    assert [pending] == concurrent_audit
+    refusal = activation(previous, exit_code=1)
+    assert_hold(refusal, "pending_decisions", "reconcile_pending_decisions_and_preview_again")
+    assert refusal["pending_decisions"] == concurrent
+    assert call("status")["pending_decisions"] == concurrent
+    assert_hold(activation(previous, *stale, exit_code=1), "pending_decisions",
+                "reconcile_pending_decisions_and_preview_again")
+    assert audit.read_bytes() == pending
+
+    call("report", "--decision", concurrent[0], "--rules", "manager-handoff", "--outcome", "partial",
+         "--idempotency-key", "record-handoff")
+    reconciled = audit.read_bytes()
+    status = call("status")
+    assert status["pending_decisions"] == []
+    assert status["audit_head"] != ready["approval_statement"]["expected_audit_head"]
+    refusal = activation(previous, *stale, exit_code=1)
+    assert_hold(refusal, "approval_mismatch", "regenerate_activation_proposal")
+    assert refusal["changed"] == {"expected_audit_head": status["audit_head"]}
+    assert audit.read_bytes() == reconciled
+
+    fresh = activation(previous)
+    assert fresh["approval_statement"]["expected_audit_head"] == status["audit_head"]
+    packet = sign(fresh)
+    git(env["control"], "commit", "--allow-empty", "-qm", "revised control")
+    revised = git(env["control"], "rev-parse", "HEAD")
+    refusal = activation(previous, *packet, revision=revised, exit_code=1)
+    assert_hold(refusal, "approval_mismatch", "regenerate_activation_proposal")
+    assert refusal["changed"] == {"control_commit": revised}
+    assert audit.read_bytes() == reconciled
+
+    member = env["member"]
+    original = member.rename(manager_root / "original-member")
+    member.mkdir()
+    git(member, "init", "-q")
+    git(member, "commit", "--allow-empty", "-qm", "replacement")
+    refusal = activation(previous, *packet, exit_code=1)
+    assert_hold(refusal, "approval_mismatch", "regenerate_activation_proposal")
+    replaced = activation(previous)
+    bindings_digest = replaced["approval_statement"]["membership_bindings_digest"]
+    assert bindings_digest != fresh["approval_statement"]["membership_bindings_digest"]
+    assert refusal["changed"] == {"membership_bindings_digest": bindings_digest}
+    member.rename(manager_root / "replacement-member")
+    original.rename(member)
+    assert audit.read_bytes() == reconciled
+
+    malformed = manager_root / "invalid-approval.json"
+    malformed.write_text('{"untrusted-marker": 1, "untrusted-marker": 2}', encoding="utf-8")
+    invalid = activation(previous, "--approval", str(malformed), exit_code=1)
+    assert_hold(invalid, "invalid_approval", "resolve_refusal_and_preview_again")
+    assert "untrusted-marker" not in json.dumps(invalid)
+    assert audit.read_bytes() == reconciled
+
+    audit.write_bytes(reconciled + b"invalid audit record\n")
+    unreadable = audit.read_bytes()
+    for arguments in ((), packet):
+        refusal = activation(previous, *arguments, exit_code=1)
+        assert_hold(refusal, "audit_corrupt", "resolve_refusal_and_preview_again")
+    unreadable_status = invoke(manager_root, "status", *config)
+    assert unreadable_status.returncode == 1
+    assert unreadable_status.stdout == ""
+    assert unreadable_status.stderr.strip() == "Error: audit_corrupt"
+    assert audit.read_bytes() == unreadable
+    audit.write_bytes(reconciled)
+    assert call("status") == status
+    assert activation(previous) == fresh
+    applied = activation(previous, *packet)
+    assert applied["status"] == "activated"
+    assert call("status")["active_revision"] == applied["active_revision"]

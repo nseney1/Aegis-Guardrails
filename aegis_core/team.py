@@ -46,6 +46,7 @@ from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.errors import AegisError, AegisValidationError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
+from aegis_core.team_lease_branch_read import read_branch_ref
 from aegis_core.team_lease_cas import compare_and_swap as _cas
 from aegis_core.team_metrics import TeamUsageError, event_counts, merge_metrics, repository_root
 from aegis_core.team_paths import glob_problem
@@ -763,15 +764,23 @@ def transfer(root: Any, lane: str, expect: str, owner: str, role: Optional[str] 
     try:
         with team_lease_lock.transfer_exclusion(repo, timeout=_TRANSFER_LOCK_TIMEOUT_S) as (repo, cleanup):
             current = _expected(repo, read_leases(repo), lane, expect)
-            tip = branch_tip(repo, current.branch)
-            if current.expired(_now(now)):
-                raise LeaseRefused(
-                    f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead",
-                    "expired", lane, current=current.oid, lease=current)
+            def require_live():
+                if current.expired(_now(now)):
+                    message = f"expired: lane {lane}'s lease expired at {utc_stamp(current.expires_at)}; claim or renew it instead"
+                    raise LeaseRefused(message, "expired", lane, current=current.oid, lease=current) from None
+            def read_live_tip() -> Optional[str]:
+                try:
+                    return branch_tip(repo, current.branch)
+                finally:
+                    require_live()
+
+            require_live()
+            tip = read_live_tip()
             branch_changed = LeaseRefused("branch_changed", "branch_changed", display_lane,
                                           next_action="Reconcile the recorded branch before retrying the transfer.")
-            if branch_tip(repo, current.branch) != tip:
+            if read_live_tip() != tip:
                 raise branch_changed
+            require_live()
             landed, holder, lease = _write(repo, lane, role or current.role, owner, current.claim_id,
                                            current.gen + 1, current.branch, current.path_set, current.ts,
                                            current.ttl_s, expect)
@@ -901,13 +910,7 @@ def branch_tip(root: Any, branch: Optional[str]) -> Optional[str]:
     ref = _lease_branch_ref(branch) if _check_branch(branch) is not None else None
     if ref is None:
         return None
-    try:
-        with gitsafe.custody(scratch=Path(root).absolute().anchor, stdout_limit=MAX_LEASE_BYTES):
-            return gitsafe.read_ref(root, ref)
-    except gitsafe.RefNameError:
-        return None
-    except gitsafe.GitError:
-        raise gitsafe.GitError("branch evidence unavailable", code="git_failed") from None
+    return read_branch_ref(root, ref, limit=MAX_LEASE_BYTES)
 
 
 def _liveness_lease(root: Path, lane: str, oid: str) -> Lease:

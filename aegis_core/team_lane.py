@@ -1,4 +1,4 @@
-"""Read-only join of stable lane identity, the current queue item, and the observed lease.
+"""Read-only lane observations and writer briefs bound to admitted claims.
 
 Values from the queue, policy file, and lease records are untrusted. A refusal
 or a successful read leaves queue bytes and lease refs unchanged. Displayed
@@ -13,13 +13,14 @@ import re
 import stat
 import time
 
-from aegis_core import gitsafe, primitives, storage, team, team_queue
+from aegis_core import gitsafe, primitives, storage, team, team_lane_brief, team_profile, team_queue
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage_confined import ConfinedFile
 
 __all__ = [
     "MAX_LANES",
     "MAX_TEXT",
+    "brief",
     "descriptor_supported",
     "display_field",
     "list_lanes",
@@ -34,18 +35,21 @@ _LINE_BREAKS = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _OID = re.compile(r"[0-9a-f]{40}\Z|[0-9a-f]{64}\Z")
 _ORDINARY_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,!_/@()-]*")
 _CREDENTIAL_CONTEXT = re.compile(
-    r"(?:basic|bearer|digest|negotiate|password|passwd|pwd|secret|token|credential|"
-    r"authorization|auth|(?:api|access|private|client)[ _-]*key)(?![A-Za-z0-9])",
+    r"(?:basic|bearer|digest|negotiate|ntlm|dpop|oauth2|gnap|hoba|aws4-hmac-sha256|"
+    r"scram-sha-(?:1|256|512)|password|passwd|pwd|passphrase|secret|token|credential|"
+    r"authorization|auth|(?:api|access|private|client|shared|signing|session|master)"
+    r"[ _-]*key(?:lite)?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-# These markers from the shared tail grammar permit empty tails. Search for
-# their fixed prefixes anywhere. The context check covers schemes and key words,
-# and the label grammar excludes the punctuation required by URL and keyed forms.
+# Search for fixed provider prefixes anywhere, including when the tail is empty.
 _PARTIAL_CREDENTIAL = re.compile(
-    r"eyJ|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|ghp_|gho_|ghu_|ghs_|ghr_|"
-    r"github_pat_|glpat-|sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|sk-|"
-    r"AIza|xoxa-|xoxb-|xoxp-|xoxr-|xoxs-|npm_|pypi-|-----BEGIN",
+    r"eyJ|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|ABIA|ghp_|gho_|ghu_|ghs_|ghr_|"
+    r"github_pat_|glpat-|gldt-|glrt-|glsoat-|gloas-|"
+    r"sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|sk-|"
+    r"AIza|xoxa-|xoxb-|xoxc-|xoxd-|xoxe-|xoxp-|xoxr-|xoxs-|xapp-|npm_|pypi-|"
+    r"shpat_|shpca_|shppa_|shpss_|dop_v1_|doo_v1_|dor_v1_|-----BEGIN",
 )
+_DOTTED_CREDENTIAL = re.compile(r"SG\.|hv[sbr]\.")
 _POLICY_PARTS = tuple(team.TEAM_FILE.split("/"))
 _LANE_REF_PARTS = tuple(team.LANES_REF.split("/"))
 _REF_FORMAT = "--format=%(refname)%00%(objectname)%00%(symref)"
@@ -73,7 +77,19 @@ _NEXT = {
     "workspace_mismatch": "Select the physical Git worktree root and retry.",
     "evidence_changed": "Retry after the lane assignment stops changing.",
     "unclaim_recovery_required": "Run aegis team queue list for unclaim recovery instructions before retrying.",
+    "claim_mismatch": "Read the current admitted claim and confirm its revision and lane.",
+    "profile_unavailable": "Check the current team profile and its writer gates.",
+    "invalid_writer_round": "Supply a complete authorized writer round record.",
+    "round_mismatch": "Use the round authorized for the current claim and its identified prior round.",
+    "pending_disposition": "Record the current finding disposition before preparing the writer brief.",
+    "brief_scope_mismatch": "Reconcile the round's exact writes with the admitted claim and reserved paths.",
+    "invalid_brief_selector": "Use distinct workspace-relative test selectors with valid file and node names.",
+    "brief_selector_unavailable": "Restore the declared test path in the workspace before rendering.",
+    "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
+    "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
 }
+_REFTABLE_NEXT = "Use aegis team lane status <lane> to inspect a known lane."
+_REF_STORAGE_NEXT = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
 _sanitize = primitives.sanitize_display
 _read_assignments = team_queue.read_assignments
 _read_lease_object = gitsafe.read_object
@@ -82,10 +98,11 @@ _read_lease_object = gitsafe.read_object
 class LaneRefusal(ValueError):
     """Fixed reason code. The message is the code, never caller input."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, next_action=None):
         if type(reason) is not str or reason not in _NEXT:
             reason = "invalid_arguments"
         self.reason = reason
+        self.next_action = next_action
         super().__init__(reason)
 
 
@@ -117,6 +134,7 @@ def _ordinary_label(value):
     return not value or (_ORDINARY_LABEL.fullmatch(value) is not None
                          and _CREDENTIAL_CONTEXT.search(value) is None
                          and _PARTIAL_CREDENTIAL.search(value) is None
+                         and _DOTTED_CREDENTIAL.search(value) is None
                          and redact_command_secrets(value) == value)
 
 
@@ -157,6 +175,19 @@ def _lane_name(lane):
     return lane
 
 
+def _non_root_artifact(artifact_root):
+    """A well-formed artifact root whose anchor is not one slash."""
+    if isinstance(artifact_root, Path):
+        spelling = str(artifact_root)
+    elif type(artifact_root) is str:
+        spelling = artifact_root
+    else:
+        return False
+    if not team_queue.valid_workspace_spelling(spelling):
+        return False
+    return Path(spelling).anchor != "/" or spelling.startswith("//")
+
+
 def _workspace(root):
     if isinstance(root, Path):
         spelling = str(root)
@@ -187,12 +218,13 @@ def _lane_envelope(verb, moment):
     return payload
 
 
-def _refused(verb, moment, reason):
+def _refused(verb, moment, reason, *, next_action=None):
     if type(reason) is not str or reason not in _NEXT:
         reason = "invalid_arguments"
     payload = _lane_envelope(verb, moment)
     payload.update(
-        refused=True, status="refused", reason=reason, next_action=_NEXT[reason],
+        refused=True, status="refused", reason=reason,
+        next_action=_NEXT[reason] if next_action is None else next_action,
         exit_code=2 if reason == "invalid_arguments" else 1)
     return payload
 
@@ -215,7 +247,7 @@ def _run(verb, root, lane, now):
         path, lane_name = _inputs(verb, root, lane)
         policy_state, withheld_count, rows = _observe(path, moment, lane_name)
     except LaneRefusal as refusal:
-        return _refused(verb, moment, refusal.reason)
+        return _refused(verb, moment, refusal.reason, next_action=refusal.next_action)
     if verb == "status" and not rows:
         return _refused(verb, moment, "lane_absent")
     return _accepted(verb, moment, policy_state, withheld_count, rows)
@@ -309,9 +341,11 @@ def _require_files_ref_storage(path):
             path, ["config", "--local", "--no-includes", "--null", "--default", "files",
                    "--get", "extensions.refStorage"], 64, require_quiet=True)
     except (gitsafe.GitError, OSError, ValueError, RuntimeError):
-        raise LaneRefusal("queue_io_unavailable") from None
-    if raw != b"files\x00":
-        raise LaneRefusal("queue_io_unavailable")
+        raise LaneRefusal("queue_io_unavailable", next_action=_REF_STORAGE_NEXT) from None
+    if raw == b"files\x00":
+        return
+    next_action = _REFTABLE_NEXT if raw == b"reftable\x00" else _REF_STORAGE_NEXT
+    raise LaneRefusal("queue_io_unavailable", next_action=next_action)
 
 
 def _reject_exact_symbolic_ref(path, ref):
@@ -642,3 +676,79 @@ def _observe(path, moment, lane):
         return policy_state, 0, rows
     names, held = _collect(configured, found, groups)
     return policy_state, len(held), _rows(names, configured, groups, found, moment)
+
+
+def _live_brief_claim(root, lane, revision, moment):
+    observed = team_queue.list(root, now=moment)
+    if observed["refused"]:
+        reason = observed["reason"]
+        raise LaneRefusal(reason if reason in _QUEUE_REASONS else "queue_io_unavailable")
+    matches = [row for row in observed["items"] if row["lane"] == lane and row["state"] == "claimed"]
+    if len(matches) != 1 or matches[0]["revision"] != revision or not matches[0]["conditions_met"]:
+        raise LaneRefusal("claim_mismatch")
+    return matches[0]
+
+
+def _brief_policy(root):
+    try:
+        return team_profile.load(root)["profile"]["policy"]
+    except team_profile.ProfileError:
+        raise LaneRefusal("profile_unavailable") from None
+
+
+def _verify_brief_directory(path, parts, observed):
+    try:
+        _verify_ref_directory(path, parts, _ref_directory_stamp(observed))
+    except LaneRefusal as error:
+        raise team_lane_brief.BriefRefusal(error.reason) from None
+
+
+@gitsafe.scrubbed()
+def _compose_brief(root, lane, revision, number, base, round_path, round_sha256, moment):
+    with storage.confined_file(root, (".git",)) as directory:
+        identity = _workspace_identity(root, directory)
+        _verify_worktree(root)
+        _verify_root(root, identity)
+        claim = _live_brief_claim(root, lane, revision, moment)
+        policy = _brief_policy(root)
+        fields = team_lane_brief.compose(root, claim, policy, workspace_identity=identity[0],
+                                        number=number, base=base, round_path=round_path,
+                                        round_sha256=round_sha256, verify_directory=_verify_brief_directory)
+        if claim != _live_brief_claim(root, lane, revision, moment) or policy != _brief_policy(root):
+            raise LaneRefusal("evidence_changed")
+        _verify_root(root, identity)
+    return fields
+
+
+def brief(root, lane, *, claim_revision, writer_round, artifact_root, round_path, round_sha256, now=None):
+    """Render the coordinator-selected round without publishing files or running a host.
+
+    The caller supplies single-root workspace and artifact paths and the current
+    authorization (round number and digest). The digest covers the closed JSON
+    round record, including its claim identity, exact writes, selectors, citations,
+    disposition and handoff. Body and optional prior references carry their own
+    digests and are confined to the workspace or artifact root they name.
+    """
+    moment = 0
+    try:
+        moment = _clock(now)
+        path, lane_name = _inputs("status", root, lane)
+        if _non_root_artifact(artifact_root):
+            raise LaneRefusal("invalid_writer_round")
+        base = _workspace(artifact_root)
+        if not (team_queue.valid_revision(claim_revision) and team_queue.valid_revision(round_sha256)
+                and type(writer_round) is int and 1 <= writer_round <= 1000000):
+            raise LaneRefusal("invalid_arguments")
+        root_text = root if type(root) is str else str(root)
+        base_text = artifact_root if type(artifact_root) is str else str(artifact_root)
+        if path.anchor != "/" or base.anchor != "/" or root_text.startswith("//") or base_text.startswith("//"):
+            raise LaneRefusal("invalid_writer_round")
+        fields = _compose_brief(path, lane_name, claim_revision, writer_round, base, round_path, round_sha256, moment)
+    except team_lane_brief.ArtifactRefusal as error:
+        return {**_refused("brief", moment, error.reason), "artifact_base": error.base}
+    except (LaneRefusal, team_lane_brief.BriefRefusal) as error:
+        return _refused("brief", moment, error.reason)
+    except (storage.ConfinedFileError, OSError, gitsafe.GitError):
+        return _refused("brief", moment, "workspace_mismatch")
+    payload = _lane_envelope("brief", moment)
+    return {**payload, "refused": False, "status": "done", "exit_code": 0, **fields}

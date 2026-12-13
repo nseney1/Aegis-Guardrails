@@ -19,7 +19,7 @@ from aegis_core import gitsafe, pathlookup, storage_confined, team_git
 from aegis_core import team_jobs_source as source_module
 from aegis_core.pathlookup_gitcache import bound_ordinary_root
 from conftest import symlink_or_skip
-from tests.helpers_team_git import git
+from tests.helpers_team_git import owned_git as git
 from tools import hierarchy_jobs as legacy
 
 
@@ -33,7 +33,10 @@ def make_store(path):
 def repo(tmp_path):
     if shutil.which("git") is None:
         pytest.skip("needs Git")
-    path = tmp_path.resolve() / "repo"
+    return build_job_source_repo(tmp_path.resolve() / "repo")
+
+
+def build_job_source_repo(path):
     path.mkdir()
     git(path, "init", "-q")
     (path / "dir").mkdir()

@@ -7,6 +7,7 @@ import stat
 import pytest
 
 from aegis_core import migrate
+from tests.conftest import symlink_or_skip
 
 
 def test_a_modern_workspace_needs_no_conversion(tmp_path):
@@ -39,7 +40,7 @@ def test_a_symlinked_workspace_is_refused_without_reading_it(tmp_path):
     outside.mkdir()
     root = tmp_path / "repo"
     root.mkdir()
-    (root / ".aegis").symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(outside, root / ".aegis", target_is_directory=True)
     planned = migrate.plan(root)
     assert planned.refusal == ".aegis is a symlink; aegis migrate reads and writes only inside the workspace"
     assert list(outside.iterdir()) == []
@@ -177,7 +178,6 @@ def test_a_noncanonical_directory_moves_by_declared_type(tmp_path):
 
 def test_a_linked_rule_is_reported_without_blocking_a_ledger_merge(tmp_path):
     from tests import helpers_humangate as hg
-    from tests.conftest import symlink_or_skip
 
     repo = hg.make_repo(tmp_path)
     outside = tmp_path / "outside.md"
@@ -344,8 +344,6 @@ def test_a_rule_with_a_bom_keeps_it(tmp_path: Path):
 
 @pytest.mark.parametrize("entry", ["state", "config.json"])
 def test_v4_state_and_config_links_are_refused(tmp_path, entry):
-    from tests.conftest import symlink_or_skip
-
     outside = tmp_path / "outside"
     outside.mkdir()
     aegis = tmp_path / "repo/.aegis"
@@ -414,8 +412,6 @@ def test_strip_only_apply_does_not_touch_the_shared_ledger(tmp_path):
 
 
 def test_a_state_entry_link_refuses_a_nothing_pending_plan(tmp_path):
-    from tests.conftest import symlink_or_skip
-
     state = tmp_path / "repo/.aegis/state"
     state.mkdir(parents=True)
     victim = tmp_path / "outside"

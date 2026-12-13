@@ -2192,6 +2192,7 @@ def _ban_identity(key):
 # Each group lists zero-based occurrences of identical syntax within its lexical scope.
 # Registrations certify today's otherwise unprovable uses, never a wildcard.
 PROOF_REGISTRATION_GROUPS = {
+    ('tests/unit/core/test_scan.py', 'isolated_scan_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'The fixture points HOME and USERPROFILE at its test-owned temporary home so user slot overrides cannot change the scan profile comparisons. Pytest restores both variables at teardown.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.setattr', 'callable', 'self.patcher.setattr', False):
         ((0,), 'This direct method call uses the public MonkeyPatch object supplied by owned_module_patch; _check_target restricts the target to an import-baseline governed module and successful strict replacements are individually recorded for the live context.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.delattr', 'callable', 'self.patcher.delattr', False):
@@ -8067,6 +8068,7 @@ def test_ruling_additional_allowed_fixture_and_dictionary_shapes(source):
 # Initial shared-module baseline re-measured at tip b11638bf, before RF-11b lands.
 # After landing, reductions require lowering the recorded value.
 PROCESS_PATCH_LIMITS = {
+    'tests/unit/mcp/test_mcp_manager.py': 3,
     'tests/unit/cli/test_cli_team.py': 1,
     'tests/integration/test_hierarchy_launcher_stop_ownership.py': 18,
     'tests/contract/test_mailbox_index_rollout.py': 5,

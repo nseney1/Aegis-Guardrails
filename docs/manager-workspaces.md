@@ -86,15 +86,29 @@ Request an activation proposal without an approval packet:
   --revision FULL_CONTROL_COMMIT --expect none --json
 ```
 
-`--expect none` is the initial expected state. Later transitions use the current
-`status.active_revision` value, which is an activation digest rather than a Git
-commit. The proposal contains the exact `approval_statement`, `approval_digest`
-and `required_trailer`; it activates nothing. The statement schema is
-`aegis.manager-activation/v1` and binds workspace/configuration identity, control
-commit, policy/membership blob digests, runtime membership bindings, previous
-activation, audit head and pending-decision digest. Any new audit event or relevant
-binding change invalidates the proposed expected state. Resolve pending decisions
-before changing revisions.
+`--expect none` is the initial expected state. Later transitions use the
+activation digest in `status.active_revision`. A ready proposal contains
+`approval_statement`, `approval_digest` and `required_trailer`. The statement
+schema is `aegis.manager-activation/v1` and binds workspace/configuration
+identity, the exact control commit, policy and membership blob digests, runtime
+membership bindings, previous activation, audit head and pending-decision digest.
+
+Activation preview and apply return exit code 1 and a JSON `hold` when review
+or activation cannot proceed. If `pending_decisions` lists references, reconcile
+each decision with `workspace report`, then preview again. If a governing read
+fails, address the reported `reason` and retry the preview. Holds omit signing
+material. Fix an `invalid_approval` packet using the reviewed statement and
+resolve `git_unavailable` before previewing again. On `activation_io_error`,
+inspect read-only `workspace status` before retrying to determine whether
+activation was recorded.
+
+Before signing, preview again using the intended control commit and current
+`status.active_revision`. Compare the complete `approval_statement` and
+`approval_digest` with the proposal you reviewed. A new audit event, different
+control commit or changed runtime binding invalidates the saved proposal. When
+the command can compare revisions, `changed` shows their current values, such as
+`expected_audit_head` after a report. Discard an obsolete proposal and any
+approval packet made from it. Review the newly generated proposal before signing.
 
 The owner reviews that statement and makes an SSH-signed empty Git commit in the
 control repository. Its message contains exactly one trailer:
@@ -114,6 +128,10 @@ approval commit ID. The service verifies that signature against the pinned publi
   --revision FULL_CONTROL_COMMIT --expect none \
   --approval /absolute/private/owner-approval.json --json
 ```
+
+Apply checks the signed statement against the current governing inputs inside
+the audit transaction. On `approval_mismatch`, `stale_activation` or
+`stale_proposal`, follow the hold's `next_action` and review a fresh proposal.
 
 Owner signatures bind the local runtime membership identities. Replaced worktree,
 Git-directory or common-directory identities require review and renewed approval.
@@ -192,7 +210,17 @@ surface. Call `aegis_list_rules` to inspect the active policy and check the inte
 1. Call `aegis_scan` before deciding. For a compound decision, send one scan for
    each action and inspect all of the returned matches. Retain each
    `decision_ref`, action, served rule revisions, `policy_digest` and
-   `membership_digest` together.
+   `membership_digest` together. Without `serve`, `aegis_scan` returns the full
+   rule objects unchanged. To shrink repeated scan answers, pass an optional
+   `serve` object with `why: false` (cuts each rule's text before its first
+   `" Why: "` marker; rules without that marker stay unchanged) and/or
+   `known_policy_digest` (a 64-character lowercase hex digest; when it equals
+   the active `policy_digest`, each served rule is returned as `{"id",
+   "revision"}` only, and otherwise falls back to full or why-omitted rules).
+   When `serve` is supplied, the answer includes `"serve": {"why": <bool>,
+   "rules": "full" | "ids"}` so a client never mistakes an id-only list for an
+   empty policy; the audit store still records the full served rules, and the
+   client must still retain the served rule revisions for its report.
 2. Stop and seek review when policy activation is missing (`policy_not_active`),
    the subject is unknown or unavailable (`unauthorized_membership` or
    `membership_unavailable`), or a scan unexpectedly returns no rules. A
