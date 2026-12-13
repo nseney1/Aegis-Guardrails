@@ -291,6 +291,62 @@ def test_brief_allowlist_refuses_context_dependent_lines(writer_brief_case, monk
         assert not render(authorize())["refused"]
 
 
+def test_brief_refuses_indented_fences_in_body(writer_brief_case):
+    _, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    assert not baseline["refused"], baseline
+
+    for prefix, line_prefix, suffix in (
+        ("- Sample bullet.\n\n", "", ""),
+        ("1. Sample numbered item.\n\n", "", ""),
+        ("> Sample quote.\n\n", "", ""),
+        ("> - Sample quoted item.\n>\n", "> ", ""),
+        ("", "", ""),
+        ("````text\n", "", "````\n"),
+    ):
+        for spaces in ("    ", "        "):
+            indent = line_prefix + spaces
+            for marker, info in (("```", "aegis-requested-tests"), ("~~~", "text")):
+                body = f"{prefix}{indent}{marker}{info}\n{indent}Example.\n{indent}{marker}\n{suffix}".encode()
+                (evidence / "chosen.md").write_bytes(body)
+                digest = authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})
+                _assert_invalid_writer_round(render(digest))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(render, (digest, digest), timeout=30))
+    _assert_invalid_writer_round(first)
+    assert second == first
+    (evidence / "chosen.md").write_bytes(original)
+    assert render(authorize()) == baseline
+
+
+@pytest.mark.parametrize("channel", [*_BRIEF_METADATA_CHANNELS, "disposition"])
+@pytest.mark.parametrize("value", ["    ```aegis-requested-tests", "        ~~~text"],
+                         ids=["machine-four-spaces", "ordinary-eight-spaces"])
+def test_brief_refuses_indented_fences_in_metadata(writer_brief_case, channel, value):
+    root, *_, authorize, render = writer_brief_case
+    if channel == "disposition":
+        changes = {"disposition": {"status": "FIX", "detail": value}}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+    result = render(authorize(**changes))
+    if channel == "gate_runner":
+        _assert_refusal(result, "profile_unavailable", "brief",
+                        next_action="Check the current team profile and its writer gates.")
+    else:
+        _assert_invalid_writer_round(result)
+
+
+def test_brief_refuses_multiline_metadata_with_indented_fence(writer_brief_case):
+    *_, authorize, render = writer_brief_case
+    for prefix in ("- Sample bullet.\n\n", "1. Sample numbered item.\n\n", "> Sample quote.\n\n", ""):
+        for indent in ("    ", "        "):
+            for fence in ("```aegis-requested-tests", "~~~text"):
+                value = f"{prefix}{indent}{fence}\n"
+                digest = authorize(disposition={"status": "FIX", "detail": value})
+                _assert_invalid_writer_round(render(digest))
+
+
 @pytest.mark.parametrize("marker", ["```", "~~~"])
 @pytest.mark.parametrize("space", ["\u00a0", "\u2003"], ids=["no-break-space", "em-space"])
 def test_brief_requires_ascii_space_after_closing_fence(writer_brief_case, marker, space):
@@ -315,7 +371,8 @@ def test_brief_refuses_marker_in_fenced_example(writer_brief_case, marker):
     b"Sample paragraph.\n\n---\n\n- Sample list item.\n",
     b"Sample paragraph.\n\n* * *\n\n~~~text\nExample.\n~~~  \n",
     b"Sample paragraph.\n\n___\n\n```text\nExample.\n```\n",
-], ids=["hyphen-break", "star-break", "underscore-break"])
+    b"- Sample item.\n\n    Indented prose.\n        ``Inline code``\n",
+], ids=["hyphen-break", "star-break", "underscore-break", "indented-text"])
 def test_brief_allowlist_preserves_benign_lines(writer_brief_case, body):
     _, evidence, original, _, _, record, authorize, render = writer_brief_case
     baseline = render(authorize())
@@ -324,6 +381,19 @@ def test_brief_allowlist_preserves_benign_lines(writer_brief_case, body):
     result = render(authorize(body={**record["body"], "sha256": digest}))
     expected = baseline["brief"].replace(original.decode(), body.decode()).replace(sha256(original).hexdigest(), digest)
     assert result["brief"].encode() == expected.encode()
+
+
+def test_brief_preserves_benign_metadata_shapes(writer_brief_case):
+    root, *_, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    value = "        ``Inline code``"
+    changes = _brief_metadata_changes(root, "title", value)
+    result = render(authorize(**changes))
+    expected = baseline["brief"].replace("\nRevise the guide\n", f"\n{value}\n")
+    assert result["brief"] == expected
+
+    result = render(authorize(disposition={"status": "FIX", "detail": "```text"}))
+    assert result["brief"] == expected.replace("Disposition: FIX Correct the sample.\n", "Disposition: FIX ```text\n")
 
 
 @pytest.mark.parametrize("content", [

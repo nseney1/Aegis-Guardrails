@@ -44,6 +44,13 @@ def _fresh_cache():
     RULE_CACHE.invalidate()
 
 
+@pytest.fixture
+def isolated_scan_home(fake_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep user slot overrides out of scan profile comparisons."""
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+
 def _names(result: dict) -> list:
     return [r["name"] for r in result["relevant_rules"]]
 
@@ -197,6 +204,7 @@ def test_simulation_refuses_oversized_size_only_inventory_before_selection(tmp_p
             "oversized": "not evaluated: scan inputs over limit"}
 
 
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_simulation_names_only_omitted_builtin_profiles_on_retry_and_concurrently(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import json
@@ -497,6 +505,7 @@ def _partial_cold_budget(select, arguments, root):
 @pytest.mark.parametrize("file_count", [1, 3])
 @pytest.mark.parametrize("all_profiles", [False, True])
 @pytest.mark.parametrize("budget_case", ["omitted", "partial", "selected"])
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_cold_simulation_selects_each_file_and_reads_fitness_once(
         tmp_path, monkeypatch, file_count, all_profiles, budget_case):
     import json
@@ -1275,6 +1284,7 @@ def test_cold_draft_at_fitness_zero_loses_to_higher_ranked_rules(tmp_path, monke
     assert all("m-cold" not in ids for ids in asked)
 
 
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_cold_draft_names_omitted_profiles(tmp_path):
     import json
     from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
