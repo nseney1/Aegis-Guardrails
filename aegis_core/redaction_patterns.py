@@ -5,6 +5,7 @@ One owner for display and persistence matching; adapters import the redaction fa
 from __future__ import annotations
 
 import bisect
+from enum import Enum
 from functools import lru_cache
 import re
 import sys
@@ -12,7 +13,10 @@ import sys
 __all__ = [
     "CANDIDATE_TOKEN_RE",
     "CONTROL_RE",
+    "CREDENTIAL_RULES",
+    "CredentialFamily",
     "bound_redaction_spans",
+    "display_credential_pattern",
     "HEX_UUID_RE",
     "HIGH_ENTROPY_MASK",
     "PEM_TAIL",
@@ -35,41 +39,81 @@ PEM_TAIL = r"-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----"
 _KEYS = ("(?:password|passwd|pwd|secret|token|api_?key|access_?key|private_?key|client_?secret|credential|"
          "authorization|auth(?![A-Za-z]))")
 _SCHEMES = "(?:basic|digest|token|negotiate)"
-_URL_USERINFO = re.compile(
+_ASSIGNMENT_PREFIX = _NB + "[A-Za-z0-9_]{0,32}"
+URL_USERINFO_RE = re.compile(
     "(?i)((?:" + _NB + "[a-z][a-z0-9+.-]{0,31})?://[^\\s:/@]{1,128}:)[^\\s@/]{1,512}@")
-URL_USERINFO_RE = _URL_USERINFO
+
+
+class CredentialFamily(Enum):
+    PEM = "pem"
+    URL_USERINFO = "url_userinfo"
+    TOKEN = "token"
+    BEARER = "bearer"
+    ASSIGNMENT = "assignment"
+    PROSE = "prose"
+
+
+def _build_credential_rules(rows):
+    """Validate the static grammar and compile its ordered, named rows."""
+    families, patterns, rules = set(), set(), []
+    for family, source, hook, text in rows:
+        if not isinstance(family, CredentialFamily):
+            raise ValueError("unknown_credential_family")
+        pattern = re.compile(source)
+        if pattern in patterns:
+            raise ValueError("duplicate_credential_pattern")
+        patterns.add(pattern)
+        families.add(family)
+        rules.append((family, pattern, hook, text))
+    if families != set(CredentialFamily):
+        raise ValueError("missing_credential_family")
+    return tuple(rules)
+
+
+def display_credential_pattern(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """Relax adjacency for a detector that can search at every offset."""
+    # The assignment key's optional prefix can be empty at the matching offset.
+    # Dropping it avoids retrying the alternation at up to 33 prefix lengths.
+    source = pattern.pattern.replace(_ASSIGNMENT_PREFIX, "").replace(_NB, "")
+    return pattern if source == pattern.pattern else re.compile(source, pattern.flags)
+
+
 # Built by concatenation, never as an rf-string: f-string formatting turns a {4,} quantifier
 # into the tuple "(4,)". Token quantifiers are bounded; PEM consumes once to its END or EOF.
+CREDENTIAL_RULES = _build_credential_rules((
+    # Only the BEGIN label's own END closes a key; otherwise the suffix stays untrusted. EOF matches,
+    # so repeated BEGIN markers cannot retry scans over the same unterminated body.
+    (CredentialFamily.PEM, _PEM_HEAD + r"[\s\S]*?(?:-----END (?P=pem_label)-----|\Z)",
+     "[REDACTED_PEM]", "[REDACTED_PEM]"),
+    # The scheme is optional because Tier A blocks a bare "://user:<password>@host" too.
+    (CredentialFamily.URL_USERINFO, URL_USERINFO_RE, r"\1[REDACTED]@", r"\1[REDACTED]@"),
+    (CredentialFamily.TOKEN, _NB + r"eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{4,1024}\.[A-Za-z0-9_-]{4,512}",
+     "[REDACTED_JWT]", "[REDACTED_JWT]"),
+    (CredentialFamily.TOKEN, _NB + "AKIA[0-9A-Z]{16}", "AKIA_REDACTED", "[REDACTED_AWS]"),
+    (CredentialFamily.TOKEN, _NB + "ASIA[0-9A-Z]{16}", "ASIA_REDACTED", "[REDACTED_AWS]"),
+    (CredentialFamily.TOKEN, _NB + "(?:AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}",
+     "[REDACTED_AWS]", "[REDACTED_AWS]"),
+    (CredentialFamily.TOKEN, _NB + "ghp_[A-Za-z0-9]{20,255}", "ghp_REDACTED", "[REDACTED_VCS_TOKEN]"),
+    (CredentialFamily.TOKEN, _NB + "gh[ousr]_[A-Za-z0-9]{20,255}", "gh_token_REDACTED", "[REDACTED_VCS_TOKEN]"),
+    (CredentialFamily.TOKEN, _NB + "github_pat_[A-Za-z0-9_]{20,255}", "github_pat_REDACTED", "[REDACTED_VCS_TOKEN]"),
+    (CredentialFamily.TOKEN, _NB + "glpat-[A-Za-z0-9_-]{16,255}", "[REDACTED_VCS_TOKEN]", "[REDACTED_VCS_TOKEN]"),
+    (CredentialFamily.TOKEN, _NB + "(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,99}",
+     "[REDACTED_API_KEY]", "[REDACTED_API_KEY]"),
+    (CredentialFamily.TOKEN, _NB + "sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,255}", "sk-REDACTED", "[REDACTED_API_KEY]"),
+    (CredentialFamily.TOKEN, _NB + "AIza[A-Za-z0-9_-]{25,255}", "AIzaSy_REDACTED", "[REDACTED_TOKEN]"),
+    (CredentialFamily.TOKEN, _NB + "(?:xox[abprs]-[A-Za-z0-9-]{10,255}|npm_[A-Za-z0-9]{20,255}|pypi-[A-Za-z0-9_-]{20,255})",
+     "[REDACTED_TOKEN]", "[REDACTED_TOKEN]"),
+    (CredentialFamily.BEARER, "(?i)" + _NB + r"Bearer\s{1,8}[A-Za-z0-9._~+/=-]{16,1024}",
+     "Bearer REDACTED", "Bearer [REDACTED]"),
+    # key=value and key: value; an Authorization scheme word is kept and its credential goes.
+    (CredentialFamily.ASSIGNMENT, "(?i)(" + _ASSIGNMENT_PREFIX + _KEYS + "[A-Za-z0-9_]{0,32}[\"']?\\s{0,8}(?:=|:)\\s{0,8}[\"']?"
+     "(?:" + _SCHEMES + "\\s{1,8})?)(?!" + _SCHEMES + "\\b)([^\\s\"',;]{4,512})", r"\1REDACTED", r"\1[REDACTED]"),
+    # "the password is hunter2": the narrow keys only, so "the auth is broken" stays.
+    (CredentialFamily.PROSE, "(?i)(" + _NB + "(?:password|passwd|pwd|secret|token|api key|private key)\\s{1,8}is\\s{1,8}[\"']?)"
+     "([^\\s\"',;]{6,512})", r"\1REDACTED", r"\1[REDACTED]"),
+))
 SECRET_REDACTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
-    (re.compile(pattern), hook, text) for pattern, hook, text in (
-        # Only the BEGIN label's own END closes a key; otherwise the suffix stays untrusted. EOF matches,
-        # so repeated BEGIN markers cannot retry scans over the same unterminated body.
-        (_PEM_HEAD + r"[\s\S]*?(?:-----END (?P=pem_label)-----|\Z)", "[REDACTED_PEM]", "[REDACTED_PEM]"),
-        # The scheme is optional because Tier A blocks a bare "://user:<password>@host" too.
-        (_URL_USERINFO.pattern, r"\1[REDACTED]@",
-         r"\1[REDACTED]@"),
-        (_NB + r"eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{4,1024}\.[A-Za-z0-9_-]{4,512}", "[REDACTED_JWT]",
-         "[REDACTED_JWT]"),
-        (_NB + "AKIA[0-9A-Z]{16}", "AKIA_REDACTED", "[REDACTED_AWS]"),
-        (_NB + "ASIA[0-9A-Z]{16}", "ASIA_REDACTED", "[REDACTED_AWS]"),
-        (_NB + "(?:AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}", "[REDACTED_AWS]", "[REDACTED_AWS]"),
-        (_NB + "ghp_[A-Za-z0-9]{20,255}", "ghp_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "gh[ousr]_[A-Za-z0-9]{20,255}", "gh_token_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "github_pat_[A-Za-z0-9_]{20,255}", "github_pat_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "glpat-[A-Za-z0-9_-]{16,255}", "[REDACTED_VCS_TOKEN]", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,99}", "[REDACTED_API_KEY]", "[REDACTED_API_KEY]"),
-        (_NB + "sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,255}", "sk-REDACTED", "[REDACTED_API_KEY]"),
-        (_NB + "AIza[A-Za-z0-9_-]{25,255}", "AIzaSy_REDACTED", "[REDACTED_TOKEN]"),
-        (_NB + "(?:xox[abprs]-[A-Za-z0-9-]{10,255}|npm_[A-Za-z0-9]{20,255}|pypi-[A-Za-z0-9_-]{20,255})",
-         "[REDACTED_TOKEN]", "[REDACTED_TOKEN]"),
-        ("(?i)" + _NB + r"Bearer\s{1,8}[A-Za-z0-9._~+/=-]{16,1024}", "Bearer REDACTED", "Bearer [REDACTED]"),
-        # key=value and key: value; an Authorization scheme word is kept and its credential goes.
-        ("(?i)(" + _NB + "[A-Za-z0-9_]{0,32}" + _KEYS + "[A-Za-z0-9_]{0,32}[\"']?\\s{0,8}(?:=|:)\\s{0,8}[\"']?"
-         "(?:" + _SCHEMES + "\\s{1,8})?)(?!" + _SCHEMES + "\\b)([^\\s\"',;]{4,512})", r"\1REDACTED", r"\1[REDACTED]"),
-        # "the password is hunter2": the narrow keys only, so "the auth is broken" stays.
-        ("(?i)(" + _NB + "(?:password|passwd|pwd|secret|token|api key|private key)\\s{1,8}is\\s{1,8}[\"']?)"
-         "([^\\s\"',;]{6,512})", r"\1REDACTED", r"\1[REDACTED]"),
-    ))
+    (pattern, hook, text) for _, pattern, hook, text in CREDENTIAL_RULES)
 #: The hook-log form of the table: (pattern, replacement), applied in order.
 SECRET_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [(p, hook) for p, hook, _ in SECRET_REDACTIONS]
 #: Personal data, scrubbed from stored insights only: the hook log keeps paths and addresses.
@@ -80,9 +124,10 @@ PII_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[REDACTED_IP]"),
 )
 TEXT_REDACTIONS = tuple((p, text) for p, _, text in SECRET_REDACTIONS) + PII_REDACTIONS
-# The single-token rows, safe over a snippet that already carries masks: PEM spans lines, and the URL
-# userinfo and keyed rows (the ones with a backreference) rewrite whatever follows, masks included.
-TOKEN_REDACTIONS = tuple((p, text) for p, _, text in SECRET_REDACTIONS if "\\1" not in text and text != "[REDACTED_PEM]")
+# These substitutions can rerun over snippets that already carry masks. Rows
+# with a backreference can rewrite whatever follows, including an existing mask.
+TOKEN_REDACTIONS = tuple((pattern, text) for family, pattern, _, text in CREDENTIAL_RULES
+                         if family in (CredentialFamily.TOKEN, CredentialFamily.BEARER) and "\\1" not in text)
 HEX_UUID_RE = re.compile(r"^(?:[0-9a-fA-F]{7,64}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 CANDIDATE_TOKEN_RE = re.compile(r"[A-Za-z0-9+_=-]{20,}")
 HIGH_ENTROPY_MASK = "[REDACTED_HIENT]"

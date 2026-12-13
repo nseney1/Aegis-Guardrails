@@ -15,6 +15,7 @@ import pytest
 
 from tests.conftest import symlink_or_skip
 from aegis_core import team_gate
+from aegis_core import team_gate_runner
 from aegis_core import team_profile
 from aegis_core.redaction import RedactionRefusal
 
@@ -2250,3 +2251,280 @@ def test_round1h_gate_without_owner_state_verifies_before_launch(tmp_path, api):
     assert unknown["reason"] == known_empty["reason"] == "missing_evidence"
     assert unknown["next_action"].startswith("Verify owner attempt state")
     assert known_empty["next_action"].startswith("Run")
+
+
+def _check_local_diagnostic(runner, resolved, record, shop):
+    first = record("first-red", recipe="failing")
+    next_run = record("diagnostic", recipe="failing")
+    plan = runner.admit(resolved, gate="full", selection=(), record=first, diagnostic=next_run)
+    failed = runner.run(plan)
+    assert failed["exit_code"] == 7
+    evidence = {key: failed[key] for key in ("job", "attempt", "receipt")}
+    with pytest.raises(team_gate_runner.RunRefusal, match="diagnostic_not_eligible"):
+        runner.retry(plan, failure={**evidence, "kind": "assertion_failure"})
+    assert shop.receipts("diagnostic") == []
+    result = runner.retry(plan, failure={**evidence, "kind": "worker_failure"})
+    replay = runner.retry(plan, failure={**evidence, "kind": "worker_failure"})
+    assert (result["original_receipt"], result["receipt"], result["exit_code"]) == (
+        failed["receipt"], replay["receipt"], 7)
+    assert runner.resume(plan, diagnostic=True)["receipt"] == replay["receipt"]
+    assert len([row for row in shop.receipts("diagnostic") if row["receipt"]["state"] == "started"]) == 1
+
+
+def _check_local_reuse_and_routing(runner, resolved, record):
+    failed = _gate_receipt(state="failed", exit_code=1, tests=False)
+    assert _decide([failed], **_REQUEST)["reason"] == "red_evidence"
+    row = _gate_receipt()
+    owner = _owner_evidence([row])
+    del owner["admissions"]["0"]["origin"]
+    assert team_gate.decide_reuse([row], **_REQUEST, **owner)["reason"] == "stale_incomplete"
+    for lens in ({"name": "lint", "host_pref": "review", "voting": False},
+                 {"name": "writer", "host_pref": ["review"], "voting": False}):
+        raw = copy.deepcopy(resolved)
+        raw["profile"]["policy"]["review"]["lenses"] = [lens]
+        with pytest.raises(team_gate_runner.RunRefusal, match="invalid_resolved_profile"):
+            runner.admit(raw, gate="full", selection=(), record=record)
+    for key, value, reason in (("slots", 2, "capacity_full"), ("timeout", 0, "invalid_timeout")):
+        with pytest.raises(team_gate_runner.RunRefusal, match=reason):
+            runner.admit(resolved, gate="full", selection=(), record={**record, key: value})
+
+
+def test_local_gate_runs_and_withdraws_the_bound_attempt(tmp_path):
+    make_store(tmp_path)
+    import sys
+    from time import monotonic, sleep
+    from types import SimpleNamespace
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the local jobs boundary requires /proc")
+    from tests.integration.test_hierarchy_jobs import Shop
+    from tools import hierarchy_jobs
+
+    shop = Shop(tmp_path)
+    shop.workspace.run("set-limits", {"source": "owner test", "heavy_limit": 1})
+    shop.recipes["recipes"]["gate"] = {**shop.recipes["recipes"]["touch"], "heavy": True}
+    shop.recipes["recipes"]["failing"] = {**shop.recipes["recipes"]["fail"], "heavy": True}
+    shop.recipes["recipes"]["slow"] = shop.command(["$python", "-c", "import time; time.sleep(30)"],
+                                                  heavy=True, timeout_seconds=2)
+    shop.save_recipes()
+    recipe_digest = hashlib.sha256(shop.recipes_path.read_bytes()).hexdigest()
+    tree = shop.head()["tree"]
+    resolved = team_profile.resolve(repo={"policy": {"landing": {"flake_rerun_count": 1}}})
+    census = tmp_path / "census.json"
+    census.write_text("[]", encoding="utf-8")
+
+    def exact_open(store, recipes, chosen, limit, fixture, wait, digest, **identity):
+        return hierarchy_jobs.run_open(store, recipes, chosen, limit, str(census), wait, digest, **identity)
+
+    jobs = SimpleNamespace(run_open=exact_open, attempt_status=hierarchy_jobs.attempt_status,
+                           withdraw=hierarchy_jobs.withdraw, load_recipes=hierarchy_jobs.load_recipes,
+                           JobControlRefused=hierarchy_jobs.JobControlRefused)
+    runner = team_gate_runner.LocalGateRunner(jobs, str(shop.workspace.store), str(shop.recipes_path))
+
+    def record(name, *, recipe="gate", digest=None):
+        published = shop.request_job(name, recipe)
+        return {"job": "pilot/" + name, "attempt": digest or published["sha256"], "tree": tree,
+                "gate": "full", "selection": [], "recipe": recipe, "recipes_sha256": recipe_digest,
+                "command": shop.recipes["recipes"][recipe]["steps"],
+                "timeout": shop.recipes["recipes"][recipe]["timeout_seconds"], "slots": 1}
+
+    def admit(name, *, selection=(), **options):
+        return runner.admit(resolved, gate="full", selection=selection, record=record(name, **options))
+
+    with pytest.raises(team_gate_runner.RunRefusal, match="unknown_selection"):
+        admit("unselected", selection=("tests/test_other.py",))
+    wrong = admit("wrong", digest="0" * 64)
+    before = shop.events()
+    assert runner.run(wrong)["reason"] == "job_attempt_mismatch"
+    assert shop.events() == before and shop.receipts("wrong") == [] and not shop.sentinel.exists()
+
+    allowed_record = record("allowed")
+    _check_local_reuse_and_routing(runner, resolved, allowed_record)
+    allowed = runner.admit(resolved, gate="full", selection=(), record=allowed_record)
+    finished = runner.run(allowed)
+    assert (finished["state"], finished["job"], finished["exit_code"]) == ("completed", "pilot/allowed", 0)
+    assert finished["receipt"] == shop.receipts("allowed")[-1]["message_id"]
+    assert runner.run(allowed)["receipt"] == finished["receipt"]
+
+    pending = admit("pending")
+    placeholder = _review_fixture([
+        {"role": "reviewer.correctness", "verdict": "reject", "state": "queued", "tree": tree, "attempt": 1},
+    ])
+    assert runner.withdraw(pending, reviews=placeholder[0], review_evidence=placeholder[1])["next_action"] == "retry_review"
+    assert shop.receipts("pending") == []
+
+    live = admit("live", recipe="slow")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(runner.run, live)
+        stop = monotonic() + 8
+        while not shop.heavy()["used"] and not running.done() and monotonic() < stop:
+            sleep(0.01)
+        assert shop.heavy()["used"] == 1
+        recovered = runner.resume(live)
+        assert recovered["state"] in {"started", "unknown"}
+        assert recovered["next_action"] == "reconcile_attempt"
+        assert runner.run(pending)["reason"] == "capacity_full"
+        timeout = running.result(timeout=8)
+    assert timeout["state"] == "failed" and timeout["receipt"]
+    assert len([row for row in shop.receipts("live") if row["receipt"]["state"] == "started"]) == 1
+
+    review = _review_fixture([
+        {"role": "reviewer.correctness", "verdict": "reject", "tree": tree, "attempt": 1},
+    ])
+    result = runner.withdraw(pending, reviews=review[0], review_evidence=review[1])
+    assert result == runner.withdraw(pending, reviews=review[0], review_evidence=review[1])
+    assert (result["job"], result["state"], result["slot"]) == ("pilot/pending", "settled", "withdrawn")
+    assert len(shop.receipts("pending")) == 1
+
+    unbound = admit("unbound")
+    code, _ = hierarchy_jobs.run_open(str(shop.workspace.store), str(shop.recipes_path), [], 1, str(census), 0,
+                                       recipe_digest, job="pilot/unbound")
+    assert code == 0
+    assert runner.resume(unbound)["reason"] == "job_status_unavailable"
+    _check_local_diagnostic(runner, resolved, record, shop)
+
+
+def test_local_gate_reports_unsupported_jobs_without_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(team_gate_runner, "descriptor_supported", lambda: False, raising=True)
+    with pytest.raises(team_gate_runner.RunRefusal, match="job_control_unsupported"):
+        team_gate_runner.LocalGateRunner(None, str(tmp_path), str(tmp_path))
+
+
+@pytest.fixture
+def local_formal_boundary(tmp_path):
+    from types import SimpleNamespace
+
+    root = make_store(tmp_path)
+    command = [["python", "run_checks.py"]]
+    record = {"job": "lane/primary", "attempt": "a" * 64, "tree": TREE_A, "gate": "full", "selection": [],
+              "recipe": "checks", "recipes_sha256": "b" * 64, "command": command, "timeout": 20, "slots": 1}
+    recipe = {"kind": "command", "heavy": True, "timeout_seconds": 20, "steps": command}
+    effects, withdrawals = [], []
+
+    class JobControlRefused(ValueError):
+        pass
+
+    def load_recipes(path):
+        return {"recipes": {"checks": recipe}, "recipes_sha256": record["recipes_sha256"]}
+
+    def observe(store, job, attempt, wait):
+        return 0, {"job": job, "attempt": attempt, "state": "not_started", "holds_slot": False,
+                   "receipt": None, "exit_code": None}
+
+    def run_open(*arguments, job, expected_attempt):
+        effects.append((job, expected_attempt))
+        return 0, {"rows": [{"job": job, "attempt": expected_attempt, "state": "completed",
+                             "exit_code": 0, "receipt": "receipt-finished"}]}
+
+    def withdraw(store, job, attempt, disposition, wait):
+        withdrawals.append((job, attempt, disposition))
+        return 0, {"job": job, "attempt": attempt, "disposition": disposition,
+                   "state": "settled", "slot": "withdrawn", "receipt": "receipt-withdrawn"}
+
+    jobs = SimpleNamespace(load_recipes=load_recipes, run_open=run_open, attempt_status=observe,
+                           withdraw=withdraw, JobControlRefused=JobControlRefused)
+    runner = team_gate_runner.LocalGateRunner(jobs, str(root / "store"), str(root / "recipes.json"))
+    return SimpleNamespace(runner=runner, jobs=jobs, record=record, effects=effects, withdrawals=withdrawals)
+
+
+@pytest.mark.parametrize("case", [
+    "diagnostic", "tied_reject", "missing_reviews", "writer_family", "security_pin",
+    "policy_bounds", "policy_preflight", "launch_exception", "launch_wait",
+])
+def test_local_gate_formal_regressions(local_formal_boundary, case):
+    boundary = local_formal_boundary
+    runner, jobs, record = boundary.runner, boundary.jobs, boundary.record
+    review_policy = {"vote_deadline_s": 86400, "recurrence_threshold": 100} if case == "policy_bounds" else {}
+    if case == "policy_preflight":
+        review_policy["lenses"] = [{"name": "audit.voting", "host_pref": ["review"]}]
+    resolved = team_profile.resolve(preset="pair", repo={"policy": {
+        "landing": {"flake_rerun_count": 1}, "review": review_policy,
+    }})
+
+    def admit(diagnostic=None):
+        return runner.admit(resolved, gate="full", selection=(), record=record, diagnostic=diagnostic)
+
+    if case == "policy_preflight":
+        with pytest.raises(team_gate_runner.RunRefusal, match="invalid_review"):
+            admit()
+        assert boundary.effects == boundary.withdrawals == []
+        return
+
+    if case == "diagnostic":
+        primary = admit()
+        diagnostic = {**record, "job": "lane/diagnostic", "attempt": "c" * 64}
+        combined = admit(diagnostic)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(runner.withdraw, item, reason="diagnostic") for item in (primary, combined)]
+            for call in calls:
+                with pytest.raises(team_gate_runner.RunRefusal, match="invalid_disposition"):
+                    call.result(timeout=5)
+        with pytest.raises(team_gate_runner.RunRefusal, match="invalid_disposition"):
+            runner.withdraw(primary, reason="diagnostic", diagnostic=True)
+        assert boundary.withdrawals == []
+        first = runner.withdraw(combined, reason="diagnostic", diagnostic=True)
+        assert first == runner.withdraw(combined, reason="diagnostic", diagnostic=True)
+        assert first["job"] == diagnostic["job"]
+        assert {call[:2] for call in boundary.withdrawals} == {(diagnostic["job"], diagnostic["attempt"])}
+        return
+
+    plan = admit()
+    if case == "missing_reviews":
+        assert team_gate.withdrawal_review(TREE_A, None, None, None) == "review_unavailable"
+        assert runner.withdraw(plan)["next_action"] == "retry_review"
+        assert boundary.withdrawals == []
+        return
+
+    if case in ("launch_exception", "launch_wait"):
+        def open_without_claim(*arguments, job, expected_attempt):
+            if case == "launch_exception":
+                raise ValueError("recipe digest changed")
+            return 3, {"rows": [{"job": job, "attempt": expected_attempt, "state": "waiting",
+                                 "reason": "job_waiting"}]}
+
+        jobs.run_open = open_without_claim
+        expected = (("refused", "job_control_unavailable", "inspect_admission") if case == "launch_exception"
+                    else ("waiting", "job_waiting", "wait_for_slot"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(runner.run, plan) for _ in range(2)]
+            for call in calls:
+                result = call.result(timeout=5)
+                assert (result["state"], result["reason"], result["next_action"]) == expected
+        assert runner.resume(plan)["next_action"] == "run_same_attempt"
+        assert boundary.effects == []
+        if case == "launch_exception":
+            def observe_started(store, job, attempt, wait):
+                return 0, {"job": job, "attempt": attempt, "state": "started", "holds_slot": True}
+
+            jobs.attempt_status = observe_started
+            retained = runner.run(plan)
+            assert (retained["state"], retained["reason"], retained["next_action"], retained["holds_slot"]) == (
+                "started", "job_control_unavailable", "reconcile_attempt", True)
+        return
+
+    voting = [{"role": "reviewer.correctness", "family": "claude", "verdict": "accept", "tree": TREE_A, "attempt": 1},
+              {"role": "reviewer.security", "family": "codex", "verdict": "accept", "tree": TREE_A, "attempt": 1}]
+    if case == "writer_family":
+        voting[0]["family"] = "codex"
+    if case == "security_pin":
+        voting[1]["family"] = "claude"
+    if case in ("tied_reject", "policy_bounds"):
+        voting.append({**voting[0], "reviewer": "other-reviewer", "verdict": "reject"})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = []
+            for votes in (voting, list(reversed(voting))):
+                reports, evidence = _review_fixture(votes)
+                calls.append(pool.submit(runner.withdraw, plan, reviews=reports, review_evidence=evidence))
+            assert all(call.result(timeout=5)["state"] == "settled" for call in calls)
+        assert boundary.withdrawals[0] == boundary.withdrawals[1]
+        if case == "policy_bounds":
+            assert team_gate.withdrawal_review(TREE_A, {"vote_deadline_s": 1, "recurrence_threshold": 1},
+                                               None, None) == "review_unavailable"
+            for key, limit in (("vote_deadline_s", 86400), ("recurrence_threshold", 100)):
+                for invalid in (0, limit + 1, True, None):
+                    with pytest.raises(team_gate.GateRefusal, match=team_gate.REFUSALS["invalid_review"]):
+                        team_gate.withdrawal_review(TREE_A, {key: invalid}, None, None)
+    else:
+        reports, evidence = _review_fixture(voting)
+        assert runner.withdraw(plan, reviews=reports, review_evidence=evidence)["next_action"] == "retry_review"
+        assert boundary.withdrawals == []
