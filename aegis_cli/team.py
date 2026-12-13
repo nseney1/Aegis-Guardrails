@@ -621,7 +621,7 @@ def _refused(args: argparse.Namespace, root: Path, now: int, exc: team.LeaseRefu
     try:
         lease = None if exc.reason == "legacy_paths" else _view(root, view_now, exc.current)
     except (gitsafe.GitError, team.TeamUsageError, OSError, ValueError):
-        if args.team_action != "claim":
+        if args.team_action in ("renew", "gc"):
             raise
         lease = None
     if lease and any(char.isspace() for path in lease["paths"] for char in path):

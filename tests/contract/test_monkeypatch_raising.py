@@ -2199,6 +2199,7 @@ PROOF_REGISTRATION_GROUPS = {
     ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_fixture_normalizes_crlf_without_system_config', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Disable the system Git configuration for the normalization control.'),
     ('tests/unit/core/test_gitsafe.py', 'launcher_attributes', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Supply a scratch XDG attributes file through the test environment.'),
     ('tests/unit/core/test_gitsafe.py', 'fixture_linked_hooks_path', 'fixture', 'monkeypatch.context', False): ((0,), 'Scope the linked worktree Git environment to the resolver and restore it afterward.'),
+    ('tests/unit/core/test_scan.py', 'isolated_scan_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'The fixture points HOME and USERPROFILE at its test-owned temporary home so user slot overrides cannot change the scan profile comparisons. Pytest restores both variables at teardown.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.setattr', 'callable', 'self.patcher.setattr', False):
         ((0,), 'This direct method call uses the public MonkeyPatch object supplied by owned_module_patch; _check_target restricts the target to an import-baseline governed module and successful strict replacements are individually recorded for the live context.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.delattr', 'callable', 'self.patcher.delattr', False):
