@@ -1198,21 +1198,24 @@ def test_review_checkpoint_accepts_high_descriptor_from_soft_limit(checkpoint_pi
     assert resource.getrlimit(limit) == original
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("timeout", [-0.01, 0], ids=["negative", "zero"])
-def test_review_pipe_nonpositive_timeout_on_idle_pipe(checkpoint_pipe, timeout):
-    read_fd, write_fd = checkpoint_pipe()
-    # Release a broken infinite poll so the regression can fail and clean up.
-    watchdog = threading.Timer(2, os.write, args=(write_fd, b"x"))
-    watchdog.start()
-    started = monotonic()
-    try:
-        assert _REVIEW_SUPPORT.pipe_ready(read_fd, timeout) is False
-        assert monotonic() - started < 2
-    finally:
-        watchdog.cancel()
-        watchdog.join(timeout=5)
-        assert not watchdog.is_alive()
+def test_review_pipe_nonpositive_timeout_on_idle_pipe(monkeypatch, timeout):
+    read_fd = 42
+    pollin = 1
+    calls = []
+
+    class IdlePoll:
+        def register(self, fd, events):
+            calls.append(("register", fd, events))
+
+        def poll(self, milliseconds):
+            calls.append(("poll", milliseconds))
+            return []
+
+    monkeypatch.setattr(_REVIEW_SUPPORT, "select", SimpleNamespace(poll=IdlePoll, POLLIN=pollin))
+
+    assert _REVIEW_SUPPORT.pipe_ready(read_fd, timeout) is False
+    assert calls == [("register", read_fd, pollin), ("poll", 0)]
 
 
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
