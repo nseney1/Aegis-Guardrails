@@ -287,7 +287,7 @@ def _emit(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2))
 
 
-def _view(root: Path, now: int, oid: Optional[str]) -> Optional[Dict[str, Any]]:
+def _view(root: Path, now: Optional[int], oid: Optional[str]) -> Optional[Dict[str, Any]]:
     """The list view (current overlaps included) of the lease blob ``oid``, or None when
     no lane holds it now (released, replaced since, or unreadable)."""
     if oid is not None:
@@ -352,7 +352,7 @@ def _renew(args: argparse.Namespace, root: Path, now: int) -> lease_output.Pendi
 
 
 def _transfer(args: argparse.Namespace, root: Path, now: int) -> int:
-    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role, now=now)
+    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role)
     return _changed(args, root, now, change)
 
 
@@ -616,14 +616,19 @@ def _refused(args: argparse.Namespace, root: Path, now: int, exc: team.LeaseRefu
         message = fixed or "refused"
     canonical = sanitize_display(message, max_len=None)
     text = sanitize_display(redact_command_secrets(canonical), max_len=None)
+    expired_transfer = args.team_action == "transfer" and exc.reason == "expired"
+    view_now = None if expired_transfer else now
     try:
-        lease = None if exc.reason == "legacy_paths" else _view(root, now, exc.current)
+        lease = None if exc.reason == "legacy_paths" else _view(root, view_now, exc.current)
     except (gitsafe.GitError, team.TeamUsageError, OSError, ValueError):
-        if args.team_action != "claim":
+        if args.team_action in ("renew", "gc"):
             raise
         lease = None
     if lease and any(char.isspace() for path in lease["paths"] for char in path):
         lease = None
+    if expired_transfer and lease is not None:
+        # Preserve the core's refusal if the clock moved backward after it.
+        lease["expired"] = True
     if args.json:
         payload = _team_payload(args.team_action, root, now, refs=team.LANES_REF, lane=exc.lane)
         payload.update(status="refused", reason=exc.reason, message=text,

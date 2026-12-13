@@ -120,12 +120,9 @@ def test_runner_environment_type_seam_preserves_results_and_refusals(
         if entry == "capture" and strict:
             expected = ("git_custody_refused", "Strict lane Git command refused.",
                         "Use the lane Git APIs or the CAS fast-forward writer.")
-        elif mode == "strict":
+        else:
             expected = ("ambient_git_environment", "Ambient Git environment refused: GIT_DIR.",
                         "Unset GIT_DIR in the environment, then retry.")
-        else:
-            expected = ("ambient_git_environment", "Ambient Git environment refused.",
-                        "Unset Git program and repository selectors, then retry.")
         assert (caught.value.code, str(caught.value), caught.value.next_action) == expected
         assert caught.value.process_started is False
         del source["GIT_DIR"]
@@ -204,7 +201,7 @@ def test_policy_environment_golden_before_and_after_extraction(tmp_path, case, e
         "key": ("Ambient environment variable name exceeds its limit.", "Shorten every environment variable name to at most 256 characters, then retry."),
         "value": ("Ambient environment value exceeds its limit.", "Reduce every environment value to at most 65,536 characters, then retry."),
         "redirect": ("Ambient Git environment refused: GIT_DIR.", "Unset GIT_DIR in the environment, then retry."),
-        "ambient_git_environment": ("Ambient Git environment refused.", "Unset Git program and repository selectors, then retry."),
+        "program": ("Ambient Git environment refused: GIT_SSH.", "Unset GIT_SSH in the environment, then retry."),
     }
     if case in ("ordinary", "strict"):
         result = gitsafe_run.request_environment(source, **options)
@@ -219,6 +216,144 @@ def test_policy_environment_golden_before_and_after_extraction(tmp_path, case, e
     error = caught.value
     assert (error.code, str(error), error.next_action, error.process_started) == (
         expected, *refusals.get(case, refusals.get(expected, (None, None))), False)
+
+
+def test_effect_ambient_diagnostics_name_selectors_and_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    options = dict(profile="strict/effect", root=tmp_path)
+    clean = {"LANG": "C"}
+    baseline = gitsafe_run.request_environment(clean, **options)
+    bound = dict(options, repository={"dirs": (str(tmp_path),)})
+    token = "ghp_" + "a" * 24
+    trace = "GIT_TRACE_\x1b[31m" + token
+    singles = [
+        ("GIT_SSH_COMMAND", "GIT_SSH_COMMAND"),
+        ("GIT_DIR", "GIT_DIR"),
+        ("GIT_TRACE", "GIT_TRACE"),
+        (trace, "GIT_TRACE* (GIT_TRACE_[REDACTED_VCS_TOKEN])"),
+        ("GIT_CONFIG_COUNT", "GIT_CONFIG_COUNT"),
+        ("LD_PRELOAD", "LD_PRELOAD"),
+        ("DYLD_INSERT_LIBRARIES", "DYLD_INSERT_LIBRARIES"),
+        ("BASH_FUNC_fixture%%", "BASH_FUNC_fixture%%"),
+        ("git_ssh", "git_ssh"),
+    ]
+    long_name = "DYLD_" + "x" * 256
+    overlong_name = "GIT_CONFIG_" + "x" * 65536
+
+    def observe(keys, inherited):
+        values = {key: "never-display-value-%d" % index for index, key in enumerate(keys)}
+        if inherited:
+            # Simulate inherited provenance that fails revalidation. The live
+            # constructor will not issue provenance containing these selectors.
+            source = gitsafe_run.Environment({**baseline, **values},
+                {**baseline._proof, "source": {**baseline.source, **values}})
+            request_options = options
+        else:
+            source = {**clean, **values}
+            request_options = bound
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_run.request_environment(source, **request_options)
+        error = caught.value
+        fields = str(error), error.next_action
+        assert all(value not in field for value in values.values() for field in fields)
+        assert all(token not in field and "\x1b" not in field for field in fields)
+        assert error.process_started is False and error.effect_process_started is False
+        retry = gitsafe_run.request_environment(baseline if inherited else clean, **request_options)
+        assert retry["LANG"] == "C"
+        return error.code, *fields
+
+    def expected(label):
+        return ("ambient_git_environment", "Ambient Git environment refused: " + label + ".",
+                "Unset " + label + " in the environment, then retry.")
+
+    mixed = list(reversed(singles))
+    cases = [
+        (inherited, [key], expected(label))
+        for inherited in (False, True) for key, label in singles
+    ] + [
+        (inherited, [key for key, _ in mixed], expected(", ".join(label for _, label in sorted(mixed))))
+        for inherited in (False, True)
+    ] + [
+        (False, [long_name], expected("DYLD_" + "x" * 248 + "...")),
+        (False, [overlong_name], expected("<overlong GIT_CONFIG_* name>")),
+        (True, [long_name], (
+            "effect_environment_limit", "Git operation effect environment exceeds supported limits.",
+            "Reduce the supplied environment to bounded string entries; no effect process started.")),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(observe, keys, inherited) for inherited, keys, _ in cases]
+        observed = [future.result(timeout=5) for future in futures]
+    assert observed == [result for _, _, result in cases]
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["fresh", "inherited"])
+@pytest.mark.parametrize("case", ["intervening", "capacity"])
+def test_effect_ambient_diagnostics_select_names_independent_of_order(tmp_path, inherited, case):
+    options = dict(profile="strict/effect", root=tmp_path, allowed=gitsafe_run.AMBIENT_ENV)
+    if inherited:
+        baseline = gitsafe_run.request_environment({}, **options)
+    else:
+        options["repository"] = {"dirs": (str(tmp_path),)}
+
+    def observe(keys):
+        source = dict.fromkeys(keys, "never-display-selector-value")
+        if inherited:
+            # Revalidate synthetic provenance without issuing an unsafe environment.
+            source = gitsafe_run.Environment(source, {**baseline._proof, "source": source})
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_run.request_environment(source, **options)
+        error = caught.value
+        assert error.process_started is False and error.effect_process_started is False
+        fields = str(error), error.next_action
+        assert all("never-display-selector-value" not in field for field in fields)
+        return error.code, *fields
+
+    def check_orders(keys, expected):
+        forward = observe(keys)
+        reverse = observe(reversed(keys))
+        assert forward == reverse == expected
+
+    if case == "intervening":
+        keys = ["GIT_DIR", *("UNRELATED_%d" % index for index in range(511)), "GIT_SSH"]
+        label = "GIT_DIR, GIT_SSH"
+    else:
+        keys = ["GIT_CONFIG_KEY_%03d" % index for index in range(520)]
+        # The diagnostic retains exactly the first 512 selector names in sorted order.
+        label = ", ".join(keys[:512])
+    named = ("ambient_git_environment", "Ambient Git environment refused: " + label + ".",
+             "Unset " + label + " in the environment, then retry.")
+
+    if inherited:
+        # An inherited source is bounded before effect-layer revalidation.
+        check_orders(keys, ("effect_environment_limit", "Git operation effect environment exceeds supported limits.",
+                            "Reduce the supplied environment to bounded string entries; no effect process started."))
+        keys = keys[:511] + keys[-1:] if case == "intervening" else keys[:512]
+    check_orders(keys, named)
+
+
+def test_effect_ambient_diagnostics_preserve_refusals_during_inspection(tmp_path):
+    from aegis_core import gitsafe_policy
+
+    class ChangingEnvironment(dict):
+        def items(self):
+            yield from super().items()
+            raise RuntimeError("never-display-inspection-details")
+
+    options = dict(profile="strict/effect", root=tmp_path, repository={"dirs": (str(tmp_path),)},
+                   environ_type=ChangingEnvironment)
+    for source, code, message, action in (
+        (ChangingEnvironment(), "effect_environment_limit",
+         "Git operation effect environment exceeds supported limits.",
+         "Reduce the supplied environment to bounded string entries; no effect process started."),
+        (ChangingEnvironment(GIT_SSH="never-display-value"), "ambient_git_environment",
+         "Ambient Git environment refused: GIT_SSH.", "Unset GIT_SSH in the environment, then retry."),
+    ):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_policy.request_environment(source, **options)
+        error = caught.value
+        assert (error.code, str(error), error.next_action, error.process_started) == (code, message, action, False)
+    assert gitsafe_policy.request_environment({"LANG": "C"}, **options)["LANG"] == "C"
 
 
 @pytest.mark.parametrize("operation", ["headers", "object", "objects"])

@@ -175,8 +175,9 @@ roles with the launcher: Router, Orchestrator, Decider, reviewer lanes, implemen
 role's model and effort from that file, so `up` refuses a role that would start without both. It also refuses to
 change a `team.json` that roles already started under. A role that is already bound is not started again, only
 checked. After each start:
-- the launcher record must be `bound`, or `up` stops with `<endpoint> did not start: <the launcher's error> (launcher
-  exit <n>, state <state>)`;
+- the launcher record must be `bound`, or `up` stops with `<endpoint> did not start: <error> (launcher exit <n>, state
+  <state>)`. The [launcher start reasons](agent-hierarchies.md#start-resume-and-stop-sessions) list the errors, states
+  and operator actions;
 - the role's rollout must not offer Codex sub-agent tools, or the role is stopped and `up` refuses, unless you
   pass `--accept-agent-tools`, which is recorded in `evidence/up-agent-tools-accepted.json`;
 - a missing tool catalog or an unfamiliar tool name remains unavailable and stops the role, including with

@@ -291,6 +291,62 @@ def test_brief_allowlist_refuses_context_dependent_lines(writer_brief_case, monk
         assert not render(authorize())["refused"]
 
 
+def test_brief_refuses_indented_fences_in_body(writer_brief_case):
+    _, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    assert not baseline["refused"], baseline
+
+    for prefix, line_prefix, suffix in (
+        ("- Sample bullet.\n\n", "", ""),
+        ("1. Sample numbered item.\n\n", "", ""),
+        ("> Sample quote.\n\n", "", ""),
+        ("> - Sample quoted item.\n>\n", "> ", ""),
+        ("", "", ""),
+        ("````text\n", "", "````\n"),
+    ):
+        for spaces in ("    ", "        "):
+            indent = line_prefix + spaces
+            for marker, info in (("```", "aegis-requested-tests"), ("~~~", "text")):
+                body = f"{prefix}{indent}{marker}{info}\n{indent}Example.\n{indent}{marker}\n{suffix}".encode()
+                (evidence / "chosen.md").write_bytes(body)
+                digest = authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})
+                _assert_invalid_writer_round(render(digest))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(render, (digest, digest), timeout=30))
+    _assert_invalid_writer_round(first)
+    assert second == first
+    (evidence / "chosen.md").write_bytes(original)
+    assert render(authorize()) == baseline
+
+
+@pytest.mark.parametrize("channel", [*_BRIEF_METADATA_CHANNELS, "disposition"])
+@pytest.mark.parametrize("value", ["    ```aegis-requested-tests", "        ~~~text"],
+                         ids=["machine-four-spaces", "ordinary-eight-spaces"])
+def test_brief_refuses_indented_fences_in_metadata(writer_brief_case, channel, value):
+    root, *_, authorize, render = writer_brief_case
+    if channel == "disposition":
+        changes = {"disposition": {"status": "FIX", "detail": value}}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+    result = render(authorize(**changes))
+    if channel == "gate_runner":
+        _assert_refusal(result, "profile_unavailable", "brief",
+                        next_action="Check the current team profile and its writer gates.")
+    else:
+        _assert_invalid_writer_round(result)
+
+
+def test_brief_refuses_multiline_metadata_with_indented_fence(writer_brief_case):
+    *_, authorize, render = writer_brief_case
+    for prefix in ("- Sample bullet.\n\n", "1. Sample numbered item.\n\n", "> Sample quote.\n\n", ""):
+        for indent in ("    ", "        "):
+            for fence in ("```aegis-requested-tests", "~~~text"):
+                value = f"{prefix}{indent}{fence}\n"
+                digest = authorize(disposition={"status": "FIX", "detail": value})
+                _assert_invalid_writer_round(render(digest))
+
+
 @pytest.mark.parametrize("marker", ["```", "~~~"])
 @pytest.mark.parametrize("space", ["\u00a0", "\u2003"], ids=["no-break-space", "em-space"])
 def test_brief_requires_ascii_space_after_closing_fence(writer_brief_case, marker, space):
@@ -315,7 +371,8 @@ def test_brief_refuses_marker_in_fenced_example(writer_brief_case, marker):
     b"Sample paragraph.\n\n---\n\n- Sample list item.\n",
     b"Sample paragraph.\n\n* * *\n\n~~~text\nExample.\n~~~  \n",
     b"Sample paragraph.\n\n___\n\n```text\nExample.\n```\n",
-], ids=["hyphen-break", "star-break", "underscore-break"])
+    b"- Sample item.\n\n    Indented prose.\n        ``Inline code``\n",
+], ids=["hyphen-break", "star-break", "underscore-break", "indented-text"])
 def test_brief_allowlist_preserves_benign_lines(writer_brief_case, body):
     _, evidence, original, _, _, record, authorize, render = writer_brief_case
     baseline = render(authorize())
@@ -324,6 +381,19 @@ def test_brief_allowlist_preserves_benign_lines(writer_brief_case, body):
     result = render(authorize(body={**record["body"], "sha256": digest}))
     expected = baseline["brief"].replace(original.decode(), body.decode()).replace(sha256(original).hexdigest(), digest)
     assert result["brief"].encode() == expected.encode()
+
+
+def test_brief_preserves_benign_metadata_shapes(writer_brief_case):
+    root, *_, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    value = "        ``Inline code``"
+    changes = _brief_metadata_changes(root, "title", value)
+    result = render(authorize(**changes))
+    expected = baseline["brief"].replace("\nRevise the guide\n", f"\n{value}\n")
+    assert result["brief"] == expected
+
+    result = render(authorize(disposition={"status": "FIX", "detail": "```text"}))
+    assert result["brief"] == expected.replace("Disposition: FIX Correct the sample.\n", "Disposition: FIX ```text\n")
 
 
 @pytest.mark.parametrize("content", [
@@ -1796,12 +1866,105 @@ def test_relaxed_lane_scan_checks_only_fixed_markers():
     # The relaxed search can restart anywhere in an approved label. It only
     # needs the fixed marker: the shared tail alternatives permit empty tails.
     markers = team_lane._PARTIAL_CREDENTIAL.pattern.split("|")
-    assert 0 < len(markers) <= 40
+    assert 0 < len(markers) <= 49
     assert all(0 < len(marker) <= 12 and all(c.isalnum() or c in "_-" for c in marker)
                for marker in markers)
     label = "x" * (4096 - len("ghp_")) + "ghp_"
     assert team_lane.display_field(label) == "[REDACTED]"
     assert team_lane.display_field("x" * 4096) == "x" * 77 + "..."
+
+
+def test_reviewed_credential_forms_across_lane_fields_and_sources(make_repo):
+    prefixes = (
+        "xoxc-", "xoxd-", "xoxe-", "xapp-", "ABIA", "whsec_", "gldt-", "glrt-",
+        "glsoat-", "gloas-", "shpat_", "shpca_", "shppa_", "shpss_", "dop_v1_",
+        "doo_v1_", "dor_v1_", "SG.", "hvs.", "hvb.", "hvr.",
+    )
+    contexts = (
+        "DPoP", "OAuth2", "GNAP", "HOBA", "AWS4-HMAC-SHA256", "SCRAM-SHA-1",
+        "SCRAM-SHA-256", "SCRAM-SHA-512", "NTLM", "Passphrase", "API Key",
+        "Access-Key", "Private Key", "Client Key", "SharedKey", "Signing_Key",
+        "Session-Key", "Master Key", "SharedKeyLite",
+    )
+    ordinary = ("tokenizer", "author", "xauth2", "update-python39-xml-bridge",
+                "dpop2", "oauth22", "session-keyring", "hvs-notes")
+    cases = [(f"build-{prefix}aa", f"build-{prefix}aa", True) for prefix in prefixes]
+    cases.extend((f"build-{context} aa", "build-" + context.lower().replace(" ", "-") + "-aa", True)
+                 for context in contexts)
+    cases.extend((label, label, False) for label in ordinary)
+
+    root = make_repo()
+    claimed = _claim(root, "WORK-1", _add(root), "north")
+    assert claimed["refused"] is False, claimed
+    lease = team.claim(root, "north", ["src/**"], owner="keeper", branch="work-north", ttl_s=30, now=100)
+    lease_template = json.loads(gitsafe.read_object(root, lease.oid, team.MAX_LEASE_BYTES))
+    queue_path = root / ".aegis" / "state" / "team-queue.json"
+    queue = json.loads(queue_path.read_bytes())
+    assignment = queue["items"]["WORK-1"]
+
+    def claim_row(lane, item_id, title):
+        item = {**assignment["item"], "id": item_id, "title": title}
+        queue["items"][item_id] = {**assignment, "lane": lane, "item": item}
+
+    def lease_ref(lane, owner, branch):
+        blob = {**lease_template, "lane": lane, "owner": owner, "branch": branch}
+        oid = gitsafe.write_blob(root, json.dumps(blob).encode("ascii"))
+        gitsafe.update_ref(root, team.lane_ref(lane), oid, None)
+
+    policy = {"north": ["docs/**"]}
+    expected_fields = {}
+    expected_sources = {}
+    withheld = set()
+    for index, (label, key, private) in enumerate(cases):
+        lane = f"case-{index}"
+        policy[lane] = ["docs/**"]
+        claim_row(lane, key, label)
+        lease_ref(lane, label, key)
+        expected_fields[lane] = ((None, "[REDACTED]", "[REDACTED]", "[REDACTED]")
+                                 if private else (key, label, label, key))
+
+        configured, claimed, observed = (f"{source}-{key}" for source in ("configured", "claimed", "observed"))
+        if not team.valid_lane(configured):
+            # Uppercase provider prefixes fit item IDs and labels. The lane grammar refuses them.
+            continue
+        policy[configured] = ["docs/**"]
+        claim_row(claimed, f"CLAIM-{index}", "Review notes")
+        lease_ref(observed, "keeper", "work-north")
+        if private:
+            withheld.update((configured, claimed, observed))
+        else:
+            expected_sources[configured] = (True, "absent", "absent")
+            expected_sources[claimed] = (False, "live", "absent")
+            expected_sources[observed] = (False, "absent", "live")
+
+    (root / ".aegis" / "team.json").write_text(json.dumps({"v": 1, "lanes": policy}), encoding="utf-8")
+    queue_path.write_text(json.dumps(queue), encoding="utf-8")
+    before = _aegis_bytes(root), _refs(root)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_list = pool.submit(team_lane.list_lanes, root, now=105)
+        pending_status = pool.submit(team_lane.status, root, "north", now=105)
+        listed = pending_list.result(timeout=30)
+        status = pending_status.result(timeout=30)
+    assert listed["refused"] is False, listed
+    assert status["refused"] is False, status
+    rows = _index(listed)
+    assert status["lane"] == rows["north"]
+    for lane, expected in expected_fields.items():
+        row = rows[lane]
+        assert (row["item_id"], row["title"], row["lease_owner"], row["lease_branch"]) == expected
+        assert (row["item_state"], row["lease_state"]) == ("live", "live")
+        assert team_lane.status(root, lane, now=105)["lane"] == row
+    for lane, expected in expected_sources.items():
+        row = rows[lane]
+        assert (row["configured"], row["item_state"], row["lease_state"]) == expected
+    assert set(rows) == {"north", *expected_fields, *expected_sources}
+    assert listed["withheld_lane_count"] == len(withheld)
+    for lane in sorted(withheld):
+        refused = team_lane.status(root, lane, now=105)
+        _assert_refusal(refused, "invalid_arguments", "status")
+        assert lane not in json.dumps(refused)
+    assert team_lane.list_lanes(root, now=105) == listed
+    assert (_aegis_bytes(root), _refs(root)) == before
 
 
 def test_lane_display_boundary_withholds_one_key_across_sources(make_repo):
