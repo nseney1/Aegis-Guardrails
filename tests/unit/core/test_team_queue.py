@@ -1984,6 +1984,74 @@ def test_transfer_rechecks_expiry_after_branch_reads(make_store):
     assert gitsafe.read_ref(root, ref) == moved.oid
 
 
+@pytest.mark.parametrize("effect_read,effect,expiry_read,reason", [
+    pytest.param(1, "error", 1, "expired", id="first-read-error-at-expiry"),
+    pytest.param(2, "error", 1, "expired", id="second-read-error-after-expiry"),
+    pytest.param(2, "change", 1, "expired", id="second-read-change-after-expiry"),
+    pytest.param(2, "error", 2, "expired", id="second-read-error-at-expiry"),
+    pytest.param(2, "change", 2, "expired", id="second-read-change-at-expiry"),
+    pytest.param(2, "error", None, "git_failed", id="second-read-error-while-live"),
+    pytest.param(2, "change", None, "branch_changed", id="second-read-change-while-live"),
+])
+def test_transfer_checks_expiry_before_using_branch_evidence(make_store, effect_read, effect, expiry_read, reason):
+    from aegis_core import events, gitsafe
+    from helpers_team_git import commit, git
+
+    root = make_store
+    first = commit(root, "sample.txt", b"first")
+    second = commit(root, "sample.txt", b"second")
+    branch = "work/paint"
+    git(root, "branch", branch, first)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100, ttl_s=10)
+    ref = team.lane_ref("alpha")
+    event_log = events.events_path(root)
+    ref_before = git(root, "show-ref", "--verify", ref)
+    lease_before = git(root, "cat-file", "blob", ref)
+    events_before = event_log.read_bytes()
+    branch_tip = team.branch_tip
+    reads = []
+
+    def observe_branch(workspace, name):
+        reads.append(name)
+        if len(reads) == effect_read:
+            if effect == "error":
+                raise gitsafe.GitError("branch evidence unavailable", code="git_failed")
+            git(root, "branch", "-f", branch, second)
+        return branch_tip(workspace, name)
+
+    def time_now():
+        if expiry_read is not None and len(reads) >= expiry_read:
+            return lease.lease.expires_at
+        return 101
+
+    with queue_patch.object(team, "time", SimpleNamespace(time=time_now)), (
+            queue_patch.object(team, "branch_tip", observe_branch)):
+        if reason == "git_failed":
+            with pytest.raises(gitsafe.GitError, match=r"\Abranch evidence unavailable\Z") as refused:
+                team.transfer(root, "alpha", lease.oid, owner="next")
+            assert refused.value.code == reason
+        else:
+            match = "claim or renew it instead" if reason == "expired" else r"\Abranch_changed\Z"
+            with pytest.raises(team.LeaseRefused, match=match) as refused:
+                team.transfer(root, "alpha", lease.oid, owner="next")
+            assert refused.value.reason == reason
+            if reason == "expired":
+                assert refused.value.current == lease.oid
+
+    assert reads == [branch] * (expiry_read if expiry_read is not None else effect_read)
+    assert git(root, "show-ref", "--verify", ref) == ref_before
+    assert git(root, "cat-file", "blob", ref) == lease_before
+    assert event_log.read_bytes() == events_before
+
+    retry_now = 102
+    if expiry_read is not None:
+        retry_now = lease.lease.expires_at + 1
+        lease = team.renew(root, "alpha", lease.oid, now=retry_now)
+    moved = team.transfer(root, "alpha", lease.oid, owner="next", now=retry_now)
+    assert (moved.action, moved.previous, moved.lease.expires_at) == ("transferred", lease.oid, lease.lease.expires_at)
+    assert gitsafe.read_ref(root, ref) == moved.oid
+
+
 @pytest.mark.parametrize("third_value", [False, True], ids=["restore", "stale"])
 def test_transfer_verifies_branch_after_ref_write(make_store, third_value):
     from aegis_core import events, gitsafe
