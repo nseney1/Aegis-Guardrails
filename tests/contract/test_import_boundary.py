@@ -80,6 +80,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_git": 0,
     "aegis_core.atomicio": 0,
     "aegis_core.git_path_codec": 0,
+    "aegis_core.git_tree_path": 0,
     # Read-only repository facts keyed by full object ids; imports gitsafe and errors only.
     "aegis_core.gitevidence": 0,
     # The one PATH lookup of a program Aegis runs or registers (stdlib only).
@@ -414,6 +415,14 @@ def test_the_graph_sees_lazy_relative_and_string_imports(edges):
 def test_every_core_module_has_a_layer():
     unplaced = sorted(m for m in _module_files() if _top(m) == "aegis_core" and core_layer(m) is None)
     assert unplaced == [], f"give these modules a layer in CORE_LAYERS: {unplaced}"
+
+
+def test_tree_path_consumers_share_the_native_policy(edges):
+    policy = "aegis_core.git_tree_path"
+    pairs = {(edge.source, edge.target) for edge in edges}
+    expected = {("aegis_core.team_git", policy), ("aegis_core.team_profile_schema", policy)}
+    assert expected <= pairs, f"missing shared tree path policy imports: {sorted(expected - pairs)}"
+    assert not {edge.target for edge in edges if edge.source == policy and _top(edge.target) in PACKAGES}
 
 
 def test_job_source_public_names_survive_witness_config_extraction():
