@@ -74,7 +74,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_core/team_git.py",
     "aegis_core/team_jobs_recipes.py",
     "aegis_core/team_land_plan.py",
-    "aegis_core/team_mailbox_primitives.py",
+    "aegis_core/team_mailbox_refusals.py",
     "aegis_core/team_paths.py",
     "aegis_core/team_lane.py",
     "aegis_core/team_lane_brief.py",
