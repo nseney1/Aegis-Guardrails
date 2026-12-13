@@ -227,6 +227,8 @@ Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`
 
 Configure and inspect the team board
 
+Pipe a JSON request into aegis team board add-channel --board /absolute/board --request -
+
 Subcommands: `add-channel`, `digest`, `grant`, `init`, `read`, `revoke`, `status`, `tombstone`, `verify`.
 
 | Argument | Value | Default | Description |
@@ -240,7 +242,7 @@ Add a channel
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board digest`
 
@@ -259,7 +261,7 @@ Grant channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board init`
 
@@ -287,7 +289,7 @@ Revoke channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board status`
 
@@ -304,7 +306,7 @@ Remove a post as owner
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board verify`
 
