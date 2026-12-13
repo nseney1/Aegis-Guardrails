@@ -1198,21 +1198,24 @@ def test_review_checkpoint_accepts_high_descriptor_from_soft_limit(checkpoint_pi
     assert resource.getrlimit(limit) == original
 
 
-@pytest.mark.timing
 @pytest.mark.parametrize("timeout", [-0.01, 0], ids=["negative", "zero"])
-def test_review_pipe_nonpositive_timeout_on_idle_pipe(checkpoint_pipe, timeout):
-    read_fd, write_fd = checkpoint_pipe()
-    # Release a broken infinite poll so the regression can fail and clean up.
-    watchdog = threading.Timer(2, os.write, args=(write_fd, b"x"))
-    watchdog.start()
-    started = monotonic()
-    try:
-        assert _REVIEW_SUPPORT.pipe_ready(read_fd, timeout) is False
-        assert monotonic() - started < 2
-    finally:
-        watchdog.cancel()
-        watchdog.join(timeout=5)
-        assert not watchdog.is_alive()
+def test_review_pipe_nonpositive_timeout_on_idle_pipe(monkeypatch, timeout):
+    read_fd = 42
+    pollin = 1
+    calls = []
+
+    class IdlePoll:
+        def register(self, fd, events):
+            calls.append(("register", fd, events))
+
+        def poll(self, milliseconds):
+            calls.append(("poll", milliseconds))
+            return []
+
+    monkeypatch.setattr(_REVIEW_SUPPORT, "select", SimpleNamespace(poll=IdlePoll, POLLIN=pollin))
+
+    assert _REVIEW_SUPPORT.pipe_ready(read_fd, timeout) is False
+    assert calls == [("register", read_fd, pollin), ("poll", 0)]
 
 
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
@@ -1775,6 +1778,91 @@ def test_problem_fields_are_canonicalized_then_redacted_then_truncated(monkeypat
     assert any(item[0] == "sanitize" and item[1].startswith("REDACTED ") and item[2] == 200 for item in calls)
 
 
+def test_verify_keeps_fixed_reasons_visible_for_long_paths(monkeypatch, request, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    request.addfinalizer(lambda: _chmod_tree(out, 0o755, 0o644))
+    long_mode_name = "z" * 220
+    for name in ("mode", long_mode_name):
+        (scaffold / name).write_bytes(b"mode")
+    for name in ("changes.diff", "commits.txt", "extra", "x" * 220):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    token = "ghp_" + "x" * 36
+    padding = "d" * 210
+    for side, parent, commit in (("base", "", "a"), ("candidate", f"{token}/{padding}/", "b")):
+        folder = out / side / parent
+        (folder / "src").mkdir(parents=True)
+        symlink_or_skip("target", folder / "link")
+        (folder / "src" / "edited").write_bytes(b"changed")
+        listing = b"".join(
+            json.dumps({"path": parent + name, "sha256": empty}).encode("ascii") + b"\n"
+            for name in ("src/edited", "gone")
+        )
+        (out / f"{side}.files.jsonl").write_bytes(listing)
+        manifest[side] = {"commit": commit * 40, "listing_sha256": hashlib.sha256(listing).hexdigest()}
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o755, 0o444)
+    for side in ("base", "candidate"):
+        _chmod_tree(out / side, 0o555, 0o644)
+    for name in ("mode", long_mode_name):
+        (scaffold / name).chmod(0o644)
+
+    def clipped(path, reason):
+        assert len(path + reason) > 200
+        return path[:200 - len(reason) - 3] + "..." + reason
+
+    long_side = f"candidate/[REDACTED_VCS_TOKEN]/{padding}/"
+    expected = [
+        ".git changed",
+        ".git is writable",
+        ".git/mode is writable",
+        clipped(f".git/{long_mode_name}", " is writable"),
+        "base/link became a symlink",
+        "base/link was added",
+        "base/src/edited is writable",
+        "base/src/edited changed",
+        "base/gone is missing",
+        clipped(long_side + "link", " became a symlink"),
+        clipped(long_side + "link", " was added"),
+        clipped(long_side + "src/edited", " is writable"),
+        clipped(long_side + "src/edited", " changed"),
+        clipped(long_side + "gone", " is missing"),
+        "extra was added",
+        clipped("x" * 220, " was added"),
+    ]
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(expected))
+    assert token not in json.dumps(body)
+    assert all(len(line) <= 200 for line in body["problems"])
+    assert body["problems"] == expected
+
+    for cap in (0, 1, 12):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        assert review_copy.verify(str(out)) == (3, {**body, "problems": expected[:cap]})
+
+    late = out / ("z" * 220 + "\nlate")
+    late.write_bytes(b"")
+    assert review_copy.verify(str(out)) == (2, {
+        "reason": "multiline_field",
+        "code": "multiline_field",
+        "next_action": "Refuse text that contains a line break; review fields stay single-line.",
+    })
+    late.unlink()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        checks = [executor.submit(review_copy.verify, str(out)) for _ in range(2)]
+        for check in checks:
+            assert check.result(timeout=5) == (3, {**body, "problems": expected[:12]})
+
+
 def test_listing_limit_is_enforced_before_parse(monkeypatch, tmp_path):
     _require_git_descriptors()
     monkeypatch.setattr(review_copy, "MAX_LISTING_BYTES", 8)
@@ -2280,6 +2368,48 @@ def test_review_verification_is_a_public_facade_over_bounded_retention():
     assert refused.kept == [] and refused.count == 1
 
 
+@pytest.mark.parametrize("keyword", ["proved", "validated"])
+def test_overflow_observation_rejects_validation_bypasses(keyword):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(0, render, lambda text: True)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.observe_past_cap("has\nnewline", **{keyword: True})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+@pytest.mark.parametrize(("keyword", "value", "limit"), [
+    pytest.param("validated", True, 0, id="validated"),
+    pytest.param("rendered", "shown", 1, id="rendered"),
+])
+def test_problem_add_rejects_prerendering_keywords(keyword, value, limit):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(limit, render, lambda text: False)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.add("has\nnewline", **{keyword: value})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+def test_prerendered_problem_counts_without_rerendering():
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def unexpected(_text):
+        pytest.fail("Pre-rendered insertion must not call rendering or proof")
+
+    prefix = files.ProblemPrefix(1, unexpected, unexpected)
+    prefix.add_rendered("first mode", "shown first")
+    assert prefix.kept == ["shown first"] and prefix.count == 1
+    prefix.add_rendered("second mode", "shown second")
+    assert prefix.kept == ["shown first"] and prefix.count == 2
+
+
 def test_problem_cap_keeps_order_total_and_the_entry_limit(monkeypatch, tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
@@ -2368,6 +2498,74 @@ def test_scaffold_summary_precedes_modes_and_proved_lines_skip_render(monkeypatc
     assert ".git is missing" not in calls
     assert "candidate is writable" not in calls
     assert any(text.startswith("candidate/") and text.endswith(" is writable") for text in calls)
+
+
+def test_verify_bounds_scaffold_output_and_refuses_late_multiline_names(monkeypatch, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    for side in ("base", "candidate"):
+        (out / side).mkdir()
+    for name in ("changes.diff", "commits.txt", "base.files.jsonl", "candidate.files.jsonl"):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "base": {"commit": "a" * 40, "listing_sha256": empty},
+        "candidate": {"commit": "b" * 40, "listing_sha256": empty},
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o555, 0o444)
+    assert review_copy.verify(str(out))[0] == 0
+
+    scaffold.chmod(0o755)
+    modes = [scaffold / "diagnostic-a", scaffold / "diagnostic-b"]
+    for path in modes:
+        path.write_bytes(b"extra")
+    problems = [".git changed", ".git is writable", *[f".git/{path.name} is writable" for path in modes]]
+
+    for cap in (5, 4, 3, 1):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        status, body = review_copy.verify(str(out))
+        assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+        assert body["problems"] == problems[:cap]
+
+    late = scaffold / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    before = _snapshot(out)
+    fds = _fds() if Path("/proc/self/fd").exists() else None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(review_copy.verify, str(out)) for _ in range(2)]
+        results = [check.result(timeout=10) for check in checks]
+    for status, body in results:
+        assert (status, body["code"]) == (2, "multiline_field")
+        assert "diagnostic-z" not in json.dumps(body)
+    assert _snapshot(out) == before
+
+    late.unlink()
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+    assert body["problems"] == problems[:1]
+
+    candidate = out / "candidate"
+    candidate.chmod(0o755)
+    late = candidate / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"]) == (2, "multiline_field")
+    assert "diagnostic-z" not in json.dumps(body)
+    late.unlink()
+    candidate.chmod(0o555)
+    for path in modes:
+        path.unlink()
+    scaffold.chmod(0o555)
+    assert review_copy.verify(str(out))[0] == 0
+    if fds is not None:
+        assert _fds() == fds
 
 
 def test_late_multiline_refusal_survives_the_cap_and_retries_clean(monkeypatch, tmp_path):

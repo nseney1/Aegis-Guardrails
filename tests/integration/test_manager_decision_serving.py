@@ -25,6 +25,7 @@ import pytest
 from aegis_core.config import ENV_MANAGER_CONFIG, ENV_MANAGER_CONFIG_SHA256
 from aegis_core.manager_policy import ACTIONS, digest
 from tests import helpers_manager
+from tests.helpers_manager import manager_environment, platform_environment
 from tests.helpers_manager_wire import (
     ADAPTER_SELECTION,
     CLIENT,
@@ -51,7 +52,6 @@ from tests.helpers_manager_wire import (
     disposable_host,
     finish_stdio_process,
     guard_direct_only,
-    host_environment,
     is_registered_observation,
     make_non_ascii_child,
     probe_git_ssh,
@@ -63,7 +63,6 @@ from tests.helpers_manager_wire import (
     run_tool,
     shipped_manager_actions,
     shipped_manager_schemas,
-    signing_environment,
     signing_result,
     signing_tools,
     verify_json_identity,
@@ -144,7 +143,7 @@ def direct_manager(manager_root, checkout_runtime):
     assert len(rule_actions) == len(ACTIONS) and set(rule_actions) == set(ACTIONS)
     root_id = NativePath.from_parent(manager_root)
     root_id.require_existing("manager root", kind="dir")
-    environment = signing_environment(root_id.child("signing-home"), host_environment())
+    environment = manager_environment(root_id.child("signing-home").path)
     tools = signing_tools(root_id, environment)
     control_id = root_id.child("control")
     member_id = root_id.child("member")
@@ -474,7 +473,7 @@ def test_isolated_checkout_identity_under_native_non_ascii_paths(manager_root):
             ignore=shutil.ignore_patterns("__pycache__"),
         )
 
-    environment = signing_environment(ancestor.child("r\u00e9view-signing-home"), host_environment())
+    environment = manager_environment(ancestor.child("r\u00e9view-signing-home").path)
     runtime = LegacyContextRuntime(checkout_id, environment=environment)
     runtime.create(runtime_root)
 
@@ -700,7 +699,10 @@ def test_direct_launch_enforces_exact_args_env_config_digest_and_existing_identi
     payload = b'{"schema":"aegis.manager-config/v1"}\n'
     config_id.path.write_bytes(payload)
     pinned = hashlib.sha256(payload).hexdigest()
-    sentinel_env = {**host_environment(), "MANAGER_PARENT_SENTINEL": "exact-parent-value"}
+    source = dict(os.environ, MANAGER_AMBIENT_SENTINEL="ambient-value")
+    sentinel_env = manager_environment(root_id.child("child-home").path, source=source, overrides={
+        "MANAGER_PARENT_SENTINEL": "exact-parent-value",
+    })
     registration = {
         SERVER: {
             "command": checkout_runtime.command_id.cli_serialized(),
@@ -738,10 +740,13 @@ def test_direct_launch_enforces_exact_args_env_config_digest_and_existing_identi
     launched_cmd, launched_env, launched_cwd = recorded_spawns[0]
     assert launched_cmd == [checkout_runtime.command_id.process_text(), "-I", *checkout_runtime.flags, "-m", "aegis_mcp"]
     assert launched_cwd == explicit_cwd.process_text()
+    ambient_marker_present = "MANAGER_AMBIENT_SENTINEL" in launched_env
+    assert not ambient_marker_present
     assert launched_env["MANAGER_PARENT_SENTINEL"] == "exact-parent-value"
     assert launched_env[ENV_MANAGER_CONFIG] == config_id.process_text()
     assert launched_env[ENV_MANAGER_CONFIG_SHA256] == pinned
     assert "AEGIS_WORKSPACE" not in {k.upper() for k in launched_env}
+    assert launched_env["HOME"] == root_id.child("child-home").process_text()
 
     # Verify Windows case-insensitive environment key replacement in build_direct_environment.
     win_merged = build_direct_environment(
@@ -1161,7 +1166,7 @@ def _make_stub_server_host(
         home_id,
         sessions_id,
         entry,
-        {**host_environment(), "MANAGER_STUB_MODE": mode},
+        manager_environment(home_id.path, overrides={"MANAGER_STUB_MODE": mode}),
         config_id=config_id,
         command_id=runtime.command_id,
     )
@@ -1586,7 +1591,7 @@ def test_signing_lookup_refuses_unsuitable_tool_locations(tmp_path, checkout_run
         "relative": "bin",
         "inside-control": str(bin_dir),
     }[path_kind]
-    environment = {**host_environment(), "PATH": path}
+    environment = manager_environment(tmp_path / "lookup-home", overrides={"PATH": path})
     program = (
         "import json, os; from aegis_core.pathlookup import which; "
         "print(json.dumps([which(name, outside=os.getcwd()) for name in ('git', 'ssh-keygen')]))"
@@ -1605,14 +1610,25 @@ def test_signing_lookup_refuses_unsuitable_tool_locations(tmp_path, checkout_run
         signing_tools(root, environment, release=True)
 
 
+def test_manager_platform_environment_uses_windows_key_casing():
+    source = {"PATH": "first", "Path": "last", "SystemRoot": "system", "pAtHeXt": ".EXE",
+              "Temp": "temp", "lc_all": "C", "Home": "ambient", "GIT_CONFIG_GLOBAL": "ambient"}
+    assert platform_environment(source, is_windows=True) == {
+        "PATH": "last", "SYSTEMROOT": "system", "PATHEXT": ".EXE", "TEMP": "temp", "LC_ALL": "C",
+    }
+    assert platform_environment(source, is_windows=False) == {"PATH": "first"}
+
+
 def test_git_ssh_probe_and_approval_ignore_ambient_signer(manager_root, checkout_runtime):
     ambient = manager_root / "ambient-home"
     ambient.mkdir()
     ambient_git = ambient / ".gitconfig"
     ambient_git.write_text('[gpg "ssh"]\n\tprogram = unavailable-signing-program\n', encoding="ascii")
-    ambient_env = signing_environment(ambient / "unrelated-home", host_environment())
+    ambient_env = manager_environment(ambient / "unrelated-home")
     ambient_env.update(HOME=str(ambient), USERPROFILE=str(ambient), GIT_CONFIG_GLOBAL=str(ambient_git))
-    environment = signing_environment(manager_root / "disposable-home", ambient_env)
+    ambient_env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="gpg.ssh.program",
+                       GIT_CONFIG_VALUE_0="unavailable-signing-program")
+    environment = manager_environment(manager_root / "disposable-home", source=ambient_env)
     tools = signing_tools(manager_root, environment)
     control = manager_root / "control"
     control.mkdir()
@@ -1622,6 +1638,17 @@ def test_git_ssh_probe_and_approval_ignore_ambient_signer(manager_root, checkout
     probe_git_ssh(tools, control, checkout_runtime)
     assert tools.git_result(control, "config", "--get", "gpg.ssh.program").returncode == 1
     signing_result(tools.sign(control, "owner approval control"), "sign owner approval")
+
+    basic_root = manager_root / "basic"
+    basic_root.mkdir()
+    prepared = helpers_manager.prepare(basic_root, source=ambient_env)
+    approval = helpers_manager.approve(prepared, {"approval_statement": {"revision": prepared["revision"]}})
+    assert Path(prepared["signer"]).is_absolute()
+    assert helpers_manager.git(
+        prepared["control"], "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=" + prepared["signer"],
+        "-c", "gpg.ssh.allowedSignersFile=" + str(prepared["signers"]),
+        "log", "-1", "--format=%G?%n%GS", approval["commit"],
+    ) == "G\nowner"
 
 
 def _raw_tool_error(client: StdioClient, name: str, arguments: dict) -> dict:
@@ -1659,7 +1686,7 @@ def test_direct_manager_compact_serving_over_mcp_wire(manager_root, checkout_run
         },
     ]
     root_id = NativePath.from_parent(manager_root)
-    environment = signing_environment(root_id.child("signing-home"), host_environment())
+    environment = manager_environment(root_id.child("signing-home").path)
     tools = signing_tools(root_id, environment)
     control_id = root_id.child("control")
     member_id = root_id.child("member")

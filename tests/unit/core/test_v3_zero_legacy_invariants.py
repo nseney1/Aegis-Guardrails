@@ -5,8 +5,7 @@
 3. Every CLI command in `CommandRegistry` supports `OutputContext` (`--plain`,
    `NO_COLOR`, `--json`) without leaking ANSI escape sequences.
 
-Zero `soma_*` imports, zero `Soma*` classes or aliases and zero organelle rule-type
-literals are rows of the legacy-vocabulary ratchet (tests/contract/test_legacy_ratchet.py).
+The vocabulary ratchet checks removed imports, class names and rule types separately.
 """
 from __future__ import annotations
 

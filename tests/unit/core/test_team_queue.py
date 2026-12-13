@@ -1361,6 +1361,123 @@ def claim(root, revision, identifier="ONE", lane="alpha", now=101, ttl_s=10, bra
                        capabilities=["core"], ttl_s=ttl_s, now=now, branch=branch)
 
 
+def test_claim_item_preconditions_precede_unreadable_branch(make_store):
+    from aegis_core import events
+    from helpers_team_git import commit, git
+
+    root = make_store
+    commit(root, "seed.txt", b"seed")
+    git(root, "branch", "base")
+    branch_ref = "refs/heads/lane/alpha"
+    git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    revision = add(root)
+    state = storage.state_dir(root) / "team-queue.json"
+    receipt = events.events_path(root)
+    before = state.read_bytes(), receipt.read_bytes()
+
+    stale = claim(root, "0" * 64)
+    missing = claim(root, revision, "MISSING")
+    eligible = claim(root, revision)
+    assert (stale["reason"], missing["reason"], eligible["reason"]) == (
+        "stale_revision", "item_missing", "queue_io_unavailable")
+    assert all(result["exit_code"] == 1 for result in (stale, missing, eligible))
+    assert (state.read_bytes(), receipt.read_bytes()) == before
+
+    git(root, "symbolic-ref", "--delete", branch_ref)
+    git(root, "branch", "lane/alpha", "base")
+    claimed = claim(root, revision)
+    assert claimed["refused"] is False
+    assert claimed["item"]["branch"] == "lane/alpha"
+
+    done = queue.done(root, "ONE", expect=claimed["item"]["revision"], lane="alpha", now=102)
+    assert done["refused"] is False
+    assert queue.compact(root, now=103)["removed_ids"] == ["ONE"]
+    git(root, "branch", "-D", "lane/alpha")
+    git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    before = state.read_bytes(), receipt.read_bytes()
+    completed = claim(root, done["item"]["revision"], now=104)
+    assert (completed["exit_code"], completed["reason"]) == (1, "item_done")
+    assert (state.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("case", [
+    "item_done", "already_claimed", "lane_busy", "capability_mismatch",
+    "lease_overlap_wait", "lease_overlap_hold", "blocked_hold", "blocked_owner",
+    "blocked_dependency", "blocked_lane", "profile_unavailable", "registry_conflict", "capacity_full",
+])
+def test_claim_admission_preconditions_precede_unreadable_branch(make_store, case):
+    from aegis_core import events, team_profile
+    from helpers_team_git import commit, git
+
+    root = make_store
+    commit(root, "seed.txt", b"seed")
+    git(root, "branch", "base")
+    identifier, lane = "ONE", "alpha"
+    item_fields = {
+        "blocked_hold": {"hold": "Await decision"},
+        "blocked_owner": {"hold_until": [{"kind": "owner"}]},
+        "blocked_dependency": {"after": ["MISSING"]},
+    }
+    revision = add(root, **item_fields.get(case, {}))
+    if case in ("item_done", "already_claimed", "lane_busy", "capacity_full"):
+        claimed = claim(root, revision)
+        assert claimed["exit_code"] == 0
+        revision = claimed["item"]["revision"]
+    if case == "item_done":
+        done = queue.done(root, identifier, expect=revision, lane=lane, now=102)
+        assert done["exit_code"] == 0
+        revision = done["item"]["revision"]
+    elif case == "already_claimed":
+        lane = "beta"
+    elif case in ("lane_busy", "capacity_full"):
+        identifier = "TWO"
+        revision = add(root, identifier, paths=["docs/**"])
+        if case == "capacity_full":
+            lane = "beta"
+    elif case in ("lease_overlap_wait", "lease_overlap_hold"):
+        ttl_s = 10 if case == "lease_overlap_wait" else 1
+        team.claim(root, "beta", ["src/**"], owner="owner", branch="base", now=100, ttl_s=ttl_s)
+    elif case == "blocked_lane":
+        lane = "gamma"
+    elif case in ("profile_unavailable", "registry_conflict"):
+        profile = root.joinpath(*team_profile.REPO_PATH)
+        profile.parent.mkdir()
+        registries = [{"path": "src/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}]
+        config = {"version": 1, "policy": {"landing": {"registries": registries}}}
+        profile.write_text("{" if case == "profile_unavailable" else json.dumps(config), encoding="utf-8")
+
+    branch_ref = "refs/heads/unreadable"
+    git(root, "branch", "unreadable", "base")
+    path = storage.state_dir(root) / "team-queue.json"
+    receipt = events.events_path(root)
+    before = path.read_bytes(), receipt.read_bytes()
+
+    def attempt(capabilities):
+        return queue.claim(root, identifier, expect=revision, lane=lane, capabilities=capabilities,
+                           branch="unreadable", now=103)
+
+    reason = "blocked" if case.startswith("blocked_") else case
+    capabilities = [] if case in ("item_done", "already_claimed", "lane_busy", "capability_mismatch") else ["core"]
+    readable = attempt(capabilities)
+    assert (readable["exit_code"], readable["reason"]) == (1, reason)
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+
+    git(root, "branch", "-D", "unreadable")
+    git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    refused = attempt(capabilities)
+    assert (refused["exit_code"], refused["reason"]) == (1, reason)
+    assert refused == readable
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+
+    git(root, "symbolic-ref", "--delete", branch_ref)
+    git(root, "branch", "unreadable", "base")
+    retried = attempt(capabilities)
+    assert (retried["exit_code"], retried["reason"]) == (1, reason)
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+    if reason == "capability_mismatch":
+        assert attempt(["core"])["exit_code"] == 0
+
+
 def test_full_list_registry_blocker_uses_fingerprint_policy_snapshot(make_store):
     from aegis_core import events, team_profile
 
@@ -1830,6 +1947,41 @@ def test_refused_claim_preserves_completed_unclaim_receipt(make_store):
     assert path.read_bytes() == before and receipt.read_bytes() == receipt_before
     assert unclaim()["exit_code"] == 0
     assert not receipt.exists()
+
+
+def test_transfer_rechecks_expiry_after_branch_reads(make_store):
+    from aegis_core import events, gitsafe
+    from helpers_team_git import commit, git
+
+    root = make_store
+    tip = commit(root, "sample.txt", b"seed")
+    branch = "work/paint"
+    git(root, "branch", branch, tip)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100, ttl_s=10)
+    ref = team.lane_ref("alpha")
+    event_log = events.events_path(root)
+    before = event_log.read_bytes()
+    reads = []
+    branch_tip = team.branch_tip
+
+    def observe_branch(workspace, name):
+        observed = branch_tip(workspace, name)
+        reads.append(observed)
+        return observed
+
+    clock = SimpleNamespace(time=lambda: lease.lease.expires_at if len(reads) >= 2 else 101)
+    with queue_patch.object(team, "time", clock), queue_patch.object(team, "branch_tip", observe_branch):
+        with pytest.raises(team.LeaseRefused, match="claim or renew it instead") as refused:
+            team.transfer(root, "alpha", lease.oid, owner="next")
+        assert (refused.value.reason, refused.value.current) == ("expired", lease.oid)
+        assert reads == [tip, tip]
+        assert gitsafe.read_ref(root, ref) == lease.oid
+        assert event_log.read_bytes() == before
+
+        moved = team.transfer(root, "alpha", lease.oid, owner="next", now=101)
+    assert moved.action == "transferred" and moved.previous == lease.oid
+    assert moved.lease.expires_at == lease.lease.expires_at
+    assert gitsafe.read_ref(root, ref) == moved.oid
 
 
 @pytest.mark.parametrize("third_value", [False, True], ids=["restore", "stale"])
