@@ -22,22 +22,24 @@ patterns only catch key-shaped text, so a post can still leak a secret in anothe
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+from threading import local
 import time
-import uuid
 
 sys.dont_write_bytecode = True
 # With -I the script directory is absent from sys.path. Add only this reviewed directory.
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
-from hierarchy_mailbox import (GIT_ID, MAX_RECORDS, SHA256, SLUG, encoded, endpoint_parts, fields, integer,  # noqa: E402
+from hierarchy_mailbox import (GIT_ID, MAX_BYTES, MAX_RECORDS, SHA256, SLUG, encoded, endpoint_parts, fields, integer,  # noqa: E402
                                matching, parse_time, publish_file, read_bytes, require, safe_path, strict_json, text,
                                timestamp)
 
@@ -66,6 +68,8 @@ ACCESS = ("read", "post")
 NOT_AVAILABLE = "that channel or post is not available to this endpoint"
 CLOSING = ("resolved", "withdrawn")
 EVENT_NAME = re.compile(r"(\d{8})\.json")
+LEGACY_CURSOR_SEPARATOR = re.compile(r"--(?=[a-z0-9])")
+LOG = logging.getLogger(__name__)
 # Newline and tab stay. C0, DEL, C1 and bidirectional overrides can hide or reorder text for a reader.
 FORBIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]")
 TOOL_SPECS = {
@@ -264,6 +268,56 @@ def event_digest(event):
     return hashlib.sha256(encoded({key: value for key, value in event.items() if key != "digest"})).hexdigest()
 
 
+def cursor_descriptors_supported():
+    names = {fn.__name__ for fn in os.supports_dir_fd}
+    return (os.name == "posix" and all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK"))
+            and {"open", "rename", "stat", "unlink"} <= names and os.scandir in os.supports_fd)
+
+
+def _private_cursor_directory(fd):
+    info = os.fstat(fd)
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "unsafe board directory")
+
+
+def _cursor_lstat(parent, name):
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _cursor_info(parent, name):
+    info = _cursor_lstat(parent, name)
+    if info is not None:
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe board record")
+    return info
+
+
+def _cursor_bytes(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        key = _cursor_file_key(info)
+        require(key == _cursor_file_key(_cursor_info(parent, name)) and info.st_size <= MAX_BYTES,
+                "unsafe or oversized board record")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(info.st_size + 1)
+        require(len(raw) == info.st_size and key == _cursor_file_key(_cursor_info(parent, name)),
+                "board record changed while reading")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _cursor_file_key(info):
+    if info is not None:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class _HistoryChanged(ValueError):
+    """The event chain failed its digest or previous-record check."""
+
+
 class Board:
     # Entered inside the board lock, after it is held, around every write. The mailbox adapter uses it to take
     # the mailbox lock and check the session's binding only for the write itself, never while waiting.
@@ -274,18 +328,25 @@ class Board:
         self.events = self.path / "events"
         self.content = self.path / "content"
         self.positions = self.path / "positions"
+        self._cursor_files = local()
 
     @contextmanager
     def lock(self):
         """Waits briefly, unlike the mailbox lock, because a busy answer is no use to a model mid-post."""
-        lock = safe_path(self.path / ".write.lock")
+        with self._board_exclusion(safe_path(self.path / ".write.lock")):
+            yield
+
+    @contextmanager
+    def _board_exclusion(self, lock, *, parent=None, wait=True):
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        options = {} if parent is None else {"dir_fd": parent}
         while True:
             try:
-                fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = os.open(lock, flags if parent is None else flags | os.O_NOFOLLOW, 0o600, **options)
                 break
             except FileExistsError as exc:
-                if time.monotonic() >= deadline:
+                if not wait or time.monotonic() >= deadline:
                     raise ValueError("board is busy; inspect an abandoned lock before retrying") from exc
                 time.sleep(0.01)
         try:
@@ -297,15 +358,25 @@ class Board:
             with self.writer_guard():
                 yield
         finally:
-            lock.unlink()
+            if parent is None:
+                lock.unlink()
+            else:
+                try:
+                    os.unlink(lock, dir_fd=parent)
+                except OSError:
+                    LOG.warning("Inspect the board's .write.lock before another write.")
 
     def load(self):
         require(self.events.is_dir(), "board is not initialized: " + str(self.path))
+        return self._load_events(sorted(self.events.iterdir()))
+
+    def _load_events(self, paths, parent=None):
         state = State()
         previous = None
         count = 0
-        for path in sorted(self.events.iterdir()):
-            safe_path(path)
+        for path in paths:
+            if parent is None:
+                safe_path(path)
             if path.name.startswith(".pending-"):
                 continue
             name = EVENT_NAME.fullmatch(path.name)
@@ -313,7 +384,7 @@ class Board:
             count += 1
             require(count <= MAX_RECORDS, "board history exceeds record limit")
             require(int(name.group(1)) == count, "nonconsecutive board event: " + path.name)
-            raw = read_bytes(path)
+            raw = read_bytes(path) if parent is None else _cursor_bytes(parent, path.name)
             try:
                 event = strict_json(raw.decode("utf-8"))
                 fields(event, {"schema", "seq", "at", "kind", "data", "prev", "digest"})
@@ -322,8 +393,10 @@ class Board:
                 require(event["kind"] in APPLY, "unknown board event")
             except (ValueError, TypeError, KeyError, UnicodeError) as exc:
                 raise ValueError("malformed board event: " + str(path) + ": " + str(exc)) from exc
-            require(event["digest"] == event_digest(event), "board event changed: " + path.name)
-            require(event["prev"] == previous, "board history changed before: " + path.name)
+            if event["digest"] != event_digest(event):
+                raise _HistoryChanged("board event changed: " + path.name if parent is None else "board event changed")
+            if event["prev"] != previous:
+                raise _HistoryChanged("board history changed before: " + path.name if parent is None else "board history changed")
             try:
                 state.apply(event["kind"], event["data"], event)
             except (ValueError, TypeError, KeyError, UnicodeError) as exc:
@@ -358,8 +431,9 @@ class Board:
 
     def content_of(self, post):
         path = self.content / (post["post_id"] + ".json")
+        parent = getattr(self._cursor_files, "content", None)
         try:
-            raw = read_bytes(path)
+            raw = read_bytes(path) if parent is None else _cursor_bytes(parent, path.name)
         except ValueError as exc:
             raise ValueError("board content is missing: " + post["post_id"]) from exc
         require(hashlib.sha256(raw).hexdigest() == post["content_sha256"], "board content changed: " + post["post_id"])
@@ -426,20 +500,163 @@ class Board:
         return {"open_blockers": rows[:MAX_LISTED_BLOCKERS], "open_blocker_count": len(rows)}
 
     def position_path(self, endpoint, channel):
-        return self.positions / (endpoint.replace("/", "%2F") + "--" + channel + ".json")
+        require(type(endpoint) is str and len(endpoint) <= 256, "invalid endpoint")
+        checked_endpoint(endpoint)
+        require(type(channel) is str and len(channel) <= 80, "invalid channel")
+        matching(channel, SLUG, "channel")
+        return self.positions / ".".join(("v2", *endpoint.split("/"), channel, "json"))
+
+    def _legacy_position(self, endpoint, channel):
+        size = len(endpoint) + 2 * endpoint.count("/") + 2 + len(channel) + len(".json")
+        if size <= 255:
+            return endpoint.replace("/", "%2F") + "--" + channel + ".json"
+
+    def _unambiguous_legacy_position(self, name):
+        stem = name[:-len(".json")]
+        candidates = 0
+        for split in LEGACY_CURSOR_SEPARATOR.finditer(stem):
+            if SLUG.fullmatch(stem[split.end():]) is None:
+                continue
+            try:
+                checked_endpoint(stem[:split.start()].replace("%2F", "/"))
+            except ValueError:
+                continue
+            candidates += 1
+            if candidates > 1:
+                return False
+        return candidates == 1
+
+    @contextmanager
+    def _cursor_directories(self):
+        require(cursor_descriptors_supported(), "unsupported board cursor platform")
+        require(len(self.path.parts) <= 128, "board path has too many components")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            with ExitStack() as stack:
+                root = os.open(self.path.anchor, flags)
+                stack.callback(os.close, root)
+                for part in self.path.parts[1:]:
+                    root = os.open(part, flags, dir_fd=root)
+                    stack.callback(os.close, root)
+                _private_cursor_directory(root)
+                children = []
+                for name in ("positions", "events", "content"):
+                    fd = os.open(name, flags, dir_fd=root)
+                    stack.callback(os.close, fd)
+                    _private_cursor_directory(fd)
+                    children.append(fd)
+                previous = getattr(self._cursor_files, "content", None)
+                self._cursor_files.content = children[2]
+                try:
+                    yield root, children[0], children[1]
+                finally:
+                    self._cursor_files.content = previous
+        except OSError:
+            raise ValueError("board cursor storage is unavailable") from None
+
+    def _cursor_history(self, events):
+        try:
+            paths = []
+            with os.scandir(events) as entries:
+                for entry in entries:
+                    require(len(paths) < MAX_RECORDS + 1, "board history exceeds record limit")
+                    paths.append(self.events / entry.name)
+            return self._load_events(sorted(paths), events)
+        except _HistoryChanged:
+            raise
+        except (ValueError, KeyError, RecursionError):
+            raise ValueError("invalid board cursor history") from None
+
+    @contextmanager
+    def _cursor(self, endpoint, channel, *, advance=False, after=None):
+        name = self.position_path(endpoint, channel).name
+        legacy = self._legacy_position(endpoint, channel)
+        pending = ".pending-" + hashlib.sha256(name.encode("ascii")).hexdigest()
+        with self._cursor_directories() as (root, parent, events):
+            # Acknowledgement runs under the mailbox lock. Never wait here for a
+            # board writer that could be waiting for that same mailbox lock.
+            with self._board_exclusion(".write.lock", parent=root, wait=not advance):
+                # Replay and render while the publisher cannot change link counts.
+                state = self._cursor_history(events)
+                require(state.access(channel, endpoint) is not None, NOT_AVAILABLE)
+                if after is not None:
+                    yield state, 0, parent, name, None, pending
+                    return
+                has_current = _cursor_info(parent, name) is not None
+                if legacy is not None and _cursor_info(parent, legacy) is not None:
+                    require(self._unambiguous_legacy_position(legacy),
+                            "Ambiguous legacy cursor. The owner must identify the pair from trusted evidence before moving it.")
+                    require(not has_current,
+                            "Two cursor files exist for one pair. The owner must reconcile their progress and keep one canonical file.")
+                else:
+                    legacy = None
+                active = legacy or (name if has_current else None)
+                current = self._read_position(parent, active, state, channel) if active is not None else 0
+                yield state, current, parent, name, legacy, pending
+                if not advance:
+                    self._discard_position_stage(parent, pending)
+                    if legacy is not None:
+                        self._replace_position(parent, legacy, name)
+
+    def _read_position(self, parent, name, state, channel):
+        try:
+            value = strict_json(_cursor_bytes(parent, name).decode("utf-8"))
+            fields(value, {"seq", "at"})
+            seq = integer(value["seq"], "position", minimum=0, maximum=state.seq)
+            parse_time(value["at"])
+            require(seq == 0 or any(post["seq"] == seq for post in state.channel_posts(channel)), "invalid position")
+            return seq
+        except (ValueError, KeyError, RecursionError):
+            raise ValueError("invalid board cursor record") from None
+
+    def _replace_position(self, parent, source, target):
+        os.replace(source, target, src_dir_fd=parent, dst_dir_fd=parent)
+
+    def _discard_position_stage(self, parent, pending):
+        if _cursor_info(parent, pending) is not None:
+            os.unlink(pending, dir_fd=parent)
 
     def position(self, endpoint, channel):
-        path = self.position_path(endpoint, channel)
-        return strict_json(path.read_text(encoding="utf-8"))["seq"] if path.exists() else 0
+        with self._cursor(endpoint, channel) as (_, current, _parent, _name, _legacy, _pending):
+            return current
 
     def move_position(self, endpoint, channel, seq):
         """Tied to the endpoint, not the session, so a successor resumes where its predecessor stopped."""
-        if seq <= self.position(endpoint, channel):
-            return
-        path = self.position_path(endpoint, channel)
-        pending = path.with_name(".pending-" + uuid.uuid4().hex)
-        pending.write_bytes(encoded({"seq": seq, "at": timestamp()}))
-        pending.replace(path)
+        with self._cursor(endpoint, channel, advance=True) as (state, current, parent, name, legacy, pending):
+            integer(seq, "position", minimum=0, maximum=state.seq)
+            require(seq == 0 or any(post["seq"] == seq for post in state.channel_posts(channel)), "invalid position")
+            self._discard_position_stage(parent, pending)
+            if seq > current:
+                self._advance_position(parent, name, legacy, pending, seq)
+            elif legacy is not None:
+                self._replace_position(parent, legacy, name)
+
+    def _advance_position(self, parent, name, legacy, pending, seq):
+        raw = encoded({"seq": seq, "at": timestamp()})
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        migrated = False
+        try:
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if legacy is not None:
+                self._replace_position(parent, legacy, name)
+                migrated = True
+            self._replace_position(parent, pending, name)
+        except OSError:
+            try:
+                if migrated:
+                    self._replace_position(parent, name, legacy)
+            except OSError:
+                LOG.warning("Cursor migration committed at its previous position. Retry the advance once storage is writable.")
+                raise
+            finally:
+                self._discard_position_stage(parent, pending)
+            raise
 
     def channel_page(self, state, channel, after, limit, render, floor=0):
         if after is not None:
@@ -451,14 +668,12 @@ class Board:
 
     def read_channel(self, endpoint, arguments, render):
         fields(arguments, {"channel"}, {"after_post_id", "limit"})
-        state = self.load()
         channel = arguments["channel"]
-        require(state.access(channel, endpoint) is not None, NOT_AVAILABLE)
         after = arguments.get("after_post_id")
-        floor = 0 if after is not None else self.position(endpoint, channel)
-        page = self.channel_page(state, channel, after, arguments.get("limit", DEFAULT_PAGE_POSTS), render, floor)
-        moved = (channel, page["posts"][-1]["seq"]) if after is None and page["posts"] else None
-        return page, moved
+        with self._cursor(endpoint, channel, after=after) as (state, floor, _parent, _name, _legacy, _pending):
+            page = self.channel_page(state, channel, after, arguments.get("limit", DEFAULT_PAGE_POSTS), render, floor)
+            moved = (channel, page["posts"][-1]["seq"]) if after is None and page["posts"] else None
+            return page, moved
 
     def read_thread(self, endpoint, arguments, render):
         fields(arguments, {"post_id"}, {"after_post_id", "limit"})
