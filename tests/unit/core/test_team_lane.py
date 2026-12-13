@@ -75,6 +75,110 @@ def writer_brief_case(make_repo, tmp_path):
     return root, evidence, body, previous, revision, record, authorize, render
 
 
+def _assert_brief_handoff_collision(result, evidence):
+    assert set(result) == REFUSAL_KEYS | {"artifact_base"}, result
+    assert result["refused"] and result["reason"] == "brief_artifact_unavailable", result
+    assert result["artifact_base"] == str(evidence), result
+
+
+@pytest.mark.parametrize("field", ["body", "prior", "round"])
+def test_brief_handoff_refuses_existing_artifact_entries(writer_brief_case, field):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    source = "current.json" if field == "round" else record[field]["path"]
+    _assert_brief_handoff_collision(render(authorize(handoff=source)), evidence)
+
+    for handoff in ("output.md", f"handoffs/{source}"):
+        digest = authorize(handoff=handoff)
+        original = evidence / source
+        target = evidence / handoff
+        before = original.read_bytes()
+        os.link(original, target)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            repeated = list(pool.map(render, (digest, digest), timeout=30))
+        assert original.read_bytes() == target.read_bytes() == before
+        for refused in repeated:
+            _assert_brief_handoff_collision(refused, evidence)
+
+        target.unlink()
+        accepted = render(digest)
+        assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+        assert not target.exists()
+        target.write_bytes(before)
+        assert render(digest) == accepted
+        target.unlink()
+
+
+def _artifact_bytes(evidence):
+    return {
+        "chosen.md": (evidence / "chosen.md").read_bytes(),
+        "first.md": (evidence / "first.md").read_bytes(),
+        "current.json": (evidence / "current.json").read_bytes(),
+    }
+
+
+@pytest.mark.parametrize("field", ["body", "prior", "round"])
+def test_brief_handoff_refuses_hard_link_in_another_directory(writer_brief_case, field):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    source = "current.json" if field == "round" else record[field]["path"]
+    handoff = "handoffs/output.md"
+    digest = authorize(handoff=handoff)
+    original = evidence / source
+    target = evidence / handoff
+    before = original.read_bytes()
+    saved = _artifact_bytes(evidence)
+    os.link(original, target)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        repeated = list(pool.map(render, (digest, digest), timeout=30))
+    assert original.read_bytes() == target.read_bytes() == before
+    assert _artifact_bytes(evidence) == saved
+    for refused in repeated:
+        _assert_brief_handoff_collision(refused, evidence)
+
+    target.unlink()
+    accepted = render(digest)
+    assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+    assert not target.exists()
+    target.write_bytes(before)
+    assert render(digest) == accepted
+    assert _artifact_bytes(evidence) == saved
+    target.unlink()
+
+
+def test_brief_handoff_accepts_distinct_same_leaf_in_another_directory(writer_brief_case):
+    _, evidence, body, previous, _, record, authorize, render = writer_brief_case
+    leaf = record["body"]["path"]
+    target = evidence / "handoffs" / leaf
+    distinct = b"distinct handoff that only shares the body leaf name\n"
+    target.write_bytes(distinct)
+    digest = authorize(handoff="handoffs/" + leaf)
+    saved = _artifact_bytes(evidence)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        repeated = list(pool.map(render, (digest, digest), timeout=30))
+    assert repeated[0] == repeated[1]
+    for accepted in repeated:
+        assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+    assert target.read_bytes() == distinct
+    assert (evidence / leaf).read_bytes() == body
+    assert (evidence / record["prior"]["path"]).read_bytes() == previous
+    assert _artifact_bytes(evidence) == saved
+
+
+@pytest.mark.parametrize("folds_case", [False, True], ids=["case-preserving", "case-folding"])
+def test_brief_handoff_observes_the_directory_case_behavior(writer_brief_case, folds_case):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    if (evidence / "CHOSEN.MD").exists() != folds_case:
+        pytest.skip("requires a case-folding directory" if folds_case else "requires a case-sensitive directory")
+
+    for source in (record["body"]["path"], record["prior"]["path"], "current.json"):
+        target = evidence / source.upper()
+        result = render(authorize(handoff=target.name))
+        if folds_case:
+            _assert_brief_handoff_collision(result, evidence)
+        else:
+            assert not result["refused"] and result["handoff"] == str(target), result
+            assert not target.exists()
+
+
 def test_writer_brief_binds_the_live_claim_and_authorized_round(writer_brief_case, tmp_path, monkeypatch):
     root, evidence, body, previous, revision, record, authorize, render = writer_brief_case
     digest = authorize()

@@ -331,6 +331,13 @@ def error_result(error, *, tool, max_chars):
         return render_mailbox_refusal(error, record=True)
     publishing = tool == "mailbox_publish_record"
     result = error.as_dict()
+    if error.code == "E_SELECTOR" and not error.detail and tool in ("mailbox_read_record", "mailbox_digest"):
+        result["error"]["message"] = (
+            "invalid record view. Use up to 16 `fields` selectors of 1 to 1024 characters, at most 8 levels deep. "
+            "Use dotted paths, indices, one-level * or row projection (findings.*.{id,severity,file,line}). "
+            "Pass `outline` as a boolean."
+        )
+        return result
     if error.code == "E_AUTH" and error.detail in NEXT_ACTIONS:
         result["error"]["message"] = {
             "binding": "endpoint binding refused", "reference": "record authorization refused",
