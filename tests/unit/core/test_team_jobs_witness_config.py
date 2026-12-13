@@ -11,7 +11,8 @@ import pytest
 from aegis_core import gitsafe, team_git
 from aegis_core import team_jobs_source as source_module
 from aegis_core.team_jobs_witness_config import apply_owner_policy
-from tests.helpers_team_git import git
+from tests.helpers_team_git import owned_git as git
+from tests.unit.core.test_gitsafe import check_fixture_git_environment
 from tests.unit.core.test_team_jobs_source import (
     GitReads, _build_commit, _temporary_environment, make_store, refused,
 )
@@ -84,6 +85,30 @@ def test_named_object_read_pins_survive_transport_reordering(source, tmp_path, m
     assert {name: projected[name] for name in full_projection} == full_projection
 
 
+def set_fixture_head(checkout, commit):
+    git(checkout, "update-ref", "--no-deref", "HEAD", commit)
+
+
+def test_witness_fixture_git_ignores_launcher_environment(tmp_path):
+    check_fixture_git_environment(tmp_path, """
+from pathlib import Path
+from tests.helpers_team_git import queue_seed_env
+from tests.unit.core.test_team_jobs_source import _build_commit, build_job_source_repo
+from tests.unit.core.test_team_jobs_witness_config import git, set_fixture_head
+
+repo = build_job_source_repo(Path(sys.argv[2]))
+newer, tree = _build_commit(repo.path, [(b'newer', '100644', b'new tree')])
+set_fixture_head(repo.path, newer)
+assert git(repo.path, 'rev-parse', 'HEAD').decode().strip() == newer
+set_fixture_head(repo.path, repo.commit)
+assert git(repo.path, 'rev-parse', 'HEAD').decode().strip() == repo.commit
+assert not (repo.path / '.git/hooks/pre-commit').exists()
+env = queue_seed_env(repo.path)
+print(json.dumps([tree, git(repo.path, 'config', '--get-all', 'user.name').decode(),
+                  git(repo.path, 'rev-parse', 'HEAD^{tree}', env=env).decode()]))
+""")
+
+
 def test_witness_uses_recorded_commit_after_head_moves(repo, service):
     make_store(repo.path)
     api, reads = service
@@ -92,7 +117,7 @@ def test_witness_uses_recorded_commit_after_head_moves(repo, service):
 
     def move_head(checkout, argv):
         if "rev-parse" in argv and argv[-1].endswith("^{tree}"):
-            git(checkout, "update-ref", "--no-deref", "HEAD", newer_commit)
+            set_fixture_head(checkout, newer_commit)
             os.environ["GIT_CONFIG_PARAMETERS"] = "'core.excludesFile'='" + os.devnull + "'"
 
     with _temporary_environment("GIT_CONFIG_PARAMETERS"):
@@ -101,7 +126,7 @@ def test_witness_uses_recorded_commit_after_head_moves(repo, service):
                     (api.source_state, "source_revision", "source_tree"),
                     (api.source_digest, "commit", "tree")):
                 os.environ["GIT_CONFIG_PARAMETERS"] = "'core.excludesFile='"
-                git(repo.path, "update-ref", "--no-deref", "HEAD", repo.commit)
+                set_fixture_head(repo.path, repo.commit)
                 reads.commands.clear()
                 reads.environments.clear()
                 reads.timeouts.clear()
