@@ -13,11 +13,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 from threading import Barrier
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -1109,7 +1109,14 @@ def _build_stub_server_runtime(tmp_path: Path) -> tuple[CheckoutRuntime, NativeP
         [{"name": k, "inputSchema": v} for k, v in sorted(shipped_manager_schemas().items())]
     )
     stub_main = f"""\
-import json, os, sys, time
+import json, os, sys
+from threading import Event, Timer
+
+# Bound the child even if the client never closes stdin or reaps it.
+watchdog = Timer(30, os._exit, args=(4,))
+watchdog.daemon = True
+watchdog.start()
+hang = Event()
 
 MODE = os.environ.get("MANAGER_STUB_MODE", "")
 TOOLS = json.loads({shipped_json!r})
@@ -1128,10 +1135,10 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps(reply) + "\\n")
         sys.stdout.flush()
         if MODE == "bad_schema_hang":
-            time.sleep(30)
+            hang.wait()
 
 if MODE == "hang_on_eof":
-    time.sleep(30)
+    hang.wait()
 if MODE in ("exit_nonzero", "body_refusal_and_nonzero"):
     raise SystemExit(3)
 raise SystemExit(0)
@@ -1173,36 +1180,76 @@ def _make_stub_server_host(
     return host, cwd_id
 
 
+class _ObservedStdioChild(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.teardown_calls = []
+
+    def wait(self, timeout=None):
+        try:
+            return super().wait(timeout=timeout)
+        finally:
+            self.teardown_calls.append(("wait", timeout, self.returncode))
+
+    def kill(self):
+        super().kill()
+        self.teardown_calls.append(("kill",))
+
+
 def test_connect_teardown_preserves_first_refusal_bounds_cleanup_and_surfaces_bad_exit(tmp_path):
     stub_runtime, config_id, pinned = _build_stub_server_runtime(tmp_path)
+    cases = (
+        ("exit_nonzero", "direct manager process exited unsuccessfully", False),
+        ("bad_schema_hang", "direct manager tool schema mismatch", True),
+        ("body_refusal_and_nonzero", "caller body refusal preserved", False),
+        ("hang_on_eof", "direct manager process teardown timed out", True),
+    )
+    killed_exit = 1 if os.name == "nt" else -signal.SIGKILL
+    for mode, message, hangs in cases:
+        host, cwd = _make_stub_server_host(tmp_path, stub_runtime, config_id, pinned, mode)
+        timeout = 0.3 if hangs else 5.0
+        children = []
 
-    # 1. Bad exit on otherwise successful completion is surfaced.
-    bad_exit_host, bad_exit_cwd = _make_stub_server_host(tmp_path, stub_runtime, config_id, pinned, "exit_nonzero")
-    with pytest.raises(RegistrationRefused, match="^direct manager process exited unsuccessfully$"):
-        with connect(bad_exit_host, session_cwd=bad_exit_cwd, teardown_timeout=5.0) as client:
-            assert_direct_connection(client)
+        def recording_popen(*args, **kwargs):
+            child = _ObservedStdioChild(*args, **kwargs)
+            children.append(child)
+            return child
 
-    # 2. First refusal in discover_wire is preserved even when child hangs; cleanup is bounded.
-    hang_schema_host, hang_schema_cwd = _make_stub_server_host(tmp_path, stub_runtime, config_id, pinned, "bad_schema_hang")
-    started = time.monotonic()
-    with pytest.raises(RegistrationRefused, match="^direct manager tool schema mismatch$"):
-        with connect(hang_schema_host, session_cwd=hang_schema_cwd, teardown_timeout=0.3):
-            pass
-    assert time.monotonic() - started < 10.0
+        caller_refusal = RegistrationRefused("caller body refusal preserved")
+        try:
+            with pytest.raises(RegistrationRefused, match=f"^{message}$") as caught:
+                with connect(host, session_cwd=cwd, popen=recording_popen, teardown_timeout=timeout) as client:
+                    assert mode != "bad_schema_hang", "schema refusal must precede the connection body"
+                    assert_direct_connection(client)
+                    if mode == "body_refusal_and_nonzero":
+                        raise caller_refusal
+            if mode == "body_refusal_and_nonzero":
+                assert caught.value is caller_refusal
 
-    # 3. First refusal in body is preserved even when child exits non-zero on teardown.
-    body_err_host, body_err_cwd = _make_stub_server_host(tmp_path, stub_runtime, config_id, pinned, "body_refusal_and_nonzero")
-    with pytest.raises(RegistrationRefused, match="^caller body refusal preserved$"):
-        with connect(body_err_host, session_cwd=body_err_cwd, teardown_timeout=5.0):
-            raise RegistrationRefused("caller body refusal preserved")
-
-    # 4. Hang on EOF after otherwise successful completion is killed within bound and surfaced.
-    eof_hang_host, eof_hang_cwd = _make_stub_server_host(tmp_path, stub_runtime, config_id, pinned, "hang_on_eof")
-    started = time.monotonic()
-    with pytest.raises(RegistrationRefused, match="^direct manager process teardown timed out$"):
-        with connect(eof_hang_host, session_cwd=eof_hang_cwd, teardown_timeout=0.3) as client:
-            assert_direct_connection(client)
-    assert time.monotonic() - started < 10.0
+            child, = children
+            if hangs:
+                assert child.teardown_calls == [
+                    ("wait", timeout, None),
+                    ("kill",),
+                    ("wait", timeout, killed_exit),
+                ], mode
+                assert child.returncode == killed_exit, mode
+            else:
+                assert child.teardown_calls == [("wait", timeout, 3)], mode
+                assert child.returncode == 3, mode
+            assert child.stdin.closed and child.stdout.closed, mode
+        finally:
+            # Reclaim leaked children after checking the connection's own observations.
+            for child in children:
+                try:
+                    if child.returncode is None:
+                        child.kill()
+                        child.wait(timeout=5.0)
+                finally:
+                    try:
+                        child.stdin.close()
+                    finally:
+                        child.stdout.close()
 
     # 5. Pipe close failures preserve prior refusal when had_error=True and surface when False.
     class _BrokenStdin:

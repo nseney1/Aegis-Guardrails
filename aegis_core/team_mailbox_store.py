@@ -55,6 +55,10 @@ class _DetachedPrefix(Exception):
     """The held prefix was removed. The argument is its lexical parent."""
 
 
+class _ChangedPrefix(Exception):
+    """A held directory no longer matches a component of its lexical path."""
+
+
 def _verify_prefix(path, fd, parent, ancestors):
     """Borrow the selected fd and consume the parent fd while checking names back to the root."""
     selected = fd
@@ -62,14 +66,16 @@ def _verify_prefix(path, fd, parent, ancestors):
         for expected_parent in reversed(ancestors):
             if parent is None:
                 parent, _ = _open_absolute(Path(".."), relative_to=fd)
-            require(os.path.samestat(os.fstat(parent), expected_parent), reason="unsafe_path")
+            if not os.path.samestat(os.fstat(parent), expected_parent):
+                raise _ChangedPrefix()
             named = _optional_stat(parent, path.name)
             held = os.fstat(fd)
-            if named is not None:
-                require(os.path.samestat(named, held), reason="unsafe_path")
+            if named is not None and not os.path.samestat(named, held):
+                raise _ChangedPrefix()
             if held.st_nlink == 0:
                 raise _DetachedPrefix(path.parent)
-            require(named is not None, reason="unsafe_path")
+            if named is None:
+                raise _ChangedPrefix()
             previous, fd, parent = fd, parent, None
             if previous != selected:
                 os.close(previous)
@@ -78,7 +84,7 @@ def _verify_prefix(path, fd, parent, ancestors):
         _close_all(owned for owned in (fd, parent) if owned is not None and owned != selected)
 
 
-def _open_absolute(path, *, allow_missing=False, relative_to=None):
+def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=False):
     """Open from the filesystem root, or take the fixed parent step used by verification."""
     ancestors = []
     parent = None
@@ -94,15 +100,17 @@ def _open_absolute(path, *, allow_missing=False, relative_to=None):
             previous, parent, fd = parent, fd, child
             if previous is not None:
                 os.close(previous)
-            if allow_missing:
+            if allow_missing or verify_names:
                 ancestors.append(os.fstat(parent))
             else:
                 os.close(parent)
                 parent = None
         if allow_missing:
             path = Path(*path.parts[:len(ancestors) + 1])
+        if allow_missing or verify_names:
             held_parent, parent = parent, None
             _verify_prefix(path, fd, held_parent, ancestors)
+        if allow_missing:
             if _private_directory(fd).st_nlink == 0:
                 require(path != path.parent, reason="missing")
                 raise _DetachedPrefix(path.parent)
@@ -119,6 +127,8 @@ def _open_prefix(path, before_retry):
     while True:
         try:
             return _open_absolute(path, allow_missing=True)
+        except _ChangedPrefix:
+            raise MailboxRefusal("unsafe_path") from None
         except _DetachedPrefix as detached:
             # Each retry removes at least one component from the bounded input path.
             path = detached.args[0]
@@ -244,6 +254,29 @@ class Store:
         store._initialize(parent, delivery_roots=(), parent_anchor=True, allow_missing=allow_missing,
                           before_retry=before_retry)
         return store
+    @staticmethod
+    def directory_name_status(path, held):
+        """Return verified, moved or unverified for an absolute name and borrowed directory."""
+        if not descriptor_supported():
+            return "unverified"
+        path = safe_path(path)
+        require(type(held) is int and held >= 0)
+        named = None
+        try:
+            named, _ = _open_absolute(path, verify_names=True)
+            info = os.fstat(named)
+            if info.st_nlink == 0 or not os.path.samestat(info, os.fstat(held)):
+                return "moved"
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return "unverified"
+            return "verified"
+        except (_ChangedPrefix, _DetachedPrefix):
+            return "moved"
+        except OSError as error:
+            return "moved" if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else "unverified"
+        finally:
+            if named is not None:
+                _close_all((named,))
     def _initialize(self, root, *, delivery_roots, parent_anchor, allow_missing=False, before_retry=None):
         require(descriptor_supported(), reason="unsupported_platform")
         self.root, self._parent_anchor = safe_path(root), parent_anchor
