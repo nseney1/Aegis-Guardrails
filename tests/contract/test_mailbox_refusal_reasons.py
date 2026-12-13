@@ -25,6 +25,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 PRIMITIVES = "aegis_core/team_mailbox_primitives.py"
+REFUSALS = "aegis_core/team_mailbox_refusals.py"
 STORE = "aegis_core/team_mailbox_store.py"
 MAX_SOURCE_BYTES = 1024 * 1024
 MAX_MODULES = 128
@@ -40,7 +41,7 @@ def mailbox_trees():
 
 def source_trees(paths):
     sources = source_bytes(paths, REPO, MAX_MODULES)
-    assert sources and PRIMITIVES in sources and STORE in sources, "mailbox sources are incomplete"
+    assert sources and PRIMITIVES in sources and REFUSALS in sources and STORE in sources, "mailbox sources are incomplete"
     return {filename: parse_source(filename, raw) for filename, raw in sorted(sources.items())}
 
 
@@ -111,7 +112,7 @@ def literal_reason_sites(tree):
 
 
 def forwarding_errors(tree, filename, advice):
-    if filename == PRIMITIVES:
+    if filename == REFUSALS:
         source = '''def require(condition, message="", *, reason="invalid_record"):
     if not condition:
         raise MailboxRefusal(reason)
@@ -133,7 +134,7 @@ def refusals():
         line = functions[0].lineno if functions else 1
         return [f"{filename}:{line}: reviewed forwarding implementation changed"]
     function = functions[0]
-    if filename == PRIMITIVES:
+    if filename == REFUSALS:
         outcomes = function.args.kw_defaults
     else:
         selection = function.body[0].handlers[0].body[0].value
@@ -145,7 +146,7 @@ def refusals():
 @pytest.fixture(scope="module")
 def mailbox_sources():
     trees = mailbox_trees()
-    return trees, advice_keys(trees[PRIMITIVES])
+    return trees, advice_keys(trees[REFUSALS])
 
 
 def test_mailbox_literal_refusal_reasons_have_advice(mailbox_sources):
@@ -159,7 +160,7 @@ def test_mailbox_literal_refusal_reasons_have_advice(mailbox_sources):
 
 def test_reviewed_mailbox_forwarders_have_advice(mailbox_sources):
     trees, advice = mailbox_sources
-    errors = [error for filename in (PRIMITIVES, STORE)
+    errors = [error for filename in (REFUSALS, STORE)
               for error in forwarding_errors(trees[filename], filename, advice)]
     assert errors == [], "\n".join(errors)
 
@@ -172,7 +173,7 @@ BOUNDARY_HANDLERS = (('aegis_core/team_board.py', 'board_operation.decorate.call
  ('aegis_core/team_mailbox.py', 'Mailbox.messages'),
  ('aegis_core/team_mailbox_delivery.py', 'MailboxDelivery.delivery_receipts'),
  ('aegis_core/team_mailbox_pager.py', '_boundary.call'),
- ('aegis_core/team_mailbox_primitives.py', '_manifest_field'),
+ (REFUSALS, 'manifest_field'),
  ('aegis_core/team_mailbox_service.py', 'operation.decorate.call'),
  ('aegis_core/team_mailbox_primitives.py', 'strict_json'),
  ('aegis_core/team_mailbox_primitives.py', 'validation.call'),
@@ -202,8 +203,11 @@ OTHER_REVIEWED_HANDLERS = {
         "DiagnosticStore.listing", "DiagnosticStore.probe", "DiagnosticStore.read", "DiagnosticStore.verify_admission",
         "briefs", "briefs", "checked_path", "index_report", "inspect_store", "lock_report", "messages", "messages",
     ),
-    "aegis_core/team_mailbox_primitives.py": ("_refusal_values",),
-    "aegis_core/team_native_bridge.py": ("ProcessBridge._call", "_anchor", "_boundary", "_directory_check", "_evidence_child"),
+    REFUSALS: ("_refusal_values",),
+    "aegis_core/team_native_bridge.py": (
+        "ProcessBridge._call", "ProcessBridge._existing_evidence", "_anchor", "_boundary", "_directory_check",
+        "_evidence_child",
+    ),
     "aegis_core/team_native_rollout.py": ("_boundary.call", "_embedded_json", "rollout_records"),
     "aegis_core/team_native_codemode.py": ("_js_string", "_js_tokens", "_json_object"),
     "aegis_core/team_session_wake.py": ("_failed_start", "_refusals", "_wake", "background_entry", "transcript_mark"),

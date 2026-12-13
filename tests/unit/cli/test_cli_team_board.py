@@ -1,6 +1,7 @@
 """Owner CLI board verbs retain legacy read/configuration outcomes."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import io
 import json
 from types import SimpleNamespace
 
@@ -81,6 +82,46 @@ def test_board_refusal_does_not_append_and_retry_works(board, capsys):
                                                  "source": "owner"})[0] == 0
 
 
+def test_board_stdin_request_and_help(board, capsys, monkeypatch):
+    assert invoke(board, capsys, "init")[0] == 0
+    events = board / "events"
+    before = board_files(events)
+    request = {"channel": "alpha", "orchestrator": "a/orchestrator", "source": "owner"}
+    raw = json.dumps(request).encode("utf-8")
+
+    def stdin_request(payload):
+        with io.BytesIO(payload) as stream:
+            monkeypatch.setattr(team_mail, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=stream)))
+            return invoke(board, capsys, "add-channel", "--request", "-")
+
+    for payload, reason in ((b'{"channel":"PRIVATE_SENTINEL"', "invalid_record"),
+                            (raw.ljust(MAX_BYTES + 1), "too_large")):
+        code, result = stdin_request(payload)
+        assert code == 1 and result["status"] == "refused" and result["reason"] == reason
+        assert result["next_action"] and "PRIVATE_SENTINEL" not in json.dumps(result)
+        assert board_files(events) == before
+
+    code, result = stdin_request(raw)
+    assert code == 0 and result["channel"] == "alpha"
+    assert invoke(board, capsys, "verify") == (0, {"ok": True, "events": len(before) + 1, "posts": 0})
+
+    for verb in ("add-channel", "grant", "revoke", "tombstone"):
+        with pytest.raises(SystemExit) as caught:
+            main(["team", "board", verb, "--help"])
+        assert caught.value.code == 0
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert "Absolute strict JSON request with no symlink components, or - for bounded stdin" in " ".join(
+            output.out.split())
+
+    with pytest.raises(SystemExit) as caught:
+        main(["team", "board", "--help"])
+    assert caught.value.code == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "aegis team board add-channel --board /absolute/board --request -" in " ".join(output.out.split())
+
+
 def test_board_unsupported_platform(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(storage, "descriptor_supported", lambda: False)
     monkeypatch.setattr(team_profile, "load", lambda root: team_profile.resolve(preset="solo"))
@@ -133,7 +174,7 @@ def test_board_invocation_usage_at_each_parser_level(capsys, verb, where):
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
 
 
@@ -247,7 +288,7 @@ def assert_fixed_usage(capsys, argv):
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
     return captured
 

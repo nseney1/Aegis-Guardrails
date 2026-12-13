@@ -28,6 +28,7 @@ from aegis_core import pathlookup
 from aegis_core.config import ENV_MANAGER_CONFIG, ENV_MANAGER_CONFIG_SHA256
 from aegis_core.manager_policy import ACTIONS
 from aegis_core.primitives import real_key, real_path, strict_loads
+from tests.helpers_manager import manager_environment
 
 REPO = Path(__file__).resolve().parents[1]
 CONTRACT_SNAPSHOT = REPO / "tests" / "contract" / "manager_mcp_tools.json"
@@ -392,7 +393,7 @@ def read_bounded_artifact(path: Path | NativePath, *, budget_message: str, files
         return b""
 
 
-def capture_command(command, *, timeout, cwd=None, env=None, stdin=None):
+def capture_command(command, *, timeout, env, cwd=None, stdin=None):
     run_cwd = cwd.process_text() if isinstance(cwd, NativePath) else cwd
     run_args = [part.process_text() if isinstance(part, NativePath) else part for part in command]
     with TemporaryFile() as stdout, TemporaryFile() as stderr:
@@ -433,6 +434,8 @@ class CheckoutRuntime(EnvBuilder):
     def create(self, env_dir):
         guard_direct_only()
         self.root_id = NativePath.from_parent(env_dir)
+        if self.environment is None:
+            self.environment = manager_environment(self.root_id.path.with_name(self.root_id.path.name + "-home"))
         super().create(self.root_id.process_text())
 
     def post_setup(self, context):
@@ -637,14 +640,6 @@ class StdioClient:
         result = self.request("tools/call", name=name, arguments=arguments)
         assert bool(result.get("isError")) is refused, "unexpected manager tool error state"
         return read_json(result["content"][0]["text"])
-
-
-def host_environment() -> dict[str, str]:
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if not key.upper().startswith(("AEGIS_", "CODEX_", "OPENAI_", "ANTHROPIC_"))
-    }
 
 
 def matching_launcher_serialized(
@@ -1085,7 +1080,7 @@ def signing_tools(
     root_id = NativePath.from_parent(root)
     root_id.require_existing("signing root", kind="dir")
     search = environment.get("PATH", os.defpath)
-    extensions = environment.get("PATHEXT")
+    extensions = environment.get("PATHEXT", "")
     fence = root_id.path
     git = pathlookup.which("git", path=search, outside=fence, fence_program=True, pathext=extensions)
     ssh = pathlookup.which("ssh-keygen", path=search, outside=fence, pathext=extensions)
@@ -1094,28 +1089,6 @@ def signing_tools(
             pytest.fail("disposable Git SSH capability failed: git or ssh-keygen missing", pytrace=False)
         pytest.skip("disposable Git SSH capability unavailable: git or ssh-keygen missing")
     return SigningTools(git, ssh, root_id.child("owner-key"), root_id.child("trusted-signers"), environment)
-
-
-def signing_environment(home: Path | NativePath, source: dict) -> dict:
-    home_id = NativePath.from_parent(home)
-    home_id.mkdir(mode=0o700)
-    empty_config = home_id.child("gitconfig")
-    empty_config.path.write_text("", encoding="ascii")
-    inherited = {
-        key: value
-        for key, value in source.items()
-        if not key.upper().startswith(("GIT_", "AEGIS_"))
-        and key.upper() not in {"HOME", "USERPROFILE", "XDG_CONFIG_HOME"}
-    }
-    spelled = home_id.process_text()
-    return {
-        **inherited,
-        "HOME": spelled,
-        "USERPROFILE": spelled,
-        "XDG_CONFIG_HOME": spelled,
-        "GIT_CONFIG_GLOBAL": empty_config.process_text(),
-        "GIT_CONFIG_NOSYSTEM": "1",
-    }
 
 
 def verify_probe_commit(runtime: CheckoutRuntime, tools: SigningTools, control: NativePath):

@@ -543,7 +543,7 @@ def test_sibling_policy_bytes_survive_qualify_registration(capsys, argv):
     captured = capsys.readouterr()
     assert caught.value.code == 2
     assert (captured.out, captured.err) == (
-        '{"exit_code": 2, "next_action": "Use aegis team mail or board --help and supply the required options.", '
+        '{"exit_code": 2, "next_action": "Use aegis team --help and supply the required options.", '
         '"reason": "invalid_arguments", "status": "refused"}\n',
         "",
     )
@@ -663,6 +663,146 @@ def test_absent_and_expired_refusals(ws: Path, capsys):
     old = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
     rc, _, err = _run(capsys, "transfer", "docs", "--expect", old.oid, "--owner", "b@h")
     assert rc == 1 and "expired: lane docs" in err
+
+
+def test_transfer_expiry_precedes_unreadable_branch(ws: Path, capsys):
+    branch_ref = "refs/heads/docs-work"
+    _git(ws, "symbolic-ref", branch_ref, "refs/heads/main")
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=60, now=NOW)
+    before = events.read(ws).rows
+
+    code, payload, err = _json(capsys, "transfer", "docs", "--expect", old.oid, "--owner", "b@h")
+    assert (code, err, payload["status"], payload.get("reason")) == (1, "", "refused", "expired")
+    assert payload["current"] == old.oid
+    assert _ref(ws, "docs") == old.oid and events.read(ws).rows == before
+
+    live = team.renew(ws, "docs", old.oid, ttl_s=3600)
+    before = events.read(ws).rows
+    argv = ("transfer", "docs", "--expect", live.oid, "--owner", "b@h")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["error"]) == (1, "", "error", "branch evidence unavailable")
+    assert _ref(ws, "docs") == live.oid and events.read(ws).rows == before
+
+    _git(ws, "symbolic-ref", "--delete", branch_ref)
+    _git(ws, "branch", "docs-work", "main")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["previous"]) == (0, "", "transferred", live.oid)
+    assert _ref(ws, "docs") == payload["oid"]
+
+
+def _assert_expired_transfer_view(code, out, err, as_json, oid):
+    assert code == 1
+    if as_json:
+        assert err == ""
+        payload = json.loads(out)
+        assert (payload["status"], payload["reason"], payload["current"]) == ("refused", "expired", oid)
+        assert payload["lease"]["oid"] == oid
+        assert payload["lease"]["expired"] is True
+    else:
+        assert out == ""
+        assert err.startswith("expired: lane docs")
+        assert "  docs  expired  owner a@h" in err
+        assert "  docs  live  owner" not in err
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize("expiry_read", [0, 2, None], ids=["before-first", "during-second", "while-live"])
+@pytest.mark.parametrize("second_read", ["error", "changed", "matching"])
+def test_transfer_uses_live_clock_during_branch_reads(ws: Path, capsys, second_read, expiry_read, as_json):
+    first_tip = _git(ws, "rev-parse", "main")
+    _git(ws, "branch", "docs-work", first_tip)
+    _git(ws, "commit", "--allow-empty", "-qm", "advance main")
+    changed_tip = _git(ws, "rev-parse", "main")
+    start = int(time.time())
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=3600, now=start)
+    event_log = events.events_path(ws)
+    before = event_log.read_bytes()
+    branch_tip = team.branch_tip
+    reads = []
+
+    def observe_branch(root, branch):
+        assert branch == "docs-work"
+        if len(reads) == 1:
+            if second_read == "error":
+                reads.append("error")
+                raise rendering_git.GitError("branch evidence unavailable", code="git_failed")
+            if second_read == "changed":
+                _git(root, "branch", "-f", branch, changed_tip)
+        tip = branch_tip(root, branch)
+        reads.append(tip)
+        return tip
+
+    def read_time():
+        if expiry_read is not None and len(reads) >= expiry_read:
+            return old.lease.expires_at
+        return start
+
+    argv = ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if as_json:
+        argv.append("--json")
+    with patch.object(team, "time", SimpleNamespace(time=read_time)), (
+            patch.object(team, "branch_tip", observe_branch)):
+        code, out, err = _run(capsys, *argv)
+
+    expected_second = {"error": "error", "changed": changed_tip, "matching": first_tip}[second_read]
+    if expiry_read is None and second_read == "matching":
+        assert reads == [first_tip, first_tip, first_tip]
+        assert (code, err) == (0, "")
+        moved = _ref(ws, "docs")
+        assert moved and moved != old.oid
+        if as_json:
+            payload = json.loads(out)
+            assert (payload["status"], payload.get("reason"), payload["oid"]) == ("transferred", None, moved)
+            assert payload["lease"]["expired"] is False
+        else:
+            assert out == f"{moved}\n"
+        after = event_log.read_bytes()
+        assert after.startswith(before)
+        appended = after[len(before):].splitlines()
+        assert len(appended) == 1
+        assert json.loads(appended[0])["result"] == "transferred"
+        return
+
+    assert reads == ([] if expiry_read == 0 else [first_tip, expected_second])
+    assert _ref(ws, "docs") == old.oid
+    assert event_log.read_bytes() == before
+    if expiry_read is not None:
+        _assert_expired_transfer_view(code, out, err, as_json, old.oid)
+    elif as_json:
+        assert (code, err) == (1, "")
+        payload = json.loads(out)
+        if second_read == "error":
+            assert (payload["status"], payload.get("reason"), payload["error"]) == (
+                "error", None, "branch evidence unavailable")
+        else:
+            assert (payload["status"], payload["reason"]) == ("refused", "branch_changed")
+        assert payload.get("lease") is None
+    else:
+        assert (code, out) == (1, "")
+        if second_read == "error":
+            assert err == "Error: branch evidence unavailable\n"
+        else:
+            assert err == "branch_changed:\nReconcile the recorded branch before retrying the transfer.\n"
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+def test_transfer_expired_refusal_view_is_not_live(ws: Path, capsys, as_json):
+    start = int(time.time())
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=3600, now=start)
+    event_log = events.events_path(ws)
+    before = event_log.read_bytes()
+    # The observed expiry still governs the refusal if the clock then moves back.
+    readings = iter([old.lease.expires_at])
+    clock = SimpleNamespace(time=lambda: next(readings, start))
+    argv = ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if as_json:
+        argv.append("--json")
+    with patch.object(team, "time", clock):
+        code, out, err = _run(capsys, *argv)
+
+    assert _ref(ws, "docs") == old.oid
+    assert event_log.read_bytes() == before
+    _assert_expired_transfer_view(code, out, err, as_json, old.oid)
 
 
 def test_gc_collects_expired_leases(ws: Path, capsys):
@@ -1931,4 +2071,58 @@ def test_refusal_view_failure_follows_action_contract(ws, monkeypatch, mode, act
     else:
         assert out == "" and err.startswith(expected + "\n")
         assert "paths: docs/**" in err
+    assert _ref(ws, "docs") == held.oid
+
+
+@pytest.mark.parametrize("mode", ["text", "json"])
+@pytest.mark.parametrize("error", [rendering_git.GitError, OSError, team.TeamUsageError, ValueError],
+                         ids=["git", "os", "repository", "value"])
+def test_expired_transfer_refusal_survives_view_failure(ws, mode, error):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    if mode == "json":
+        argv.append("--json")
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+    fault = "token=synthetic-view-failure"
+
+    def assert_refusal(code, out, err):
+        assert code == 1
+        if mode == "json":
+            payload = json.loads(out) if out else {}
+            assert (payload.get("status"), payload.get("reason"), payload.get("message")) == (
+                "refused", "expired", expected)
+            assert (payload["current"], payload["lease"], err) == (held.oid, None, "")
+        else:
+            assert (out, err) == ("", expected + "\n")
+        assert fault not in out + err
+
+    with patch.object(team, "describe", side_effect=error(fault)) as describe:
+        for _ in range(2):
+            assert_refusal(*_invoke(ws, *argv))
+            assert _ref(ws, "docs") == held.oid
+    assert describe.call_count == 2
+
+    if error is rendering_git.GitError and mode == "json":
+        for result in _concurrent_refusal_cli(ws, argv, unavailable_view=True):
+            assert_refusal(result.returncode, result.stdout, result.stderr)
+        assert _ref(ws, "docs") == held.oid
+
+
+def test_expired_transfer_refusal_with_readable_view_shows_details(ws):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+
+    code, out, err = _invoke(ws, *argv)
+    _assert_expired_transfer_view(code, out, err, False, held.oid)
+    assert err.splitlines()[0] == expected
+    assert "    paths: docs/**\n" in err
+
+    code, out, err = _invoke(ws, *argv, "--json")
+    _assert_expired_transfer_view(code, out, err, True, held.oid)
+    payload = json.loads(out)
+    assert payload["message"] == expected
+    assert payload["lease"]["paths"] == ["docs/**"]
     assert _ref(ws, "docs") == held.oid

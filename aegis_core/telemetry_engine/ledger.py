@@ -329,8 +329,8 @@ class LedgerView:
     torn_tail: bool = False
     error: Optional[str] = None
     path: Optional[Path] = None
-    # Every row as read (events included), for the other readers of the same call: one snapshot,
-    # one parse. None on a view that never read the file; such a reader reads it and says why not.
+    # One snapshot for the whole call, including event rows. A failed read leaves an empty
+    # snapshot and an error. None is reserved for views constructed without a read.
     raw_rows: Optional[Tuple[Dict[str, Any], ...]] = field(default=None, repr=False, compare=False)
     _history: Optional[Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...]]] = field(
         default=None, repr=False, compare=False)
@@ -375,15 +375,15 @@ def read(workspace: Any) -> LedgerView:
     try:
         path = ledger_path(workspace)
     except PathTraversalError as exc:
-        return LedgerView([], error=str(exc))
+        return LedgerView([], error=str(exc), raw_rows=())
     except OSError as exc:  # the shared state dir cannot be listed for its confinement check
-        return LedgerView([], error=f"cannot read {exc.filename or 'the ledger directory'}: {exc.strerror or exc}")
+        return LedgerView([], raw_rows=(),
+                          error=f"cannot read {exc.filename or 'the ledger directory'}: {exc.strerror or exc}")
     raw = read_jsonl(path)
-    history, unusable = _classify_rows(raw.rows, first_wins=True)
-    raw_rows = None if raw.error else tuple(raw.rows)
-    snapshot = (raw_rows, tuple(history)) if raw_rows is not None else None
+    raw_rows = () if raw.error else tuple(raw.rows)
+    history, unusable = _classify_rows(raw_rows, first_wins=True)
     return LedgerView(_outcomes(history), list(raw.skipped_lines), unusable, raw.torn_tail, raw.error,
-                      path, raw_rows, snapshot)
+                      path, raw_rows, (raw_rows, tuple(history)))
 
 
 def ordered_history(rows: Sequence[Dict[str, Any]], view: Any = None) -> Sequence[Dict[str, Any]]:

@@ -1,6 +1,8 @@
 """Pure Git request rules and bounded object readers below the issued runner."""
 from __future__ import annotations
 
+from heapq import nsmallest
+from itertools import islice
 import os
 from pathlib import Path
 import re
@@ -8,7 +10,7 @@ from types import MappingProxyType
 
 from aegis_core.errors import AegisError
 from aegis_core.primitives import sanitize_display, key_within, real_key
-from aegis_core.redaction import redact_insight_text
+from aegis_core.redaction import MAX_LINE_LENGTH, redact_insight_text
 
 __all__ = [
     "BASE_ENV",
@@ -151,9 +153,11 @@ def format_ambient_names(names):
         shown = sanitize_display(redact_insight_text(canonical, max_len=max(1, len(canonical))), max_len=256)
         displayed.append("GIT_TRACE* (" + shown + ")" if key.upper().startswith("GIT_TRACE") and key.upper() not in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF") else shown)
     return ", ".join(displayed)
+def _ambient_name_diagnostic(names):
+    label = format_ambient_names(sorted(names))
+    return "Ambient Git environment refused: " + label + ".", "Unset " + label + " in the environment, then retry."
 def classify_ambient(env, *, limit=512, refuse_keys=True, environ_type=ENVIRON_TYPE):
     """Pure bounded snapshot and deterministic refusal; values never enter diagnostics."""
-    from itertools import islice
     if type(env) not in (dict, MappingProxyType, environ_type, Environment): return {}, ("git_custody_refused", "Strict lane Git command refused.", "Use the lane Git APIs or the CAS fast-forward writer.")
     if len(env) > limit: return {}, ("ambient_environment_too_large", "Ambient environment has too many variables.", "Reduce the environment to at most 512 variables, then retry.")
     try:
@@ -165,10 +169,9 @@ def classify_ambient(env, *, limit=512, refuse_keys=True, environ_type=ENVIRON_T
     if any(len(key) > 256 for key in frozen): return {}, ("ambient_environment_too_large", "Ambient environment variable name exceeds its limit.", "Shorten every environment variable name to at most 256 characters, then retry.")
     if any(len(value) > 65536 for value in frozen.values()): return {}, ("ambient_environment_too_large", "Ambient environment value exceeds its limit.", "Reduce every environment value to at most 65,536 characters, then retry.")
     if any("\0" in key or "\0" in value for key, value in frozen.items()): return {}, ("git_custody_refused", "Strict lane Git command refused.", "Use the lane Git APIs or the CAS fast-forward writer.")
-    names = sorted(key for key in frozen if refuse_keys and (key.upper().startswith("GIT_TRACE") or key.upper() in _AMBIENT_REDIRECTS))
+    names = [key for key in frozen if refuse_keys and (key.upper().startswith("GIT_TRACE") or key.upper() in _AMBIENT_REDIRECTS)]
     if not names: return frozen, None
-    label = format_ambient_names(names)
-    return {}, ("ambient_git_environment", "Ambient Git environment refused: " + label + ".", "Unset " + label + " in the environment, then retry.")
+    return {}, ("ambient_git_environment", *_ambient_name_diagnostic(names))
 AMBIENT_ENV = frozenset(("HOME", "PATH", "SSH_AUTH_SOCK", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "TMPDIR"))
 _PROGRAM_ENV = frozenset(("GIT_CONFIG", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PROXY_COMMAND", "PAGER", "EDITOR", "VISUAL", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GH_PAGER", "GH_BROWSER", "GH_EDITOR", "GH_CONFIG_DIR", "BROWSER", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONBREAKPOINT", "PYTHONWARNINGS", "BASH_ENV", "ENV", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "NODE_OPTIONS", "NODE_PATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GCONV_PATH", "LOCPATH", "OPENSSL_CONF", "OPENSSL_MODULES", "MALLOC_TRACE"))
 LOCATION_ENV = LOCAL_ENV - {"GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} | {"GIT_NAMESPACE"}
@@ -200,25 +203,50 @@ class Environment(dict):
         changed = Environment({} if replace else self, dict(self._proof))
         changed.update(values)
         return changed
-def environment_refusal(error, code, path=None):
+def environment_refusal(error, code, path=None, *, names=()):
     messages = {"effect_command_refused": ("Git operation effect command refused.", "Select an executable outside every custody root; no effect process started.") if path is None else ("strict effects require a native executable: " + sanitize_display(redact_insight_text(sanitize_display(path, max_len=None), max_len=16384), max_len=256) + " is a script; configure the real binary", "Configure the real native binary outside every custody root; no effect process started."),
         "git_failed": ("Git operation executable is unavailable.", "Restore the selected executable installation; no effect process started."),
         "unsupported_effect_platform": ("Descriptor-bound execution is unavailable on this platform.", "Use a platform with descriptor-relative no-follow opens and procfs execution; no effect process started."),
         "effect_environment_limit": ("Git operation effect environment exceeds supported limits.", "Reduce the supplied environment to bounded string entries; no effect process started."),
         "ambient_git_environment": ("Ambient Git environment refused.", "Unset Git program and repository selectors, then retry."),
         "git_custody_refused": ("Strict lane Git command refused.", "Use the lane Git APIs or the CAS fast-forward writer.")}
-    message, action = messages[code]
+    message, action = _ambient_name_diagnostic(names) if code == "ambient_git_environment" and names else messages[code]
     raise error(message, code=code, next_action=action, process_started=False, effect_process_started=False) from None
+def _effect_selector_name(key):
+    upper = key[:256].upper()
+    if upper in _PROGRAM_ENV or upper in LOCATION_ENV:
+        return key
+    for prefix in ("GIT_TRACE", "GIT_CONFIG_", "LD_", "DYLD_", "BASH_FUNC_"):
+        if upper.startswith(prefix):
+            # Display the family for a name too large to canonicalize and redact in full.
+            return key if len(key) <= MAX_LINE_LENGTH else "<overlong " + prefix + "* name>"
+    return None
+def _effect_selector_names(first, entries):
+    yield first
+    try:
+        for key, _ in entries:
+            if type(key) is str:
+                name = _effect_selector_name(key)
+                if name is not None:
+                    yield name
+    except (KeyError, RuntimeError):
+        # If the environment changes, keep the selectors observed before the change.
+        return
 def environment_layer(source, *, allowed, error, code, environ_type=ENVIRON_TYPE):
     """Validate retained strings before copying; selector keys are never filtered away."""
     if type(source) not in (dict, MappingProxyType, environ_type, Environment): environment_refusal(error, "effect_environment_limit")
     result = {}
+    names = []
     try:
-        for key, value in source.items():
+        entries = iter(source.items())
+        for key, value in entries:
             if type(key) is not str: environment_refusal(error, "effect_environment_limit")
-            upper = key[:256].upper()
-            if upper in _PROGRAM_ENV | LOCATION_ENV or upper.startswith(("GIT_TRACE", "GIT_CONFIG_", "LD_", "DYLD_", "BASH_FUNC_")):
-                environment_refusal(error, code)
+            name = _effect_selector_name(key)
+            if name is not None:
+                if code != "ambient_git_environment":
+                    environment_refusal(error, code)
+                names = nsmallest(512, _effect_selector_names(name, entries))
+                break
             if allowed is not None and key not in allowed: continue
             if (len(result) >= 512 or type(value) is not str or not key or len(key) > 256 or len(value) > 65536 or "\0" in key or "\0" in value or "=" in key):
                 environment_refusal(error, "effect_environment_limit")
@@ -230,6 +258,8 @@ def environment_layer(source, *, allowed, error, code, environ_type=ENVIRON_TYPE
             result[key] = value
     except (KeyError, RuntimeError):
         environment_refusal(error, "effect_environment_limit")
+    if names:
+        environment_refusal(error, code, names=names)
     return result
 def merge_inputs(*sources, error):
     """Bound combined input maps before inserting any additional entry."""

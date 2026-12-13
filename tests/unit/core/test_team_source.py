@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git, team_host_plan, team_source as source
-from tests.helpers_team_git import commit, git
+from tests.helpers_team_git import owned_commit as commit, owned_git as git
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 import hierarchy_source as legacy  # noqa: E402
@@ -24,7 +24,10 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 @pytest.fixture
 def repository(tmp_path):
-    repo = tmp_path / "repo"
+    return build_source_repo(tmp_path / "repo")
+
+
+def build_source_repo(repo):
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "config", "core.autocrlf", "false")
