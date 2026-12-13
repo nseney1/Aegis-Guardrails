@@ -14,7 +14,6 @@ yields no unadvised output; honest construction fails loudly before any handler.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
@@ -23,11 +22,13 @@ import json
 import math
 from pathlib import Path
 import re
-import sys
 from types import MappingProxyType
 
-from aegis_core.primitives import json_preflight, sanitize_display
-from aegis_core.redaction import clip_rendered_text, guidance_value
+from aegis_core.primitives import json_preflight
+from aegis_core.team_mailbox_refusals import (
+    BusyError, MailboxReasonError, MailboxRefusal, MAX_BYTES, OWNER_EVIDENCE_LOCK,
+    lock_display, manifest_field as _manifest_field, render_mailbox_refusal, require, safe_path,
+)
 
 __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "BusyError", "RoleTables", "MAX_BYTES", "MAX_RECORDS",
            "JsonDecodingPolicy", "MAILBOX_JSON_POLICY", "SOURCE_TEXT_JSON_POLICY",
@@ -38,7 +39,6 @@ __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "Bu
            "OWNER_EVIDENCE_LOCK", "MAX_RELEASE_WARNINGS", "validate_warnings",
            "result_payload", "result_envelope", "checkpoint_payload", "binding_payload", "binding_record"]
 
-MAX_BYTES = 262144
 MAX_INBOX_RESPONSE_BYTES = 4194304
 MAX_RECORDS = 10000
 MAX_RELEASE_WARNINGS = 256
@@ -66,281 +66,9 @@ MAX_DELIVERY_IDS = 100
 MAX_STATUS_EVIDENCE_BYTES = 67108864
 MAX_DIRTY_ENTRIES = 100000000
 MAX_RECENT_ACKNOWLEDGMENTS = 20
-OWNER_EVIDENCE_LOCK = "team-mailbox-evidence.lock"
 DELIVERY_MEANING = ("read means the adapter returned the message to the connection configured for this binding; "
                     "it does not prove the session understood or acted on it. woken means a host process was started "
                     "for a turn; hosts offer no handshake, so it does not prove the turn ran.")
-
-
-
-_NEXT = {
-    "busy": "Wait for the current writer; inspect an abandoned lock before a bounded retry.",
-    "unauthorized": "Use a caller role admitted for this operation.",
-    "unsupported_platform": "Use a platform with descriptor-relative no-follow storage.",
-    "unknown_host": "Select a host in the injected host table.",
-    "host_unavailable": "Provide a qualified host observation port, then retry.",
-    "invalid_profile": "Review the team profile with aegis team config show --json, then retry.",
-    "delivery_context_required": "Configure the owner-selected delivery roots before writing evidence.",
-    "too_large": "Reduce the input or reconcile retained history before retrying.",
-    "unsafe_path": "Restore regular, singly linked records under the trusted root.",
-    "missing": "Restore the required record from trusted evidence before retrying.",
-    "exists": "Read the current history before retrying with a new identifier.",
-    "closed": "Open a new mailbox context.",
-    "invalid_record": "Reconcile the input and stored history against the mailbox schema.",
-    "rate_limited": "Wait for the rate window to pass before retrying the post or disposition.",
-    "scope": "choose a permitted route and message role for this endpoint",
-    "binding": "refresh the connection from the current acknowledged endpoint binding",
-    "reference": "Use a validated existing message or record reference.",
-    "history": "ask the owner to resolve the mailbox history limit",
-    "io": "Check storage availability and read current history before retrying.",
-}
-
-
-_MANIFEST_REPAIR_ACTIONS = {
-    "manifest": "Restore a bounded manifest with schema, writer_limit, endpoints and counterparts before retrying.",
-    "schema": "Repair the manifest schema field to use aegis.hierarchy-pilot/v1 before retrying.",
-    "writer_limit": "Repair the manifest writer_limit field to use an integer within the owner writer ceiling before retrying.",
-    "endpoints": "Repair the manifest endpoints field: check endpoint names, lane kinds and required hierarchy roles before retrying.",
-    "counterparts": "Repair the manifest counterparts field: check endpoint pairs, cross-hierarchy roles and unique membership before retrying.",
-}
-
-
-@contextmanager
-def _manifest_field(field):
-    """Attach only source-selected advice; legacy labels may contain input values."""
-    try:
-        yield
-    except MailboxRefusal as error:
-        payload = render_mailbox_refusal(error)
-        refusal = MailboxRefusal(payload["reason"])
-        refusal.next_action = _MANIFEST_REPAIR_ACTIONS[field]
-        render_mailbox_refusal(refusal, reraise=True)
-
-
-class MailboxReasonError(Exception):
-    """Programming error: a refusal reason has no fixed recovery advice."""
-
-
-_RECORD_ADVICE = MappingProxyType({
-    "E_FORMAT": "Supply a valid canonical record and matching retry arguments.",
-    "E_HASH": "Restore the record bytes from trusted evidence.",
-    "E_AUTH": "Use the current binding and granted record references.",
-    "E_REF": "Use a validated existing message or record reference.",
-    "E_SELECTOR": "Select fields present in the record schema.",
-    "E_SPAN": "Select spans present in the validated record.",
-    "E_LIMIT": "Reduce the record, selection or retained history.",
-})
-
-
-def _refusal_error(reason, *, consumption=False):
-    shown = (guidance_value(reason, limit=160, canonicalize=sanitize_display)
-             if type(reason) is str else "<non-string>")
-    shown = clip_rendered_text(shown, limit=160, canonicalize=sanitize_display)
-    message = ("mailbox refusal advice does not match reason: " if consumption
-               else "mailbox refusal reason has no advice: ")
-    raise MailboxReasonError(message + (shown or "<empty>")) from None
-
-
-def _refusal_policy(cls):
-    table = getattr(cls, "advice_table", None)
-    if table is MailboxRefusal.advice_table:
-        table = _NEXT
-    contract = getattr(cls, "advice_contract", None)
-    if (type(table) not in (dict, MappingProxyType) or not 0 < len(table) <= 128
-            or type(contract) is not str or contract not in {"mailbox", "busy", "record_codec"}):
-        raise MailboxReasonError("invalid mailbox refusal advice declaration") from None
-    for key, value in table.items():
-        if (type(key) is not str or not 0 < len(key) <= 160
-                or type(value) is not str or not 0 < len(value) <= MAX_BYTES):
-            raise MailboxReasonError("invalid mailbox refusal advice declaration") from None
-    return table, contract
-
-
-def _record_advice(state, reason, action, *, initializing=False):
-    record = state.get("record_error")
-    if type(record) is not dict or len(record) > 128:
-        _refusal_error(reason, consumption=True)
-    detail = record.get("error")
-    if type(detail) is not dict or len(detail) > 128:
-        _refusal_error(reason, consumption=True)
-    if initializing:
-        reason = detail.get("code")
-    if (type(reason) is not str or reason not in _RECORD_ADVICE
-            or type(detail.get("code")) is not str or detail["code"] != reason):
-        _refusal_error(reason, consumption=True)
-    selected = detail.get("next_action", _RECORD_ADVICE[reason])
-    if initializing:
-        action = selected
-    if (type(selected) is not str or not 0 < len(selected) <= MAX_BYTES
-            or action not in (selected, _RECORD_ADVICE[reason])):
-        _refusal_error(reason, consumption=True)
-    # Retain envelope bytes while making its advice fields an independent snapshot.
-    return {**record, "error": dict(detail)}
-
-
-def _refusal_state(error):
-    state = object.__getattribute__(error, "__dict__")
-    table, contract = _refusal_policy(type(error))
-    return _refusal_values(state, table, contract)
-
-
-def _refusal_values(state, table, contract):
-    reason, action = state.get("reason"), state.get("next_action")
-    code, status = state.get("code"), state.get("status")
-    if (type(reason) is not str or type(action) is not str or not 0 < len(action) <= MAX_BYTES
-            or type(code) is not int or code != 1 or type(status) is not str or status != "refused"):
-        _refusal_error(reason, consumption=True)
-    record = None
-    if contract == "record_codec":
-        record = _record_advice(state, reason, action)
-    else:
-        if reason not in table or contract == "busy" and reason != "busy":
-            _refusal_error(reason, consumption=True)
-        allowed = action == table[reason]
-        if (not allowed and contract == "mailbox" and table is _NEXT
-                and reason in {"invalid_record", "too_large"}):
-            allowed = action in _MANIFEST_REPAIR_ACTIONS.values()
-        if not allowed and contract == "busy":
-            path = state.get("_busy_path")
-            if type(path) is type(Path()):
-                try:
-                    expected = ("Inspect the current writer or abandoned lock at " + lock_display(path)
-                                + "; retry only after release.")
-                except MailboxRefusal:
-                    _refusal_error(reason, consumption=True)
-                allowed = action == expected
-        if not allowed:
-            _refusal_error(reason, consumption=True)
-    return {"status": status, "reason": reason, "next_action": action, "code": code}, record, contract
-
-
-
-def render_mailbox_refusal(error, *, record=False, reraise=False):
-    """Render known-family state; optionally rethrow a safe family instance.
-
-    Subclass metadata and instance methods supply no rendering authority.
-    Rebuilding exceptions also prevents a later caller from invoking an
-    overridden serializer after the boundary has validated their raw state.
-    """
-    module = sys.modules.get("aegis_core.team_mailbox_records")
-    record_family = vars(module).get("RecordRefusal") if module is not None else None
-    family = None
-    for base in type.__getattribute__(type(error), "__mro__"):
-        if base is BusyError or base is MailboxRefusal or base is record_family:
-            family = base
-            break
-    if family is None:
-        _refusal_error(None, consumption=True)
-    contract = ("busy" if family is BusyError else
-                "record_codec" if family is record_family else "mailbox")
-    state = object.__getattribute__(error, "__dict__")
-    payload, envelope, _contract = _refusal_values(state, _NEXT, contract)
-    if reraise:
-        refusal = ValueError.__new__(family)
-        refusal.reason, refusal.next_action = payload["reason"], payload["next_action"]
-        refusal.code, refusal.status = payload["code"], payload["status"]
-        if contract == "record_codec":
-            refusal.record_error = envelope
-        if contract == "busy":
-            refusal._busy_path = state.get("_busy_path")
-        ValueError.__init__(refusal, _refusal_message(payload, contract))
-        raise refusal from None
-    return envelope if record and contract == "record_codec" else payload
-
-
-def _refusal_message(payload, contract):
-    prefix = "record refused: " if contract == "record_codec" else "mailbox refused: "
-    return prefix + payload["reason"]
-
-
-class MailboxRefusal(ValueError):
-    """Operational refusal: code 1, fixed reason and a concrete next action.
-
-    Advice is checked before construction and again at consumption. Subclasses
-    overriding initialization must declare their own table or advice contract.
-    The dictionary, text and public payload fields share one validation boundary.
-    """
-    advice_table = _NEXT
-    advice_contract = "mailbox"
-
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        if any(name in cls.__dict__ for name in ("as_dict", "__str__", "__repr__", "__getattribute__")):
-            raise MailboxReasonError("mailbox refusal consumption methods cannot be overridden") from None
-        if "__init__" in cls.__dict__ and not any(
-                name in cls.__dict__ for name in ("advice_table", "advice_contract")):
-            raise MailboxReasonError("mailbox refusal initializer must declare advice") from None
-        _refusal_policy(cls)
-        if "__init__" in cls.__dict__:
-            initializer = cls.__dict__["__init__"]
-            if not callable(initializer):
-                raise MailboxReasonError("invalid mailbox refusal advice declaration") from None
-
-            @wraps(initializer)
-            def initialize(self, *args, **kwargs):
-                state = object.__getattribute__(self, "__dict__")
-                depth = state.get("_refusal_initializing", 0)
-                if type(depth) is not int or not 0 <= depth < 32:
-                    _refusal_error(state.get("reason"), consumption=True)
-                state["_refusal_initializing"] = depth + 1
-                try:
-                    result = initializer(self, *args, **kwargs)
-                    if result is not None:
-                        raise MailboxReasonError("mailbox refusal initializer must return None") from None
-                finally:
-                    state["_refusal_initializing"] = depth
-                if depth == 0:
-                    _refusal_state(self)
-            cls.__init__ = initialize
-
-    def __init__(self, reason):
-        table, contract = _refusal_policy(type(self))
-        table = _RECORD_ADVICE if contract == "record_codec" else table
-        if type(reason) is not str or reason not in table:
-            _refusal_error(reason)
-        self.reason = reason
-        self.next_action = table[reason]
-        self.code = 1
-        self.status = "refused"
-        super().__init__("mailbox refused: " + reason)
-
-    def as_dict(self):
-        return _refusal_state(self)[0]
-
-    def __getattribute__(self, name):
-        if name in {"reason", "next_action", "code", "status", "record_error", "args"}:
-            state = object.__getattribute__(self, "__dict__")
-            if (name == "record_error" and state.get("_refusal_initializing", 0)
-                    and _refusal_policy(type(self))[1] == "record_codec"):
-                return _record_advice(state, None, None, initializing=True)
-            payload, record, contract = _refusal_state(self)
-            if name in payload:
-                return payload[name]
-            if name == "record_error" and contract == "record_codec":
-                return record
-            if name == "args":
-                return (_refusal_message(payload, contract),)
-        return object.__getattribute__(self, name)
-
-    def __str__(self):
-        payload, _record, contract = _refusal_state(self)
-        return _refusal_message(payload, contract)
-
-    def __repr__(self):
-        return type(self).__name__ + "(" + repr(MailboxRefusal.__str__(self)) + ")"
-
-
-class BusyError(MailboxRefusal):
-    """One lock-busy type, shared by every mailbox writer."""
-    advice_table = _NEXT
-    advice_contract = "busy"
-
-    def __init__(self, path=None):
-        super().__init__("busy")
-        self._busy_path = safe_path(path) if path is not None else None
-        if path is not None:
-            self.next_action = "Inspect the current writer or abandoned lock at " + lock_display(self._busy_path) + "; retry only after release."
-
 
 @dataclass(frozen=True)
 class LockReleaseWarning:
@@ -353,16 +81,6 @@ class LockReleaseWarning:
                 "next_action": "Inspect the lock at " + shown + " before another write."}
 
 
-def lock_display(path):
-    path = safe_path(path)
-    # Generated lock names are public identifiers, separate from the untrusted parent.
-    structured = path.name in {".write.lock", OWNER_EVIDENCE_LOCK} or re.fullmatch(r"\.witness-[0-9a-f]{64}\.lock", path.name)
-    limit = 1023 - len(path.name) if structured else 1024
-    shown = guidance_value(str(path.parent if structured else path), limit=limit, canonicalize=sanitize_display)
-    shown = clip_rendered_text(shown, limit=limit, canonicalize=sanitize_display)
-    return shown.rstrip("/") + "/" + path.name if structured else shown
-
-
 def lock_path(directory, destination=None, *, owner=False):
     directory = safe_path(directory)
     require(type(owner) is bool and (not owner or destination is None))
@@ -373,12 +91,6 @@ def lock_path(directory, destination=None, *, owner=False):
         suffix = destination.relative_to(directory).as_posix().encode("utf-8")
         name = ".witness-" + hashlib.sha256(suffix).hexdigest() + ".lock"
     return safe_path(directory / name)
-
-
-def require(condition, message="", *, reason="invalid_record"):
-    # Legacy validation labels are deliberately never exposed as diagnostics.
-    if not condition:
-        raise MailboxRefusal(reason)
 
 
 def fields(value, required, optional=()):
@@ -458,20 +170,6 @@ def binding_record(binding):
     result = binding_payload(binding)
     result.pop("ready", None)
     return result
-
-
-def safe_path(value):
-    spelling = str(value) if isinstance(value, Path) else value
-    require(type(spelling) is str and 0 < len(spelling) <= 32768, reason="unsafe_path")
-    require("\x00" not in spelling and "\\" not in spelling, reason="unsafe_path")
-    path = Path(spelling)
-    require(path.is_absolute() and ".." not in path.parts and len(path.parts) <= 128,
-            reason="unsafe_path")
-    for part in path.parts[1:]:
-        require(len(part) <= 255 and not any(0xD800 <= ord(c) <= 0xDFFF for c in part),
-                reason="unsafe_path")
-        require(len(part.encode("utf-8")) <= 255, reason="unsafe_path")
-    return path
 
 
 @dataclass(frozen=True)

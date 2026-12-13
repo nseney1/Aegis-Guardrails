@@ -3,6 +3,8 @@
 Sessions are the real adapter over stdio with no host behind it, so these tests show what the board
 does with a call and nothing about how a model would use it.
 """
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -13,12 +15,20 @@ import stat
 import subprocess
 import sys
 import time
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+from aegis_core import team_board as core
+from aegis_core import team_mailbox_store as storage
+from aegis_core.team_mailbox_primitives import MailboxRefusal, RoleTables
+from aegis_core.workspace.layout import UserLayout
+from conftest import symlink_or_skip
 from tests.integration.test_hierarchy_mailbox import ENDPOINTS, HELPER, ROOT, invoke, mailbox_snapshot
 from tests.integration.test_hierarchy_provision import Setup, codex_config, provision
 from tests.integration.test_hierarchy_workspace import Workspace
+from tools import hierarchy_board as board_tool
 
 
 BOARD = ROOT / "tools" / "hierarchy_board.py"
@@ -140,6 +150,271 @@ def hall(tmp_path):
     for client in built.clients:
         if client.process.poll() is None:
             client.close()
+
+
+@pytest.fixture
+def core_board(hall, monkeypatch):
+    if not storage.descriptor_supported():
+        pytest.skip("descriptor-relative no-follow storage required")
+    owner = UserLayout(hall.tmp / "owner")
+    owner.aegis_dir.mkdir(parents=True, mode=0o700)
+    owner_lookup = SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(owner.home)))
+    monkeypatch.setattr(storage, "pwd", owner_lookup)
+    with core.Board(hall.board, clock=lambda: datetime.now(timezone.utc), roles=RoleTables(),
+                    hosts={"host-one": object()}, caller_role="owner") as board:
+        yield board
+
+
+def test_mailbox_acknowledges_core_migration_and_core_reads_tool_migration(hall, core_board):
+    writer, reader = hall.client(), hall.client("a/front-door")
+    first = writer.post("first")
+    second = writer.post("second")
+    positions = hall.board / "positions"
+    first_legacy = positions / "a%2Flane%2Ff2--alpha.json"
+    second_legacy = positions / "a%2Ffront-door--alpha.json"
+    for path in (first_legacy, second_legacy):
+        path.write_text(json.dumps({"seq": first["seq"], "at": first["at"]}), encoding="utf-8")
+    assert core_board.position("a/lane/f2", "alpha") == first["seq"]
+    for client in (writer, reader):
+        assert [row["post_id"] for row in client.read()["posts"]] == [second["post_id"]]
+        assert client.read()["posts"] == []
+    assert not first_legacy.exists() and not second_legacy.exists()
+    assert core_board.position("a/lane/f2", "alpha") == second["seq"]
+    assert core_board.position("a/front-door", "alpha") == second["seq"]
+
+
+def test_tool_and_core_agree_on_cursor_names_and_legacy_decisions(hall, core_board):
+    from tools import hierarchy_board as tool
+
+    old = tool.Board(hall.board)
+    raw = b'{"seq":0,"at":"2026-11-16T12:00:00Z"}'
+    pairs = [("a/lane/x--y", "z"), ("a/lane/x", "y--z"), ("a/front-door", "end--"),
+             ("a" * 80 + "/lane/" + "b" * 80, "c" * 80)]
+    paths = []
+    for endpoint, channel in pairs:
+        hall.channel(channel, orchestrator=endpoint)
+        path = old.position_path(endpoint, channel)
+        assert path == core_board.position_path(endpoint, channel)
+        assert len(path.name.encode("ascii")) <= 255
+        assert old.position(endpoint, channel) == core_board.position(endpoint, channel) == 0
+        paths.append(path)
+    assert len(set(paths)) == len(pairs)
+
+    positions = hall.board / "positions"
+    ambiguous = positions / "a%2Flane%2Fx--y--z.json"
+    ambiguous.write_bytes(raw)
+    for endpoint, channel in pairs[:2]:
+        with pytest.raises(ValueError, match="Ambiguous legacy cursor"):
+            old.position(endpoint, channel)
+        with pytest.raises(MailboxRefusal, match="unsafe_path"):
+            core_board.position(endpoint, channel)
+    assert ambiguous.read_bytes() == raw
+    assert all(not path.exists() for path in paths[:2])
+
+    pair = pairs[2]
+    legacy_path = positions / "a%2Ffront-door--end--.json"
+    legacy_path.write_bytes(raw)
+    assert old.position(*pair) == 0 and not legacy_path.exists()
+    assert paths[2].read_bytes() == raw
+    paths[2].rename(legacy_path)
+    assert core_board.position(*pair) == 0 and not legacy_path.exists()
+    assert paths[2].read_bytes() == raw
+    legacy_path.write_bytes(raw)
+    with pytest.raises(ValueError, match="Two cursor files"):
+        old.position(*pair)
+    with pytest.raises(MailboxRefusal, match="exists"):
+        core_board.position(*pair)
+    assert legacy_path.read_bytes() == paths[2].read_bytes() == raw
+
+
+@pytest.mark.parametrize("route", ["position", "read_channel", "call"])
+def test_tool_cursor_reader_waits_for_in_progress_core_publication(hall, core_board, monkeypatch, route):
+    endpoint, channel = "a/lane/f2", "alpha"
+    client = hall.client(endpoint)
+    first, second = client.post("first"), client.post("second")
+    path = core_board.position_path(endpoint, channel)
+    stage = path.with_name(".pending-" + hashlib.sha256(path.name.encode("ascii")).hexdigest())
+    reader = board_tool.Board(hall.board)
+    linked, release, probed, published = Event(), Event(), Event(), Event()
+    waited = Event()
+
+    def pause_before_unlink(name, *, dir_fd):
+        if name.startswith(".pending-") and len(name) == 41:
+            assert stage.stat().st_nlink == 2
+            linked.set()
+            assert release.wait(2)
+        return os.unlink(name, dir_fd=dir_fd)
+
+    def wait_for_publish(_seconds):
+        waited.set()
+        probed.set()
+        assert published.wait(2)
+
+    def read():
+        try:
+            if route == "position":
+                return reader.position(endpoint, channel)
+            if route == "read_channel":
+                return reader.read_channel(endpoint, {"channel": channel}, board_tool.cli_line)
+            return reader.call(endpoint, "board_read_channel", {"channel": channel}, board_tool.cli_line)
+        finally:
+            probed.set()
+
+    fs = SimpleNamespace(**{**vars(os), "unlink": pause_before_unlink})
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait_for_publish)
+    monkeypatch.setattr(storage, "os", fs)
+    monkeypatch.setattr(board_tool, "time", clock)
+    roles = RoleTables(writes={"owner": {"move_position"}})
+    with core.Board(hall.board, clock=lambda: datetime.now(timezone.utc), roles=roles,
+                    hosts={"host-one": object()}, caller_role="owner") as writer:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            advance = pool.submit(writer.move_position, endpoint, channel, first["seq"])
+            advance.add_done_callback(lambda _: published.set())
+            try:
+                assert linked.wait(2)
+                response = pool.submit(read)
+                assert probed.wait(2)
+            finally:
+                release.set()
+            advance.result(timeout=2)
+            result = response.result(timeout=2)
+
+    assert waited.is_set()
+    if route == "position":
+        assert result == first["seq"]
+    else:
+        page, moved = result
+        assert [row["post_id"] for row in page["posts"]] == [second["post_id"]]
+        assert moved == (channel, second["seq"])
+    assert reader.position(endpoint, channel) == first["seq"]
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize("publication, route", [
+    ("event", "position"), ("event", "read_channel"), ("event", "call"),
+    ("content", "read_channel"), ("content", "after"), ("content", "call"),
+])
+def test_tool_cursor_reader_waits_for_event_and_content_publication(hall, core_board, monkeypatch, publication, route):
+    pair = ("a/lane/f2", "alpha")
+    first = hall.client(pair[0]).post("first")
+    next_seq = first["seq"] + 1
+    if publication == "event":
+        final = hall.board / "events" / ("%08d.json" % next_seq)
+    else:
+        final = hall.board / "content" / ("post-%08d.json" % next_seq)
+    reader = board_tool.Board(hall.board)
+    if publication == "event":
+        reader.move_position(*pair, first["seq"])
+    linked, release, resumed, published = Event(), Event(), Event(), Event()
+    waited = Event()
+
+    def pause_before_unlink(name, *, dir_fd):
+        if name.startswith(".pending-") and final.exists() and final.stat().st_nlink == 2:
+            linked.set()
+            assert release.wait(5)
+        return os.unlink(name, dir_fd=dir_fd)
+
+    def wait_for_publish(_seconds):
+        waited.set()
+        resumed.set()
+        assert published.wait(5)
+
+    def read():
+        try:
+            if route == "position":
+                return reader.position(*pair)
+            arguments = {"channel": pair[1]}
+            if route == "after":
+                arguments["after_post_id"] = first["post_id"]
+            if route == "call":
+                return reader.call(pair[0], "board_read_channel", arguments, board_tool.cli_line)
+            return reader.read_channel(pair[0], arguments, board_tool.cli_line)
+        finally:
+            resumed.set()
+
+    fs = SimpleNamespace(**{**vars(os), "unlink": pause_before_unlink})
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=wait_for_publish)
+    monkeypatch.setattr(storage, "os", fs)
+    monkeypatch.setattr(board_tool, "time", clock)
+    roles = RoleTables(writes={"owner": {"publish"}})
+    with core.Board(hall.board, clock=lambda: datetime.now(timezone.utc), roles=roles,
+                    hosts={"host-one": object()}, caller_role="owner") as writer:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            publish = pool.submit(writer.publish, pair[0],
+                                  {"channel": pair[1], "kind": "note", "body": "Second", "key": "second"})
+            publish.add_done_callback(lambda _: published.set())
+            try:
+                assert linked.wait(5)
+                response = pool.submit(read)
+                assert resumed.wait(5)
+            finally:
+                release.set()
+            second = publish.result(timeout=5)
+            result = response.result(timeout=5)
+
+    assert waited.is_set()
+    assert final.stat().st_nlink == 1
+    if route == "position":
+        assert result == first["seq"]
+    else:
+        page, moved = result
+        expected = [second["post_id"]]
+        if publication == "content" and route != "after":
+            expected.insert(0, first["post_id"])
+        assert [row["post_id"] for row in page["posts"]] == expected
+        assert moved == (None if route == "after" else (pair[1], second["seq"]))
+
+
+@pytest.mark.parametrize("cursor", ["canonical", "legacy"])
+@pytest.mark.parametrize("route", ["position", "read_channel"])
+def test_tool_cursor_replays_existing_history_once(hall, core_board, monkeypatch, cursor, route):
+    pair = ("a/lane/f2", "alpha")
+    first = hall.client(pair[0]).post("first")
+    reader = board_tool.Board(hall.board)
+    reader.move_position(*pair, first["seq"])
+    if cursor == "legacy":
+        name = "a%2Flane%2Ff2--alpha.json"
+        reader.position_path(*pair).rename(hall.board / "positions" / name)
+    observed = []
+
+    def observe_open(name, *args, **kwargs):
+        if board_tool.EVENT_NAME.fullmatch(str(name)):
+            observed.append(name)
+        return os.open(name, *args, **kwargs)
+
+    fs = SimpleNamespace(**{**vars(os), "open": observe_open})
+    monkeypatch.setattr(board_tool, "os", fs)
+    if route == "position":
+        assert reader.position(*pair) == first["seq"]
+    else:
+        assert reader.read_channel(pair[0], {"channel": pair[1]}, board_tool.cli_line)[0]["posts"] == []
+    assert observed == [path.name for path in hall.events()]
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "symlink"])
+def test_tool_cursor_reader_waits_before_refusing_unsafe_stage(hall, core_board, monkeypatch, kind):
+    pair = ("a/lane/f2", "alpha")
+    reader = board_tool.Board(hall.board)
+    path = core_board.position_path(*pair)
+    stage = path.with_name(".pending-" + hashlib.sha256(path.name.encode("ascii")).hexdigest())
+    target = hall.tmp / "target"
+    target.write_bytes(b"keep")
+    if kind == "symlink":
+        symlink_or_skip(target, stage)
+    else:
+        os.link(target, stage)
+    lock = hall.board / ".write.lock"
+    lock.touch()
+
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: lock.unlink())
+    monkeypatch.setattr(board_tool, "time", clock)
+    with pytest.raises(ValueError, match="^unsafe board record$"):
+        reader.position(*pair)
+    assert not lock.exists()
+    assert stage.exists() and target.read_bytes() == b"keep"
+    assert not path.exists()
+    stage.unlink()
+    assert reader.position(*pair) == 0
 
 
 def worst_case_references(fill='"'):

@@ -7,6 +7,7 @@ listed but still served.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ import pytest
 
 import aegis_core.scan as scan_service
 import aegis_core.scan_simulation as simulation_service
-from aegis_core import sync
+from aegis_core import credit, fitness, storage, sync
 from aegis_core.scan import MANDATORY_SLOT_CAP, NO_CHANGES_TEXT, RULE_CACHE, scan
 from aegis_core.telemetry_engine import ledger
 from tests.conftest import symlink_or_skip
@@ -41,6 +42,13 @@ def _fresh_cache():
     RULE_CACHE.invalidate()
     yield
     RULE_CACHE.invalidate()
+
+
+@pytest.fixture
+def isolated_scan_home(fake_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep user slot overrides out of scan profile comparisons."""
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
 
 
 def _names(result: dict) -> list:
@@ -196,6 +204,7 @@ def test_simulation_refuses_oversized_size_only_inventory_before_selection(tmp_p
             "oversized": "not evaluated: scan inputs over limit"}
 
 
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_simulation_names_only_omitted_builtin_profiles_on_retry_and_concurrently(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import json
@@ -496,6 +505,7 @@ def _partial_cold_budget(select, arguments, root):
 @pytest.mark.parametrize("file_count", [1, 3])
 @pytest.mark.parametrize("all_profiles", [False, True])
 @pytest.mark.parametrize("budget_case", ["omitted", "partial", "selected"])
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_cold_simulation_selects_each_file_and_reads_fitness_once(
         tmp_path, monkeypatch, file_count, all_profiles, budget_case):
     import json
@@ -556,6 +566,95 @@ def test_cold_simulation_selects_each_file_and_reads_fitness_once(
         assert _simulate(repo.root)["cold"] == expected
         assert (cold_paths, fitness_calls, ledger_reads) == (
             [(path,) for path in files], [("kept", "sample-only")], [repo.root])
+
+
+@pytest.mark.parametrize("condition", ["readable", "oserror", "torn_and_skipped", "missing"])
+@pytest.mark.parametrize("consumer", ["credit", "fitness", "scan"])
+def test_ledger_read_snapshot_survives_storage_changes(tmp_path, monkeypatch, consumer, condition):
+    import json
+    from threading import Event
+
+    from aegis_core.adjudication import Adjudications
+    from aegis_core.rules import load_rules
+
+    _rule(tmp_path, "kept")
+    path = ledger.ledger_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    override = {"v": ledger.LEDGER_VERSION, "event": "override", "rule": "kept"}
+    row = (json.dumps(override) + "\n").encode("utf-8")
+    if condition != "missing":
+        path.write_bytes(row + (b"not json\n{" if condition == "torn_and_skipped" else b""))
+
+    reads, projections, fits = [], [], []
+    real_read, real_project = storage.read_jsonl, credit.project_credits
+    real_fdopen = os.fdopen
+    refuse_open = Event()
+
+    def fdopen(*args, **kwargs):
+        if refuse_open.is_set():
+            raise OSError("ledger temporarily unreadable")
+        return real_fdopen(*args, **kwargs)
+
+    def read_jsonl(target, *args, **kwargs):
+        if target != path:
+            return real_read(target, *args, **kwargs)
+        reads.append(target)
+        first_read = len(reads) == 1
+        if first_read and condition == "oserror":
+            refuse_open.set()
+        try:
+            result = real_read(target, *args, **kwargs)
+        finally:
+            refuse_open.clear()
+        if first_read:
+            # Simulate a writer changing what the next open would observe.
+            path.write_bytes(row if condition in ("missing", "oserror") else b"")
+        return result
+
+    def project(*args, **kwargs):
+        result = real_project(*args, **kwargs)
+        projections.append(result)
+        return result
+
+    def for_rules(*args, **kwargs):
+        result = fitness.for_rules(*args, **kwargs)
+        fits.append(result["kept"])
+        return result
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fdopen": fdopen}))
+    monkeypatch.setattr(storage, "read_jsonl", read_jsonl)
+    monkeypatch.setattr(ledger, "read_jsonl", read_jsonl)
+    monkeypatch.setattr(credit, "read_jsonl", read_jsonl)
+    monkeypatch.setattr(credit, "project_credits", project)
+    monkeypatch.setattr(scan_service, "for_rules", for_rules)
+
+    def run():
+        if consumer == "credit":
+            credit.project_credits(tmp_path, view=ledger.read(tmp_path))
+        elif consumer == "fitness":
+            for_rules(tmp_path, load_rules(tmp_path).rules, adjudications=Adjudications())
+        else:
+            assert _names(scan(tmp_path, ["src/a.py"])) == ["kept"]
+
+    expected_error = {
+        "oserror": f"cannot read {path}: ledger temporarily unreadable",
+        "torn_and_skipped": "1 unreadable line(s)",
+    }.get(condition)
+    run()
+    assert reads == [path]
+    projection, = projections
+    assert (projection.available, projection.error) == (expected_error is None, expected_error)
+    if consumer != "credit":
+        fit, = fits
+        assert (fit.evidence_available, fit.evidence_error) == (projection.available, projection.error)
+        assert fit.contested == int(condition in ("readable", "torn_and_skipped"))
+
+    run()
+    assert reads == [path, path]
+    assert (projections[1].available, projections[1].error) == (True, None)
+    if consumer != "credit":
+        assert (fits[1].evidence_available, fits[1].evidence_error) == (True, None)
+        assert fits[1].contested == int(condition in ("missing", "oserror"))
 
 
 def test_cold_simulation_ranks_installed_rules_that_match_only_its_sample(tmp_path):
@@ -1185,6 +1284,7 @@ def test_cold_draft_at_fitness_zero_loses_to_higher_ranked_rules(tmp_path, monke
     assert all("m-cold" not in ids for ids in asked)
 
 
+@pytest.mark.usefixtures("isolated_scan_home")
 def test_cold_draft_names_omitted_profiles(tmp_path):
     import json
     from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES

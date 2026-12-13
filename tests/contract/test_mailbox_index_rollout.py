@@ -771,6 +771,7 @@ _REFERENCE_SITES = {
         ("<module>", "MailboxIndex", "hierarchy_mailbox_index.MailboxIndex", None): 1,
         ("_MailboxReader._observe", "MailboxIndex"): 1,
         ("mailbox_reader", "_MailboxReader"): 1,
+        ("_replay_mailbox", "mailbox_reader"): 1,
     },
 }
 
@@ -1095,13 +1096,41 @@ def _assert_router_pinned_history(tree):
     factory = set(ast.walk(definitions["mailbox_reader"]))
     prior_delivery = set(ast.walk(definitions["prior_delivery"]))
     names = ScopedNames(tree, "tools/hierarchy_router.py")
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     outside_facade = [node for node in ast.walk(tree) if node not in facade]
-    raw_reads = [node for node in outside_facade if isinstance(node, ast.Attribute) and node.attr == "messages"]
+    replay = {node for node in ast.walk(definitions["_replay_mailbox"])
+              if _reference_scope(node, parents) == "_replay_mailbox"}
+    history = [node for node in outside_facade if isinstance(node, ast.Attribute) and node.attr == "messages"]
+    raw_reads = [node for node in history if node not in replay]
     assert len(raw_reads) == 1, "expected one raw router history read outside the facade"
     assert raw_reads[0] in prior_delivery and _name(raw_reads[0].value, "mailbox"), "raw read left prior_delivery"
+    replay_reads = [node for node in history if node in replay]
+    assert Counter(ast.dump(node.value) for node in replay_reads) == {
+        ast.dump(ast.Name(id=name, ctx=ast.Load())): 1 for name in ("mailbox", "reader")
+    }, "expected only the pinned and shadow history reads in replay"
+    assert all(isinstance(parents[node], ast.Call) and parents[node].func is node for node in replay_reads), (
+        "replay history reads must be direct calls")
+    builders = [node for node in replay if _name(node, "mailbox_reader")]
+    assert len(builders) == 1 and isinstance(parents[builders[0]], ast.Call) and parents[builders[0]].func is builders[0], (
+        "expected one direct shadow reader call in replay")
     assert not any(_name(node, "mailbox_reader") or _name(node, "_shadow_mailbox") or _reference(node, names)
-                   or (_name(node, "_MailboxReader") and node not in factory) for node in outside_facade), (
+                   or (_name(node, "_MailboxReader") and node not in factory)
+                   for node in outside_facade if node is not builders[0]), (
         "router authority can reach the shadow facade")
+
+    entry_guard = ast.parse('if args.command == "replay": return _replay_command(args, extra)').body[0]
+    entries = [node for node in definitions["main"].body if ast.dump(node) == ast.dump(entry_guard)]
+    assert len(entries) == 1, "replay must enter through the explicit CLI command"
+    for name, scope in (("_replay_command", "main"), ("_replay_mailbox", "_replay_command")):
+        refs = [node for node in ast.walk(tree)
+                if _name(node, name) or (isinstance(node, ast.Attribute) and node.attr == name)]
+        assert len(refs) == 1, "router authority can reach replay"
+        ref = refs[0]
+        call = parents[ref]
+        assert _name(ref, name) and isinstance(call, ast.Call) and call.func is ref, "router authority can reach replay"
+        assert _reference_scope(ref, parents) == scope, "router authority can reach replay"
+        if name == "_replay_command":
+            assert parents[call] is entries[0].body[0], "router authority can reach replay"
 
 
 def test_router_authority_reads_only_pinned_history():
@@ -1133,18 +1162,37 @@ def test_reader_factory_refuses_a_class_dict_with_its_reviewed_constructor():
     assert str(refusal.value) == _message(name, code="RF24_READER_CACHE")
 
 
-@pytest.mark.parametrize("extra, refusal", [
-    ("mailbox.messages()", "expected one raw router history read outside the facade"),
-    ("mailbox_reader(mailbox).get(identifier)", "router authority can reach the shadow facade"),
+@pytest.mark.parametrize("target, extra, refusal", [
+    pytest.param("row_view", "mailbox.messages()", "expected one raw router history read outside the facade",
+                 id="mailbox.messages()-expected one raw router history read outside the facade"),
+    pytest.param("row_view", "mailbox_reader(mailbox).get(identifier)", "router authority can reach the shadow facade",
+                 id="mailbox_reader(mailbox).get(identifier)-router authority can reach the shadow facade"),
+    pytest.param("_replay_mailbox", "mailbox_reader(mailbox)", "expected one direct shadow reader call in replay",
+                 id="second-replay-reader"),
+    pytest.param("_replay_mailbox", "mailbox.messages()", "expected only the pinned and shadow history reads in replay",
+                 id="extra-replay-read"),
+    pytest.param("prior_delivery", "_replay_mailbox(mailbox)", "router authority can reach replay",
+                 id="replay-from-prior-delivery"),
+    pytest.param("row_view", "_replay_mailbox(mailbox)", "router authority can reach replay",
+                 id="replay-from-decision"),
+    pytest.param("row_view", "_replay_command(args, extra)", "router authority can reach replay",
+                 id="replay-command-from-decision"),
 ])
-def test_router_pinned_history_contract_refuses_extra_row_reads(extra, refusal):
+def test_router_pinned_history_contract_refuses_extra_row_reads(target, extra, refusal):
     tree = ast.parse("class _MailboxReader: pass\n"
                      "def mailbox_reader(mailbox): return _MailboxReader(mailbox)\n"
                      "def prior_delivery(mailbox, identifier): return mailbox.messages().get(identifier)\n"
-                     "def row_view(mailbox, identifier): pass\n")
+                     "def row_view(mailbox, identifier): pass\n"
+                     "def _replay_mailbox(mailbox):\n"
+                     "    mailbox.messages()\n"
+                     "    reader = mailbox_reader(mailbox)\n"
+                     "    reader.messages()\n"
+                     "def _replay_command(args, extra): return _replay_mailbox(args.mailbox)\n"
+                     "def main(args, extra):\n"
+                     "    if args.command == 'replay': return _replay_command(args, extra)\n")
     _assert_router_pinned_history(tree)
-    row_view = tree.body[-1]
-    row_view.body.extend(ast.parse(extra).body)
+    function = next(node for node in tree.body if node.name == target)
+    function.body[0:0] = ast.parse(extra).body
     with pytest.raises(AssertionError, match=refusal):
         _assert_router_pinned_history(tree)
 
