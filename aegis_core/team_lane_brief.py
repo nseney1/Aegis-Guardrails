@@ -128,7 +128,14 @@ def _artifact_parts(base, value):
 
 class _ArtifactLocation(NamedTuple):
     display: str
-    position: tuple[tuple[int, int], str]
+    parent_identity: tuple[int, int]
+    name: str
+    file_identity: tuple[int, int] | None = None
+
+    def collides_with(self, other):
+        same_name = self.parent_identity == other.parent_identity and self.name == other.name
+        return same_name or (self.file_identity is not None and other.file_identity is not None
+                             and self.file_identity == other.file_identity)
 
 
 def _check_artifact_location(workspace_identity, base, parts, location, observations):
@@ -160,7 +167,7 @@ def _artifact_parent(workspace_identity, base, value):
         with open_directory(_open_artifact_directory, location.parent, retain_ancestors=True,
                             on_missing=refuse_missing) as parent:
             _check_artifact_location(workspace_identity, base, parts, location, parent.observations)
-            target = _ArtifactLocation(str(location), (parent.identity, parts[-1]))
+            target = _ArtifactLocation(str(location), parent.identity, parts[-1])
             yield ConfinedFile(parent.fd, parts[-1]), parts, target
             parent.check()
     except storage.ConfinedFileError as error:
@@ -174,13 +181,13 @@ def _read_brief_artifact(workspace_identity, base, value, digest, verify_directo
     with _artifact_parent(workspace_identity, base, value) as (handle, parts, target):
         try:
             observed = handle.parent_stat()
-            data, _ = handle.read_checked(_BRIEF_BYTES)
+            data, info = handle.read_checked(_BRIEF_BYTES)
             verify_directory(base, parts, observed)
         except BriefRefusal as error:
             raise ArtifactRefusal(base, error.reason) from None
     if sha256(data).hexdigest() != digest:
         raise ArtifactRefusal(base, "evidence_changed")
-    return data, target
+    return data, target._replace(file_identity=(info.st_dev, info.st_ino))
 
 
 def _round_record(workspace_identity, base, path, digest, claim, number, verify_directory):
@@ -292,12 +299,14 @@ def _brief_handoff(workspace_identity, base, path, verify_directory):
         try:
             observed = handle.parent_stat()
             try:
-                mode = os.stat(parts[-1], dir_fd=handle.parent_fd, follow_symlinks=False).st_mode
+                info = os.stat(parts[-1], dir_fd=handle.parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                mode = None
+                info = None
             finally:
                 verify_directory(base, parts, observed)
-            _require_brief(mode is None or stat.S_ISREG(mode), reason)
+            if info is not None:
+                _require_brief(stat.S_ISREG(info.st_mode), reason)
+                target = target._replace(file_identity=(info.st_dev, info.st_ino))
         except (storage.ConfinedFileError, BriefRefusal):
             raise ArtifactRefusal(base, reason) from None
     return target
@@ -512,7 +521,7 @@ def compose(root, claim, policy, *, workspace_identity, number, base, round_path
         _, previous = _approved_artifact(workspace_identity, bases, record["prior"], verify_directory, prior=number)
         descriptions.append(previous)
         prior = previous.display
-    if any(handoff.position == item.position for item in descriptions):
+    if any(handoff.collides_with(item) for item in descriptions):
         raise ArtifactRefusal(base, "brief_artifact_unavailable")
     fields = dict(claim_revision=claim["revision"], writer_round=number, round_sha256=round_sha256,
                   body_path=body.display, body_sha256=record["body"]["sha256"], writes=writes,
