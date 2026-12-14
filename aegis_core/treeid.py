@@ -117,23 +117,26 @@ def _locate(root: Path) -> Tuple[Path, Path, Path]:
     dotgit = top / ".git"
     if dotgit.is_dir():
         gitdir = dotgit
-    elif dotgit.is_file():
-        from aegis_core.git_path_codec import path_text
+    elif os.path.lexists(dotgit):
+        from aegis_core.git_path_codec import path_text, read_marker
 
-        gitdir = Path(path_text(dotgit.read_bytes(), gitfile=True))
+        raw, parent = read_marker(dotgit, checkout=top)
+        gitdir = Path(path_text(raw, gitfile=True))
         if not gitdir.is_absolute():
-            gitdir = top / gitdir
+            gitdir = parent / gitdir
     else:
         raise TreeError(f"{top} has no .git: the work tree's git directory cannot be resolved")
-    gitdir = Path(os.path.realpath(gitdir))
-    common = gitdir
     pointer = gitdir / "commondir"
-    if pointer.is_file():
-        from aegis_core.git_path_codec import path_text
+    if gitdir != dotgit or os.path.lexists(pointer):
+        from aegis_core.git_path_codec import path_text, read_marker
 
-        text = path_text(pointer.read_bytes(), record=True)
-        common = Path(os.path.realpath(gitdir / text if not os.path.isabs(text) else text))
-    return top, gitdir, common / "objects"
+        raw, resolved_gitdir = read_marker(pointer, checkout=top, missing_ok=True)
+        if raw is not None:
+            common = Path(os.path.realpath(resolved_gitdir / path_text(raw, record=True)))
+            return top, resolved_gitdir, common / "objects"
+    else:
+        resolved_gitdir = Path(os.path.realpath(gitdir))
+    return top, resolved_gitdir, resolved_gitdir / "objects"
 
 
 _CONFIG_SCOPES = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
@@ -425,6 +428,8 @@ def bind(root: object) -> Iterator[BoundTree]:
         top, gitdir, objects = _locate(Path(os.fspath(root)).resolve())
     except gitsafe.GitError as exc:
         raise TreeError(str(exc), code=exc.code) from None
+    except (OSError, RuntimeError, ValueError):
+        raise TreeError("Git metadata path is unavailable.", code="git_path_unavailable") from None
     temp = Path(tempfile.mkdtemp(prefix="aegis-tree-"))
     try:
         os.chmod(temp, 0o700)
