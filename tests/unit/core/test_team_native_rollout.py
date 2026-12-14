@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -225,6 +226,58 @@ def test_inspection_refusal_explains_how_to_recover(make_store, case, action):
     if case != "wrong-session":
         private_path.write_bytes(write_rollout(make_store).read_bytes())
     assert core.inspect_codex(private_path, CID) == legacy.inspect_codex(private_path, CID)
+
+
+def test_inspection_hashes_only_admitted_metadata_and_preserves_witnesses(make_store, monkeypatch):
+    path = make_store / "rollout.jsonl"
+    hashed_lengths = []
+
+    def measure_sha256(raw):
+        hashed_lengths.append(len(raw))
+        return hashlib.sha256(raw)
+
+    monkeypatch.setattr(core, "hashlib", SimpleNamespace(sha256=measure_sha256), raising=True)
+    large = "x" * (1024 * 1024)
+    prefix = b"{}\n"
+    cases = (
+        ([large], None, "Restore a valid native rollout record at line 2 from trusted evidence, then retry."),
+        ({"extra": large}, "missing_metadata", "Restore session metadata from trusted rollout evidence, then retry."),
+        ({"id": "private-marker", "extra": large}, "session_mismatch",
+         "Select the rollout for the requested session, then retry."),
+    )
+    for payload, cause, action in cases:
+        raw = prefix + json.dumps({"type": "session_meta", "payload": payload}).encode() + b"\n"
+        path.write_bytes(raw)
+        with pytest.raises(core.NativeRolloutRefusal, match=r"\Anative rollout refused: invalid_record\Z") as caught:
+            core.inspect_codex(path, CID)
+        assert caught.value.cause == cause and caught.value.line == 2
+        assert caught.value.as_dict() == {"state": "NATIVE_HOLD", "status": "refused", "code": 2,
+                                         "reason": "invalid_record", "next_action": action}
+        assert path.read_bytes() == raw
+    assert hashed_lengths == []
+
+    session = {"type": "session_meta", "payload": {"id": CID}, "timestamp": "session-time"}
+    turn = {**context(), "timestamp": "turn-time"}
+    session_raw = b" " + json.dumps(session).encode() + b" \r\n"
+    turn_raw = b"\t" + json.dumps(turn).encode() + b"\r\n"
+    path.write_bytes(prefix + session_raw + prefix + turn_raw)
+    overlap = Barrier(2, timeout=10)
+
+    def retry():
+        overlap.wait()
+        return core.inspect_codex(path, CID)
+
+    session_witness = {"path": str(path), "line": 2, "timestamp": "session-time",
+                       "sha256": hashlib.sha256(session_raw).hexdigest()}
+    turn_witness = {"path": str(path), "line": 4, "timestamp": "turn-time",
+                    "sha256": hashlib.sha256(turn_raw).hexdigest()}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(retry) for _ in range(2)]
+        for attempt in attempts:
+            observed = attempt.result(timeout=10)
+            assert observed["session_record"] == session_witness
+            assert observed["turn_record"] == turn_witness
+    assert sorted(hashed_lengths) == sorted([len(session_raw), len(turn_raw)] * 2)
 
 
 def _recover_malformed_line(directory, line, raw, reader, *, overlap=None):
@@ -1470,6 +1523,46 @@ def test_root_index_and_omitted_hold_are_independent_across_threads():
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert sorted(pool.map(check, range(12))) == sorted(index % 4 for index in range(12))
+
+
+def test_rollout_quoted_run_at_literal_record_cap_retries_after_size_refusal(make_store):
+    path = make_store / "record-cap.jsonl"
+    prefix, tail = b'{"payload":"', br'\"\\\u00e9"}' + b"\n"
+    length = core.MAX_RECORD_BYTES - len(prefix) - len(tail)
+    raw = prefix + b"x" * length + tail
+    path.write_bytes(b"!" + raw)
+    refused("too_large", records, path)
+
+    path.write_bytes(raw)
+    (_, line, source, record), = records(path)
+    assert line == 1 and len(source) == core.MAX_RECORD_BYTES
+    payload = record["payload"]
+    assert payload.count("x") == length
+    assert len(payload) == length + 3 and payload.endswith('"\\é')
+
+
+def test_rollout_quoted_run_refusals_and_mailbox_defaults_are_local_to_each_parse():
+    run = "é😀" * 512
+    plain = '{"a":"' + run + r'\"\\\u00e9"}'
+    surrogate = '{"a":"' + run + r'\ud800"}'
+    malformed = '{"a":"' + run + r'\u"[[["}'
+    start = Barrier(2, timeout=5)
+
+    def check(raw):
+        start.wait()
+        with pytest.raises(MailboxRefusal, match=r"\Amailbox refused: invalid_record\Z"):
+            strict_json(raw)
+        if raw == malformed:
+            with pytest.raises(MailboxRefusal, match=r"\Amailbox refused: invalid_record\Z"):
+                strict_json(raw, policy=core.ROLLOUT_JSON_POLICY)
+        else:
+            assert strict_json(raw, policy=core.ROLLOUT_JSON_POLICY) == {"a": run + "\ud800"}
+        assert strict_json(plain) == strict_json(plain, policy=core.ROLLOUT_JSON_POLICY) == {"a": run + '"\\é'}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(check, raw) for raw in (malformed, surrogate)]
+        for future in futures:
+            future.result(timeout=10)
 
 
 def test_rollout_policy_matches_source_text_and_stays_isolated():

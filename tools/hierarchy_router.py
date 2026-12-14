@@ -879,6 +879,61 @@ def route(lifecycle, store, actor, wait, only=None, *, _operation=None):
     return result
 
 
+def _replay_mailbox(root):
+    from hierarchy_fresh_brief import _CapturedMailbox
+    try:
+        mailbox = _CapturedMailbox(root)
+        records = mailbox.messages()
+        mailbox.operation.verify()
+    except ERRORS:
+        return {"pinned": {"state": "refused", "reason": "pinned_mailbox_unreadable"},
+                "index": {"state": "skipped"}, "divergences": []}
+    reader = mailbox_reader(mailbox)
+    reader.messages()
+    differences = reader.last_divergence
+    indexed = {"state": "diverged" if differences else "matched"}
+    if differences and differences[0]["kind"] == "mailbox_index_error":
+        indexed.update(state="refused", reason="mailbox_index_error")
+    return {"pinned": {"state": "observed", "records": len(records)},
+            "index": indexed, "divergences": differences}
+
+
+def _replay_command(args, extra):
+    from hierarchy_fresh_brief import _Operation
+    from hierarchy_small_change_dispatch import _CapturedStore
+    from hierarchy_workspace_display import _display_refusals
+    result = {"schema": "aegis.router-replay/v1", "execution_enabled": False}
+    if extra or max(len(args.lifecycle), len(args.store)) > MAX_BYTES:
+        result.update(state="hold", reason="replay_invalid_arguments")
+    elif not shadow_descriptor_supported():
+        result.update(state="hold", reason="replay_descriptors_unavailable")
+    else:
+        try:
+            operation = _Operation()
+            with operation.capture():
+                _, state = _display_refusals(operation.lifecycle(_lexical_path(args.lifecycle)).load)()
+                ledger = _CapturedStore(_lexical_path(args.store), operation).load()
+                operation.verify()
+                teams = {}
+                for _, row in authority_rows(state):
+                    if row["routed"] is None or "small_change" in row:
+                        teams.setdefault(row["request"]["team"], []).append(row["raw"]["sha256"])
+                mailboxes = [
+                    {"team_sha256": digest(team), "requests": sorted(teams[team]),
+                     **_replay_mailbox(initiative["mailbox_root"])}
+                    for team, initiative in sorted(ledger.initiatives.items())
+                    if team in teams and "mailbox_root" in initiative]
+                operation.path_guard.current()
+        except ERRORS + (OverflowError,):
+            result.update(state="hold", reason="replay_input_unreadable")
+        else:
+            result["mailboxes"] = mailboxes
+            if any(row["pinned"]["state"] == "refused" for row in mailboxes):
+                result.update(state="hold", reason="replay_pinned_refused")
+    sys.stdout.buffer.write(encoded(result) + b"\n")
+    return 2 if result.get("state") == "hold" else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--lifecycle", required=True, help="Absolute path to the lifecycle journal")
@@ -896,7 +951,12 @@ def main(argv=None):
     dispatch.add_argument("--recipes", required=True)
     dispatch.add_argument("--evidence-only", action="store_true")
     dispatch.add_argument("--wait", type=float, default=5.0)
-    args = parser.parse_args(argv)
+    commands.add_parser("replay", help="Compare pinned and index delivery history without routing")
+    args, extra = parser.parse_known_args(argv)
+    if args.command == "replay":
+        return _replay_command(args, extra)
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
     from hierarchy_fresh_brief import _Operation
     try:
         for value, flag in ((args.lifecycle, "--lifecycle"), (args.store, "--store"),

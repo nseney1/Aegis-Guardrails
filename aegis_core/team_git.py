@@ -31,6 +31,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git_snapshot, team_landing_registry
 from aegis_core.errors import AegisError
+from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
 from aegis_core.team_git_snapshot import (
     GitRefusal, conversion_settings as _conversion_settings, decode_worktree as _decode_worktree,
     index_clean as _index_clean, index_records as _index_records, snapshot_entries as _snapshot_entries,
@@ -49,7 +50,6 @@ __all__ = ["CommitIdentity", "GitRefusal", "GitStore", "Plan", "UNKNOWN_OUTCOME_
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 MAX_MESSAGE_BYTES = 64 * 1024
-MAX_PATH_BYTES = 4096
 MAX_PATHS = 10000
 MAX_PICKS = 256
 MAX_OBJECT_BYTES = 16 * 1024 * 1024
@@ -352,11 +352,8 @@ def _require_active(store):
 
 
 def _path_parts(raw: bytes) -> Tuple[str, ...]:
-    if len(raw) > MAX_PATH_BYTES or not raw:
-        raise GitRefusal("unsafe_path")
-    parts = raw.split(b"/")
-    if any(p in (b"", b".", b"..", b".git") or b"\0" in p
-           or (os.name == "nt" and (b"\\" in p or b":" in p)) for p in parts):
+    parts = tree_path_components(raw)
+    if parts is None:
         raise GitRefusal("unsafe_path")
     return tuple(os.fsdecode(p) for p in parts)
 
@@ -917,13 +914,7 @@ def _parents(store: GitStore, commit: str, *, records=None) -> Tuple[str, ...]:
     if records is not None and commit in records:
         return records[commit][0]
     data = store.object(commit, "commit")
-    end = data.find(b"\n\n", 0, MAX_MESSAGE_BYTES + 1)
-    if end < 0:
-        raise GitRefusal("invalid_object")
-    try:
-        parents = tuple(validate_oid(line[7:].decode("ascii")) for line in data[:end].splitlines() if line.startswith(b"parent "))
-    except UnicodeError:
-        raise GitRefusal("invalid_object") from None
+    _, parents, end = team_git_snapshot.parse_commit_header(data, len(commit), scan_limit=MAX_MESSAGE_BYTES + 1)
     if records is not None:
         # Keep only bounded message bytes; refusal remains after the merge/conflict.
         limit = MAX_MESSAGE_BYTES - len("\n\n(cherry picked from commit " + commit + ")\n")

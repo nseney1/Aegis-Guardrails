@@ -35,18 +35,21 @@ _LINE_BREAKS = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _OID = re.compile(r"[0-9a-f]{40}\Z|[0-9a-f]{64}\Z")
 _ORDINARY_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,!_/@()-]*")
 _CREDENTIAL_CONTEXT = re.compile(
-    r"(?:basic|bearer|digest|negotiate|password|passwd|pwd|secret|token|credential|"
-    r"authorization|auth|(?:api|access|private|client)[ _-]*key)(?![A-Za-z0-9])",
+    r"(?:basic|bearer|digest|negotiate|ntlm|dpop|oauth2|gnap|hoba|aws4-hmac-sha256|"
+    r"scram-sha-(?:1|256|512)|password|passwd|pwd|passphrase|secret|token|credential|"
+    r"authorization|auth|(?:api|access|private|client|shared|signing|session|master)"
+    r"[ _-]*key(?:lite)?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-# These markers from the shared tail grammar permit empty tails. Search for
-# their fixed prefixes anywhere. The context check covers schemes and key words,
-# and the label grammar excludes the punctuation required by URL and keyed forms.
+# Search for fixed provider prefixes anywhere, including when the tail is empty.
 _PARTIAL_CREDENTIAL = re.compile(
-    r"eyJ|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|ghp_|gho_|ghu_|ghs_|ghr_|"
-    r"github_pat_|glpat-|sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|sk-|"
-    r"AIza|xoxa-|xoxb-|xoxp-|xoxr-|xoxs-|npm_|pypi-|-----BEGIN",
+    r"eyJ|AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA|ABIA|ghp_|gho_|ghu_|ghs_|ghr_|"
+    r"github_pat_|glpat-|gldt-|glrt-|glsoat-|gloas-|"
+    r"sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|sk-|"
+    r"AIza|xoxa-|xoxb-|xoxc-|xoxd-|xoxe-|xoxp-|xoxr-|xoxs-|xapp-|npm_|pypi-|"
+    r"shpat_|shpca_|shppa_|shpss_|dop_v1_|doo_v1_|dor_v1_|-----BEGIN",
 )
+_DOTTED_CREDENTIAL = re.compile(r"SG\.|hv[sbr]\.")
 _POLICY_PARTS = tuple(team.TEAM_FILE.split("/"))
 _LANE_REF_PARTS = tuple(team.LANES_REF.split("/"))
 _REF_FORMAT = "--format=%(refname)%00%(objectname)%00%(symref)"
@@ -85,6 +88,8 @@ _NEXT = {
     "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
     "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
 }
+_REFTABLE_NEXT = "Use aegis team lane status <lane> to inspect a known lane."
+_REF_STORAGE_NEXT = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
 _sanitize = primitives.sanitize_display
 _read_assignments = team_queue.read_assignments
 _read_lease_object = gitsafe.read_object
@@ -93,10 +98,11 @@ _read_lease_object = gitsafe.read_object
 class LaneRefusal(ValueError):
     """Fixed reason code. The message is the code, never caller input."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, next_action=None):
         if type(reason) is not str or reason not in _NEXT:
             reason = "invalid_arguments"
         self.reason = reason
+        self.next_action = next_action
         super().__init__(reason)
 
 
@@ -128,6 +134,7 @@ def _ordinary_label(value):
     return not value or (_ORDINARY_LABEL.fullmatch(value) is not None
                          and _CREDENTIAL_CONTEXT.search(value) is None
                          and _PARTIAL_CREDENTIAL.search(value) is None
+                         and _DOTTED_CREDENTIAL.search(value) is None
                          and redact_command_secrets(value) == value)
 
 
@@ -211,12 +218,13 @@ def _lane_envelope(verb, moment):
     return payload
 
 
-def _refused(verb, moment, reason):
+def _refused(verb, moment, reason, *, next_action=None):
     if type(reason) is not str or reason not in _NEXT:
         reason = "invalid_arguments"
     payload = _lane_envelope(verb, moment)
     payload.update(
-        refused=True, status="refused", reason=reason, next_action=_NEXT[reason],
+        refused=True, status="refused", reason=reason,
+        next_action=_NEXT[reason] if next_action is None else next_action,
         exit_code=2 if reason == "invalid_arguments" else 1)
     return payload
 
@@ -239,7 +247,7 @@ def _run(verb, root, lane, now):
         path, lane_name = _inputs(verb, root, lane)
         policy_state, withheld_count, rows = _observe(path, moment, lane_name)
     except LaneRefusal as refusal:
-        return _refused(verb, moment, refusal.reason)
+        return _refused(verb, moment, refusal.reason, next_action=refusal.next_action)
     if verb == "status" and not rows:
         return _refused(verb, moment, "lane_absent")
     return _accepted(verb, moment, policy_state, withheld_count, rows)
@@ -333,9 +341,11 @@ def _require_files_ref_storage(path):
             path, ["config", "--local", "--no-includes", "--null", "--default", "files",
                    "--get", "extensions.refStorage"], 64, require_quiet=True)
     except (gitsafe.GitError, OSError, ValueError, RuntimeError):
-        raise LaneRefusal("queue_io_unavailable") from None
-    if raw != b"files\x00":
-        raise LaneRefusal("queue_io_unavailable")
+        raise LaneRefusal("queue_io_unavailable", next_action=_REF_STORAGE_NEXT) from None
+    if raw == b"files\x00":
+        return
+    next_action = _REFTABLE_NEXT if raw == b"reftable\x00" else _REF_STORAGE_NEXT
+    raise LaneRefusal("queue_io_unavailable", next_action=next_action)
 
 
 def _reject_exact_symbolic_ref(path, ref):
