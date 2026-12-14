@@ -324,7 +324,7 @@ def test_effect_ambient_diagnostics_select_names_independent_of_order(tmp_path, 
     else:
         keys = ["GIT_CONFIG_KEY_%03d" % index for index in range(520)]
         # The diagnostic retains exactly the first 512 selector names in sorted order.
-        label = ", ".join(keys[:512])
+        label = ", ".join(keys[:512]) + ("" if inherited else " (+8 more)")
     named = ("ambient_git_environment", "Ambient Git environment refused: " + label + ".",
              "Unset " + label + " in the environment, then retry.")
 
