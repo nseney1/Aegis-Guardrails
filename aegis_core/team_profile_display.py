@@ -101,6 +101,9 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, regi
         if len(components) == 5 and components[:3] == ("user", "run_config", "runners") and components[-1] == "credentials":
             secrets.add(("values", label, "value"))
 
+    # Validated text fields bound the keys. Each result is clipped by shown().
+    registry_text = {}
+
     def walk(item, path=(), identifier=False):
         if path in secrets:
             return "[REDACTED]"
@@ -114,6 +117,11 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, regi
                                      or path[-2:] == ("override", "provenance"))
             for key, child in item.items():
                 mode = fields.get(key) if fields else None
+                if mode == "text":
+                    if child not in registry_text:
+                        registry_text[child] = shown(child)
+                    result[key] = registry_text[child]
+                    continue
                 if mode is not None:
                     result[key] = child if mode == "enum" else shown(child)
                     continue

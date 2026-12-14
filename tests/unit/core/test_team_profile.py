@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import aegis_core.team_profile_display as profile_display
 from aegis_core import storage, storage_confined, team_profile as profile
 from aegis_core import team_profile_schema as profile_schema
 from aegis_core import team_supervisor as supervisor_io
@@ -2983,6 +2984,63 @@ def test_registry_path_display_keeps_source_and_clip_order():
         assert json.dumps(resolved) == before
     assert stored[0]["path"] == ordered and stored[1]["path"] == plain
     assert resolved["values"]["policy.landing.registries"]["value"] is stored
+
+
+def test_registry_display_reuses_validated_text_per_render(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, local
+
+    prefix = "rows/" + "n" * 494 + "/"
+    ordered = prefix + "tok\x1b[31men=private-value" + "y" * 40
+    rows = [{"path": ordered, "encoding": "line_table", "key": ordered, "separator": "|"},
+            {"path": "rows/plain", "encoding": "whole_file", "key": "\t", "separator": "\t"}]
+    resolved = profile.resolve(repo=_landing_document({"registries": rows}))
+    record = resolved["values"]["policy.landing.registries"]
+    record["value"] = [dict(row) for row in rows]
+    expected = json.dumps([
+        {**rows[0], "path": prefix + "token=RED...", "key": prefix + "token=RED..."},
+        {**rows[1], "key": " "},
+    ]).encode("utf-8")
+    before = json.dumps(resolved)
+
+    sanitize_display = profile_display.sanitize_display
+    observed = local()
+
+    def record_canonicalization(text, max_len):
+        if max_len is None and text in (ordered, "\t"):
+            if text == ordered and observed.overlap is not None and text not in observed.calls:
+                observed.overlap.wait(timeout=5)
+            observed.calls.append(text)
+        return sanitize_display(text, max_len=max_len)
+
+    monkeypatch.setattr(profile_display, "sanitize_display", record_canonicalization)
+
+    def render(capacity, overlap=None):
+        observed.calls, observed.overlap = [], overlap
+        result = profile.display_profile(resolved, capacity=capacity)
+        body = result["profile"]["policy"]["landing"]["registries"]
+        copied = result["values"]["policy.landing.registries"]["value"]
+        assert json.dumps(body).encode("utf-8") == json.dumps(copied).encode("utf-8") == expected
+        return observed.calls
+
+    calls = []
+    for capacity in (False, True):
+        calls.append(render(capacity))
+        record["value"][0]["path"] = "rows/./invalid"
+        path = "policy.landing.registries.0.path"
+        observed.calls = []
+        _assert_round_1d_refusal(lambda: profile.display_profile(resolved, capacity=capacity),
+                                 "invalid value: " + path, path)
+        assert observed.calls == []
+        record["value"][0]["path"] = ordered
+        calls.append(render(capacity))
+
+    overlap = Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(render, capacity, overlap) for capacity in (False, True)]
+        calls.extend(future.result(timeout=10) for future in futures)
+    assert json.dumps(resolved) == before
+    assert calls == [[ordered, "\t"]] * 6
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3], ids=["policy", "landing", "registries"])
