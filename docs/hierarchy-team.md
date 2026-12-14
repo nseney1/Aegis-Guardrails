@@ -82,6 +82,34 @@ The template's `team` follows the owner's cost choice 6: the same model (`gpt-6.
 for the Orchestrator and the Decider, `high` for the Implementer and the Reviewer. The Router always runs at
 `medium` with the `ultrafast` tier from the role registry; `team.json` cannot change that, and `up` says so.
 
+### Model registry
+
+The [shipped model registry](../tools/hierarchy_templates/model-bindings.json) maps six semantic effort levels to
+native values. `null` means the binding has no mapping for that level.
+
+| Host | Class | Requested model | light | standard | deep | extended | max | ultra | Encoding | Host status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| claude-code | coding | claude-opus-5-5 | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| claude-code | frontier | claude-fable-5-1 | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| claude-code | scout | claude-sonnet-5-5 | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| claude-code | mechanical | claude-haiku-5-5 | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| codex-cli | coding | gpt-6.1-sol | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| codex-cli | frontier | gpt-6-astra | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| codex-cli | scout | gpt-6.1-terra | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| codex-cli | mechanical | gpt-6-luna | low | medium | high | xhigh | max | null | flag (default) | selectable (default) |
+| antigravity | frontier | gemini-4-carbon | low | medium | high | null | null | null | model_suffix | planned |
+| antigravity | scout | gemini-4-argon | low | medium | high | null | null | null | model_suffix | planned |
+| antigravity | mechanical | gemini-3.8-flash | low | medium | high | null | null | null | model_suffix | planned |
+| grok | coding | grok-4.7 | low | medium | high | xhigh | null | null | flag (default) | planned |
+
+With `model_suffix`, the model ID includes the native effort, such as `gemini-4-carbon-high` for `deep`.
+The `grok-4.7` binding lists `grok-4.7-build` in `served_aliases` for usage attribution only.
+
+The planned bindings are `unprobed` at every level.
+Teams excludes planned hosts from routing regardless of admission labels.
+Routing on a `selectable` host requires an admitted level within the role's band. The shipped role bands have
+ceilings at or below `max`.
+
 ## Quick start
 
 ```sh
