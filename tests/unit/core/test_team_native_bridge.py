@@ -16,10 +16,88 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_native_bridge as bridge
-from tests.unit.core.test_team_mailbox import owner_plane
+from tests.helpers_owner_plane import owner_plane
 
 
 HASH = "a" * 64
+
+
+def test_owner_plane_uses_shared_fixture():
+    from tests import helpers_owner_plane
+
+    assert owner_plane is helpers_owner_plane.owner_plane
+
+
+def _assert_bridge_only_collection(tests_root, bridge_test):
+    from tests.helpers_reviewed_sources import run_isolated_test
+
+    program = """
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+tests_root = Path(sys.argv[2]).resolve()
+status = pytest.main(sys.argv[3:])
+if status:
+    sys.exit(status)
+
+suites = {}
+for name, module in tuple(sys.modules.items()):
+    filename = getattr(module, "__file__", None)
+    if isinstance(filename, str) and Path(filename).name.startswith("test_"):
+        source = Path(filename).resolve()
+        if source.is_relative_to(tests_root):
+            suites[name] = source.relative_to(tests_root).as_posix()
+
+print(json.dumps({
+    "helper_loaded": "tests.helpers_owner_plane" in sys.modules,
+    "suites": suites,
+}))
+"""
+    run = run_isolated_test(
+        program, tests_root, "--collect-only", "-qq", "-n", "0", "-p", "no:cacheprovider",
+        "--import-mode=importlib", bridge_test,
+        cwd=tests_root.parent, import_path=[str(tests_root), *sys.path],
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    report = json.loads(run.stdout.splitlines()[-1])
+    assert report["helper_loaded"], "bridge collection did not load tests.helpers_owner_plane"
+    assert list(report["suites"].values()) == [bridge_test.relative_to(tests_root).as_posix()], (
+        f"Unexpected test suites loaded during bridge collection: {', '.join(report['suites'])}"
+    )
+
+
+def test_bridge_only_collection_loads_owner_fixture_without_mailbox():
+    bridge_test = Path(__file__).resolve()
+    _assert_bridge_only_collection(bridge_test.parents[2], bridge_test)
+
+
+@pytest.mark.parametrize("route", ["helper", "bridge"])
+@pytest.mark.parametrize("statement", [
+    pytest.param("import test_owner_plane_unexpected", id="import"),
+    pytest.param("from test_owner_plane_unexpected import MARKER", id="from-import"),
+])
+def test_bridge_only_collection_refuses_other_suite_import(tmp_path, route, statement):
+    tests_root = tmp_path / "tests"
+    tests_root.mkdir()
+    helper = tests_root / "helpers_owner_plane_shape.py"
+    bridge_test = tests_root / "test_owner_plane_bridge_shape.py"
+    other_suite = tests_root / "test_owner_plane_unexpected.py"
+    sources = {
+        "helper": "from tests.helpers_owner_plane import owner_plane\n",
+        "bridge": "from helpers_owner_plane_shape import owner_plane\n",
+    }
+    sources[route] += statement + "\n"
+    helper.write_text(sources["helper"], encoding="utf-8")
+    bridge_test.write_text(sources["bridge"] + "\ndef test_example():\n    pass\n", encoding="utf-8")
+    other_suite.write_text("MARKER = True\n", encoding="utf-8")
+
+    with pytest.raises(
+        AssertionError, match=r"Unexpected test suites loaded during bridge collection: .*test_owner_plane_unexpected",
+    ):
+        _assert_bridge_only_collection(tests_root, bridge_test)
 
 
 @pytest.fixture
