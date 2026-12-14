@@ -914,10 +914,10 @@ def test_queue_ancestor_parser_refuses_without_echo(workspace, capsys, prefix):
     except SystemExit as error:
         code = error.code
     captured = capsys.readouterr()
-    assert code == 2 and captured.err == ""
-    payload = json.loads(captured.out)
-    assert payload["refused"] and payload["reason"] == "invalid_arguments"
-    assert "private-value" not in captured.out
+    if _expect_queue_usage_on_stdout(code, captured, root_option=prefix[0] != "team"):
+        payload = json.loads(captured.out)
+        assert payload["refused"] and payload["reason"] == "invalid_arguments"
+        assert "private-value" not in captured.out
 
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3], ids=["root", "team", "queue", "verb"])
@@ -944,12 +944,12 @@ def test_queue_privacy_scope_refuses_malformed_options(capsys, position, options
     captured = capsys.readouterr()
     assert "token=private-value" not in captured.out + captured.err
     assert "private-value" not in captured.out + captured.err
-    assert code == 2 and captured.err == ""
-    payload = json.loads(captured.out)
-    assert payload["schema"] == "aegis.team.queue.usage/v1"
-    assert payload["refused"] is True and payload["reason"] == "invalid_arguments"
-    assert payload["exit_code"] == 2
-    assert payload["next_action"] == "Use the documented queue arguments and the revision returned by list."
+    if _expect_queue_usage_on_stdout(code, captured, root_option=position == 0):
+        payload = json.loads(captured.out)
+        assert payload["schema"] == "aegis.team.queue.usage/v1"
+        assert payload["refused"] is True and payload["reason"] == "invalid_arguments"
+        assert payload["exit_code"] == 2
+        assert payload["next_action"] == "Use the documented queue arguments and the revision returned by list."
 
 
 @pytest.mark.parametrize("argv", [
@@ -969,9 +969,9 @@ def test_queue_privacy_scope_reviewer_reproducers(capsys, argv):
         code = error.code
     captured = capsys.readouterr()
     assert "private-value" not in captured.out + captured.err
-    assert code == 2 and captured.err == ""
-    payload = json.loads(captured.out)
-    assert payload["reason"] == "invalid_arguments" and payload["next_action"]
+    if _expect_queue_usage_on_stdout(code, captured, root_option=argv[0] == "--bad"):
+        payload = json.loads(captured.out)
+        assert payload["reason"] == "invalid_arguments" and payload["next_action"]
 
 
 @pytest.mark.parametrize("argv", [
@@ -986,8 +986,8 @@ def test_queue_privacy_scope_includes_option_values_and_nonqueue_commands(capsys
         code = error.code
     captured = capsys.readouterr()
     assert "private-value" not in captured.out + captured.err
-    assert code == 2 and captured.err == ""
-    assert json.loads(captured.out)["reason"] == "invalid_arguments"
+    if _expect_queue_usage_on_stdout(code, captured, root_option=argv[0] == "--workspace"):
+        assert json.loads(captured.out)["reason"] == "invalid_arguments"
 
 
 @pytest.mark.parametrize("argv", [
@@ -1028,11 +1028,11 @@ def test_queue_privacy_scope_bypasses_removed_command_pointer(capsys, removed, p
         code = refused.code
     captured = capsys.readouterr()
     assert "private-value" not in captured.out + captured.err
-    assert code == 2 and captured.err == ""
-    result = json.loads(captured.out)
-    assert result["schema"] == "aegis.team.queue.usage/v1"
-    assert result["refused"] is True and result["reason"] == "invalid_arguments"
-    assert result["exit_code"] == 2 and result["next_action"]
+    if _expect_queue_usage_on_stdout(code, captured, root_option=position == 0 and not separator):
+        result = json.loads(captured.out)
+        assert result["schema"] == "aegis.team.queue.usage/v1"
+        assert result["refused"] is True and result["reason"] == "invalid_arguments"
+        assert result["exit_code"] == 2 and result["next_action"]
 
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3], ids=["root", "team", "queue", "verb"])
@@ -3101,3 +3101,14 @@ def test_operation_seed_template_check_skips_on_windows(tmp_path, monkeypatch):
     with pytest.raises(pytest.skip.Exception) as caught:
         test_operation_seed_ignores_user_templates(tmp_path, "home")
     assert str(caught.value) == "requires executable POSIX Git hooks"
+
+
+def _expect_queue_usage_on_stdout(code, captured, *, root_option):
+    from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
+
+    assert code == 2
+    if root_option:
+        assert captured == ("", ROOT_REFUSAL)
+    else:
+        assert captured.err == ""
+    return not root_option

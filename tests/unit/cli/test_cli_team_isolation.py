@@ -19,6 +19,7 @@ from aegis_cli.cli import main
 from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS, plan_response, plan_text
 from aegis_core.team_isolation_verify import container_name
 from conftest import symlink_or_skip
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 
 
 def invoke(folder, capsys, *arguments, output="--json"):
@@ -1229,15 +1230,20 @@ def test_pre_isolation_missing_workspace_value(parent, check, capsys):
         main([*parent, "--workspace", "--json", *check, "--config", "team-run.json"], prog=program)
     captured = capsys.readouterr()
     assert error.value.code == 2
-    assert (captured.out, captured.err) == (
-        "", f"{usage}\n{scope}: error: argument --workspace: expected one argument\n")
+    if parent:
+        assert (captured.out, captured.err) == (
+            "", f"{usage}\n{scope}: error: argument --workspace: expected one argument\n")
+    else:
+        assert (captured.out, captured.err) == ("", ROOT_REFUSAL)
 
 
 def test_pre_isolation_policy_usage_on_stdout(capsys):
-    assert main(["--json=true", "team", "isolation", "check", "--workspace", "model",
-                 "--config", "team-run.json"]) == 2
+    with pytest.raises(SystemExit) as error:
+        main(["--json=true", "team", "isolation", "check", "--workspace", "model",
+              "--config", "team-run.json"])
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+    assert error.value.code == 2
+    assert (captured.out, captured.err) == ("", ROOT_REFUSAL)
 
 
 def _run_isolation_with_pin(pin, *argv):
