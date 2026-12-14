@@ -66,6 +66,16 @@ def data(result):
     return json.loads(result["content"][0]["text"])
 
 
+def record_view_error(code):
+    if code == "E_SELECTOR":
+        return {"error": {"code": code, "message": (
+            "invalid record view. Use up to 16 `fields` selectors of 1 to 1024 characters, at most 8 levels deep. "
+            "Use dotted paths, indices, one-level * or row projection (findings.*.{id,severity,file,line}). "
+            "Pass `outline` as a boolean."
+        )}}
+    return codec.CodecError(code).as_dict()
+
+
 def request(identifier="record-1", **extra):
     return {"message_id": identifier, "to": "a/lane/review", "type": "info", "kind": "text",
             "content": json.dumps({"fields": {}, "body": "# Evidence\nHOSTILE_MARKER", "refs": {}}), **extra}
@@ -140,9 +150,10 @@ def test_read_contract_public_golden(bound, monkeypatch):
         {}, {"outline": True}, {"fields": ["body"]}, {"fields": ["refs"]},
         {"fields": ["body.invalid"], "expand": ["absent"]}, {"max_chars": 1},
     )]
-    # Captured against 7456d772 before product edits; outputs contain no root token.
+    # Captured against 7456d772 and updated for record-specific E_SELECTOR advice.
+    # Outputs contain no root token.
     digest = hashlib.sha256(json.dumps(outputs, sort_keys=True).encode()).hexdigest()
-    assert digest == "6b4f4e7c0aa9d55e99e26d93c25b5bbde9d17edd93157921a2003a9b7778be65"
+    assert digest == "f891dcbeb8a9d9bc293da5c0912e56e7354b2affc9d9c3f58a2ab6b6d8d377ca"
 
 
 @pytest.mark.parametrize("change,code", [("tamper", "E_HASH"), ("stub", "E_FORMAT"),
@@ -241,7 +252,7 @@ def test_selectors_output_limits_and_legacy_digest(bound):
     call(writer, "mailbox_publish_record", request())
     invoke(root, "publish", message(recipient="a/lane/review", identifier="legacy", body="ordinary\u202etext"))
     for name, args in [("mailbox_read_record", {"message_id": "record-1"}), ("mailbox_digest", {})]:
-        assert data(call(reader, name, dict(args, fields=["not_a_field"]))) == codec.CodecError("E_SELECTOR").as_dict()
+        assert data(call(reader, name, dict(args, fields=["not_a_field"]))) == record_view_error("E_SELECTOR")
         if name == "mailbox_digest":
             floor = data(call(reader, name, dict(args, max_chars=10)))
             assert _assert_measured_budget(floor)
@@ -457,7 +468,7 @@ def test_r2_record_reads_stage_delivery_only_for_successful_flush(bound, tool):
     state = invoke(root, "delivery", delivery_dir=delivery, message_id="record-1")["message"]
     assert state["state"] == "read" and state["read_by"]["generation"] == 1
     assert len(list(delivery.glob("reads/**/*.json"))) == 1
-    assert data(call(reader, tool, dict(args, fields=["unknown"]))) == codec.CodecError("E_SELECTOR").as_dict()
+    assert data(call(reader, tool, dict(args, fields=["unknown"]))) == record_view_error("E_SELECTOR")
     assert reader.returned == []
 
 
@@ -2254,7 +2265,7 @@ def test_r10_reference_request_is_validated_before_withholding(bound, monkeypatc
     if tool == "mailbox_digest":
         lead_args["after_message_id"] = "parent"
     expected = data(call(lead, tool, dict(lead_args, **options)))
-    assert expected == codec.CodecError(code).as_dict()
+    assert expected == record_view_error(code)
     original_read, reads = codec_store.Store._read_bytes, []
     def read(self, reference, *values, **kwargs):
         assert reference != leaf, "malformed request opened a cited child's payload"
@@ -2327,7 +2338,7 @@ def test_mc4b_message_value_and_reference_views_share_request_refusals(bound, mo
     if tamper:
         (record_path(root.parent / "mailbox-records", leaf)).write_bytes(b"TAMPERED_CHILD")
     reads = _mc4b_count_reads(monkeypatch)
-    expected = None if code is None else codec.CodecError(code).as_dict()
+    expected = None if code is None else record_view_error(code)
     views = {}
     for name, tool, args in _mc4b_lead_views(parent):
         before = len(reads)
@@ -2387,7 +2398,7 @@ def test_mc4b_concurrent_malformed_views_do_not_read_a_tampered_child(bound, mon
     root, lead, reviewer, leaf, parent, _other = r8_delegated_chain(bound)
     (record_path(root.parent / "mailbox-records", leaf)).write_bytes(b"TAMPERED_CHILD")
     reads = _mc4b_count_reads(monkeypatch)
-    expected = codec.CodecError(code).as_dict()
+    expected = record_view_error(code)
     workers = (
         (connection(root), "mailbox_read_record", {"message_id": "parent"}),
         (connection(root), "mailbox_digest", {}),
@@ -3088,7 +3099,7 @@ def test_record_tool_guidance_names_only_accepted_actions(bound, monkeypatch):
     assert missing == auth_error("reference")
     _assert_closed("mailbox_read_record", missing)
     selected = data(call(reader, "mailbox_read_record", {"message_id": "kept", "fields": ["not_a_field"]}))
-    assert selected == codec.CodecError("E_SELECTOR").as_dict()
+    assert selected == record_view_error("E_SELECTOR")
     assert "not_a_field" not in json.dumps(selected)
 
     for arguments in ({"limit": 0}, {"limit": 101}, {"limit": -1}, {"limit": True},
@@ -3382,7 +3393,7 @@ def test_digest_refusal_precedence_matches_the_pre_item_order(bound, monkeypatch
 
     monkeypatch.setattr(mailbox_module, "timestamp", timestamp)
     format_error = codec.CodecError("E_FORMAT").as_dict()
-    selector_error = codec.CodecError("E_SELECTOR").as_dict()
+    selector_error = record_view_error("E_SELECTOR")
 
     cursor = call(reader, "mailbox_digest", {"max_chars": records.MAX_CHARS + 1, "after_message_id": "bad\nid"})
     assert data(cursor) == digest_invalid_max_chars()

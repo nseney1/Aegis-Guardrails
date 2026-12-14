@@ -16,6 +16,7 @@ import time
 import uuid
 
 from aegis_core import kernel_identity, primitives, storage, storage_confined, team_queue
+from aegis_core.guidance_projection import project_display_text
 from aegis_core.storage_confined import open_directory
 from aegis_core.workspace.layout import UserLayout
 
@@ -448,7 +449,17 @@ class Grant:
                 if result.get("refused"):
                     result["error"] = result["reason"]
             # Lock cleanup can replace a refusal after a pin check spent the grant.
-            return refusal("role_stale") if record_refused else result
+            if record_refused:
+                return refusal("role_stale")
+            if result.get("reason") == "lease_overlap_wait":
+                advice = "After the covering leases clear, repeat aegis_team_queue_claim on this connection"
+                # The closed argument schema bounds all three single-line values.
+                encoded = json.dumps(arguments, sort_keys=True)
+                if project_display_text(encoded, max_len=None) == encoded:
+                    result["next_action"] = advice + " with these arguments: " + encoded
+                else:
+                    result["next_action"] = advice + " with the original arguments."
+            return result
         except RoleRefusal as exc:
             if record_refused or exc.reason in ("role_missing", "role_invalid", "role_foreign"):
                 self.invalidate()

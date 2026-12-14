@@ -856,15 +856,16 @@ def remove_url_credentials(value, *, limit, policy="proposal"):
 
 
 def clip_atomic_text(value, limit, *, policy="proposal"):
-    """Clip with the caller's existing mask grammar and whitespace policy.
+    """Clip whole bracketed markers with the caller's whitespace policy.
 
     Proposal cuts preserve literal escape prefixes and strip trailing space.
     Guidance cuts retain whitespace and the shared table's replacement atoms.
     Input is bounded before allocating pattern lists or matching.
     """
     _check_cleaner(value, limit, policy)
-    patterns = (tuple(pattern for pattern, _ in SECRET_REPLACEMENTS) + (REDACTION_MASK_RE,)
-                if policy == "guidance" else (REDACTION_MARKER_RE,))
+    patterns = (REDACTION_MARKER_RE,)
+    if policy == "guidance":
+        patterns += tuple(pattern for pattern, _ in SECRET_REPLACEMENTS) + (REDACTION_MASK_RE,)
     cut = min(limit, len(value))
     for pattern in patterns:
         for marker in pattern.finditer(value):

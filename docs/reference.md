@@ -227,6 +227,8 @@ Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`
 
 Configure and inspect the team board
 
+Pipe a JSON request into aegis team board add-channel --board /absolute/board --request -
+
 Subcommands: `add-channel`, `digest`, `grant`, `init`, `read`, `revoke`, `status`, `tombstone`, `verify`.
 
 | Argument | Value | Default | Description |
@@ -240,7 +242,7 @@ Add a channel
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board digest`
 
@@ -259,7 +261,7 @@ Grant channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board init`
 
@@ -287,7 +289,7 @@ Revoke channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board status`
 
@@ -304,7 +306,7 @@ Remove a post as owner
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board verify`
 
@@ -367,7 +369,7 @@ Delete every expired lease by compare-and-swap; unreadable leases are kept. CLI 
 
 Read host capacity and per-host usage
 
-Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. Real usage readers are adapter extension points; credentials are never read.
+Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. With route policy, check and status show live preferences with source and UTC epoch expiry, and headroom in percentage points to the role threshold or credits left. Unknown headroom is null. Config show lists live preferences without reading usage. A live preference can apply without usage evidence. Pins and measured holds still apply. Real usage readers are adapter extension points; credentials are never read.
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |

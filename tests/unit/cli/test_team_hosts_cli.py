@@ -634,3 +634,69 @@ def test_arg0915_bound_host_restart_refuses(tmp_path, monkeypatch, capsys, scena
                                         ("doctor",) if command == "doctor" else ("hosts", "status")))
     assert code == 1 and doc["status"] == "refused" and doc["layer"] == "repo" and doc["file"] and doc["next_action"]
     assert ("not admitted" if scenario == "writer" else "pinned") in doc["reason"]
+
+
+@pytest.mark.parametrize("machine", (False, True))
+@pytest.mark.parametrize("fresh", (False, True))
+@pytest.mark.parametrize("mode", ("active", "expired", "naive", "multiline", "pinned"))
+def test_timed_override_operator_views(tmp_path, monkeypatch, capsys, machine, fresh, mode):
+    from types import SimpleNamespace
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    settings = doc["model_settings"]
+    route = settings["route_policy"]
+    preference = {"role": ROLE, "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}
+    bad_time = {"naive": "2026-11-16T21:00:10", "multiline": "2026-11-16T21:00:10Z\nprivate-input"}
+    if mode in bad_time:
+        preference["expires_at"] = bad_time[mode]
+    if mode == "pinned":
+        settings["roles"][ROLE]["pinned_family"] = True
+        route["chains"][ROLE] = ["swift", "steady"]
+        preference["tier"] = "swift"
+    route["overrides"] = [preference]
+    reader = hosts.FakeUsageAdapter({
+        "birch": usage("5h", 95 if mode == "pinned" else 30) if fresh else OSError("adapter unavailable"),
+        "maple": usage("7d", 30) if fresh else OSError("adapter unavailable"),
+    })
+    monkeypatch.setattr(profile, "load", lambda root: profile.resolve(repo=doc))
+    monkeypatch.setattr(hosts, "usage_adapter", lambda kind: reader)
+    monkeypatch.setattr(team, "time", SimpleNamespace(time=lambda: NOW + (10 if mode == "expired" else 0)))
+
+    code, config = invoke(tmp_path, capsys, "config", "show", machine=machine)
+    if mode in bad_time:
+        assert code == 1 and not reader.calls
+        assert "private-input" not in str(config) and bad_time[mode] not in str(config)
+        for argv in (("hosts", "status"), ("hosts", "check", "birch", ROLE)):
+            code, refusal = invoke(tmp_path, capsys, *argv, machine=machine)
+            assert code == 1 and "expires_at" in str(refusal) and "private-input" not in str(refusal)
+        assert not reader.calls
+        return
+
+    assert code == 0 and not reader.calls
+    show = config if machine else json.loads(config)
+    effective = show["effective_overrides"]
+    assert [row["tier"] for row in effective] == (["spare"] if mode == "active" else [])
+    if effective:
+        assert effective[0]["expires_at"] == NOW + 10 and effective[0]["provenance"]["layer"] == "repo"
+    code, status = invoke(tmp_path, capsys, "hosts", "status", machine=machine)
+    assert code == 0
+    status = status if machine else json.loads(status)
+    row = next(item for item in status["hosts"] if item["host"] == "birch")
+    decision = next(item for item in row["decisions"] if item["kind"] == ROLE)
+    code, check = invoke(tmp_path, capsys, "hosts", "check", "birch", ROLE, machine=machine)
+    check = check if machine else json.loads(check)
+    expected = {"active": (4, "fallback:maple"), "expired": (0, "go"),
+                "pinned": (3, "hold") if fresh else (0, "go")}
+    assert (code, check["decision"]) == expected[mode]
+    assert check["selected_host"] == ("maple" if mode == "active" else "birch")
+    assert all(check[key] == value for key, value in decision.items())
+    if mode == "active":
+        assert check["override"]["applied"] is True
+        assert check["override"]["expires_at"] == NOW + 10
+        if fresh:
+            assert check["headroom"]["windows"]["7d"]["remaining_pct"] == 65
+        else:
+            assert check["headroom"] is None
+    else:
+        assert "override" not in check

@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 import re
 import secrets
-from shlex import quote
 import time
 
 from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_paths, team_profile, team_writer_binding
@@ -505,23 +504,7 @@ def _capacity(index, lane, policy):
     return len(index["occupied"]) + (lane not in index["occupied"]) <= policy["writers_max"]
 
 
-def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
-    """Render a complete command from bounded, validated claim arguments."""
-    fallback = _NEXT["lease_overlap_wait"]
-    if branch is not None and _shown(branch) != branch:
-        return fallback
-    command = f'aegis team queue claim {row["item"]["id"]} --expect {row["revision"]} --lane {lane}'
-    command += "".join(" --capability " + quote(capability) for capability in capabilities)
-    if branch is not None:
-        flag = " --branch=" if branch.startswith("-") else " --branch "
-        command += flag + quote(branch)
-    command += " --ttl " + quote(str(ttl_s))
-    # A projection that changes any byte could change shell or CLI parsing.
-    clean = primitives.sanitize_display(command, max_len=None)
-    return command if clean == command and redact_command_secrets(clean) == command else fallback
-
-
-def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch, ttl_s):
+def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch):
     """Validate the locked claim and return the branch and policy snapshots for publication."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
@@ -546,8 +529,7 @@ def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, 
         blockers.append(_block("coordinator", "Ask the coordinator to configure the requested lane in .aegis/team.json."))
     if overlaps:
         if not blockers and all(block.get("expires_at", now) > now for block in overlaps):
-            action = _claim_retry_action(row, lane, capabilities, branch, ttl_s)
-            raise QueueRefusal("lease_overlap_wait", blockers=overlaps, next_action=action,
+            raise QueueRefusal("lease_overlap_wait", blockers=overlaps,
                                wait_until=min(block["expires_at"] for block in overlaps))
         raise QueueRefusal("lease_overlap_hold", blockers=blockers + overlaps)
     if blockers:
@@ -615,10 +597,8 @@ def _compact(root, state, caller):
 
 
 def _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip):
-    """Check through publication. Keep the preceding revision's receipt on rollback."""
-    receipt = (AEGIS_DIRNAME, "state", "unclaim-receipts", previous["revision"] + ".json")
+    """Verify the inputs through publication and restore the queue on refusal."""
     leases = {(team.lane_ref(lease.lane), lease.oid) for lease in found.leases}
-    saved_receipt = None
     write_started = False
 
     def verify(expected):
@@ -629,30 +609,27 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
             _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["leases"])
         _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["branch"])
 
-    def before_publish():
-        nonlocal saved_receipt, write_started
-        verify(original)
-        if previous["state"] == "queued":
-            try:
-                saved_receipt = _read(root, receipt, team_claims.MAX_RECEIPT_BYTES)
-            except QueueRefusal:
-                raise QueueRefusal("unclaim_event_unavailable") from None
-            team_claims.reconcile_completed(root, previous, _json)
-        verify(original)
-        write_started = True
-
     try:
-        published = _publish(root, state, before_publish=before_publish)
-        verify(published)
+        with ExitStack() as receipt:
+            def before_publish():
+                nonlocal write_started
+                verify(original)
+                receipt.enter_context(team_claims.reconcile_completed(root, previous, _json))
+                verify(original)
+                write_started = True
+
+            published = _publish(root, state, before_publish=before_publish)
+            verify(published)
+            try:
+                receipt.close()
+            except storage.ConfinedFileError:
+                return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
-        try:
-            if saved_receipt is not None and _read(root, receipt, team_claims.MAX_RECEIPT_BYTES) is None:
-                with storage.confined_file(root, receipt) as handle:
-                    handle.publish_bytes(saved_receipt, replace=False, mode=0o600)
-        finally:
-            if write_started:
-                _publish(root, state, raw=original)
+        # Unwinding the receipt context restores its bytes before this write.
+        if write_started:
+            _publish(root, state, raw=original)
         raise
+    return None
 
 
 def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, identifier=None, expect=None, capabilities=None, **arguments):
@@ -664,12 +641,14 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
         _require(row["revision"] == expect, "stale_revision")
     previous = dict(row) if row is not None else None
     if verb == "claim":
-        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons, capabilities=capabilities, **arguments)
+        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons,
+                                   lane=arguments["lane"], capabilities=capabilities, branch=arguments["branch"])
     row = _change(state, verb, moment, row, **arguments)
+    warnings = []
     if verb == "claim":
-        _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
-    elif previous is not None and previous["state"] == "queued":
-        _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
+        warning = _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
+        if warning is not None:
+            warnings.append(warning)
     else:
         _publish(root, state)
     holder = row["lane"] or (previous["lane"] if previous else None)
@@ -688,7 +667,9 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
     result = {"item": _view(row, moment, blockers)}
     # Reuse the existing kind; queue/action distinguish these from lane receipts.
     if events.try_append(root, "lease_claimed", "queue_" + verb, _shown(detail)) is not None:
-        result["warnings"] = [_block("event_not_recorded", _EVENT_WARNING)]
+        warnings.append(_block("event_not_recorded", _EVENT_WARNING))
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 
@@ -886,8 +867,6 @@ def _project(payload, error=None):
             payload["blockers"] = error.blockers
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
-            # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload, {}), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (

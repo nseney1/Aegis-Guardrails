@@ -26,7 +26,8 @@ from aegis_core import team_mailbox as mailbox_module
 from aegis_core import team_mailbox_records as records_module
 from aegis_core import team_mailbox_store as store_module
 from tests.integration.test_hierarchy_mailbox_records import (
-    records as legacy_records, records_guidance as legacy_guidance,
+    call as legacy_mcp_call, data as legacy_mcp_data, mcp as legacy_mcp,
+    record_view_error, records as legacy_records, records_guidance as legacy_guidance,
 )
 
 
@@ -461,6 +462,71 @@ def legacy_call(root, author, tool, arguments):
         return box
     connection = SimpleNamespace(root=root, sender=author, records=True, checked_mailbox=checked_mailbox)
     return legacy_records.call(connection, tool, arguments, nullcontext)
+
+
+def test_record_selector_advice_uses_advertised_arguments(tmp_path):
+    with service(tmp_path) as (root, _box, writer):
+        rid = writer.call(PUBLISH_RECORD, request())["id"]
+        author = sender("alpha/orchestrator")
+
+        def core_read(tool, arguments):
+            with mailbox(root) as box:
+                reader = records_module.Records(box, author)
+                try:
+                    return json.loads(reader.call(tool, arguments))
+                except records_module.RecordRefusal as error:
+                    return error.record_error
+
+        def legacy_connection():
+            return legacy_mcp.Connection(root, author["from"], author["host"], author["session"],
+                                         author["binding_generation"], records=True)
+
+        def legacy_read(tool, arguments):
+            return legacy_mcp_data(legacy_mcp_call(legacy_connection(), tool, arguments))
+
+        properties = {key: {"type": "string"} for key in ("message_id", "body", "to", "type")}
+        core_schemas = {name: schema for name, _, _, schema, _ in
+                        records_module.tool_specs(properties, codec.MAX_BYTES)}
+        listed = legacy_mcp.handle(legacy_connection(), {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        legacy_schemas = {spec["name"]: spec["inputSchema"]["properties"] for spec in listed["tools"]}
+        surfaces = (("core", core_read, core_schemas), ("legacy", legacy_read, legacy_schemas))
+        routes = ((READ_RECORD, {"message_id": "record"}), (READ_RECORD, {"ref": rid}),
+                  (DIGEST, {}), (DIGEST, {"refs": [rid], "after_message_id": "record"}))
+        cases = ({"fields": "body"}, {"fields": ["body"] * 17}, {"fields": ["x" * 1025]},
+                 {"fields": ["body", "body"]}, {"fields": ["fields.a.b.c.d.e.f.g.h"]},
+                 {"fields": ["private_selector_marker."]}, {"fields": ["private_selector_marker"]},
+                 {"outline": "private_selector_marker"})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reads = [(surface, tool, schemas[tool], pool.submit(read, tool, dict(arguments, **options)))
+                     for surface, read, schemas in surfaces for tool, arguments in routes for options in cases]
+            unexpected = set()
+            messages = set()
+            for surface, tool, schema, future in reads:
+                error = future.result(timeout=10)["error"]
+                assert set(error) == {"code", "message"} and error["code"] == "E_SELECTOR"
+                message = error["message"]
+                assert "private_selector_marker" not in message
+                names = set(re.findall(r"`([a-z_][a-z0-9_]*)`", message))
+                # The previous advice marked its cursor argument with "without".
+                names.update(re.findall(r"\bwithout ([a-z_][a-z0-9_]*)\b", message))
+                unexpected.update((surface, tool, name) for name in names - schema.keys())
+                messages.add(message)
+        assert not unexpected, sorted(unexpected)
+        assert len(messages) == 1
+        message = messages.pop()
+        for fragment in ("`fields`", "dotted paths", "indices", "one-level *", "row projection",
+                         "findings.*.{id,severity,file,line}", "`outline`", "boolean"):
+            assert fragment in message
+        guide = (Path(__file__).resolve().parents[3] / "docs" / "agent-hierarchies.md").read_text(encoding="utf-8")
+        assert f"| Invalid selector (E_SELECTOR) | {message} |" in guide.splitlines()
+
+        for _surface, read, _schemas in surfaces:
+            for tool, arguments in routes:
+                retried = read(tool, dict(arguments, fields=["body"], outline=False))
+                if tool == DIGEST:
+                    retried = retried["records"][0] if "refs" in arguments else retried["messages"][0]["record"]
+                assert retried["data"]["body"] == "evidence"
 
 
 @pytest.mark.parametrize("case,code", [
@@ -1007,7 +1073,7 @@ def test_every_codec_refusal_has_public_reason_and_action(code):
     assert error.as_dict() == {"status": "refused", "reason": code, "code": 1,
                                "next_action": error.next_action}
     assert error.next_action
-    assert error.record_error == codec.CodecError(code).as_dict()
+    assert error.record_error == record_view_error(code)
 
 
 def test_unicode_byte_limit_is_checked_before_encoding_allocation(tmp_path):
