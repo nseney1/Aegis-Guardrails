@@ -11,7 +11,7 @@ from aegis_core.redaction import clip_rendered_text, guidance_value
 
 __all__ = [
     "BusyError", "MailboxReasonError", "MailboxRefusal", "RecordRefusal",
-    "render_mailbox_refusal", "manifest_field", "error_result",
+    "render_mailbox_refusal", "manifest_field", "cursor_repair_refusal", "error_result",
     "MAX_BYTES", "MAX_CHARS", "NEXT_ACTIONS", "OWNER_EVIDENCE_LOCK",
     "lock_display", "require", "safe_path",
 ]
@@ -51,6 +51,26 @@ _MANIFEST_REPAIR_ACTIONS = {
     "endpoints": "Repair the manifest endpoints field: check endpoint names, lane kinds and required hierarchy roles before retrying.",
     "counterparts": "Repair the manifest counterparts field: check endpoint pairs, cross-hierarchy roles and unique membership before retrying.",
 }
+
+
+_CURSOR_REPAIR_ACTIONS = MappingProxyType({
+    "unsafe_path": (
+        "Ambiguous legacy cursor. The owner must identify the pair from trusted evidence before moving it."
+    ),
+    "exists": (
+        "Two cursor files exist for one pair. The owner must reconcile their progress and keep one canonical file."
+    ),
+})
+
+
+def cursor_repair_refusal(reason):
+    """Return fixed owner advice for a board cursor migration conflict."""
+    refusal = MailboxRefusal(reason)
+    action = _CURSOR_REPAIR_ACTIONS.get(reason)
+    if action is None:
+        _refusal_error(reason, consumption=True)
+    refusal.next_action = action
+    return refusal
 
 
 @contextmanager
@@ -145,9 +165,10 @@ def _refusal_values(state, table, contract):
         if reason not in table or contract == "busy" and reason != "busy":
             _refusal_error(reason, consumption=True)
         allowed = action == table[reason]
-        if (not allowed and contract == "mailbox" and table is _NEXT
-                and reason in {"invalid_record", "too_large"}):
-            allowed = action in _MANIFEST_REPAIR_ACTIONS.values()
+        if not allowed and contract == "mailbox" and table is _NEXT:
+            allowed = (action == _CURSOR_REPAIR_ACTIONS.get(reason)
+                       or (reason in {"invalid_record", "too_large"}
+                           and action in _MANIFEST_REPAIR_ACTIONS.values()))
         if not allowed and contract == "busy":
             path = state.get("_busy_path")
             if type(path) is type(Path()):

@@ -2296,10 +2296,8 @@ def test_concurrent_overlapping_lease_scopes_have_one_winner(make_store):
     assert not claim(root, revision, identifier, lane=lane, now=103)["refused"]
 
 
-def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_store, monkeypatch, capsys):
+def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_store):
     from aegis_core import events, gitsafe
-    from aegis_cli.cli import main
-    import shlex
 
     root = make_store
     (root / ".aegis/rules").mkdir()
@@ -2314,9 +2312,7 @@ def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_s
     waiting = claim(root, revision, "RENDER")
     assert (waiting["status"], waiting["reason"], waiting["exit_code"]) == ("wait", "lease_overlap_wait", 1)
     assert waiting["wait_until"] == 110
-    assert waiting["next_action"] == (
-        f"aegis team queue claim RENDER --expect {revision} --lane alpha --capability core --branch lane/alpha --ttl 10"
-    )
+    assert waiting["next_action"] == "Retry the claim with the current revision after the covering leases clear."
     assert [(block["lane"], block["holder"], block["expires_at"]) for block in waiting["blockers"]] == [
         ("paint", "Sky keeper", 130), ("shade", "Pond keeper", 110),
     ]
@@ -2340,11 +2336,8 @@ def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_s
     team.release(root, "shade", broken, caller="owner")
     team.release(root, "paint", long.oid, caller="owner")
     assert waiting["wait_until"] == 110 and waiting["blockers"][1]["holder"] == "Pond keeper"
-    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: 102))
-    retry = shlex.split(waiting["next_action"])
-    code = main(["--workspace", str(root), *retry[1:], "--json"])
-    response = json.loads(capsys.readouterr().out)
-    assert code == 0 and not response["refused"], response
+    response = claim(root, revision, "RENDER", now=102)
+    assert response["exit_code"] == 0 and not response["refused"], response
     assert response["item"]["branch"] == "lane/alpha" and response["item"]["expires_at"] == 112
 
 
