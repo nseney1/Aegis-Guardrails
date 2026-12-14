@@ -27,7 +27,7 @@ one JSON object on the last line of stdout, except `status --text`.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -51,6 +51,7 @@ from hierarchy_mailbox import (GIT_ID, SLUG, Mailbox, endpoint_parts, fields, ma
                                strict_json, text, timestamp)
 import hierarchy_absolute  # noqa: E402
 import hierarchy_hosts  # noqa: E402
+import hierarchy_claude_pin  # noqa: E402
 import hierarchy_lifecycle  # noqa: E402
 import hierarchy_native  # noqa: E402
 import hierarchy_provision  # noqa: E402
@@ -70,7 +71,6 @@ PYTHON_TEXT_LIMIT = 4096
 CODEX = hierarchy_provision.CODEX
 CLAUDE = hierarchy_provision.CLAUDE
 V1_HOSTS = {"root": CODEX, "team": CODEX}
-CLAUDE_CREDENTIALS = ".credentials.json"
 # Seconds, lowerable for CLI timeout tests; never extended past the normal 60-second status deadline.
 CLAUDE_AUTH_STATUS_TIMEOUT = "AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT"
 # Managed settings can set an apiKeyHelper that --restricted still reads; login records whether the file exists.
@@ -1158,32 +1158,15 @@ def init(run, args):
 
 # -- login and root -------------------------------------------------------------------------------------------------------
 
-@contextmanager
-def login_lock(run, busy_message="another login is running for this run"):
-    """Keep one lock inode for this run; closing releases it on every success or exception, without unlinking it."""
-    import fcntl  # POSIX operations only; the module itself is imported during Windows test collection.
-    revalidate_run(run)
-    descriptor = os.open(str(run.run / ".login.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or
-                stat.S_IMODE(info.st_mode) != 0o600):
-            refuse("login lock must be this user's regular file with one link and mode 0600")
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            refuse(busy_message, record_command=False)
-        yield
-    finally:
-        os.close(descriptor)
+claude_pin = hierarchy_claude_pin.ClaudeLoginPin(refuse, Stop, interpreter_display)
 
 
-def claude_login_preconditions(run):
+def claude_login_preconditions(run, home):
     """All read-only Claude checks precede either host's interactive login in a mixed plan."""
     revalidate_homes(run)
     timeout = float(os.environ.get(CLAUDE_AUTH_STATUS_TIMEOUT, "60"))
     require(0 < timeout <= 60, CLAUDE_AUTH_STATUS_TIMEOUT + " must be greater than 0 and at most 60 seconds")
-    credentials_digest(run, missing_ok=True)
+    claude_pin.credential_observation(run, home, missing_ok=True)
     return timeout
 
 
@@ -1192,14 +1175,15 @@ def login(run, args):
     require_init(run)
     if not run.uses(CLAUDE):
         return OK, login_codex(run)
-    with login_lock(run):
+    with claude_pin.login_lock(run, revalidate_run), \
+            claude_pin.claude_directory(run.validated_homes[CLAUDE]) as home:
         require_init(run)
-        timeout = claude_login_preconditions(run)
+        timeout = claude_login_preconditions(run, home)
         logins = {}
         try:
             if run.uses(CODEX):
                 logins[CODEX] = login_codex(run)
-            logins[CLAUDE] = login_claude(run, timeout)
+            logins[CLAUDE] = login_claude(run, timeout, home)
         except Stop as stop:
             if logins:
                 stop.detail.setdefault("logins", logins)
@@ -1233,75 +1217,6 @@ def login_codex(run):
     return answer
 
 
-def credentials_digest(run, missing_ok=False):
-    """The sha256 of the Claude home's credentials file, which must be this user's one regular file with mode 0600. The
-    file itself is never copied, and only its hash enters evidence."""
-    path = Path(run.validated_homes[CLAUDE]) / CLAUDE_CREDENTIALS
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        if missing_ok:
-            return None
-        refuse("claude_home has no %s after claude auth login" % CLAUDE_CREDENTIALS)
-    if stat.S_ISLNK(info.st_mode):
-        refuse("%s in claude_home is a symlink: %s" % (CLAUDE_CREDENTIALS, path))
-    if not stat.S_ISREG(info.st_mode):
-        refuse("%s in claude_home is not a regular file: %s" % (CLAUDE_CREDENTIALS, path))
-    # A second link could be the owner's own ~/.claude credentials, which the run would then refresh and use.
-    if info.st_nlink != 1:
-        refuse("%s in claude_home has %d hard links: %s" % (CLAUDE_CREDENTIALS, info.st_nlink, path))
-    if info.st_uid != os.getuid():
-        refuse("%s in claude_home is not owned by this user: %s" % (CLAUDE_CREDENTIALS, path))
-    if stat.S_IMODE(info.st_mode) != 0o600:
-        refuse("%s in claude_home has mode %04o, not 0600: %s" % (CLAUDE_CREDENTIALS, stat.S_IMODE(info.st_mode), path))
-    # O_NONBLOCK: a FIFO swapped in after the lstat would otherwise block this open forever.
-    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if ((opened.st_dev, opened.st_ino, opened.st_mode, opened.st_nlink, opened.st_uid) !=
-                (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid)):
-            refuse("%s in claude_home changed while it was checked: %s" % (CLAUDE_CREDENTIALS, path))
-        return hashlib.sha256(stream.read()).hexdigest()
-
-
-def credential_observation(run):
-    """Observe identity and bytes in the validated home; metadata also detects a rewrite with identical contents."""
-    path = Path(run.validated_homes[CLAUDE]) / CLAUDE_CREDENTIALS
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-        return None
-    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if ((opened.st_dev, opened.st_ino, opened.st_mode, opened.st_nlink, opened.st_uid) !=
-                (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid)):
-            refuse("%s in claude_home changed while it was observed: %s" % (CLAUDE_CREDENTIALS, path))
-        digest = hashlib.sha256(stream.read()).hexdigest()
-    return {"identity": (info.st_dev, info.st_ino, digest),
-            "version": (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)}
-
-
-def remove_login_credentials(run, before, written):
-    """Within the login lock, remove only the regular file whose device, inode and bytes this login changed."""
-    if written is None or written == before:
-        return False
-    home = Path(run.validated_homes[CLAUDE])
-    try:
-        real = safe_home(run, home, "claude_home", "CLAUDE_CONFIG_DIR", owner_homes(CLAUDE) + owner_homes(CODEX))
-    except Stop:
-        return False
-    if real != str(home):
-        return False
-    current = credential_observation(run)
-    if current is None or current["identity"] != written["identity"]:
-        return False
-    (home / CLAUDE_CREDENTIALS).unlink()
-    return True
-
-
 def discard_claude_login_evidence(run):
     """A failed login must not leave an accepted login record or its index entry, including from an earlier login."""
     revalidate_run(run)
@@ -1314,11 +1229,12 @@ def discard_claude_login_evidence(run):
             write_atomic(path, as_json(value))
 
 
-def login_claude(run, timeout):
+def login_claude(run, timeout, home):
     """claude auth login in the run's CLAUDE_CONFIG_DIR, which the owner finishes in the browser, then its status. The
     evidence keeps the filtered auth record (no email or organization) and the credentials' hash, never the file."""
     revalidate_homes(run)
-    credentials_digest(run, missing_ok=True)
+    before = claude_pin.credential_observation(run, home, missing_ok=True)
+    home.check()
     state = require_init(run)
     if CLAUDE in state.get("logins", {}):
         def invalidate(current):
@@ -1326,18 +1242,17 @@ def login_claude(run, timeout):
             current.get("logins", {}).pop(CLAUDE, None)
             revalidate_homes(run)
         update_state(run, invalidate)
-    # A CLI may truncate or refresh credentials: refuse unsafe existing files before either auth command sees them.
-    before = credential_observation(run)
     written = None
     try:
         proc = subprocess.run(["claude", "auth", "login", "--claudeai"], env=child_env(run))
-        written = credential_observation(run)
+        written = claude_pin.credential_observation(run, home, cleanup=True, missing_ok=True)
         if proc.returncode != 0:
             fail("claude auth login exited %d" % proc.returncode)
         # A teardown completed by an older command must remain authoritative after the browser login returns.
         require_init(run, record_command=False)
         revalidate_homes(run)
-        credentials_digest(run)
+        claude_pin.credential_observation(run, home)
+        home.check()
         proc = subprocess.run(["claude", "auth", "status", "--json"], env=child_env(run), capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=timeout)
         try:
@@ -1348,20 +1263,24 @@ def login_claude(run, timeout):
         record, problems = hierarchy_hosts.claude_auth_check(proc.returncode, parsed, run.validated_homes[CLAUDE])
         if problems:
             refuse("claude auth status does not show this run's claude.ai login: " + "; ".join(problems))
-        digest = credentials_digest(run)
+        digest = claude_pin.credential_observation(run, home)["identity"][2]
+        home.check()
         answer = {"claude_home": str(run.claude_home), "auth": record, "credentials_sha256": digest,
-                  "entries": sorted(os.listdir(run.validated_homes[CLAUDE])),
-                  "managed_settings": CLAUDE_MANAGED_SETTINGS.exists()}
+                  "entries": claude_pin.claude_entry_names(home.fd), "managed_settings": CLAUDE_MANAGED_SETTINGS.exists()}
         revalidate_homes(run)
         save(run, "login-claude.json", answer)
         def accept(current):
             require_init(run, record_command=False, state=current)
-            current.setdefault("logins", {})[CLAUDE] = {"credentials_sha256": digest}
             revalidate_homes(run)
+            home.check()
+            current.setdefault("logins", {})[CLAUDE] = {"credentials_sha256": digest, "home": list(home.identity)}
         update_state(run, accept)
         return answer
     except Exception as exc:
-        removed = remove_login_credentials(run, before, written)
+        removed = claude_pin.remove_login_credentials(
+            run, home, before, written,
+            lambda path: safe_home(run, path, "claude_home", "CLAUDE_CONFIG_DIR",
+                                   owner_homes(CLAUDE) + owner_homes(CODEX)))
         discard_claude_login_evidence(run)
         if removed and isinstance(exc, Stop):
             raise Stop(exc.code, str(exc) + "; removed credentials written by this login",
@@ -1391,7 +1310,11 @@ def current_actor(run, role):
 def root(run, args):
     state = require_init(run)
     if run.hosts["root"] == CLAUDE:
-        refuse("this team command binds a claude-code ROOT from T2(a) PR 6")
+        logins = state.get("logins")
+        context = (claude_pin.claude_invocation(run, revalidate_run, require_init, child_env)
+                   if isinstance(logins, dict) and CLAUDE in logins else nullcontext())
+        with context:
+            refuse("this team command binds a claude-code ROOT from T2(a) PR 6", record_command=False)
     require(hierarchy_provision.SESSION.fullmatch(args.session) is not None, "invalid session: " + args.session[:80])
     request = {"base": str(run.base), "endpoint": run.endpoint("root"), "host": CODEX, "session": args.session,
                "lifecycle": str(run.lifecycle), "actor": current_actor(run, "root"), "loop_state": str(run.loop_state),
@@ -1775,17 +1698,22 @@ def turn(run, args):
     argv = profile["argv"] + ([args.prompt] if by_argv else [])
     from hierarchy_mailbox import writer_lock
     from hierarchy_wake import claim_wake
-    with writer_lock(mailbox.root):
-        current = Mailbox(mailbox.root).current_binding(endpoint)
-        require(all(profile[key] == current[key] for key in ("host", "session", "generation")),
-                "binding changed before owner turn; the outgoing session was not started")
-        marker = claim_wake(mailbox, endpoint)
-    proc = subprocess.run(argv, cwd=profile["cwd"], env=child_env(run), capture_output=True,
-                          input=None if by_argv else args.prompt.encode("utf-8"),
-                          stdin=subprocess.DEVNULL if by_argv else None)
-    # An interrupted or uncertain launch retains the marker for inspection.
-    marker.unlink()
-    log = append_evidence(run, "role-turns-%s.jsonl" % quoted, proc.stdout)
+    context = (claude_pin.claude_invocation(run, revalidate_run, require_init, child_env)
+               if run.uses(CLAUDE) and history[-1]["host"] == CLAUDE else nullcontext())
+    with context as env:
+        with writer_lock(mailbox.root):
+            current = Mailbox(mailbox.root).current_binding(endpoint)
+            if run.uses(CLAUDE) and current["host"] != history[-1]["host"]:
+                refuse("binding changed before owner turn; the outgoing session was not started", record_command=False)
+            require(all(profile[key] == current[key] for key in ("host", "session", "generation")),
+                    "binding changed before owner turn; the outgoing session was not started")
+            marker = claim_wake(mailbox, endpoint)
+        proc = subprocess.run(argv, cwd=profile["cwd"], env=child_env(run) if env is None else env, capture_output=True,
+                              input=None if by_argv else args.prompt.encode("utf-8"),
+                              stdin=subprocess.DEVNULL if by_argv else None)
+        # An interrupted or uncertain launch retains the marker for inspection.
+        marker.unlink()
+        log = append_evidence(run, "role-turns-%s.jsonl" % quoted, proc.stdout)
     answer = {"endpoint": endpoint, "exit_code": proc.returncode, "items": agent_items(proc.stdout.decode("utf-8",
                                                                                                           "replace")),
               "log": str(log)}
@@ -2201,7 +2129,7 @@ def down(run, args):
         if requested and not run.uses(kind):
             refuse("%s requires a plan that uses %s" % (flag, kind))
     if run.uses(CLAUDE) and load_state(run) is not None:
-        with login_lock(run, busy_message="a login is in progress"):
+        with claude_pin.login_lock(run, revalidate_run, busy_message="a login is in progress"):
             return down_run(run, args)
     return down_run(run, args)
 
