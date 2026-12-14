@@ -13,6 +13,7 @@ from aegis_core import team_mailbox_store as storage
 from aegis_core import team_profile
 from aegis_core import team_board
 from aegis_core.team_mailbox_primitives import MAX_BYTES, RoleTables
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 from tools import hierarchy_board as legacy
 
 
@@ -170,6 +171,9 @@ def test_board_invocation_usage_at_each_parser_level(capsys, verb, where):
         main(argv)
     assert caught.value.code == 2
     captured = capsys.readouterr()
+    if where == "root":
+        assert captured == ("", ROOT_REFUSAL)
+        return
     assert captured.err == ""
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
