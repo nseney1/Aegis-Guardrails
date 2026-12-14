@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import storage, storage_confined, team_profile as profile
+from aegis_core import team_profile_schema as profile_schema
 from aegis_core import team_supervisor as supervisor_io
 from aegis_core import team_status as profile_status
 from aegis_core import team_hosts as profile_hosts
@@ -3035,6 +3036,78 @@ def test_round_1d_landing_semantic_order_matches_for_ancestor_copies():
             _assert_round_1d_refusal(lambda: profile.validate_resolved(resolved), "invalid value: " + path, path)
         if field != "marker_dir":
             landing["registries"][0][field] = _LANDING_ROW[field]
+
+
+def test_resolved_landing_walk_keeps_body_and_provenance_independent(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    def snapshot():
+        resolved = profile.resolve()
+        body = {**_LANDING_ROW, "path": "body/rows"}
+        copy = {**_LANDING_JOB, "marker_dir": "copy/marks"}
+        resolved["profile"]["policy"]["landing"]["registries"] = [body]
+        resolved["values"] = {"independent": {
+            "path": ["policy", "landing", "jobs", "build"], "value": copy}}
+        return resolved, body, copy
+
+    first, second = snapshot(), snapshot()
+    visits = {id(value): [] for resolved, _, copy in (first, second) for value in (resolved["profile"], copy)}
+    object_keys = profile_schema._object_keys
+    overlap = None
+
+    def record_visit(item, spec, at, expected, refuse):
+        if id(item) in visits:
+            visits[id(item)].append(at)
+        if overlap is not None and at == "run_config":
+            # Both walks have visited landing and neither has finished the body.
+            overlap.wait(timeout=5)
+        return object_keys(item, spec, at, expected, refuse)
+
+    monkeypatch.setattr(profile_schema, "_object_keys", record_visit)
+    body_at, copy_at = "policy.landing.registries.0", "policy.landing.jobs.build"
+
+    def check(document, *, refusal=None, file=None, reached_copy=True):
+        resolved, _, copy = document
+        body_visits, copy_visits = visits[id(resolved["profile"])], visits[id(copy)]
+        body_visits.clear()
+        copy_visits.clear()
+        before = json.dumps(resolved)
+        if refusal is None:
+            profile.validate_resolved(resolved, tmp_path)
+        else:
+            _assert_round_1d_refusal(lambda: profile.validate_resolved(resolved, tmp_path), *refusal, file=file)
+        assert body_visits == [""]
+        assert copy_visits == ([copy_at] if reached_copy else [])
+        assert json.dumps(resolved) == before
+
+    check(first)
+    _, body, copy = first
+    body["path"], copy["marker_dir"] = "body/./rows", "copy/./marks"
+    body["extra"], copy["extra"] = True, True
+    relative_file = "/".join(profile.REPO_PATH)
+    body_file = tmp_path.joinpath(*profile.REPO_PATH)
+    check(first, refusal=("profile_unavailable", body_at + ".extra"), file=relative_file, reached_copy=False)
+    del body["extra"]
+    path = body_at + ".path"
+    check(first, refusal=("invalid value: " + path, path), file=body_file, reached_copy=False)
+    body["path"] = "body/rows"
+    check(first, refusal=("profile_unavailable", copy_at + ".extra"), file=relative_file)
+    del copy["extra"]
+    path = copy_at + ".marker_dir"
+    check(first, refusal=("invalid value: " + path, path), file=relative_file)
+    copy["marker_dir"] = "copy/marks"
+    check(first)
+
+    second[1]["path"] = "body/./rows"
+    path = body_at + ".path"
+    overlap = Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        valid = pool.submit(check, first)
+        invalid = pool.submit(check, second, refusal=("invalid value: " + path, path),
+                              file=body_file, reached_copy=False)
+        valid.result(timeout=10)
+        invalid.result(timeout=10)
 
 
 def _round_1d_marker_operation(root, placement):
