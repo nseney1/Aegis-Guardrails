@@ -58,6 +58,7 @@ _PLATFORM_REQUIRED = "process provider requires POSIX waitid WNOWAIT"
 _RESERVE_EXHAUSTED = "process provider cleanup reserve exceeds remaining budget"
 _CONTROLS_UNAVAILABLE = "process provider controls unavailable"
 _DISPLAY_LIMIT = 4096
+_WIRE_LIMIT = 1024 * 1024
 _INSPECTION_GATES = frozenset({"source", "capability", "lease", "capacity", "observer", "job"})
 
 _DESCRIPTOR_CAPABILITY = "descriptor_capability"
@@ -175,7 +176,7 @@ def process_supported():
         return False
 
 
-def _plain_json(value, *, limit=1048576):
+def _plain_json(value, *, limit=_WIRE_LIMIT):
     # Preflight the entire tree before deepcopy/serialization, including cycles,
     # scalar sizes, total nodes and nesting. Plain types exclude hostile hooks.
     with _boundary():
@@ -190,7 +191,7 @@ def _plain_json(value, *, limit=1048576):
     return plain(value)
 
 
-def _wire(value, *, limit=1048576):
+def _wire(value, *, limit=_WIRE_LIMIT):
     with _boundary():
         bounded_tree(value, limit=limit, ascii_strings=True)
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
@@ -420,9 +421,63 @@ def _file(directory, name, *, correction=None):
         os.close(fd)
 
 
+def _matches_echo(response, request):
+    return (type(response) is dict and set(response) == set(request) | {"result"}
+            and all(response[key] == value for key, value in request.items()))
+
+
+class _WatchCall:
+    terminator = b""
+
+    def __init__(self, method, request_id, request_sha256, operation_id, limit):
+        self.method = method
+        self.request = {
+            "schema": "aegis.watch-process/v1", "method": method, "request_id": request_id,
+            "request_sha256": request_sha256, "operation_id": operation_id,
+        }
+        self.wire = _wire(self.request, limit=min(limit, _WIRE_LIMIT))
+
+    def response(self, response, details, folder):
+        if not _matches_echo(response, self.request):
+            return None, "process bridge response correlation mismatch"
+        result = response["result"]
+        if type(result) is not dict or result.get("native_qualified") is not False:
+            return None, "invalid process bridge qualification"
+        state = result.get("state")
+        if self.method == "observe":
+            if type(state) is not str or state not in {"eligible", "hold"}:
+                return None, "invalid process bridge observation"
+        elif (type(state) is not str or state not in {"completed", "refused", "unknown"}
+              or result.get("effect") != {"completed": "confirmed", "refused": "none", "unknown": "possible"}[state]):
+            return None, "invalid process bridge effect"
+        refused = state in {"hold", "refused", "unknown"}
+        if refused:
+            diagnostic = result.get("reason")
+            if type(diagnostic) is not str or not 0 < len(diagnostic) <= _DISPLAY_LIMIT:
+                return None, "invalid process bridge refusal reason"
+        shown = {**_shown_tree(result), "process": details, "evidence_dir": folder}
+        shown.pop("evidence_path_status", None)
+        if refused:
+            if not shown["reason"].strip():
+                return None, "invalid process bridge refusal reason"
+            shown["child_reason"] = shown["reason"]
+            shown["reason"] = "process bridge child reported " + state
+            shown["next_action"] = _RETRY
+        return shown, None
+
+    def failure(self, spawned, reason, details, folder, *, cause=None):
+        result = {"state": "hold" if self.method == "observe" else "unknown" if spawned else "refused",
+                  "reason": reason, "next_action": _failure_advice(reason, spawned, cause=cause),
+                  "native_qualified": False,
+                  "process": details, "evidence_dir": folder}
+        if self.method != "observe":
+            result["effect"] = "possible" if spawned else "none"
+        return result
+
+
 class ProcessBridge:
     """A bounded evidence-only process under a deadline and an owned group."""
-    MAX_OUTPUT = 1024 * 1024
+    MAX_OUTPUT = _WIRE_LIMIT
 
     def __init__(self, argv, *, cwd, evidence_dir, timeout_seconds=30, stop_grace=0.2, evidence_only=False):
         _require(evidence_only is True, "evidence_only_required")
@@ -564,7 +619,7 @@ class ProcessBridge:
             reason = _OVERFLOW
         return True, details, reason, None
 
-    def _response(self, fd, request, method, provider, details, folder):
+    def _response(self, fd, call, details, folder):
         _require(os.fstat(fd).st_size <= self.MAX_OUTPUT, "too_large")
         os.lseek(fd, 0, os.SEEK_SET)
         raw = bytearray()
@@ -578,54 +633,11 @@ class ProcessBridge:
             checked = json_preflight(bytes(raw), max_bytes=self.MAX_OUTPUT, max_depth=32,
                                      max_nodes=32768, max_items=10000, max_string=self.MAX_OUTPUT, max_atom=64)
             response = strict_loads(checked)
-            _plain_json(response)
+            with _boundary():
+                bounded_tree(response, limit=_WIRE_LIMIT)
         except (ValueError, UnicodeError, RecursionError):
             return None, "invalid process bridge response"
-        if not (type(response) is dict and set(response) == set(request) | {"result"}
-                and all(response[key] == value for key, value in request.items())
-                and (not provider or _wire({key: response[key] for key in request}) == _wire(request))):
-            return None, "process bridge response correlation mismatch"
-        result = response["result"]
-        if provider:
-            reason = _validate_provider_observation(result, request)
-            if reason:
-                return None, reason
-            return _provider_answer("received", "", result=result, process=details, evidence_dir=folder), None
-        if type(result) is not dict or result.get("native_qualified") is not False:
-            return None, "invalid process bridge qualification"
-        state = result.get("state")
-        if method == "observe":
-            if type(state) is not str or state not in {"eligible", "hold"}:
-                return None, "invalid process bridge observation"
-        elif (type(state) is not str or state not in {"completed", "refused", "unknown"}
-              or result.get("effect") != {"completed": "confirmed", "refused": "none", "unknown": "possible"}[state]):
-            return None, "invalid process bridge effect"
-        refused = state in {"hold", "refused", "unknown"}
-        if refused:
-            diagnostic = result.get("reason")
-            if type(diagnostic) is not str or not 0 < len(diagnostic) <= _DISPLAY_LIMIT:
-                return None, "invalid process bridge refusal reason"
-        shown = {**_shown_tree(result), "process": details, "evidence_dir": folder}
-        shown.pop("evidence_path_status", None)
-        if refused:
-            if not shown["reason"].strip():
-                return None, "invalid process bridge refusal reason"
-            shown["child_reason"] = shown["reason"]
-            shown["reason"] = "process bridge child reported " + state
-            shown["next_action"] = _RETRY
-        return shown, None
-
-    def _failure(self, method, provider, spawned, reason, details, folder, *, cause=None):
-        if provider:
-            return _provider_answer("uncertain" if spawned else "not_sent", reason,
-                                    process=details, evidence_dir=folder, cause=cause)
-        result = {"state": "hold" if method == "observe" else "unknown" if spawned else "refused",
-                  "reason": reason, "next_action": _failure_advice(reason, spawned, cause=cause),
-                  "native_qualified": False,
-                  "process": details, "evidence_dir": folder}
-        if method != "observe":
-            result["effect"] = "possible" if spawned else "none"
-        return result
+        return call.response(response, details, folder)
 
     def _evidence_candidate(self):
         path = _path(self.evidence_dir / uuid.uuid4().hex)
@@ -693,22 +705,22 @@ class ProcessBridge:
         if reason:
             raise _CreationInterrupted(reason)
 
-    def _call(self, method, request_id, request_sha256, operation_id=None, *, _provider_frame=None):
-        correlation(request_id, request_sha256, operation_id)
+    def _call_deadline(self):
         deadline = time.monotonic() + self.timeout_seconds
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
-        provider = _provider_frame is not None
-        request = _provider_frame if provider else {
-            "schema": "aegis.watch-process/v1", "method": method, "request_id": request_id,
-            "request_sha256": request_sha256, "operation_id": operation_id}
-        _plain_json(request)
-        raw = _wire(request)
-        _require(len(raw) + int(provider) <= self.MAX_OUTPUT, "too_large")
-        raw += b"\n" if provider else b""
+        return deadline
+
+    def _call_watch(self, method, request_id, request_sha256, operation_id=None):
+        correlation(request_id, request_sha256, operation_id)
+        deadline = self._call_deadline()
+        call = _WatchCall(method, request_id, request_sha256, operation_id, self.MAX_OUTPUT)
+        return self._execute(call, deadline)
+
+    def _execute(self, call, deadline):
         reason = self._interruption(deadline)
         if reason:
-            return self._failure(method, provider, False, reason, None, None)
+            return call.failure(False, reason, None, None)
         spawned, details, folder, folder_fd, result = False, None, None, None, None
         with ExitStack() as directories:
             try:
@@ -716,11 +728,12 @@ class ProcessBridge:
                     cwd_store = directories.enter_context(Store.from_parent(self.cwd))
                     folder_fd, folder, reason = self._prepare_call(directories, cwd_store, deadline)
                     if reason:
-                        return self._failure(method, provider, False, reason, None, None)
+                        return call.failure(False, reason, None, None)
                     stdin = stack.enter_context(_file(folder_fd, "request.json"))
                     stdout = stack.enter_context(_file(folder_fd, "stdout"))
                     stderr = stack.enter_context(_file(folder_fd, "stderr"))
-                    _write(stdin, raw)
+                    _write(stdin, call.wire)
+                    _write(stdin, call.terminator)
                     os.lseek(stdin, 0, os.SEEK_SET)
                     reason = self._interruption(deadline)
                     cause = None
@@ -730,16 +743,16 @@ class ProcessBridge:
                         if details["returncode"] != 0:
                             reason = "process bridge exited unsuccessfully"
                         else:
-                            result, reason = self._response(stdout, request, method, provider, details, folder)
+                            result, reason = self._response(stdout, call, details, folder)
                     if reason:
-                        result = self._failure(method, provider, spawned, reason, details, folder, cause=cause)
-                    overflow = lambda: self._failure(method, provider, spawned, _RESULT_OVERFLOW, details, folder)
+                        result = call.failure(spawned, reason, details, folder, cause=cause)
+                    overflow = lambda: call.failure(spawned, _RESULT_OVERFLOW, details, folder)
                 return self._publish_result(folder_fd, result, overflow)
             except (MailboxRefusal, OSError, BridgeRefusal) as error:
                 cause = error._cause if isinstance(error, BridgeRefusal) else None
                 if isinstance(error, MailboxRefusal) and error.reason == "unsupported_platform":
                     cause = _DESCRIPTOR_CAPABILITY
-                failure = self._failure(method, provider, spawned, _EVIDENCE_UNAVAILABLE, details, folder, cause=cause)
+                failure = call.failure(spawned, _EVIDENCE_UNAVAILABLE, details, folder, cause=cause)
                 status = result.get("evidence_path_status") if result is not None else None
                 if status:
                     _mark_evidence_path(failure, status)
@@ -760,10 +773,10 @@ class ProcessBridge:
         return result
 
     def observe(self, request_id, request_sha256):
-        return self._call("observe", request_id, request_sha256)
+        return self._call_watch("observe", request_id, request_sha256)
 
     def continue_request(self, request_id, request_sha256, operation_id):
-        return self._call("continue_request", request_id, request_sha256, operation_id)
+        return self._call_watch("continue_request", request_id, request_sha256, operation_id)
 
 
 def _shown_tree(value):
@@ -843,6 +856,38 @@ def _validate_provider_observation(result, frame):
     return None
 
 
+class _ProviderCall:
+    terminator = b"\n"
+
+    def __init__(self, frame, limit):
+        # The frame only contains scalars and snapshots owned by this call.
+        with _boundary():
+            bounded_tree(frame, limit=_WIRE_LIMIT)
+        if frame["method"] == "inspect":
+            _require(_inspection_reply_size_floor(frame) <= limit, "too_large")
+        self.frame = frame
+        self.wire = _wire(frame, limit=min(limit - len(self.terminator), _WIRE_LIMIT))
+
+    def response(self, response, details, folder):
+        if not _matches_echo(response, self.frame):
+            return None, "process bridge response correlation mismatch"
+        # Python equality admits equal-valued floats, ints, bools and both
+        # signs of zero. Compare an independently validated canonical echo.
+        echo = {key: response[key] for key in self.frame}
+        if _wire(echo) != self.wire:
+            return None, "process bridge response correlation mismatch"
+        result = response["result"]
+        reason = _validate_provider_observation(result, self.frame)
+        if reason:
+            return None, reason
+        return _provider_answer("received", "", result=result, process=details, evidence_dir=folder), None
+
+    @staticmethod
+    def failure(spawned, reason, details, folder, *, cause=None):
+        return _provider_answer("uncertain" if spawned else "not_sent", reason,
+                                process=details, evidence_dir=folder, cause=cause)
+
+
 def process_provider_call(spec, method, request, request_sha256, *, actor, generation, association=None,
                           provider_handle=None, reason=None, deadline, evidence_only=False):
     """Call a disposable process; never settle the separately associated job."""
@@ -880,10 +925,7 @@ def process_provider_call(spec, method, request, request_sha256, *, actor, gener
              "association": association,
              "association_sha256": hashlib.sha256(_wire(association)).hexdigest() if association is not None else None,
              "provider_handle": provider_handle, "reason": reason}
-    _plain_json(frame)
-    if method == "inspect":
-        _require(_inspection_reply_size_floor(frame) <= ProcessBridge.MAX_OUTPUT, "too_large")
-    _require(len(_wire(frame)) + 1 <= ProcessBridge.MAX_OUTPUT, "too_large")
+    call = _ProviderCall(frame, ProcessBridge.MAX_OUTPUT)
     if not process_supported():
         return _provider_answer("not_sent", _PLATFORM_REQUIRED, cause=_DESCRIPTOR_CAPABILITY)
     reserve = 2 * spec["stop_grace"]
@@ -896,4 +938,4 @@ def process_provider_call(spec, method, request, request_sha256, *, actor, gener
     except BridgeRefusal as error:
         return _provider_answer("not_sent", _CONTROLS_UNAVAILABLE, cause=error._cause)
     adapter = adapter.with_control(deadline=deadline - reserve, stop_event=None)
-    return adapter._call(method, request["id"], request_sha256, _provider_frame=frame)
+    return adapter._execute(call, adapter._call_deadline())
