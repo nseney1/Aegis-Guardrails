@@ -152,6 +152,7 @@ MOCK_CALLABLES = MOCK_PATCH | {factory + "." + method for factory in MOCK_PATCH
 # (file, lexical scope, source owner) -> (may be shared, reviewed reason).
 # These are identities the static import/binding resolver cannot prove.
 OWNER_REGISTRATIONS = {
+    ('tests/unit/cli/test_cli_workspace.py', '_capture_execute', 'command'): (False, 'command is the cached CLI command selected by the dispatch registry. The test temporarily records calls to its execute method.'),
     ('tests/integration/test_hierarchy_mailbox_index.py', 'test_mode_dict_snapshot_keeps_inspection_copy_and_mock_usable', 'index'):
         (False, 'MB-MODE-1 patches only its test-owned MailboxIndex instance to verify mock.patch.object remains compatible with the dictionary snapshot; no shared module is patched.'),
     ('tests/integration/test_hierarchy_handoff_stop_evidence.py', 'modelled_processes', 'sys.modules[__name__]'):
@@ -604,8 +605,6 @@ OWNER_REGISTRATIONS = {
         (False, 'wheel_smoke loads .github/scripts/wheel_smoke.py via spec_from_file_location; replaces consumer-local smoke boundaries.'),
     ('tests/integration/test_release_workflow.py', 'test_wheel_smoke_rules_response_refusals', 'wheel_smoke'):
         (False, 'wheel_smoke loads .github/scripts/wheel_smoke.py via spec_from_file_location; replaces consumer-local smoke boundaries.'),
-    ('tests/unit/cli/test_cli_workspace.py', '_capture_execute', 'command_cls'):
-        (False, 'command_cls is the CLI command class passed by the test to this boundary helper.'),
     ('tests/unit/cli/test_doctor_hosts.py', 'TestHostRowPins.test_outside_a_governed_workspace_an_unreadable_registry_is_unknown_but_no_reason', 'env'):
         (False, 'env is the owned Env fixture; replaces its test host-registry reader.'),
     ('tests/unit/core/test_argv_consumers.py', 'platform', 'module'):
