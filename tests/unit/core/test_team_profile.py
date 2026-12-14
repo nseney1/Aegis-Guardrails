@@ -2684,14 +2684,14 @@ def test_round_1c_required_legs_follow_the_profile_bound():
     ({"policy": {"landing_backup": {}}}, "unknown key", "policy.landing_backup"),
     ({"policy": {"landing.extra": 1}}, "unknown key", "policy.landing.extra"),
     ({"policy.landing.extra": 1}, "unknown key", "policy.landing.extra"),
-    ({"policy": {"landing.extra": 1, "landing": {"extra": 1}}}, "profile_unavailable", "policy.landing.extra"),
-    (_landing_document({"extra": 1}), "profile_unavailable", "policy.landing.extra"),
-    (_landing_document({"publish": {"extra": 1}}), "profile_unavailable", "policy.landing.publish.extra"),
+    ({"policy": {"landing.extra": 1, "landing": {"extra": 1}}}, "profile_unavailable", "policy.landing"),
+    (_landing_document({"extra": 1}), "profile_unavailable", "policy.landing"),
+    (_landing_document({"publish": {"extra": 1}}), "profile_unavailable", "policy.landing.publish"),
     (_landing_document({"registries": [{**_LANDING_ROW, "extra": 1}]}), "profile_unavailable",
-     "policy.landing.registries.0.extra"),
+     "policy.landing.registries.0"),
     (_landing_document({"jobs": {"\nunsafe": _LANDING_JOB}}), "profile_unavailable", "policy.landing.jobs"),
     (_landing_document({"jobs": {"build.alt": {**_LANDING_JOB, "extra": 1}}}), "profile_unavailable",
-     "policy.landing.jobs.build.alt.extra"),
+     "policy.landing.jobs.*"),
     (_landing_document({"publish": {"unsafe\nkey": 1}}), "profile_unavailable", "policy.landing.publish"),
 ])
 def test_round_1c_unknown_reason_uses_the_rejecting_object(document, reason, path):
@@ -2725,7 +2725,37 @@ def test_round_1c_unknown_registry_key_in_copied_provenance():
         profile.display_profile(resolved)
     error = refused.value
     assert (str(error), error.path, error.layer, error.exit_code) == (
-        "profile_unavailable", "policy.landing.registries.0.extra", "repo", 1)
+        "profile_unavailable", "policy.landing.registries.0", "repo", 1)
+
+
+def test_landing_unknown_locations_are_bounded_per_resolution():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    registry = [{**_LANDING_ROW} for _ in range(32)]
+    registry[-1]["z_PrivateField"] = "PrivateValue"
+    registry[-1]["path"] = "rows/./invalid"
+    job = {**_LANDING_JOB, "Private\nField": "OtherPrivateValue"}
+    overlap = Barrier(2)
+
+    def refuse(landing, path):
+        overlap.wait(timeout=5)
+        _assert_landing_refusal(landing, "profile_unavailable", path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        registry_refusal = pool.submit(refuse, {"registries": registry}, "policy.landing.registries.31")
+        job_refusal = pool.submit(refuse, {"jobs": {"Private.Job": job}}, "policy.landing.jobs.*")
+        registry_refusal.result(timeout=10)
+        job_refusal.result(timeout=10)
+
+    _assert_landing_refusal({"registries": [_LANDING_ROW, *registry]},
+                            "profile array size limit exceeded: policy.landing.registries", "policy.landing.registries")
+    del registry[-1]["z_PrivateField"]
+    path = "policy.landing.registries.31.path"
+    _assert_landing_refusal({"registries": registry}, "invalid value: " + path, path)
+    registry[-1]["path"] = _LANDING_ROW["path"]
+    repaired = profile.resolve(repo=_landing_document({"registries": registry}))
+    assert repaired["profile"]["policy"]["landing"]["registries"] == registry
 
 
 @pytest.mark.parametrize("field,label", [("registry", "policy.landing.registries"),
@@ -2770,7 +2800,7 @@ def _assert_repository_landing_refusal(root, document, message, path):
 def test_round_1c_git_repository_refusal_preserves_bytes_and_retries(tmp_path, field):
     root = _landing_git_root(tmp_path / "invalid")
     if field == "unknown":
-        document, path = _landing_document({"publish": {"extra": 1}}), "policy.landing.publish.extra"
+        document, path = _landing_document({"publish": {"extra": 1}}), "policy.landing.publish"
         reason = "profile_unavailable"
     elif field == "sibling":
         document, path = {"policy": {"landing.extra": 1}}, "policy.landing.extra"
@@ -2790,10 +2820,10 @@ def test_round_1c_git_repository_refusal_preserves_bytes_and_retries(tmp_path, f
 
 
 @pytest.mark.parametrize("landing,message,path", [
-    ({"max_title_chars": 80}, "profile_unavailable", "policy.landing.max_title_chars"),
-    ({"host": {"adapter": "local"}}, "profile_unavailable", "policy.landing.host"),
-    ({"registries": [{**_LANDING_ROW, "owner": "kit"}]}, "profile_unavailable", "policy.landing.registries.0.owner"),
-    ({"jobs": {"build": {**_LANDING_JOB, "timeout": 1}}}, "profile_unavailable", "policy.landing.jobs.build.timeout"),
+    ({"max_title_chars": 80}, "profile_unavailable", "policy.landing"),
+    ({"host": {"adapter": "local"}}, "profile_unavailable", "policy.landing"),
+    ({"registries": [{**_LANDING_ROW, "owner": "kit"}]}, "profile_unavailable", "policy.landing.registries.0"),
+    ({"jobs": {"build": {**_LANDING_JOB, "timeout": 1}}}, "profile_unavailable", "policy.landing.jobs.*"),
     ({"bad\nkey": True}, "profile_unavailable", "policy.landing"),
     ({"registries": [{**_LANDING_ROW, "path": "/etc/passwd"}]}, "invalid value: policy.landing.registries.0.path", "policy.landing.registries.0.path"),
     ({"registries": [{**_LANDING_ROW, "path": "\\\\server\\share"}]}, "invalid value: policy.landing.registries.0.path", "policy.landing.registries.0.path"),
@@ -2820,7 +2850,7 @@ def test_round_1c_git_repository_refusal_preserves_bytes_and_retries(tmp_path, f
     ({"registries": [{**_LANDING_ROW, "path": "tables/r%d" % i} for i in range(33)]}, "profile array size limit exceeded: policy.landing.registries", "policy.landing.registries"),
     ({"reliable_slot": "bad slot"}, "invalid identifier: policy.landing.reliable_slot", "policy.landing.reliable_slot"),
     ({"required_legs": ["leg\nnext"]}, "invalid identifier: policy.landing.required_legs.0", "policy.landing.required_legs.0"),
-    ({"max_title_chars": 40, "registries": [{**_LANDING_ROW, "path": "/abs"}]}, "profile_unavailable", "policy.landing.max_title_chars"),
+    ({"max_title_chars": 40, "registries": [{**_LANDING_ROW, "path": "/abs"}]}, "profile_unavailable", "policy.landing"),
 ])
 def test_landing_fields_refuse_before_any_landing_write(tmp_path, landing, message, path):
     _assert_landing_refusal(landing, message, path)
@@ -3015,7 +3045,7 @@ def test_round_1d_copy_and_body_structure_precede_landing_paths(field, reverse):
         copy["values"]["independent"] = {"path": components, "value": _reordered_objects(value, reverse)}
         return body, copy
 
-    unknown = path.rsplit(".", 1)[0] + ".z_extra"
+    unknown = "policy.landing.registries.0" if field == "registry" else "policy.landing.jobs.*"
     for resolved in snapshots():
         _assert_round_1d_refusal(lambda: profile.validate_resolved(resolved), "profile_unavailable", unknown)
     del row["z_extra"]
@@ -3087,12 +3117,12 @@ def test_resolved_landing_walk_keeps_body_and_provenance_independent(monkeypatch
     body["extra"], copy["extra"] = True, True
     relative_file = "/".join(profile.REPO_PATH)
     body_file = tmp_path.joinpath(*profile.REPO_PATH)
-    check(first, refusal=("profile_unavailable", body_at + ".extra"), file=relative_file, reached_copy=False)
+    check(first, refusal=("profile_unavailable", body_at), file=relative_file, reached_copy=False)
     del body["extra"]
     path = body_at + ".path"
     check(first, refusal=("invalid value: " + path, path), file=body_file, reached_copy=False)
     body["path"] = "body/rows"
-    check(first, refusal=("profile_unavailable", copy_at + ".extra"), file=relative_file)
+    check(first, refusal=("profile_unavailable", "policy.landing.jobs.*"), file=relative_file)
     del copy["extra"]
     path = copy_at + ".marker_dir"
     check(first, refusal=("invalid value: " + path, path), file=relative_file)
