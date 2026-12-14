@@ -1211,3 +1211,100 @@ def test_timed_doc_override_stays_within_the_start_hosts_admitted_set():
     assert (result["decision"], result["selected_host"], result["exit_code"], result["override"]["applied"]) == (
         "go", "maple", 0, False)
     assert reader.calls == [("maple", "subscription-window")]
+
+
+def queued_route_fixture():
+    from tests.unit.core.test_team_route_policy import NOW, attempt, document, usage
+
+    doc = document()
+    doc["policy"]["review"]["require_cross_family"] = False
+    settings = doc["model_settings"]
+    settings["hosts"]["maple"]["kind"] = "codex-cli"
+    settings["roles"]["writer"]["hosts"] = ["birch", "maple"]
+    registry = settings["route_policy"]
+    registry["chains"]["writer"] = ["swift", "spare"]
+    registry["overrides"] = [{"role": "writer", "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}]
+    return doc, {"swift": usage("5h", 20.5), "spare": usage("7d", 40)}, attempt(), NOW
+
+
+def test_queued_route_reevaluates_override_and_keeps_identity():
+    doc, measurements, attempt, now = queued_route_fixture()
+    resolved = profile.resolve(repo=doc)
+    during = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now)
+    after = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now + 10)
+    assert during["proposal"] == {"tier": "spare", "host": "maple", "model": "orchard-beta", "family": "codex"}
+    assert after["proposal"] == {"tier": "swift", "host": "birch", "model": "orchard-alpha", "family": "claude"}
+    for result in (during, after):
+        assert (result["role"], result["attempt"], result["session"]) == ("writer", attempt["id"], "active-17")
+        assert result["decision"] == "route"
+        assert result["execution"] == "unknown"
+    assert after["configured_weight"] == 0.25
+    assert after["measurement"] == measurements["swift"]
+    actual = {"model": "orchard-beta", "family": "codex"}
+    executed = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now + 10,
+                                  execution=actual)
+    assert executed == {**after, "execution": actual}
+
+
+def test_queued_route_pin_holds_despite_other_family_capacity():
+    doc, measurements, attempt, now = queued_route_fixture()
+    settings = doc["model_settings"]
+    settings["roles"]["writer"] = {"hosts": ["birch"], "pinned_family": True}
+    registry = settings["route_policy"]
+    registry["chains"]["writer"] = ["swift"]
+    registry.pop("overrides")
+    measurements["swift"]["windows"]["5h"]["used_pct"] = 100
+    held = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, session="active-17", now=now)
+    assert held["decision"] == "hold"
+    assert held["proposal"] is None
+    assert held["measurement"] == measurements["swift"]
+    assert held["execution"] == "unknown"
+
+
+@pytest.mark.parametrize(("reservation", "decision"), [
+    (None, "route"), ("reserved", "hold"), ("published", "hold"), ("acknowledged", "hold"),
+    ("failed", "historical"), ("released", "historical"),
+])
+def test_queued_route_uses_supplied_reservation_without_effects(reservation, decision):
+    doc, measurements, attempt, now = queued_route_fixture()
+    resolved = profile.resolve(repo=doc)
+    arguments = dict(session="active-17", now=now, reservation=reservation)
+    result = hosts.queued_route(resolved, "writer", measurements, attempt, **arguments)
+    assert result["decision"] == decision
+    assert result["reservation"] == reservation
+    assert result == hosts.queued_route(resolved, "writer", measurements, attempt, **arguments)
+    if reservation is not None:
+        assert result["measurement"] == result["execution"] == "unknown"
+        assert result["proposal"] is None
+
+
+@pytest.mark.parametrize(("measurements", "decision"), [
+    ({}, "unavailable"), ({"spare": {"windows": {"7d": {"used_pct": 101}}}}, "unavailable"),
+    ({"spare": {"windows": {"7d": {"used_pct": 100, "resets_at": "2026-11-16T22:00:00Z"}}}}, "hold"),
+])
+def test_queued_route_never_infers_missing_measurement(measurements, decision):
+    doc, _, attempt, now = queued_route_fixture()
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, session="active-17", now=now)
+    assert result["decision"] == decision
+    assert result["measurement"] == (measurements["spare"] if decision == "hold" else "unknown")
+    assert result["execution"] == "unknown"
+
+
+def test_queued_route_keeps_recorded_provider_stop_after_deadline():
+    doc, measurements, attempt, now = queued_route_fixture()
+    stop = {"type": "provider-policy", "disposition": "await-owner"}
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt,
+                                session="active-17", now=now + 60, stop=stop)
+    assert result["decision"] == "stopped"
+    assert result["stop"] == stop
+    assert result["proposal"] is None
+
+
+@pytest.mark.parametrize("fields", [{"session": "active\n17"}, {"reservation": {}},
+                                    {"stop": {"type": "provider-policy", "disposition": []}},
+                                    {"execution": {"model": "m" * 129, "family": "codex"}}])
+def test_queued_route_refuses_bad_evidence_without_echo(fields):
+    doc, measurements, attempt, now = queued_route_fixture()
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, now=now,
+                                **{"session": "active-17", **fields})
+    assert result == {"refused": True, "reason": "invalid_route_evidence"}

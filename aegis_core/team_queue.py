@@ -16,7 +16,7 @@ import re
 import secrets
 import time
 
-from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_paths, team_profile, team_writer_binding
+from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_hosts, team_paths, team_profile, team_writer_binding
 from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
@@ -28,7 +28,7 @@ __all__ = [
     "MAX_BYTES", "MAX_ITEMS", "MAX_FIELDS", "MAX_TEXT", "MAX_COMPLETED", "QueueRefusal",
     "descriptor_supported", "valid_workspace_spelling", "valid_key", "valid_lane", "valid_revision",
     "check_capabilities", "normalize_branch", "parse_item", "list_argument_refusal", "refusal", "add", "list", "claim",
-    "release", "unclaim", "done", "audit", "compact",
+    "release", "unclaim", "done", "audit", "compact", "route",
     "read_assignments",
 ]
 
@@ -286,7 +286,7 @@ def _decode_state(raw):
         unfinished = 0
         for key, row in value["items"].items():
             required = {"item", "state", "revision", "lane", "expires_at"}
-            _require(type(row) is dict and required <= row.keys() <= required | {"branch"})
+            _require(type(row) is dict and required <= row.keys() <= required | {"branch", "routes"})
             _item(row["item"])
             _require(key == row["item"]["id"])
             _require(valid_revision(row["revision"]))
@@ -302,6 +302,8 @@ def _decode_state(raw):
                 _require(row["lane"] is not None and row["expires_at"] is not None)
             elif row["state"] == "queued":
                 _require(row["lane"] is None and row["expires_at"] is None)
+            if "routes" in row:
+                _require(row["state"] == "claimed" and team_hosts.valid_queued_routes(row["routes"], MAX_FIELDS))
         _require(team_claims.validate_pending(value, _key, _text))
         return value
     except QueueRefusal:
@@ -327,13 +329,15 @@ def _serialized_size(value, remaining):
         for entry in value:
             size += _serialized_size(entry, remaining - size)
     else:
-        size = len(str(value)) if type(value) is int else 4 if value is None or value is True else 5
+        size = len(str(value)) if type(value) in (int, float) else 4 if value is None or value is True else 5
     _require(size <= remaining, "queue_size_limit")
     return size
 
 
 def _publish(root, state, *, raw=None, before_publish=None):
     if raw is None:
+        for row in (entry for entry in state["items"].values() if entry["state"] != "claimed"):
+            row.pop("routes", None)
         _serialized_size(state, MAX_BYTES)
         raw = json.dumps(state, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     _require(len(raw) <= MAX_BYTES, "queue_size_limit")
@@ -457,6 +461,7 @@ def _change(state, verb, now, row, *, item=None, lane=None, ttl_s=3600, branch=N
         else:
             row.update(state="queued", lane=None, expires_at=None)
             row.pop("branch", None)
+    row.pop("routes", None)
     row["revision"] = secrets.token_hex(32)
     return row
 
@@ -632,13 +637,7 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
     return None
 
 
-def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, identifier=None, expect=None, capabilities=None, **arguments):
-    """Validate preconditions, publish the transition and append its receipt under the caller's lock."""
-    row = state["items"].get(identifier)
-    if verb != "add":
-        _require(identifier not in state["completed"], "item_done")
-        _require(row is not None, "item_missing")
-        _require(row["revision"] == expect, "stale_revision")
+def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, row, identifier=None, expect=None, capabilities=None, **arguments):
     previous = dict(row) if row is not None else None
     if verb == "claim":
         tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons,
@@ -828,10 +827,10 @@ def _arguments(verb, valid_clock, caller, arguments):
              "invalid_arguments")
     if verb == "add":
         arguments["item"] = _item(arguments["item"])
-    if verb in ("claim", "release", "unclaim", "done"):
-        _require(valid_key(arguments.get("identifier")), "invalid_arguments")
-        expected = arguments.get("expect")
-        _require(valid_revision(expected), "invalid_arguments")
+    if verb in ("claim", "release", "unclaim", "done", "route"):
+        _require(valid_key(arguments.get("identifier")) and valid_revision(arguments.get("expect")), "invalid_arguments")
+    if verb == "route":
+        _require(team_hosts.valid_queued_route(arguments["attempt"], arguments["decision"]), "invalid_arguments")
     capabilities = arguments.get("capabilities")
     _require(verb != "claim" or capabilities is not None, "invalid_arguments")
     if capabilities is not None:
@@ -848,8 +847,8 @@ def _arguments(verb, valid_clock, caller, arguments):
         ttl = arguments.get("ttl_s")
         _require(type(ttl) is int and 1 <= ttl <= team.MAX_TTL_S, "invalid_arguments")
         arguments["branch"] = normalize_branch(arguments.get("branch"))
-    write = verb not in ("list", "audit")
-    if write and verb != "unclaim":
+    write = verb not in ("list", "audit") and (verb != "route" or arguments["decision"] is not None)
+    if write and verb not in ("unclaim", "route"):
         try:
             caller = _text(team.default_owner() if caller is None else caller, 256)
         except QueueRefusal:
@@ -861,7 +860,7 @@ def _project(payload, error=None):
     """Render the fixed envelope after an operation or its documented refusal."""
     if isinstance(error, (QueueRefusal, team_claims.ClaimRefusal)):
         payload.update(refused=True, status="refused", reason=error.reason,
-                       next_action=error.next_action if error.reason == "claim_inputs_changed" else _NEXT[error.reason],
+                       next_action=getattr(error, "next_action", None) or _NEXT[error.reason],
                        exit_code=2 if error.reason in ("invalid_item", "invalid_arguments", "credential_like_text", "brief_outside_scope") else 1)
         if error.blockers is not None:
             payload["blockers"] = error.blockers
@@ -896,20 +895,35 @@ def _run(root, verb, now=None, caller=None, **arguments):
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
             if verb == "compact":
-                payload.update(_compact(root, state, caller))
-                return _project(payload)
-            # Parse each stored queue scope once for this observation. PathSet
-            # values stay separate from the JSON state that will be published.
+                return _project({**payload, **_compact(root, state, caller)})
+            # Keep the claim preflight inputs in their existing observation order.
             queue_paths = {key: team_paths.claim_paths(row["item"]["paths"])
-                           for key, row in state["items"].items()}
+                           for key, row in state["items"].items()} if verb != "route" else {}
             comparisons = team_paths.ScopeComparisons()
             lanes = _lanes(root) if verb in ("claim", "list", "audit") else None
             leases_checked = verb in ("claim", "audit")
             found = team.read_leases(root) if leases_checked else team.LeaseSet((), ())
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
+            row = state["items"].get(arguments.get("identifier"))
+            if "expect" in arguments:
+                _require(arguments["identifier"] not in state["completed"], "item_done")
+                _require(row is not None, "item_missing")
+                _require(row["revision"] == arguments["expect"], "stale_revision")
+            if verb == "route":
+                _require(row["state"] == "claimed", "not_claimed")
+                routes = row.setdefault("routes", {})
+                attempt, decision = arguments["attempt"], arguments["decision"]
+                if decision is not None and attempt not in routes:
+                    _require(_live(row, moment), "lease_expired")
+                    _require(len(routes) < MAX_FIELDS, "queue_size_limit")
+                    routes[attempt] = decision
+                    _publish(root, state)
+                _require(decision is None or routes[attempt] == decision, "route_decision_conflict",
+                         next_action="Read the route already recorded for this claim revision and attempt.")
+                return _project({**payload, "route": routes.get(attempt)})
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, **arguments))
+                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, row=row, **arguments))
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
@@ -920,6 +934,11 @@ def _run(root, verb, now=None, caller=None, **arguments):
 
 def add(root, item, *, now=None, caller=None):
     return _run(root, "add", now, caller=caller, item=item)
+
+
+def route(root, identifier, *, expect, attempt, decision=None, now=None):
+    """Read a revision's attempt decision or publish the first immutable decision."""
+    return _run(root, "route", now, identifier=identifier, expect=expect, attempt=attempt, decision=decision)
 
 
 def list(root, *, capabilities=None, include_done=False, view="full", now=None):

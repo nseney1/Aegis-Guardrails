@@ -19,6 +19,7 @@ import re
 from threading import Lock
 
 from aegis_core import hosts as host_registry, team_profile
+from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.team_host_adapter import (
     HostAdapter as HostAdapter, HostAdapterError as HostAdapterError, copy_environment,
 )
@@ -36,6 +37,9 @@ __all__ = [
     "UnconfiguredUsageAdapter",
     "normalize_usage",
     "route_advice",
+    "queued_route",
+    "valid_queued_route",
+    "valid_queued_routes",
     "usage_adapter",
     "host_adapter",
     "scrub_child_environment",
@@ -254,7 +258,7 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
     threshold = _threshold_key(role, job["voting"])
     instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=now)
     observed_at = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
-    held, eligible = [], False
+    held, eligible, held_usage = [], False, None
     measurements_ok = (type(capacity) is dict and len(capacity) <= MAX_ROUTE_TIERS
                        and all(team_route_policy.identifier(name) and name in registry["tiers"] for name in capacity))
     for name in ordered:
@@ -271,14 +275,21 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
                                      observed_at, threshold)
         if blocked:
             held.append(name)
+            if held_usage is None:
+                held_usage = usage
         elif usage is not None:
             return "route", held, team_route_policy.binding(registry, name, kind, family), usage, overridden
     decision = "hold" if held else ("unavailable" if eligible else "refused")
-    return decision, held, None, None, False
+    return decision, held, None, held_usage, False
 
 
 def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, blind=False):
     """Resolve a route from validated profile policy and caller-owned attempt and usage snapshots."""
+    return _route_advice(resolved, role, capacity, attempt, now=now, writer_family=writer_family, blind=blind,
+                         include_held_usage=False)
+
+
+def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blind, include_held_usage):
     from aegis_core import team_route_policy
 
     disposition = team_route_policy.attempt_disposition(attempt, now, max_timestamp=MAX_ROUTE_TIMESTAMP)
@@ -308,10 +319,117 @@ def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, 
         return _advice("refused", role=kind, **context)
     decision, held, chosen, usage, overridden = _tier_decision(
         resolved, team_route_policy.indexed_registry(registry), job, capacity, now, excluded_families)
+    if chosen is None and not include_held_usage:
+        usage = None
     evidence = (team_route_policy.provenance(resolved, kind, role if role != kind else None,
                                             chosen, overridden)
                 if chosen is not None else {})
     return _advice(decision, role=kind, held=held, binding=chosen, usage=usage, provenance=evidence, **context)
+
+
+_RESERVATIONS = {"reserved": "hold", "published": "hold", "acknowledged": "hold",
+                 "failed": "historical", "released": "historical"}
+_ROUTE_FIELDS = {"attempt", "session", "role", "decision", "reservation", "stop", "proposal",
+                 "configured_weight", "measurement", "execution"}
+_PROPOSAL_FIELDS = {"tier", "host", "model", "family"}
+_EXECUTION_FIELDS = {"model", "family"}
+_STOP_FIELDS = {"type", "disposition"}
+_UNKNOWN = "unknown"
+
+
+def _route_token(value, limit=64):
+    # The ASCII grammar is already canonical and single-line. Refuse a value
+    # that display redaction would change so identity can round-trip exactly.
+    return (type(value) is str and 0 < len(value) <= limit and
+            re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None and
+            receipt_value(value, limit=limit, identifier=True) == value)
+
+
+def _evidence_fields(value, fields):
+    return (type(value) is dict and len(value) == len(fields) and value.keys() == fields and
+            all(_route_token(entry, 128 if field == "model" else 64) for field, entry in value.items()))
+
+
+def _unknown(value):
+    return type(value) is str and value == _UNKNOWN
+
+
+def _valid_reservation(value):
+    return value is None or (type(value) is str and len(value) <= 12 and value in _RESERVATIONS)
+
+
+def valid_queued_route(attempt, record):
+    """Validate a bounded route record or an attempt-only lookup at the queue boundary."""
+    if not _route_token(attempt, 128):
+        return False
+    if record is None:
+        return True
+    if (type(record) is not dict or len(record) != len(_ROUTE_FIELDS) or record.keys() != _ROUTE_FIELDS or
+            not _route_token(record["attempt"], 128) or record["attempt"] != attempt or
+            not _route_token(record["session"], 128) or not _route_token(record["role"])):
+        return False
+    decision, reservation, stop = (record[field] for field in ("decision", "reservation", "stop"))
+    proposal, weight, measurement, execution = (
+        record[field] for field in ("proposal", "configured_weight", "measurement", "execution"))
+    if (type(decision) is not str or decision not in ("stopped", "historical", "route", "hold", "unavailable") or
+            not _valid_reservation(reservation) or
+            (stop is not None and not _evidence_fields(stop, _STOP_FIELDS)) or
+            (decision == "stopped") != (stop is not None) or
+            (reservation is not None and stop is None and decision != _RESERVATIONS[reservation]) or
+            (not _unknown(execution) and not _evidence_fields(execution, _EXECUTION_FIELDS))):
+        return False
+    try:
+        if decision == "route":
+            if not _evidence_fields(proposal, _PROPOSAL_FIELDS):
+                return False
+            _number(weight, 1000000)
+        elif proposal is not None or not _unknown(weight):
+            return False
+        if not _unknown(measurement):
+            if type(measurement) is not dict or decision not in ("route", "hold") or reservation is not None:
+                return False
+            normalize_usage(measurement, "credits" if "credits_left" in measurement else "subscription-window")
+        elif decision == "route":
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def valid_queued_routes(records, limit):
+    """Validate the bounded set of published decisions on one claim revision."""
+    return (type(records) is dict and len(records) <= limit and
+            all(record is not None and valid_queued_route(key, record) for key, record in records.items()))
+
+
+def queued_route(resolved, role, capacity, attempt, *, session, now, reservation=None, stop=None,
+                 execution=None, writer_family=None, blind=False):
+    """Evaluate a queued attempt using caller-owned snapshots, without reserving or executing work."""
+    from aegis_core import team_route_policy
+
+    invalid = {"refused": True, "reason": "invalid_route_evidence"}
+    disposition = team_route_policy.attempt_disposition(attempt, now, max_timestamp=MAX_ROUTE_TIMESTAMP)
+    if (disposition is None or not _route_token(attempt["id"], 128) or not _route_token(session, 128) or
+            not _route_token(role) or (stop is not None and not _evidence_fields(stop, _STOP_FIELDS)) or
+            (execution is not None and not _evidence_fields(execution, _EXECUTION_FIELDS)) or
+            not _valid_reservation(reservation)):
+        return invalid
+    result = {"attempt": attempt["id"], "session": session, "role": role, "reservation": reservation,
+              "stop": dict(stop) if stop is not None else None, "proposal": None, "configured_weight": _UNKNOWN,
+              "measurement": _UNKNOWN, "execution": dict(execution) if execution is not None else _UNKNOWN}
+    if stop is not None:
+        return {**result, "decision": "stopped"}
+    if reservation is not None:
+        return {**result, "decision": _RESERVATIONS[reservation]}
+    advice = _route_advice(resolved, role, capacity, attempt, now=now, writer_family=writer_family, blind=blind,
+                           include_held_usage=True)
+    if advice["decision"] == "refused":
+        return {"refused": True, "reason": "route_policy_refused"}
+    result.update(decision=advice["decision"], role=advice["role"] or role, measurement=advice["usage"] or _UNKNOWN)
+    binding = advice["binding"]
+    if binding is not None:
+        result.update(proposal={field: binding[field] for field in _PROPOSAL_FIELDS}, configured_weight=binding["weight"])
+    return result if valid_queued_route(attempt["id"], result) else invalid
 
 
 def _active_overrides(resolved, registry, now):
