@@ -11,12 +11,14 @@ import math
 import os
 import select
 import threading
-import time
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 import aegis_core.team_native_wire as wire
+from aegis_core import team_native_keys, team_native_session
 
 
 legacy = importlib.import_module("tools.hierarchy_host_authority")
@@ -89,13 +91,13 @@ def _pipe():
 
 
 class _LineReader:
-    def __init__(self, fd):
-        self.fd = fd
+    def __init__(self, read):
+        self.read = read
         self.buf = b""
 
     def line(self):
         while b"\n" not in self.buf:
-            chunk = os.read(self.fd, 65536)
+            chunk = self.read(65536)
             if not chunk:
                 data, self.buf = self.buf, b""
                 return data
@@ -113,6 +115,8 @@ class _LineReader:
 class Link:
     """One client and the peer ends of its two anonymous pipes."""
 
+    _DRAIN_TIMEOUT_SECONDS = 5
+
     def __init__(self, timeout=3, maximum=None, implementation=None):
         _posix()
         self.seen = []
@@ -123,6 +127,7 @@ class Link:
         self._client_reader = None
         self._client_writer = None
         self._thread = None
+        self._abort_peer = threading.Event()
         self.client = None
         try:
             self._client_reader, self.to_client = _pipe()
@@ -130,7 +135,7 @@ class Link:
             self.to_peer = self._peer_reader.fileno()
             os.set_inheritable(self.to_client.fileno(), False)
             os.set_inheritable(self.to_peer, False)
-            self.peer = _LineReader(self.to_peer)
+            self.peer = _LineReader(self._peer_reader.read)
             implementation = wire.ProtocolClient if implementation is None else implementation
             self.client = implementation(
                 self._client_reader, self._client_writer, timeout_seconds=timeout,
@@ -150,14 +155,15 @@ class Link:
                 # Close during a blocked write drops the peer's end. That is shutdown.
                 self.error = exc
 
-        self._thread = threading.Thread(target=run, daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self._thread = thread
 
     def _emit(self, payload):
         view = memoryview(payload)
         offset = 0
-        while offset < len(payload):
-            wrote = os.write(self.to_client.fileno(), view[offset:])
+        while offset < len(payload) and not self._abort_peer.is_set():
+            wrote = self.to_client.write(view[offset:])
             if wrote <= 0:
                 break
             offset += wrote
@@ -182,15 +188,13 @@ class Link:
         if mode == "torn":
             self._emit(b'{"id":7')
             self.to_client.close()
-            self.to_client = None
             return
         if mode == "eof":
             self.to_client.close()
-            self.to_client = None
             return
         for raw in incoming:
             self._emit(raw)
-        while True:
+        while not self._abort_peer.is_set():
             more = self.peer.line()
             if not more:
                 break
@@ -203,29 +207,32 @@ class Link:
         thread is the observer. Closing its read end before it runs discards
         those bytes, so the read end stays open until the thread finishes.
         """
-        client = self.client
+        thread = self._thread
+        timed_out = False
         try:
-            if client is not None:
-                try:
-                    client.close()
-                except OSError:
-                    pass
+            try:
+                if self.client is not None:
+                    self.client.close()
+            except OSError:
+                pass
         finally:
-            thread = self._thread
-            if thread is not None and thread is not threading.current_thread():
+            try:
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(self._DRAIN_TIMEOUT_SECONDS)
+                    timed_out = thread.is_alive()
+                    if timed_out:
+                        self._abort_peer.set()
+            finally:
+                # Closing the opposite pipe ends wakes blocked peer reads or writes.
+                for stream in (self._client_writer, self._client_reader,
+                               self.to_client, self._peer_reader):
+                    _close_stream(stream)
+            if timed_out:
                 thread.join(5)
-                if thread.is_alive():
-                    raise AssertionError(
-                        "peer did not reach end-of-stream within 5 seconds; observed %d frames"
-                        % len(self.seen))
-            _close_stream(self._client_reader)
-            self._client_reader = None
-            _close_stream(self._client_writer)
-            self._client_writer = None
-            _close_stream(self.to_client)
-            self.to_client = None
-            _close_stream(self._peer_reader)
-            self._peer_reader = None
+                raise AssertionError(
+                    "peer did not reach end-of-stream within %s seconds; "
+                    "observed %d frames; peer still alive after cleanup: %s"
+                    % (self._DRAIN_TIMEOUT_SECONDS, len(self.seen), thread.is_alive()))
 
     def parsed(self):
         return [json.loads(raw) for raw in self.seen if raw.endswith(b"\n")]
@@ -248,17 +255,63 @@ def _messages(item):
     return item.parsed()
 
 
-class WatchSelect:
-    def __init__(self, fd, writing):
+class _GatedSelect:
+    """Pause a proven unready descriptor before polling it again."""
+
+    def __init__(self, fd, *, writing=False, poll=select.select):
         self.fd = fd
         self.writing = writing
+        self.poll = poll
         self.entered = threading.Event()
+        self.release = threading.Event()
+        self.ready = False
 
     def select(self, readable, writable, exceptional, timeout=None):
         watched = writable if self.writing else readable
-        if self.fd in watched:
+        if self.fd not in watched:
+            return select.select(readable, writable, exceptional, timeout)
+        if not self.entered.is_set():
+            assert select.select(readable, writable, exceptional, 0) == ([], [], [])
             self.entered.set()
-        return select.select(readable, writable, exceptional, timeout)
+            assert self.release.wait(5), "test did not release the select gate"
+        result = self.poll(readable, writable, exceptional, timeout)
+        self.ready = self.fd in result[1 if self.writing else 0]
+        return result
+
+
+class _PollClock:
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def poll(self, readable, writable, exceptional, timeout):
+        self.now += timeout
+        return [], [], []
+
+
+@contextmanager
+def _pending_initialize(client, watch):
+    outcome = []
+
+    def initialize():
+        try:
+            client.initialize()
+        except wire.HostAuthorityError as exc:
+            outcome.append(exc.code)
+        else:
+            outcome.append("initialized")
+
+    worker = threading.Thread(target=initialize, daemon=True)
+    worker.start()
+    try:
+        assert watch.entered.wait(5), "initialize did not reach the select gate"
+        yield outcome
+    finally:
+        watch.release.set()
+        worker.join(5)
+        assert not worker.is_alive()
 
 
 class _Once:
@@ -308,6 +361,14 @@ class _BlockFail:
 
     def set_blocking(self, fd, blocking):
         raise OSError("injected pipe setup failure")
+
+
+def test_frame_transport_stops_at_frames_and_protocol_client_keeps_the_session():
+    """Invariant: handshake and call correlation stay on ProtocolClient."""
+    assert issubclass(wire.ProtocolClient, wire.FrameTransport)
+    for name in ("initialize", "receive_call", "reply"):
+        assert hasattr(wire.ProtocolClient, name)
+        assert not hasattr(wire.FrameTransport, name)
 
 
 def test_public_surface_matches_the_legacy_constants_and_omits_dead_names():
@@ -478,6 +539,43 @@ def test_link_closes_the_first_pipe_when_the_second_open_fails(monkeypatch):
     assert state["reader"] is not None and state["reader"].closed
 
 
+def test_link_timeout_releases_the_peer_closes_streams_and_allows_a_fresh_exchange():
+    entered = threading.Event()
+    abort = threading.Event()
+
+    class GatedLink(Link):
+        _DRAIN_TIMEOUT_SECONDS = 0
+
+        def _serve(self, incoming, mode, payload):
+            entered.set()
+            abort.wait(15)
+
+    item = GatedLink()
+    item._abort_peer = abort
+    streams = (item._client_reader, item._client_writer, item.to_client, item._peer_reader)
+    try:
+        item.start()
+        assert entered.wait(5)
+        with pytest.raises(AssertionError, match="^peer did not reach end-of-stream"):
+            item.close()
+        assert abort.is_set()
+        assert not item._thread.is_alive()
+        assert all(stream.closed for stream in streams)
+        item.close()
+    finally:
+        abort.set()
+        if item._thread is not None:
+            item._thread.join(5)
+        item.close()
+
+    answer = {"success": True, "contentItems": []}
+    with link(frames=[frame(call())]) as fresh:
+        fresh.client.initialize()
+        value = fresh.client.receive_call()
+        fresh.client.reply(value["id"], answer)
+    assert fresh.parsed()[-1] == {"id": 7, "result": answer}
+
+
 def test_fdopen_failure_closes_the_unused_end():
     _posix()
     state = {"closed": []}
@@ -553,7 +651,7 @@ def _legacy_exchange(frames, answer):
 
         def serve():
             try:
-                peer = _LineReader(to_peer_r)
+                peer = _LineReader(lambda size: os.read(to_peer_r, size))
                 first = peer.line()
                 if first:
                     seen.append(first)
@@ -775,6 +873,90 @@ def test_duplicate_completed_call_replays_without_a_second_dispatch_or_mutation(
     assert rows[1]["result"]["contentItems"][0]["text"] == "no"
 
 
+def test_pending_aliases_and_completed_replay_encode_the_body_once(monkeypatch):
+    _posix()
+    original = call(-(2 ** 63), "one")
+    alias = call('a"\\é😀\n', "one")
+    later = call(8, "two")
+    replay = call("retry\ud800", "one")
+    final = call(9, "three")
+    marker = "immutable tool result"
+    answer = {"success": False, "contentItems": [
+        {"type": "inputText", "text": marker + ' "é😀\n\ud800'}]}
+    expected = [_response_bytes(value["id"], answer) for value in (original, alias, replay)]
+    encodings = []
+
+    class CountBodyEncodes:
+        loads = staticmethod(json.loads)
+
+        @staticmethod
+        def dumps(value, *args, **kwargs):
+            raw = json.dumps(value, *args, **kwargs)
+            if marker in raw:
+                encodings.append(raw)
+            return raw
+
+    monkeypatch.setattr(wire, "json", CountBodyEncodes)
+    with link(frames=map(frame, (original, alias, later, replay, final))) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == original
+        assert item.client.receive_call() == later
+        item.client.reply(alias["id"], answer)
+        answer["contentItems"][0]["text"] = "changed"
+        assert item.client.receive_call() == final
+    assert item.seen[2:] == expected
+    assert len(encodings) == 1
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["write-error", "revoked"])
+def test_reply_stops_between_aliases_after_a_transport_failure(monkeypatch, revoke):
+    _posix()
+    original, alias, later = call(7), call("alias"), call(8, "later")
+    answer = {"success": True, "contentItems": []}
+    expected = _response_bytes(7, answer)
+    accepted = bytearray()
+    attempts = []
+
+    with link(frames=map(frame, (original, alias, later))) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == original
+        assert item.client.receive_call() == later
+
+        class AliasIO:
+            @staticmethod
+            def select(readable, writable, exceptional, timeout):
+                if revoke and writable and accepted == expected:
+                    item.client.close()
+                    return [], writable, []
+                return select.select(readable, writable, exceptional, timeout)
+
+            @staticmethod
+            def write(fd, data):
+                attempts.append(bytes(data))
+                if len(attempts) == 1:
+                    raise InterruptedError
+                if len(attempts) == 2:
+                    data = data[:3]
+                if accepted == expected:
+                    raise OSError("injected write failure")
+                written = os.write(fd, data)
+                accepted.extend(data[:written])
+                return written
+
+        monkeypatch.setattr(wire, "select", AliasIO)
+        monkeypatch.setattr(wire, "os", AliasIO)
+        for _attempt in range(2):
+            with pytest.raises(wire.HostAuthorityError) as caught:
+                item.client.reply(7, answer)
+            assert (caught.value.code, caught.value.reason) == (
+                "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+            assert item.client.closed
+        assert item._client_reader.closed and item._client_writer.closed
+    assert attempts[:3] == [expected, expected, expected[3:]]
+    assert attempts[3:] == ([] if revoke else [_response_bytes("alias", answer)])
+    assert item.seen[2:] == [expected]
+
+
 def test_changed_duplicate_and_unknown_reply_close_without_a_result_frame():
     changed = call(9)
     changed["params"]["arguments"] = {"request_id": "changed"}
@@ -888,122 +1070,298 @@ def test_close_is_idempotent_and_a_fresh_client_can_retry():
         assert item.client.receive_call()["id"] == 7
 
 
-def test_close_during_blocked_write_does_not_write_a_reused_descriptor(tmp_path, monkeypatch):
+class _SearchBuffer(bytearray):
+    """Record each newline search as (start, length) for the public receiver."""
+
+    def __init__(self):
+        super().__init__()
+        self.spans = []
+
+    def find(self, needle, start=0, end=None):
+        self.spans.append((start, len(self)))
+        if end is None:
+            return bytearray.find(self, needle, start)
+        return bytearray.find(self, needle, start, end)
+
+
+class _FragmentedReader:
+    """Return a short prefix, interrupt once, then read the requested size."""
+
+    def __init__(self, wrap_chunk=bytes):
+        self.requested = []
+        self.wrap_chunk = wrap_chunk
+
+    def read(self, fd, size):
+        self.requested.append(size)
+        if len(self.requested) == 1:
+            size = 4
+        elif len(self.requested) == 2:
+            raise InterruptedError
+        return self.wrap_chunk(os.read(fd, size))
+
+
+def test_fragmented_read_reuses_its_prefix_and_keeps_coalesced_frames():
     _posix()
-    to_client_r, to_client_w = os.pipe()
-    to_peer_r, to_peer_w = os.pipe()
-    owned = [to_client_w, to_peer_r]
-    reader = writer = None
-    worker = None
-    try:
-        reader = _owned_stream(to_client_r, "rb")
-        writer = _owned_stream(to_peer_w, "wb")
-        client = wire.ProtocolClient(reader, writer, timeout_seconds=3)
-        write_fd = writer.fileno()
+    maximum = 512
+    first, second, exact = call(7, "first"), call(8, "second"), call(9, "exact")
+    exact["params"]["arguments"] = ""
+    exact["params"]["arguments"] = "x" * (maximum - len(frame(exact)))
+    incoming = frame(first) + frame(second)
+    recopied = []
+
+    class TrackedChunk(bytes):
+        def __radd__(self, prefix):
+            # The old immutable concatenation invokes this with the full prefix.
+            if prefix:
+                recopied.append(len(prefix))
+            return prefix + bytes(self)
+
+    reader = _FragmentedReader(TrackedChunk)
+    requested = reader.requested
+    with closing(Link(maximum=maximum)) as item, ExitStack() as patches:
+        item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+        item.client.initialize()
+        observed = _SearchBuffer()
+        item.client._buffer = observed
+        patches.enter_context(patch.object(wire, "os", reader))
+        item.to_client.write(incoming)
+        assert item.client.receive_call() == first
+        during_fragments = list(observed.spans)
+        assert item.client.receive_call() == second
+        after_consume = observed.spans[len(during_fragments):]
+        # A restart from zero on every fragment never records a positive start.
+        assert any(start > 0 for start, _length in during_fragments)
+        assert any(start == 4 and length >= 4 for start, length in during_fragments)
+        # The buffered successor is searched from its own beginning.
+        assert after_consume[0] == (0, len(frame(second)))
+        assert requested == [maximum, maximum - 4, maximum - 4]
+        item.to_client.write(frame(exact))
+        assert item.client.receive_call() == exact
+        assert requested[-1] == maximum
+        item.to_client.write(b'{"id":7')
+        item.to_client.close()
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            item.client.receive_call()
+        assert (caught.value.code, caught.value.reason) == (
+            "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+        assert item.client.closed
+        assert item._client_reader.closed and item._client_writer.closed
+    assert recopied == []
+    with closing(Link()) as revoked:
+        revoked.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+        revoked.client.initialize()
+        revoked.to_client.write(frame(call(7)) + frame(call(8, "later")))
+        assert revoked.client.receive_call()["id"] == 7
+        revoked.client.close()
+        assert revoked.client.closed
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            revoked.client.receive_call()
+        assert (caught.value.code, caught.value.reason) == (
+            "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+        assert "later" not in caught.value.reason
+        assert "later" not in caught.value.next_action
+
+
+class _FrozenClock:
+    def __init__(self, now):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+
+class _ExpireOnDecode:
+    def __init__(self, clock):
+        self.clock = clock
+        self.armed = False
+
+    def loads(self, *args, **kwargs):
+        if self.armed:
+            self.clock.now = 100
+        return json.loads(*args, **kwargs)
+
+    def dumps(self, *args, **kwargs):
+        return json.dumps(*args, **kwargs)
+
+
+def test_protocol_client_keeps_interrupted_coalesced_reads_and_the_cursor_bound():
+    """Ordinary ProtocolClient I/O stays on the shared transport.
+
+    Handshake and correlation stay on ProtocolClient. An interrupted read
+    retries, coalesced frames keep the cursor bound, and a buffered frame
+    remains deliverable when its decode crosses the readiness deadline.
+    """
+    _posix()
+    assert not any(hasattr(wire.FrameTransport, name)
+                   for name in ("initialize", "receive_call", "reply"))
+    clock = _FrozenClock(0)
+    parser = _ExpireOnDecode(clock)
+    maximum = 512
+    first, second, third = call(7, "first"), call(8, "second"), call(9, "third")
+    incoming = frame(first) + frame(second) + frame(third)
+    reader = _FragmentedReader()
+    requested = reader.requested
+
+    with closing(Link(timeout=3, maximum=maximum)) as item, ExitStack() as patches:
+        patches.enter_context(patch.object(wire, "time", clock))
+        patches.enter_context(patch.object(wire, "json", parser))
+        item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+        item.client.initialize()
+        observed = _SearchBuffer()
+        item.client._buffer = observed
+        patches.enter_context(patch.object(wire, "os", reader))
+        item.to_client.write(incoming)
+        assert item.client.receive_call() == first
+        during = list(observed.spans)
+        assert item.client.receive_call() == second
+        after = observed.spans[len(during):]
+        assert any(start > 0 for start, _length in during)
+        assert after[0] == (0, len(frame(second)) + len(frame(third)))
+        assert requested == [maximum, maximum - 4, maximum - 4]
+        parser.armed = True
+        assert item.client.receive_call() == third
+        assert not item.client.closed
+        assert requested == [maximum, maximum - 4, maximum - 4]
+
+
+@pytest.fixture(params=["standalone", "appserver"])
+def timed_pipe(request, monkeypatch):
+    clock = _FrozenClock(0)
+    monkeypatch.setattr(wire, "time", clock)
+    if request.param == "standalone":
+        with closing(Link(timeout=3)) as item:
+            yield clock, item
+        return
+
+    class Owner:
+        def __init__(self, reader, writer):
+            self.reader, self.writer = reader, writer
+            self.io_gate = threading.RLock()
+            self.fenced = False
+
+        def require_owner_process(self):
+            pass
+
+        def close(self):
+            with self.io_gate:
+                self.fenced = True
+                self.reader.close()
+                self.writer.close()
+
+    registry = team_native_keys.NativeIdentities()
+    registry.bind_type("binding", Owner)
+    monkeypatch.setattr(team_native_session, "native_identities", registry)
+    monkeypatch.setattr(team_native_session, "time",
+                        SimpleNamespace(monotonic_ns=lambda: clock.now * 10**9))
+
+    def appserver(reader, writer, **_limits):
+        owner = Owner(reader, writer)
+        registry.register_binding(team_native_keys.LIVE_KEY, owner)
+        return team_native_session.AppserverIO(owner)
+
+    with closing(Link(implementation=appserver)) as item:
+        with item.client.operation(3 * 10**9):
+            yield clock, item
+
+
+@pytest.mark.parametrize("operation", ["initialize", "receive", "reply", "replay"])
+def test_pipe_client_preserves_timing_after_readiness(monkeypatch, timed_pipe, operation):
+    clock, item = timed_pipe
+    original, repeat, later = call(7, "one"), call(8, "one"), call(9, "two")
+    answer = {"success": True, "contentItems": [{"type": "inputText", "text": "accepted"}]}
+    late_writes = []
+
+    class ReadyLate:
+        @staticmethod
+        def select(readable, writable, exceptional, timeout):
+            ready = select.select(readable, writable, exceptional, timeout)
+            if ready[1]:
+                late_writes.append(ready[1])
+                if operation != "initialize" or len(late_writes) == 2:
+                    clock.now = 100
+            return ready
+
+    os.set_blocking(item.to_peer, False)
+    item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+    if operation == "initialize":
+        monkeypatch.setattr(wire, "select", ReadyLate)
+    item.client.initialize()
+    assert json.loads(item.peer.line())["method"] == "initialize"
+    assert json.loads(item.peer.line()) == {"method": "initialized"}
+    if operation == "initialize":
+        assert len(late_writes) == 2
+    else:
+        item.to_client.write(frame(original) + frame(repeat) + frame(later))
+        assert item.client.receive_call() == original
+        if operation == "receive":
+            parser = _ExpireOnDecode(clock)
+            parser.armed = True
+            monkeypatch.setattr(wire, "json", parser)
+            # The duplicate is pending and the next distinct call is buffered.
+            assert item.client.receive_call() == later
+            assert clock.now == 100
+        else:
+            if operation == "reply":
+                monkeypatch.setattr(wire, "select", ReadyLate)
+            item.client.reply(original["id"], answer)
+            assert json.loads(item.peer.line()) == {"id": 7, "result": answer}
+            if operation == "replay":
+                monkeypatch.setattr(wire, "select", ReadyLate)
+                assert item.client.receive_call() == later
+                assert json.loads(item.peer.line()) == {"id": 8, "result": answer}
+            assert len(late_writes) == 1
+    assert not item.client.closed
+
+
+def test_close_during_blocked_write_does_not_write_a_reused_descriptor(tmp_path, monkeypatch):
+    with closing(Link()) as item, ExitStack() as descriptors:
+        write_fd = item._client_writer.fileno()
         queued = 0
+        fill = b"x" * 65536
         while True:
             try:
-                queued += os.write(write_fd, b"x" * 65536)
+                queued += os.write(write_fd, fill)
             except BlockingIOError:
                 break
-        watch = WatchSelect(write_fd, True)
-        monkeypatch.setattr(wire, "select", watch)
-        errors = []
-
-        def initialize():
-            try:
-                client.initialize()
-            except wire.HostAuthorityError as exc:
-                errors.append(exc.code)
-
-        worker = threading.Thread(target=initialize, daemon=True)
-        worker.start()
         victim_path = tmp_path / "unrelated-file"
         victim = os.open(str(victim_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        owned.append(victim)
-        assert watch.entered.wait(5)
-        time.sleep(0.01)
-        client.close()
-        # The number the client stored now names the unrelated file.
-        os.dup2(victim, write_fd)
-        owned.append(write_fd)
-        os.set_blocking(to_peer_r, False)
-        deadline = time.monotonic() + 5
-        while queued and time.monotonic() < deadline:
-            try:
-                chunk = os.read(to_peer_r, queued)
-            except BlockingIOError:
-                time.sleep(0.01)
-                continue
+        descriptors.callback(os.close, victim)
+        watch = _GatedSelect(write_fd, writing=True)
+        monkeypatch.setattr(wire, "select", watch)
+        with _pending_initialize(item.client, watch) as errors:
+            item.client.close()
+            # The pending select now sees an unrelated, writable file at this number.
+            os.dup2(victim, write_fd)
+            descriptors.callback(os.close, write_fd)
+        os.set_blocking(item.to_peer, False)
+        while queued:
+            chunk = os.read(item.to_peer, min(queued, len(fill)))
             if not chunk:
                 break
             queued -= len(chunk)
-        worker.join(10)
-        assert not worker.is_alive()
+        assert watch.ready
         assert queued == 0
         assert victim_path.read_bytes() == b""
         assert errors == ["HOST_PROTOCOL_ERROR"]
-    finally:
-        if worker is not None and worker.is_alive():
-            worker.join(2)
-        for stream in (reader, writer):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        for fd in owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def test_close_during_blocked_read_does_not_read_a_reused_descriptor(monkeypatch):
-    _posix()
-    to_client_r, to_client_w = os.pipe()
-    to_peer_r, to_peer_w = os.pipe()
-    owned = [to_client_w, to_peer_r]
-    reader = writer = None
-    worker = None
-    try:
-        reader = _owned_stream(to_client_r, "rb")
-        writer = _owned_stream(to_peer_w, "wb")
-        client = wire.ProtocolClient(reader, writer, timeout_seconds=3)
-        read_fd = reader.fileno()
-        watch = WatchSelect(read_fd, False)
-        monkeypatch.setattr(wire, "select", watch)
-        outcome = []
-
-        def initialize():
-            try:
-                client.initialize()
-                outcome.append("initialized")
-            except wire.HostAuthorityError as exc:
-                outcome.append(exc.code)
-
-        worker = threading.Thread(target=initialize, daemon=True)
-        worker.start()
+    with closing(Link()) as item, ExitStack() as descriptors:
+        read_fd = item._client_reader.fileno()
         forged = frame({"id": INIT_ID, "result": {
             "codexHome": "forged", "platformFamily": "unix", "platformOs": "linux",
             "userAgent": "forged"}})
-        forged_read, forged_write = os.pipe()
-        owned.extend([forged_read, forged_write])
-        os.write(forged_write, forged)
-        # Keep the old pipe alive so the wake-up write is not EPIPE.
-        held = os.dup(read_fd)
-        owned.append(held)
-        assert watch.entered.wait(5)
-        time.sleep(0.01)
-        client.close()
-        os.dup2(forged_read, read_fd)
-        owned.append(read_fd)
-        try:
-            os.write(to_client_w, b"\n")
-        except OSError:
-            pass
-        worker.join(10)
-        assert not worker.is_alive()
+        forged_reader, forged_writer = _pipe()
+        descriptors.enter_context(forged_reader)
+        descriptors.enter_context(forged_writer)
+        forged_writer.write(forged)
+        watch = _GatedSelect(read_fd)
+        monkeypatch.setattr(wire, "select", watch)
+        with _pending_initialize(item.client, watch) as outcome:
+            item.client.close()
+            os.dup2(forged_reader.fileno(), read_fd)
+            descriptors.callback(os.close, read_fd)
+        assert watch.ready
         assert outcome == ["HOST_PROTOCOL_ERROR"]
         os.set_blocking(read_fd, False)
         try:
@@ -1011,67 +1369,20 @@ def test_close_during_blocked_read_does_not_read_a_reused_descriptor(monkeypatch
         except BlockingIOError:
             unread = b""
         assert unread == forged
-    finally:
-        if worker is not None and worker.is_alive():
-            worker.join(2)
-        for stream in (reader, writer):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        for fd in owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def test_close_interrupts_a_blocked_read_before_the_deadline(monkeypatch):
-    _posix()
-    to_client_r, to_client_w = os.pipe()
-    to_peer_r, to_peer_w = os.pipe()
-    owned = [to_client_w, to_peer_r]
-    reader = writer = None
-    worker = None
-    try:
-        reader = _owned_stream(to_client_r, "rb")
-        writer = _owned_stream(to_peer_w, "wb")
-        client = wire.ProtocolClient(reader, writer, timeout_seconds=3)
-        watch = WatchSelect(reader.fileno(), False)
+    timeout = 3
+    clock = _PollClock()
+    monkeypatch.setattr(wire, "time", clock)
+    with closing(Link(timeout=timeout)) as item:
+        watch = _GatedSelect(item._client_reader.fileno(), poll=clock.poll)
         monkeypatch.setattr(wire, "select", watch)
-        finished = []
-
-        def initialize():
-            try:
-                client.initialize()
-            except wire.HostAuthorityError as exc:
-                finished.append((exc.code, time.monotonic()))
-
-        worker = threading.Thread(target=initialize, daemon=True)
-        worker.start()
-        assert watch.entered.wait(5)
-        time.sleep(0.2)
-        closed_at = time.monotonic()
-        client.close()
-        worker.join(10)
-        assert not worker.is_alive()
-        assert [code for code, _stamp in finished] == ["HOST_PROTOCOL_ERROR"]
-        assert finished[0][1] - closed_at < 1.0
-    finally:
-        if worker is not None and worker.is_alive():
-            worker.join(2)
-        for stream in (reader, writer):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        for fd in owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        with _pending_initialize(item.client, watch) as finished:
+            item.client.close()
+        assert finished == ["HOST_PROTOCOL_ERROR"]
+        assert clock.monotonic() < timeout
+        assert clock.monotonic() == wire.REVOCATION_POLL_SECONDS
 
 
 def test_stream_close_error_is_raised_after_both_wrappers_are_closed():
@@ -1185,6 +1496,257 @@ def test_escaped_reply_over_the_cap_is_refused_before_encoding(monkeypatch):
         assert item.client.closed
         rows = _messages(item)
     assert all("result" not in row for row in rows)
+
+
+_REPAIR_REPLY = "Shorten the result to fit in one bounded host protocol frame."
+_RECONCILE_REPLY = "Reconcile the original call before attempting another host call."
+
+
+def _answer(text):
+    return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
+
+
+def _watch_reply_encoding(monkeypatch, encode_string, before_body=lambda: None):
+    bodies = []
+
+    def dumps(value, *args, **kwargs):
+        if type(value) is dict and set(value) == {"success", "contentItems"}:
+            before_body()
+            raw = json.dumps(value, *args, **kwargs)
+            bodies.append(raw.encode("ascii"))
+            return raw
+        return json.dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(wire, "json", SimpleNamespace(loads=json.loads, dumps=dumps))
+    monkeypatch.setattr(wire, "json_encoder", SimpleNamespace(encode_basestring_ascii=encode_string))
+    return bodies
+
+
+@pytest.mark.parametrize("extra", ["", "z"], ids=["exact", "over"])
+def test_reply_text_frame_limit_matches_stdlib_bytes(monkeypatch, extra):
+    text = ('a"\\\b\f\n\r\t\x00\x1f\x7fé\ud800😀' * 700) + "tail"
+    expected = _response_bytes(7, _answer(text))
+    chunks = []
+
+    def encode_string(piece):
+        if piece and piece in text + extra:
+            chunks.append(piece)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    bodies = _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=len(expected)) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == call()
+        if extra:
+            with pytest.raises(wire.HostAuthorityError) as caught:
+                item.client.reply(7, _answer(text + extra))
+            _assert_encoding_refusal_is_terminal(item, caught)
+            assert caught.value.next_action == _REPAIR_REPLY
+        else:
+            item.client.reply(7, _answer(text))
+    assert b"".join(item.seen[2:]) == (b"" if extra else expected)
+    assert len(bodies) == (0 if extra else 1)
+    if not extra:
+        assert ascii("".join(chunks)) == ascii(text)
+        assert len(chunks) > 1
+        assert max(map(len, chunks)) <= 8192
+
+
+def test_over_budget_escape_sizing_stops_before_the_text_tail(monkeypatch):
+    maximum = 8192
+    text = "😀" * 4000 + "unencoded tail"
+    chunks = []
+
+    def encode_string(piece):
+        if piece and (piece[0] == "😀" or "tail" in piece):
+            chunks.append(piece)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    bodies = _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=maximum) as item:
+        item.client.initialize()
+        item.client.receive_call()
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            item.client.reply(7, _answer(text))
+        _assert_encoding_refusal_is_terminal(item, caught)
+        assert caught.value.next_action == _REPAIR_REPLY
+    assert chunks and 0 < sum(map(len, chunks)) < len(text)
+    assert all("tail" not in piece for piece in chunks)
+    assert bodies == []
+    assert item.seen[2:] == []
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["pending", "cached"])
+@pytest.mark.parametrize("extra", ["", "z"], ids=["exact", "over"])
+def test_escaped_alias_frame_limit_preserves_fanout_and_replay(monkeypatch, replay, extra):
+    answer = _answer("private body " + "b" * 600)
+    alias = 'private id "\\\n\x7f\ud800😀'
+    expected_original = _response_bytes(7, answer)
+    expected_alias = _response_bytes(alias, answer)
+    original, duplicate, later = call(7), call(alias + extra), call(8, "later")
+    bodies = _watch_reply_encoding(monkeypatch, json.encoder.encode_basestring_ascii)
+    with link(frames=list(map(frame, (original, duplicate, later))),
+              maximum=len(expected_alias)) as item:
+        item.client.initialize()
+        assert item.client.receive_call() == original
+        if replay:
+            item.client.reply(7, answer)
+            answer["contentItems"][0]["text"] = "changed after first reply"
+            operation = item.client.receive_call
+        else:
+            assert item.client.receive_call() == later
+
+            def operation():
+                item.client.reply(7, answer)
+
+        if extra:
+            with pytest.raises(wire.HostAuthorityError) as caught:
+                operation()
+            _assert_encoding_refusal_is_terminal(item, caught)
+            assert caught.value.next_action == (_RECONCILE_REPLY if replay else _REPAIR_REPLY)
+        else:
+            assert operation() == (later if replay else None)
+    expected = [expected_original] if replay or not extra else []
+    if not extra:
+        expected.append(expected_alias)
+    assert item.seen[2:] == expected
+    assert len(bodies) == (1 if expected else 0)
+
+
+@pytest.mark.parametrize("arrival,extra", [
+    ("encoding", "z"), ("writing", ""), ("writing", "z"),
+], ids=["encoding-over", "writing-exact", "writing-over"])
+def test_reply_preflights_aliases_admitted_during_fanout(monkeypatch, arrival, extra):
+    answer = _answer("body " + "b" * 600)
+    alias = "concurrent alias " + "😀" * 8
+    expected_original = _response_bytes(7, answer)
+    expected_alias = _response_bytes(alias, answer)
+    later = call(8, "later")
+    paused, resume = threading.Event(), threading.Event()
+    errors = []
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    def select_before_write(readers, writers, exceptional, timeout):
+        if writers and not paused.is_set():
+            pause()
+        return select.select(readers, writers, exceptional, timeout)
+
+    with link(frames=[frame(call())], maximum=len(expected_alias)) as item:
+        item.client.initialize()
+        item.client.receive_call()
+        if arrival == "encoding":
+            _watch_reply_encoding(monkeypatch, json.encoder.encode_basestring_ascii, pause)
+        else:
+            monkeypatch.setattr(wire, "select", SimpleNamespace(select=select_before_write))
+
+        def reply():
+            try:
+                item.client.reply(7, answer)
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        try:
+            assert paused.wait(5)
+            item.to_client.write(frame(call(alias + extra)) + frame(later))
+            assert item.client.receive_call() == later
+        finally:
+            resume.set()
+            worker.join(5)
+        assert not worker.is_alive()
+        if extra:
+            assert len(errors) == 1
+            assert type(errors[0]) is wire.HostAuthorityError
+            assert errors[0].code == "HOST_PROTOCOL_ERROR"
+            expected_action = _REPAIR_REPLY if arrival == "encoding" else _RECONCILE_REPLY
+            assert errors[0].next_action == expected_action
+            assert item.client.closed
+        else:
+            assert errors == []
+    expected = [] if arrival == "encoding" else [expected_original]
+    if not extra:
+        expected.append(expected_alias)
+    assert item.seen[2:] == expected
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["producer-mutation", "revocation"])
+def test_reply_preflight_uses_owned_text_and_obeys_revocation(monkeypatch, revoke):
+    text = "original " + "a" * 9000
+    answer = _answer(text)
+    expected = _response_bytes(7, answer)
+    sizing = threading.Event()
+    resume = threading.Event()
+    errors = []
+
+    def encode_string(piece):
+        if piece.startswith("original "):
+            sizing.set()
+            assert resume.wait(5)
+        return json.encoder.encode_basestring_ascii(piece)
+
+    _watch_reply_encoding(monkeypatch, encode_string)
+    with link(frames=[frame(call())], maximum=len(expected)) as item:
+        item.client.initialize()
+        item.client.receive_call()
+
+        def reply():
+            try:
+                item.client.reply(7, answer)
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        try:
+            assert sizing.wait(5), "reply did not enter the bounded encoder"
+            if revoke:
+                item.client.close()
+            else:
+                answer["contentItems"][0]["text"] = "outside the cap " + text
+        finally:
+            resume.set()
+            worker.join(5)
+        assert not worker.is_alive()
+    if revoke:
+        assert len(errors) == 1
+        assert type(errors[0]) is wire.HostAuthorityError
+        assert (errors[0].code, str(errors[0])) == (
+            "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+        assert item.seen[2:] == []
+    else:
+        assert errors == []
+        assert item.seen[2:] == [expected]
+
+
+def test_size_refusal_advice_survives_transport_fencing(timed_pipe):
+    _clock, item = timed_pipe
+    item.to_client.write(frame({"id": INIT_ID, "result": HANDSHAKE}))
+    item.client.initialize()
+    assert json.loads(item.peer.line())["method"] == "initialize"
+    assert json.loads(item.peer.line()) == {"method": "initialized"}
+    item.to_client.write(frame(call()))
+    item.client.receive_call()
+    with pytest.raises(wire.HostAuthorityError) as caught:
+        item.client.reply(7, _answer("x" * (wire.MAX_FRAME_BYTES + 1)))
+    assert caught.value.code == "HOST_PROTOCOL_ERROR"
+    assert caught.value.next_action == _REPAIR_REPLY
+    assert item._client_reader.closed and item._client_writer.closed
+    assert item.peer.line() == b""
+
+
+def test_malformed_inbound_frame_keeps_generic_recovery_advice():
+    with link(frames=[b'{"private input":\n']) as item:
+        item.client.initialize()
+        with pytest.raises(wire.HostAuthorityError) as caught:
+            item.client.receive_call()
+        _assert_encoding_refusal_is_terminal(item, caught)
+        assert caught.value.next_action == (
+            "Close the transport and retry with one bounded host protocol frame.")
+    assert item.seen[2:] == []
 
 
 def test_pending_duplicate_is_one_dispatch_and_one_reply_covers_both_ids():

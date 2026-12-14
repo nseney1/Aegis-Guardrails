@@ -12,18 +12,21 @@ Renew refuses ``lease_branch_missing`` or ``liveness_unknown``. GC may warn ``ex
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
 import json
 import sys
 import time
+from copy import copy
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from aegis_core import primitives
 from aegis_cli import sanitize_display, team_queue as queue_cli
+from aegis_cli import team_isolation as isolation_cli
+from aegis_cli import team_qualify as qualify_cli
 from aegis_cli import team_lease_output as lease_output
 from aegis_cli import team_mail as mail_cli, team_board as board_cli
-from aegis_cli.base import AegisCommand, CommandCategory
+from aegis_cli.base import AegisCommand, CommandCategory, ParserActionError
 from aegis_core import gitsafe, team
 from aegis_core.primitives import utc_stamp
 from aegis_core.redaction import redact_command_secrets
@@ -36,6 +39,7 @@ EXIT_REFUSED = 1
 EXIT_USAGE = 2
 ACTIONS = ("claim", "renew", "transfer", "release", "gc", "list", "status", "metrics")
 CLAIM_REFUSALS = {reason: reason + ":" for reason in (
+    "branch_changed", "lease_unavailable",
     "absent", "expired", "legacy_paths", "overlap", "stale", "taken", "unreadable")}
 
 MODEL_REQUIRED = ("bindings", "policy", "history", "task_kind", "role_kind", "subject", "host_kinds")
@@ -155,7 +159,7 @@ def model_result(arguments, root=None):
         return {"error": "model_io_unavailable"}
 
 
-class ModelArgumentError(ValueError):
+class ModelArgumentError(ParserActionError):
     """Parser signal without the parser's input-reflecting diagnostic."""
 
 
@@ -167,19 +171,6 @@ class ModelHostKinds(argparse.Action):
         if len(previous) >= 256 or len(value) > 128:
             raise ModelArgumentError()
         setattr(namespace, self.dest, previous + [value])
-
-
-class _SilentModelOutput:
-    """Discard incidental text without retaining or parsing untrusted output."""
-
-    def write(self, text):
-        return len(text)
-
-    def flush(self):
-        pass
-
-    def isatty(self):
-        return False
 
 
 class ModelErrorPolicy:
@@ -194,17 +185,23 @@ class ModelErrorPolicy:
         self.model_ready = False
         self.model_invocation = model_invocation
         self.model_errors = self.model_invocation
+        self.qualify_parsing = None
 
     def run(self, operation):
         if not self.model_invocation:
             return operation()
-        with redirect_stdout(_SilentModelOutput()), redirect_stderr(_SilentModelOutput()):
-            try:
-                code = operation()
-            except (SystemExit, ModelArgumentError):
-                code = self.output({"error": "invalid_model_arguments"})
-            except (KeyboardInterrupt, Exception):
-                code = self.operation_error()
+        try:
+            code = operation()
+        except (SystemExit, ModelArgumentError):
+            if self.qualify_parsing is not None and self.qualify_parsing.entered:
+                raise
+            code = self.output({"error": "invalid_model_arguments"})
+        except (KeyboardInterrupt, Exception):
+            if self.qualify_parsing is not None and self.qualify_parsing.entered:
+                raise
+            code = self.operation_error()
+        if self.qualify_parsing is not None and self.qualify_parsing.entered:
+            return code
         if self.queue_payload is not None:
             _emit(self.queue_payload)
             return code
@@ -258,10 +255,10 @@ class ModelErrorPolicy:
             if not is_model:
                 return args
             values = {key: getattr(args, key) for key in MODEL_REQUIRED + MODEL_OPTIONAL}
-            if model_argument_refusal(values) is not None:
-                raise ModelArgumentError()
             raw = args.workspace
-            if raw is not None and (len(raw) > MAX_INPUT_BYTES or raw.count("/") + raw.count("\\") > 256):
+            if (model_argument_refusal(values) is not None or
+                    (raw is not None and (len(raw) > MAX_INPUT_BYTES or raw.count("/") + raw.count("\\") > 256))):
+                parser.refuse_scoped_usage()
                 raise ModelArgumentError()
             # main attaches the workspace through the shared upward resolver;
             # model_result then checks that the resolved root is initialized.
@@ -290,7 +287,7 @@ def _emit(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2))
 
 
-def _view(root: Path, now: int, oid: Optional[str]) -> Optional[Dict[str, Any]]:
+def _view(root: Path, now: Optional[int], oid: Optional[str]) -> Optional[Dict[str, Any]]:
     """The list view (current overlaps included) of the lease blob ``oid``, or None when
     no lane holds it now (released, replaced since, or unreadable)."""
     if oid is not None:
@@ -355,7 +352,7 @@ def _renew(args: argparse.Namespace, root: Path, now: int) -> lease_output.Pendi
 
 
 def _transfer(args: argparse.Namespace, root: Path, now: int) -> int:
-    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role, now=now)
+    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role)
     return _changed(args, root, now, change)
 
 
@@ -619,14 +616,19 @@ def _refused(args: argparse.Namespace, root: Path, now: int, exc: team.LeaseRefu
         message = fixed or "refused"
     canonical = sanitize_display(message, max_len=None)
     text = sanitize_display(redact_command_secrets(canonical), max_len=None)
+    expired_transfer = args.team_action == "transfer" and exc.reason == "expired"
+    view_now = None if expired_transfer else now
     try:
-        lease = None if exc.reason == "legacy_paths" else _view(root, now, exc.current)
+        lease = None if exc.reason == "legacy_paths" else _view(root, view_now, exc.current)
     except (gitsafe.GitError, team.TeamUsageError, OSError, ValueError):
-        if args.team_action != "claim":
+        if args.team_action in ("renew", "gc"):
             raise
         lease = None
     if lease and any(char.isspace() for path in lease["paths"] for char in path):
         lease = None
+    if expired_transfer and lease is not None:
+        # Preserve the core's refusal if the clock moved backward after it.
+        lease["expired"] = True
     if args.json:
         payload = _team_payload(args.team_action, root, now, refs=team.LANES_REF, lane=exc.lane)
         payload.update(status="refused", reason=exc.reason, message=text,
@@ -653,6 +655,10 @@ def run_team(args: argparse.Namespace) -> int:
         return board_cli.run_board(args)
     if action == "queue":
         return queue_cli.run_queue(args)
+    if action == "isolation":
+        return isolation_cli.run_isolation(args)
+    if action == "qualify":
+        return qualify_cli.run_qualify(args)
     if action == "model":
         values = {key: getattr(args, key) for key in MODEL_REQUIRED + MODEL_OPTIONAL}
         root = args.ws.root if getattr(args, "ws", None) is not None else args.workspace
@@ -707,6 +713,171 @@ def _configure_model_parser(sub, common):
     model.add_argument("--record", action="store_true", help="Atomically select and append under the history lock (60-second timeout); default preview")
 
 
+class _QualifyParsing:
+    """Track actual qualify entry while preserving the sibling parse policies."""
+
+    def __init__(self, parser):
+        self.entered = False
+        self.model_policy = None
+        outer = getattr(parser, "_error_policy", None)
+        if outer is None:
+            return
+        policy = outer
+        while policy is not None:
+            if isinstance(policy, ModelErrorPolicy):
+                policy.qualify_parsing = self
+                self.model_policy = policy
+            if isinstance(policy, queue_cli.QueueErrorPolicy):
+                policy.qualify_parsing = self
+            policy = getattr(policy, "fallback", None)
+        self.outer_parse = outer.parse
+        outer.parse = self.parse
+
+    def configure_child(self, parser, sub, common):
+        selection = self
+
+        class QualifyParser(type(parser)):
+            def error(self, message):
+                qualify_cli.refuse_usage()
+                self.exit(EXIT_USAGE)
+
+            def parse_known_args(self, args=None, namespace=None):
+                selection.entered = True
+                if selection.model_policy is not None:
+                    selection.model_policy.model_invocation = False
+                    selection.model_policy.model_errors = False
+                return super().parse_known_args(args, namespace)
+
+        factory = sub._parser_class
+        keywords = {"error_policy": None, "scan_state": parser._scan_state} if hasattr(parser, "_scan_state") else {}
+        sub._parser_class = partial(QualifyParser, **keywords)
+        try:
+            qualify_cli.configure_parser(sub, common)
+        finally:
+            sub._parser_class = factory
+
+    def parse(self, root, argv):
+        parse_known = root.parse_known_args
+
+        def parse_known_args(args=None, namespace=None):
+            values, extras = parse_known(args, namespace)
+            if self.entered and extras:
+                qualify_cli.refuse_usage()
+                root.exit(EXIT_USAGE)
+            return values, extras
+
+        root.parse_known_args = parse_known_args
+        try:
+            return self.outer_parse(root, argv)
+        finally:
+            root.parse_known_args = parse_known
+
+
+def _preserve_team_prefix_output(parser, sub):
+    """Keep the integration-base help and invalid-action text before child entry."""
+    sibling_actions = copy(sub)
+    sibling_actions.choices = {name: child for name, child in sub.choices.items() if name != "qualify"}
+    check_value = parser._check_value
+    choices = sub._choices_actions
+    sibling_help = [choice for choice in choices if choice.dest != "qualify"]
+    format_help = parser.format_help
+
+    def check_action(action, value):
+        if action is sub and value not in sub.choices:
+            action = sibling_actions
+        check_value(action, value)
+
+    def format_team_help():
+        sub._choices_actions = sibling_help
+        try:
+            return format_help()
+        finally:
+            sub._choices_actions = choices
+
+    parser._check_value = check_action
+    parser.format_help = format_team_help
+
+
+def _configure_action_parsers(sub, common, parser):
+    _configure_model_parser(sub, common)
+    queue_cli.configure_parser(sub, common, parser)
+    mail_cli.configure_parser(sub, common, parser)
+    board_cli.configure_parser(sub, common, parser)
+    isolation_cli.configure_parser(sub, common, parser)
+
+
+def _configure_lease_parsers(sub, common):
+    lane_help = f"Lane name: {team.LANE_GRAMMAR}"
+    expect_help = "The lease oid the lane must hold now (printed by claim, renew, transfer and list)"
+
+    claim = sub.add_parser(
+        "claim", parents=[common], help="Lease a lane's paths; prints the lease oid",
+        description=(
+            "Refuse when a live lease of another lane may overlap the paths; otherwise create the "
+            "lane's lease, or take over its expired lease. Prints the new lease oid."
+        ),
+    )
+    claim.add_argument("lane", metavar="LANE", help=lane_help)
+    claim.add_argument("--paths", nargs="+", required=True, metavar="GLOB",
+                       help="Globs the lane will change (the conflict scope)")
+    claim.add_argument("--role", default=None, help=f"Display label (default: {team.DEFAULT_ROLE})")
+    claim.add_argument("--owner", default=None, help="Display label (default: <user>@<hostname>)")
+    claim.add_argument("--ttl", type=int, default=team.DEFAULT_TTL_S, metavar="SECONDS",
+                       help=f"Seconds until the lease expires, at most {team.MAX_TTL_S}")
+    claim.add_argument("--branch", default=None, help="The lane's branch; when recorded, it must exist for CLI renewal")
+
+    renew = sub.add_parser(
+        "renew", parents=[common], help="Extend a lease; prints the new lease oid",
+        description="Renew by compare-and-swap; an expired lease is re-claimed, overlap check included. "
+               "CLI preflight: a missing recorded branch refuses with lease_branch_missing; an attached "
+               "worktree is not required. Unavailable Git evidence refuses with liveness_unknown.",
+    )
+    renew.add_argument("lane", metavar="LANE", help=lane_help)
+    renew.add_argument("--expect", required=True, metavar="OID", help=expect_help)
+    renew.add_argument("--ttl", type=int, default=None, metavar="SECONDS",
+                       help=f"New lifetime in seconds, at most {team.MAX_TTL_S} (default: keep it)")
+
+    transfer = sub.add_parser("transfer", parents=[common], help="Give a live lease to another owner",
+                              description="Change a live lease's owner (and role) by compare-and-swap.")
+    transfer.add_argument("lane", metavar="LANE", help=lane_help)
+    transfer.add_argument("--expect", required=True, metavar="OID", help=expect_help)
+    transfer.add_argument("--owner", required=True, help="The new owner label")
+    transfer.add_argument("--role", default=None, help="The new role label (default: keep it)")
+
+    release = sub.add_parser(
+        "release", parents=[common], help="Delete a lease",
+        description="Delete a lease by compare-and-swap. Anyone may release; the events log records the caller.",
+    )
+    release.add_argument("lane", metavar="LANE", help=lane_help)
+    release.add_argument("--expect", required=True, metavar="OID", help=expect_help)
+
+    sub.add_parser("gc", parents=[common], help="Delete expired leases",
+                   description="Delete every expired lease by compare-and-swap; unreadable leases are kept. "
+                          "CLI preflight: expired_with_worktree JSON lane_warnings rows report attached worktrees; "
+                          "expired leases are still collected. Unavailable Git evidence refuses with liveness_unknown.")
+    sub.add_parser("list", parents=[common], help="Show leases (conflict input, not liveness proof)",
+                   description=team.LEASE_NOTE)
+    status = sub.add_parser("status", parents=[common], help="Inspect every lane, branch and optional tip verdict",
+                            description=team.LEASE_NOTE + " Inspection changes no leases, worktrees or events.")
+    status.add_argument("--base", default=None, metavar="REF",
+                        help="Compare branch tips to this commit (default: the base resolved by check --lane)")
+    status.add_argument("--check", action="store_true",
+                        help="Check each live lane's captured branch tip; exit 1 for failed or unavailable verdicts")
+    metrics = sub.add_parser(
+        "metrics", parents=[common], help="Lease events and merge outcomes",
+        description=(
+            "Claims and denials from the events log, and for each first-parent merge since --base: "
+            "whether both sides changed a common path and whether git merge-tree reports a conflict "
+            "(unavailable before git 2.38). GitHub's synthetic refs/pull/*/merge commits are excluded."
+        ),
+    )
+    metrics.add_argument("--base", default=None, metavar="REF",
+                         help="Count merges since this commit (default: the branch base, as for "
+                              "aegis check --lane: origin/$GITHUB_BASE_REF, the branch origin/HEAD names, then main, "
+                              "develop or master; "
+                              "with none, the whole first-parent history)")
+
+
 class TeamCommand(AegisCommand):
     """Lane leases: cooperative conflict input for parallel agents."""
 
@@ -723,6 +894,7 @@ class TeamCommand(AegisCommand):
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
         # Malformed team prefixes may target model; non-model children restore ordinary errors.
         parser._model_errors = True
+        selection = _QualifyParsing(parser)
         common = argparse.ArgumentParser(add_help=False)
         common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                             help="Emit machine-readable JSON output")
@@ -730,10 +902,8 @@ class TeamCommand(AegisCommand):
                             help="Strip ANSI styling and emoji")
         common.add_argument("--workspace", type=str, default=argparse.SUPPRESS, help="Target workspace root")
         sub = parser.add_subparsers(dest="team_action", metavar="ACTION")
-        _configure_model_parser(sub, common)
-        queue_cli.configure_parser(sub, common, parser)
-        mail_cli.configure_parser(sub, common, parser)
-        board_cli.configure_parser(sub, common, parser)
+        _configure_action_parsers(sub, common, parser)
+        selection.configure_child(parser, sub, common)
         config = sub.add_parser("config", parents=[common], help="Inspect or initialize a layered team profile")
         config_sub = config.add_subparsers(dest="config_action")
         config_sub.add_parser("show", parents=[common], help="Show every resolved value and its layer")
@@ -751,80 +921,16 @@ class TeamCommand(AegisCommand):
         hosts.add_argument("hosts_action", nargs="?", metavar="VERB", help="status, check or usage")
         hosts.add_argument("host", nargs="?", metavar="HOST", help="Declared host alias (see status --json)")
         hosts.add_argument("kind", nargs="?", metavar="KIND", help="Job kind or declared role/lens")
-        lane_help = f"Lane name: {team.LANE_GRAMMAR}"
-        expect_help = "The lease oid the lane must hold now (printed by claim, renew, transfer and list)"
-
-        claim = sub.add_parser(
-            "claim", parents=[common], help="Lease a lane's paths; prints the lease oid",
-            description=(
-                "Refuse when a live lease of another lane may overlap the paths; otherwise create the "
-                "lane's lease, or take over its expired lease. Prints the new lease oid."
-            ),
-        )
-        claim.add_argument("lane", metavar="LANE", help=lane_help)
-        claim.add_argument("--paths", nargs="+", required=True, metavar="GLOB",
-                           help="Globs the lane will change (the conflict scope)")
-        claim.add_argument("--role", default=None, help=f"Display label (default: {team.DEFAULT_ROLE})")
-        claim.add_argument("--owner", default=None, help="Display label (default: <user>@<hostname>)")
-        claim.add_argument("--ttl", type=int, default=team.DEFAULT_TTL_S, metavar="SECONDS",
-                           help=f"Seconds until the lease expires, at most {team.MAX_TTL_S}")
-        claim.add_argument("--branch", default=None, help="The lane's branch; when recorded, it must exist for CLI renewal")
-
-        renew = sub.add_parser(
-            "renew", parents=[common], help="Extend a lease; prints the new lease oid",
-            description="Renew by compare-and-swap; an expired lease is re-claimed, overlap check included. "
-                   "CLI preflight: a missing recorded branch refuses with lease_branch_missing; an attached "
-                   "worktree is not required. Unavailable Git evidence refuses with liveness_unknown.",
-        )
-        renew.add_argument("lane", metavar="LANE", help=lane_help)
-        renew.add_argument("--expect", required=True, metavar="OID", help=expect_help)
-        renew.add_argument("--ttl", type=int, default=None, metavar="SECONDS",
-                           help=f"New lifetime in seconds, at most {team.MAX_TTL_S} (default: keep it)")
-
-        transfer = sub.add_parser("transfer", parents=[common], help="Give a live lease to another owner",
-                                  description="Change a live lease's owner (and role) by compare-and-swap.")
-        transfer.add_argument("lane", metavar="LANE", help=lane_help)
-        transfer.add_argument("--expect", required=True, metavar="OID", help=expect_help)
-        transfer.add_argument("--owner", required=True, help="The new owner label")
-        transfer.add_argument("--role", default=None, help="The new role label (default: keep it)")
-
-        release = sub.add_parser(
-            "release", parents=[common], help="Delete a lease",
-            description="Delete a lease by compare-and-swap. Anyone may release; the events log records the caller.",
-        )
-        release.add_argument("lane", metavar="LANE", help=lane_help)
-        release.add_argument("--expect", required=True, metavar="OID", help=expect_help)
-
-        sub.add_parser("gc", parents=[common], help="Delete expired leases",
-                       description="Delete every expired lease by compare-and-swap; unreadable leases are kept. "
-                              "CLI preflight: expired_with_worktree JSON lane_warnings rows report attached worktrees; "
-                              "expired leases are still collected. Unavailable Git evidence refuses with liveness_unknown.")
-        sub.add_parser("list", parents=[common], help="Show leases (conflict input, not liveness proof)",
-                       description=team.LEASE_NOTE)
-        status = sub.add_parser("status", parents=[common], help="Inspect every lane, branch and optional tip verdict",
-                                description=team.LEASE_NOTE + " Inspection changes no leases, worktrees or events.")
-        status.add_argument("--base", default=None, metavar="REF",
-                            help="Compare branch tips to this commit (default: the base resolved by check --lane)")
-        status.add_argument("--check", action="store_true",
-                            help="Check each live lane's captured branch tip; exit 1 for failed or unavailable verdicts")
-        metrics = sub.add_parser(
-            "metrics", parents=[common], help="Lease events and merge outcomes",
-            description=(
-                "Claims and denials from the events log, and for each first-parent merge since --base: "
-                "whether both sides changed a common path and whether git merge-tree reports a conflict "
-                "(unavailable before git 2.38). GitHub's synthetic refs/pull/*/merge commits are excluded."
-            ),
-        )
-        metrics.add_argument("--base", default=None, metavar="REF",
-                             help="Count merges since this commit (default: the branch base, as for "
-                                  "aegis check --lane: origin/$GITHUB_BASE_REF, the branch origin/HEAD names, then main, "
-                                  "develop or master; "
-                                  "with none, the whole first-parent history)")
+        _configure_lease_parsers(sub, common)
+        _preserve_team_prefix_output(parser, sub)
 
     def execute(self, args: argparse.Namespace) -> int:
         return run_team(args)
 
     def workspace_refusal(self, args, error):
-        if getattr(args, "team_action", None) in ("mail", "board"):
+        action = getattr(args, "team_action", None)
+        if action == "qualify":
+            return qualify_cli.workspace_refusal(args, error)
+        if action in ("mail", "board"):
             return mail_cli.workspace_refusal(args, error)
         return None

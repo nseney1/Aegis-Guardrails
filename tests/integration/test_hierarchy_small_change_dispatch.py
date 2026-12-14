@@ -1,12 +1,15 @@
 """R4 dispatcher through public CLIs. Hosts are modelled; no activation credit."""
 import copy
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -23,6 +26,70 @@ from tests.integration.test_hierarchy_small_change_admission import SmallChange
 
 
 ROUTER = ROOT / "tools/hierarchy_router.py"
+
+
+@pytest.mark.parametrize("damage", ["steady", "process-step", "missing-process", "missing-log", "extra-log",
+                                  "step-limit"])
+def test_argon_terminal_structure_is_checked_without_recipes(tmp_path, damage):
+    world = DispatchWorld(tmp_path)
+    folder = formal_completed_job(world)
+    assert json.loads((folder / "result.json").read_text())["process_stopped_confirmed"] is True
+    if damage == "process-step":
+        path = folder / "process.json"
+        record = json.loads(path.read_text())
+        record["step"] = 0
+        path.write_text(json.dumps(record))
+    elif damage == "missing-process":
+        (folder / "process.json").unlink()
+    elif damage == "step-limit":
+        from tools.hierarchy_jobs import MAX_STEPS
+        path = folder / "result.json"
+        result = json.loads(path.read_text())
+        result["steps"] = [result["steps"][0]] * (MAX_STEPS + 1)
+        path.write_text(json.dumps(result))
+        path = folder / "process.json"
+        record = json.loads(path.read_text())
+        record["step"] = len(result["steps"])
+        path.write_text(json.dumps(record))
+        r8_refresh_receipt(world, folder)
+    elif damage in {"missing-log", "extra-log"}:
+        if damage == "missing-log":
+            (folder / "step-1.log").unlink()
+        else:
+            (folder / "step-20.log").write_text("")
+        from tools.hierarchy_jobs import Job
+        job = Job(world.workspace.store, {"id": "engine"}, world.messages("job_request")[0]["message"])
+        receipt = next(row for row in world.messages("job_receipt")
+                       if row["message"]["receipt"]["state"] == "completed")
+        rewrite_message(receipt, lambda message: message["receipt"].update(evidence=job.evidence()))
+        r8_refresh_receipt(world, folder)
+    before = world.ledger.files(), mailbox_snapshot(world.root)
+    argv = [sys.executable, "-I", "-B", str(ROUTER), "--lifecycle", str(world.ledger.path),
+            "--store", str(world.workspace.store), "status", "--wait", "5"]
+
+    def probe():
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=40)
+        assert proc.returncode == 0 and not proc.stderr, proc.stdout + proc.stderr
+        row = json.loads(proc.stdout)["small_changes"][0]
+        if damage == "steady":
+            assert row["state"] == "review_ready", row
+        else:
+            assert (row["state"], row.get("reason")) == ("held", "small_change_receipt_invalid"), row
+            expected = ("completed job step count exceeds retained limit" if damage == "step-limit" else
+                        "completed job process step differs from retained result"
+                        if damage in {"process-step", "missing-process"}
+                        else "completed job log artifacts differ from retained result")
+            assert row["detail"] == expected, row
+
+    probe()
+    assert (world.ledger.files(), mailbox_snapshot(world.root)) == before
+    probe()
+    assert (world.ledger.files(), mailbox_snapshot(world.root)) == before
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(probe), pool.submit(probe)]:
+            future.result(timeout=60)
+    assert (world.ledger.files(), mailbox_snapshot(world.root)) == before
 
 
 @pytest.mark.parametrize("planned", [False,True])
@@ -385,9 +452,88 @@ def test_private_probe_policy_refuses_content_and_repeated_identity_access(tmp_p
         assert_private_root_probes([root], accesses)
 
 
+_DISPATCH_TEMPLATES = ContextVar("dispatch_templates", default=None)
+
+
+def copy_dispatch_entry(source, destination):
+    if source.is_dir() and not source.is_symlink():
+        shutil.copytree(source, destination, symlinks=True)
+    else:
+        shutil.copy2(source, destination, follow_symlinks=False)
+
+
+class DispatchTemplates:
+    def __init__(self, directory):
+        self.directory = directory
+        self.active = directory / "active"
+        self.variants = {}
+
+    def restore(self, key, world):
+        if key not in self.variants:
+            return False
+        snapshot, entries, original = self.variants[key]
+        for entry in entries:
+            destination = world.tmp / entry
+            if destination.parent.is_symlink() or os.path.lexists(destination):
+                raise FileExistsError("dispatch template destination already exists or has a linked parent")
+        for entry in entries:
+            copy_dispatch_entry(snapshot / entry, world.tmp / entry)
+        state = copy.deepcopy(original)
+        world.ledger = state.ledger
+        world.workspace = state.workspace
+        world.mailboxes = state.mailboxes
+        world.dispatcher_plan = state.dispatcher_plan
+        world.root = state.root
+        world.checkout = state.checkout
+        world.revision = state.revision
+        world.tree = state.tree
+        world.change = state.change
+        return True
+
+    def remember(self, key, world, existing, *, private_evidence):
+        entries = {path.relative_to(world.tmp) for path in world.tmp.iterdir()} - existing
+        if private_evidence and Path("home") in existing:
+            entries.add(Path("home/.codex"))
+        entries = sorted(entries)
+        snapshot = Path(tempfile.mkdtemp(prefix="variant-", dir=self.directory))
+        for entry in entries:
+            destination = snapshot / entry
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            copy_dispatch_entry(world.tmp / entry, destination)
+        self.variants[key] = snapshot, entries, copy.deepcopy(world)
+
+
 class DispatchWorld(Loop):
     def __init__(self, tmp_path, *, writer_kind="implementer", reviewers=1, checks=1, expires=None,
                  recipe_changes=None, mismatched_check=False, private_evidence=False):
+        self.tmp = tmp_path
+        templates = _DISPATCH_TEMPLATES.get()
+        # The expiry case derives its timestamp from the current test's clock.
+        reuse = templates is not None and tmp_path.is_relative_to(templates.active) and not expires
+        if not reuse:
+            self._provision(tmp_path, writer_kind, reviewers)
+        self._prepare_recipes(recipe_changes)
+        if reuse:
+            key = (tmp_path, writer_kind, reviewers, checks, mismatched_check, private_evidence, self.recipe_hash)
+            if templates.restore(key, self):
+                return
+            existing = {Path(path.name) for path in tmp_path.iterdir()}
+            self._provision(tmp_path, writer_kind, reviewers)
+        self._admit(checks, expires, mismatched_check, private_evidence)
+        if reuse:
+            templates.remember(key, self, existing, private_evidence=private_evidence)
+
+    def _prepare_recipes(self, recipe_changes):
+        self.recipes = {"schema": "aegis.hierarchy-job-recipes/v1", "python": sys.executable,
+                        "path": ["/usr/bin", "/bin"], "recipes": {
+                            "focused": {"kind": "command", "heavy": False, "require_clean": True,
+                                        "sandbox": "none", "timeout_seconds": 10,
+                                        "steps": [["$python", "-c", "print('checked')"]]}}}
+        self.recipes_path = self.tmp / "recipes.json"
+        self.recipes["recipes"]["focused"].update(recipe_changes or {})
+        self.save_recipes()
+
+    def _provision(self, tmp_path, writer_kind, reviewers):
         seed = Ledger(tmp_path, initialize=False)
         actors = {**seed.policy["actors"], "router-2": {**seed.policy["actors"]["router-1"], "generation": 2}}
         super().__init__(tmp_path, policy_changes={"actors": actors,
@@ -413,14 +559,8 @@ class DispatchWorld(Loop):
         self.revision = git(self.checkout, "rev-parse", "HEAD")
         self.tree = git(self.checkout, "rev-parse", "HEAD^{tree}")
         self.workspace.register("engine", mailbox_root=str(self.root), checkouts=[str(self.checkout)])
-        self.recipes = {"schema": "aegis.hierarchy-job-recipes/v1", "python": sys.executable,
-                        "path": ["/usr/bin", "/bin"], "recipes": {
-                            "focused": {"kind": "command", "heavy": False, "require_clean": True,
-                                        "sandbox": "none", "timeout_seconds": 10,
-                                        "steps": [["$python", "-c", "print('checked')"]]}}}
-        self.recipes_path = tmp_path / "recipes.json"
-        self.recipes["recipes"]["focused"].update(recipe_changes or {})
-        self.save_recipes()
+
+    def _admit(self, checks, expires, mismatched_check, private_evidence):
         value = request()
         if expires:
             value["continuation"]["expires_at"] = expires
@@ -434,7 +574,7 @@ class DispatchWorld(Loop):
         if mismatched_check:
             admission["checks"][-1]["recipes_sha256"] = "e" * 64
         if private_evidence:
-            private = tmp_path / "home/.codex/evidence"
+            private = self.tmp / "home/.codex/evidence"
             private.parent.mkdir(parents=True)
             private.write_text("modelled private file; dispatcher must not open it")
             admission["gates"]["capability"] = [{"path": str(private), "sha256": hashlib.sha256(private.read_bytes()).hexdigest()}]
@@ -574,6 +714,24 @@ sys.exit(module.main(sys.argv[3:]))
         return json.loads(proc.stdout)
 
 
+@pytest.fixture(scope="module")
+def dispatch_templates(tmp_path_factory):
+    return DispatchTemplates(tmp_path_factory.mktemp("dispatch-templates"))
+
+
+@pytest.fixture(name="tmp_path")
+def dispatch_tmp_path(tmp_path, dispatch_templates):
+    active = dispatch_templates.active
+    active.mkdir(mode=0o700)
+    token = _DISPATCH_TEMPLATES.set(dispatch_templates)
+    try:
+        yield active
+    finally:
+        _DISPATCH_TEMPLATES.reset(token)
+        # Hand the case back to pytest's normal per-test retention directory.
+        active.rename(tmp_path / "dispatch")
+
+
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -583,6 +741,44 @@ def isolated_home(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key in {"CLAUDECODE", "CLAUDE_PID"} or key.startswith("CLAUDE_CODE_"):
             monkeypatch.delenv(key)
+
+
+def test_dispatch_world_reuses_pristine_variants_at_the_same_path(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = DispatchWorld(tmp_path)
+    expected = first.ledger.files(), mailbox_snapshot(first.root)
+    first.dispatch()
+    first.recipes["recipes"].clear()
+    first.save_recipes()
+    first.ledger.counter += 1
+    (tmp_path / ".keep").write_text("first case only")
+    tmp_path.rename(tmp_path.with_name(tmp_path.name + "-first"))
+    (tmp_path / "home").mkdir(parents=True)
+
+    variant = DispatchWorld(tmp_path, checks=2, recipe_changes={"timeout_seconds": 12})
+    assert variant.recipe_hash != first.recipe_hash
+    assert variant.recipes["recipes"]["focused"]["timeout_seconds"] == 12
+    assert len(variant.change.plan["plan"]["checks"]) == 2
+    tmp_path.rename(tmp_path.with_name(tmp_path.name + "-variant"))
+    (tmp_path / "home").mkdir(parents=True)
+    (tmp_path / ".keep").write_text("caller-owned evidence")
+    (tmp_path / "engine").mkdir()
+    with pytest.raises(FileExistsError, match="dispatch template destination already exists"):
+        DispatchWorld(tmp_path)
+    assert not (tmp_path / "checkout").exists()
+    (tmp_path / "engine").rmdir()
+
+    restored = DispatchWorld(tmp_path)
+    assert (restored.root, restored.checkout, restored.recipes_path) == (
+        first.root, first.checkout, first.recipes_path)
+    assert (restored.ledger.files(), mailbox_snapshot(restored.root)) == expected
+    assert restored.ledger.counter == first.ledger.counter - 1
+    assert (tmp_path / ".keep").read_text() == "caller-owned evidence"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(restored.projection) for _ in range(2)]
+        assert [future.result(timeout=40)["state"] for future in futures] == ["writer_ready"] * 2
+    assert (restored.ledger.files(), mailbox_snapshot(restored.root)) == expected
 
 
 def held(world, kind):

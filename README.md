@@ -120,9 +120,7 @@ Go parsing needs Go ≥1.21. JS/TS and Rust parsing need no Node or Rust toolcha
 
 ## v5.0
 
-Team coordination on this branch sits beside the single-developer loop. The package version remains 4.5.0 until the release cut. [Agent teams](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md) has the lane and queue detail. [Model selection](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/model-selection.md) has the admission rules.
-
-Source-checkout hierarchy tools are outside the installed wheel (`tools/hierarchy_team.py`). The product mailbox is the `aegis_core.team_mailbox` library. `aegis msg` reads and writes `aegis.msg/1` records; Windows codec support is deferred. `aegis team model` previews an admitted choice and `--record` appends it; it launches no host, and unprobed or rejected levels refuse with `binding_not_admitted`. `aegis team queue` is the work queue: a claim is not a path lease and starts no agent. Lane Git code can snapshot a tree, plan a merge and publish a ref only by compare-and-swap. It has no subcommand. Qualification records and the publisher are libraries; publisher activation is not wired. Proposal sources include `mine`. Merging proposals does not install a rule. `aegis rule lint` reports findings and exits 0.
+Use `aegis team claim` for a repository path lease and `aegis team queue` for work items. Queue claims grant no path lease and start no agent. Follow [Teams setup and limits](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md#setup-and-limits-of-each-surface) for the queue, management audit and source-checkout runtime tools. The package version remains 4.5.0 until the release cut.
 
 ```bash
 aegis team claim docs --paths 'docs/**'
@@ -130,7 +128,11 @@ aegis team queue list --json
 aegis rule lint
 ```
 
-`aegis_core.merge_queue.MergeQueue` is an in-tree library whose landing wiring is separate work. `tools/hierarchy_templates/` stays outside the wheel. The wheel includes `aegis_core/team_templates/role-registry.json`, which `aegis_core.team_roles.registry` reads. Snapshots refuse `unsupported_platform` unless `descriptor_support` is true: `os.name` is `posix`, `O_NOFOLLOW` and `O_DIRECTORY` exist, and directory descriptors support `open`, `stat` and `readlink`. The queue refuses `unsupported_platform` unless `storage.confined_descriptor_supported` is true: `os.name` is `posix`, `O_NOFOLLOW` and `O_DIRECTORY` exist, and directory descriptors support `open`, `mkdir`, `link`, `rename`, `unlink` and `stat`. That function does not use `readlink`. Both are false when `os.name` is not `posix`, so Windows fails them. Neither function tests for macOS.
+`aegis team mail` sends, reads and diagnoses mail. `aegis team board` configures, reads and inspects boards. Both require [mailbox descriptor support](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/teams.md#mail-and-board). `aegis team isolation check` plans from an absolute team-run file or compares an engine inspection. It starts no container. `aegis msg` reads and writes `aegis.msg/1` records. Windows codec support is deferred. `aegis team model` previews an admitted choice, and `--record` appends it. It launches no host. Unprobed or rejected levels refuse with `binding_not_admitted`. See [Model selection](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/model-selection.md).
+
+`aegis rule lint` reports findings and exits 0. Proposal sources include `mine`, and merging proposals installs no rule. Source-checkout hierarchy tools such as `tools/hierarchy_team.py` are outside the wheel. Lane Git delivery and qualification are libraries. Publisher activation is still unwired. See [Git delivery](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#git-delivery) and the [Teams library index](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#where-to-read-next).
+
+Worktree snapshots, supplied-object Git plans and tested commits, the work queue and the proposal store are unavailable on Windows. Plans and tested commits skip the snapshot check and still require descriptor procfs (`/proc/self/fd`) and native Git. Linux subreaper support is required for qualification writes and merge-queue admission, candidate preparation, issued checks, landing observation and reconciliation. Automatic landing remains separate work. Processes sharing the trusted owner UID can access owner records despite file modes. See [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities).
 
 ## Agent teams
 

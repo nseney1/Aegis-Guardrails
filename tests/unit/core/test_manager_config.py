@@ -96,6 +96,46 @@ def test_config_symlink_loop_is_unsafe(tmp_path):
     assert list(tmp_path.iterdir()) == [loop]
 
 
+def test_public_file_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_bytes(b"config")
+    signers = tmp_path / "signers"
+    signers.write_bytes(b"signers")
+    real_os = manager_config.os
+    failed = []
+    closed = []
+
+    def wrap(fd, *args, **kwargs):
+        if not failed:
+            failed.append(fd)
+            assert manager_config.public_file(signers) == b"signers"
+            real_os.fstat(fd)
+            raise OSError(errno.EIO, "simulated stream wrapping failure")
+        return real_os.fdopen(fd, *args, **kwargs)
+
+    def close(fd):
+        closed.append(fd)
+        real_os.close(fd)
+
+    monkeypatch.setattr(manager_config, "os", SimpleNamespace(**{**vars(real_os), "fdopen": wrap, "close": close}))
+
+    try:
+        with pytest.raises(ManagerError, match="^config_unavailable$"):
+            manager_config.public_file(config)
+        [failed_fd] = failed
+        with pytest.raises(OSError) as error:
+            real_os.fstat(failed_fd)
+        assert error.value.errno == errno.EBADF
+        assert closed.count(failed_fd) == 1
+    finally:
+        if failed and failed[0] not in closed:
+            real_os.close(failed[0])
+
+    assert manager_config.public_file(config) == b"config"
+    with pytest.raises(ManagerError, match="^config_unavailable$"):
+        manager_config.public_file(tmp_path / "missing")
+
+
 def test_benign_external_symlink_prefix_prepares(manager_root):
     control = manager_root / "control"
     control.mkdir()
@@ -138,6 +178,90 @@ def _config_file(path, signers, control):
         "trusted_signers_digest": hashlib.sha256(signers.read_bytes()).hexdigest(),
     }), encoding="utf-8")
     path.chmod(0o600)
+
+
+def test_public_file_accepts_the_cap_and_refuses_one_byte_over(tmp_path):
+    path = tmp_path / "signers"
+    raw = b"x" * 65_536
+    path.write_bytes(raw)
+    assert manager_config.public_file(path) == raw
+
+    path.write_bytes(raw + b" ")
+    with pytest.raises(ManagerError, match="^unsafe_config$"):
+        manager_config.public_file(path)
+
+
+@pytest.mark.parametrize("operation", ["public_file", "load_config", "initialize"])
+def test_manager_read_refuses_growth_after_fstat(manager_root, monkeypatch, operation):
+    signers = manager_root / "signers"
+    signers.write_bytes(b"public signer fixture\n")
+    config = manager_root / "registration" / "config.json"
+    control = manager_root / "control"
+    audit = manager_root / "audit"
+    source = signers
+    if operation == "load_config":
+        config = manager_root / "config.json"
+        _config_file(config, signers, control)
+        source = config
+    elif operation == "initialize":
+        control.mkdir()
+        git(control, "init", "-q")
+
+    capped = source.read_bytes().ljust(65_536, b" ")
+    source.write_bytes(capped)
+    real_os = manager_config.os
+    checked = []
+    closed = []
+
+    def grow_after_fstat(fd):
+        info = real_os.fstat(fd)
+        if not checked:
+            assert info.st_size == len(capped)
+            checked.append(fd)
+            with source.open("ab") as writer:
+                writer.write(b" ")
+        return info
+
+    def close(fd):
+        real_os.close(fd)
+        closed.append(fd)
+
+    def read():
+        if operation == "load_config":
+            return manager_config.load_config(config)
+        if operation == "initialize":
+            return manager_config.initialize(config, workspace_id="placement-test", control_root=control,
+                                             store_root=audit, trusted_signers=signers)
+        return manager_config.public_file(source)
+
+    monkeypatch.setattr(manager_config, "os", SimpleNamespace(**{
+        **vars(real_os), "fstat": grow_after_fstat, "close": close,
+    }))
+    try:
+        with pytest.raises(ManagerError, match="^unsafe_config$"):
+            read()
+        [checked_fd] = checked
+        assert closed == [checked_fd]
+        with pytest.raises(OSError) as error:
+            real_os.fstat(checked_fd)
+        assert error.value.errno == errno.EBADF
+    finally:
+        if checked and checked[0] not in closed:
+            real_os.close(checked[0])
+
+    assert source.read_bytes() == capped + b" "
+    assert not audit.exists()
+    if operation == "initialize":
+        assert not config.parent.exists()
+
+    source.write_bytes(capped)
+    result = read()
+    if operation == "load_config":
+        assert result[0]["workspace_id"] == "placement-test"
+    elif operation == "initialize":
+        assert result["status"] == "prepared"
+    else:
+        assert result == capped
 
 
 @pytest.mark.parametrize("marker", ["directory", "gitfile"])

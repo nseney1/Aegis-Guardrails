@@ -9,12 +9,13 @@ import os
 from pathlib import Path
 
 from aegis_core.config import env_workspace
-from aegis_core.errors import WorkspaceError, WorkspaceNotFoundError
+from aegis_core.errors import WorkspaceNotFoundError
 from aegis_core.workspace.binding import bounded_walk_up, denial
 from aegis_core.workspace.layout import (
     AEGIS_DIRNAME,
     LEGACY_REPO_CONFS,
     LEGACY_UPGRADE_MARKERS,
+    RETIRED_WORKSPACE_DIRNAME,
     WorkspaceLayout,
     has_rules_dir,
     is_aegis_workspace,
@@ -74,13 +75,9 @@ def unmigrated_state(d: str | Path | os.PathLike[str]) -> list[str]:
     return found
 
 
-def unconverted_rule_files(d: str | Path | os.PathLike[str]) -> list[Path]:
-    """Compatibility entry point for the CLI pending its command-surface removal."""
-    return []
-
-
-def refuse_unmigrated_v3(d: str | Path | os.PathLike[str]) -> None:
-    """Compatibility entry point for the CLI pending its command-surface removal."""
+def has_retired_workspace_marker(directory: Path) -> bool:
+    """Recognize the retired marker without following it."""
+    return os.path.lexists(directory / RETIRED_WORKSPACE_DIRNAME)
 
 
 def _denied(d: str | Path | os.PathLike[str]) -> str | None:
@@ -178,8 +175,7 @@ def _walk_up(start: str) -> Path | None:
 __all__ = [
     "UPGRADE_STATE_MSG",
     "_is_workspace_dir",
-    "refuse_unmigrated_v3",
+    "has_retired_workspace_marker",
     "resolve_workspace_root",
-    "unconverted_rule_files",
     "unmigrated_state",
 ]

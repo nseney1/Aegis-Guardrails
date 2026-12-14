@@ -1,7 +1,8 @@
 """Read-only capacity advice from resolved policy and injected usage adapters.
 
 Adapters return bounded Python snapshots, never paths or credential material.
-Subscription snapshots use UTC RFC3339 resets_at and used_pct in [0, 100];
+Subscription snapshots contain a legacy window or several measured windows
+with UTC RFC3339 resets_at and used_pct in [0, 100];
 credits snapshots use nonnegative credits_left (zero holds). Optional tokens
 and runs are per-host counters. No cross-host totals are calculated.
 
@@ -10,15 +11,19 @@ and invalid host/KIND arguments remain 2. Advice does not authorize execution.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 import math
+import re
+from threading import Lock
 
 from aegis_core import hosts as host_registry, team_profile
 from aegis_core.team_host_adapter import (
     HostAdapter as HostAdapter, HostAdapterError as HostAdapterError, copy_environment,
 )
 from aegis_core.team_profile import NEXT_ACTION_TEMPLATES as NEXT_ACTION_TEMPLATES
+from aegis_core.team_profile_schema import MAX_ROUTE_TIERS, MAX_ROUTE_TIMESTAMP
 
 
 __all__ = [
@@ -30,6 +35,7 @@ __all__ = [
     "NEXT_ACTION_TEMPLATES",
     "UnconfiguredUsageAdapter",
     "normalize_usage",
+    "route_advice",
     "usage_adapter",
     "host_adapter",
     "scrub_child_environment",
@@ -122,29 +128,49 @@ def _number(value, maximum):
     return value
 
 
+def _normalize_window(window):
+    if (type(window) is not dict or len(window) != 2
+            or any(type(key) is not str or key not in ("used_pct", "resets_at") for key in window)):
+        raise ValueError("invalid usage window")
+    reset = window["resets_at"]
+    if type(reset) is not str or len(reset) != 20:
+        raise ValueError("invalid usage reset")
+    # Refuse multiline and noncanonical resets without exposing parser input.
+    try:
+        parsed = datetime.strptime(reset, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise ValueError("invalid usage reset") from None
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != reset:
+        raise ValueError("invalid usage reset")
+    return {"used_pct": _number(window["used_pct"], 100), "resets_at": reset}
+
+
+def _normalize_windows(windows):
+    if type(windows) is not dict or not 1 <= len(windows) <= team_profile.MAX_CAPACITY_WINDOWS:
+        raise ValueError("invalid usage windows")
+    if any(type(name) is not str or len(name) > 10
+           or not re.fullmatch(team_profile.CAPACITY_WINDOW_PATTERN, name) for name in windows):
+        raise ValueError("invalid usage window name")
+    return {name: _normalize_window(window) for name, window in windows.items()}
+
+
 def normalize_usage(value, source):
     """Validate bounded shapes before copying or parsing adapter data."""
-    if type(value) is not dict or len(value) > 3:
+    if type(value) is not dict or len(value) > 3 or any(type(key) is not str for key in value):
         raise ValueError("invalid usage snapshot")
-    expected = "window" if source == "subscription-window" else "credits_left"
+    if type(source) is not str or source not in ("subscription-window", "credits"):
+        raise ValueError("invalid usage source")
+    expected = "credits_left"
+    if source == "subscription-window":
+        expected = "windows" if "windows" in value else "window"
     if expected not in value or any(key not in (expected, "tokens", "runs") for key in value):
         raise ValueError("invalid usage fields")
-    if source == "subscription-window":
-        window = value["window"]
-        if type(window) is not dict or len(window) != 2 or "used_pct" not in window or "resets_at" not in window:
-            raise ValueError("invalid usage window")
-        reset = window["resets_at"]
-        if type(reset) is not str or len(reset) != 20:
-            raise ValueError("invalid usage reset")
-        # Refuse multiline and noncanonical reset values rather than joining.
-        parsed = datetime.strptime(reset, "%Y-%m-%dT%H:%M:%SZ")
-        if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != reset:
-            raise ValueError("invalid usage reset")
-        result = {"window": {"used_pct": _number(window["used_pct"], 100), "resets_at": reset}}
-    elif source == "credits":
-        result = {"credits_left": _number(value["credits_left"], 10**15)}
+    if expected == "windows":
+        result = {"windows": _normalize_windows(value["windows"])}
+    elif expected == "window":
+        result = {"window": _normalize_window(value["window"])}
     else:
-        raise ValueError("invalid usage source")
+        result = {"credits_left": _number(value["credits_left"], 10**15)}
     for counter in ("tokens", "runs"):
         if counter in value:
             if type(value[counter]) is not int or not 0 <= value[counter] <= 10**15:
@@ -153,22 +179,171 @@ def normalize_usage(value, source):
     return result
 
 
-class HostCapacity:
-    """One command's per-host snapshot cache; policy checks precede advice."""
+def _blocking_resets(windows, capacity, defaults):
+    """Keep the latest blocking reset for each role threshold."""
+    overrides = capacity.get("window_thresholds", {})
+    blockers = {}
+    for name, window in windows.items():
+        thresholds = team_profile.capacity_thresholds(capacity, window=name) if overrides.get(name) else defaults
+        reset = window["resets_at"]
+        for key, limit in thresholds.items():
+            if window["used_pct"] >= limit and reset > blockers.get(key, ""):
+                blockers[key] = reset
+    return blockers
 
-    def __init__(self, resolved, *, adapter=None):
+
+def _threshold_key(kind, voting):
+    return "hold_pct" if kind == "writer" else ("route_pct" if voting else "flex_route_pct")
+
+
+def _tier_usage(capacity, tier, measured, observed_at, threshold):
+    window = tier.get("window")
+    source = capacity.get("usage_source", "none")
+    if source == "none":
+        return None, False
+    try:
+        usage = normalize_usage(measured, source)
+    except ValueError:
+        return None, False
+    if source == "credits":
+        return usage, usage["credits_left"] == 0
+    reading = usage.get("windows", {}).get(window)
+    if reading is None or reading["resets_at"] <= observed_at:
+        return None, False
+    thresholds = team_profile.capacity_thresholds(capacity, window=window)
+    usage["windows"] = {window: reading}
+    return usage, reading["used_pct"] >= thresholds[threshold]
+
+
+def _family(kind):
+    return team_profile.PRESET_DATA["hosts"][kind]["family"]
+
+
+def _writer_families(profile):
+    settings = profile["model_settings"]
+    if not settings["roles"].get("writer", {}).get("hosts"):
+        return set()
+    writer = team_profile.plan(profile, "writer")
+    admitted = set(writer["admitted"])
+    starts = (team_profile.plan(profile, "writer", start_host=host) for host in writer["admitted"])
+    destinations = team_profile.writer_destinations(starts, admitted)
+    return {_family(settings["hosts"][host]["kind"]) for host in destinations}
+
+
+_ROUTE_REASONS = {
+    "historical": "The attempt is settled or expired.",
+    "refused": "Route policy refuses the request.",
+    "unavailable": "No usable capacity observation for an eligible route.",
+    "hold": "A configured tier has reached its capacity limit.",
+    "route": "The configured route has current capacity.",
+}
+
+
+def _advice(decision, *, attempt=None, disposition=None, role=None, held=(), **selected):
+    return {"decision": decision, "reason": _ROUTE_REASONS[decision], "attempt": attempt,
+            "disposition": disposition, "role": role, "held_tiers": list(held),
+            **{"binding": None, "usage": None, "provenance": {}, **selected}}
+
+
+def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
+    from aegis_core import team_route_policy
+
+    settings = resolved["profile"]["model_settings"]
+    role = job["kind"]
+    ordered, overridden = team_route_policy.tier_order(registry, role, job["pinned"], now)
+    threshold = _threshold_key(role, job["voting"])
+    instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=now)
+    observed_at = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
+    held, eligible = [], False
+    measurements_ok = (type(capacity) is dict and len(capacity) <= MAX_ROUTE_TIERS
+                       and all(team_route_policy.identifier(name) and name in registry["tiers"] for name in capacity))
+    for name in ordered:
+        tier = registry["tiers"][name]
+        host = tier["host"]
+        kind = settings["hosts"][host]["kind"]
+        family = _family(kind)
+        if family in excluded_families:
+            continue
+        eligible = True
+        if not measurements_ok:
+            break
+        usage, blocked = _tier_usage(settings["capacity"].get(host, {}), tier, capacity.get(name),
+                                     observed_at, threshold)
+        if blocked:
+            held.append(name)
+        elif usage is not None:
+            return "route", held, team_route_policy.binding(registry, name, kind, family), usage, overridden
+    decision = "hold" if held else ("unavailable" if eligible else "refused")
+    return decision, held, None, None, False
+
+
+def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, blind=False):
+    """Resolve a route from validated profile policy and caller-owned attempt and usage snapshots."""
+    from aegis_core import team_route_policy
+
+    disposition = team_route_policy.attempt_disposition(attempt, now, max_timestamp=MAX_ROUTE_TIMESTAMP)
+    if disposition is None:
+        return _advice("refused")
+    context = {"attempt": attempt["id"], "disposition": disposition}
+    if disposition == "historical":
+        return _advice("historical", **context)
+    if (not team_route_policy.identifier(role) or type(blind) is not bool or
+            (writer_family is not None and not team_route_policy.identifier(writer_family))):
+        return _advice("refused", **context)
+    try:
+        team_profile.validate_resolved(resolved)
+        profile = resolved["profile"]
+        registry = profile["model_settings"].get("route_policy")
+        if registry is None:
+            return _advice("refused", **context)
+        job = team_profile.plan(profile, registry.get("aliases", {}).get(role, role))
+    except team_profile.ProfileError:
+        return _advice("refused", **context)
+    kind = job["kind"]
+    independent = blind or (job["voting"] and profile["policy"]["review"]["require_cross_family"]
+                            and not (kind == "reviewer.security" and job["pinned"]))
+    excluded_families = _writer_families(profile) if independent else set()
+    if (kind not in registry["chains"] or (blind and not job["voting"])
+            or (independent and writer_family not in excluded_families)):
+        return _advice("refused", role=kind, **context)
+    decision, held, chosen, usage, overridden = _tier_decision(
+        resolved, team_route_policy.indexed_registry(registry), job, capacity, now, excluded_families)
+    evidence = (team_route_policy.provenance(resolved, kind, role if role != kind else None,
+                                            chosen, overridden)
+                if chosen is not None else {})
+    return _advice(decision, role=kind, held=held, binding=chosen, usage=usage, provenance=evidence, **context)
+
+
+class HostCapacity:
+    """One command's private per-host measurements at a fixed observation time."""
+
+    def __init__(self, resolved, *, adapter=None, now=None):
         team_profile.validate_resolved(resolved)
         self.profile = resolved["profile"]
         self.settings = self.profile["model_settings"]
         self.adapter = adapter
-        self.snapshots = {}
+        self._snapshots = {}
+        self._snapshot_lock = Lock()
+        if now is not None and (type(now) is not datetime or now.utcoffset() is None):
+            raise ValueError("capacity clock must be an aware datetime")
+        observed_at = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+        self._observed_at = observed_at.isoformat(timespec="seconds").replace("+00:00", "Z")
 
-    def _usage(self, host):
-        if host in self.snapshots:
-            return self.snapshots[host]
+    def _current_windows(self, usage):
+        return {name: window for name, window in usage["windows"].items()
+                if window["resets_at"] > self._observed_at}
+
+    def _observation(self, host):
+        with self._snapshot_lock:
+            if host not in self._snapshots:
+                self._snapshots[host] = self._read_host(host)
+            return self._snapshots[host]
+
+    def _read_host(self, host):
         binding = self.settings["hosts"][host]
         capacity = self.settings["capacity"].get(host, {})
         source = capacity.get("usage_source", "none")
+        blockers = {}
         row = {"host": host, "host_kind": binding["kind"], "usage_source": source,
                "thresholds": team_profile.capacity_thresholds(capacity), "usage": {},
                "usage_status": "none", "reason": "usage tracking disabled by profile",
@@ -177,29 +352,41 @@ class HostCapacity:
             try:
                 reader = self.adapter if self.adapter is not None else usage_adapter(binding["kind"])
                 row["usage"] = normalize_usage(reader.read(host, source), source)
-                row.update(usage_status="known", reason="per-host usage snapshot available",
-                           next_action="Use aegis team hosts check HOST KIND --json before starting work.")
             except Exception:
-                # Availability applies to this host's capacity observation only.
-                # Exception text and partial snapshots never cross the boundary.
+                # Exception text and partial snapshots stay inside the adapter boundary.
                 row.update(usage_status="unknown", usage={}, reason="unknown: usage adapter unavailable or invalid snapshot",
                            next_action="Configure or repair this host kind's usage adapter; capacity advice alone does not block work.")
-        self.snapshots[host] = row
-        return row
+            else:
+                row.update(usage_status="known", reason="per-host usage snapshot available",
+                           next_action="Use aegis team hosts check HOST KIND --json before starting work.")
+                if "windows" in row["usage"]:
+                    current = self._current_windows(row["usage"])
+                    blockers = _blocking_resets(current, capacity, row["thresholds"])
+                    if not current:
+                        row.update(usage_status="unknown", reason="unknown: no current usage windows")
+                    elif capacity.get("window_thresholds", {}).keys() - current.keys():
+                        row.update(usage_status="unknown", reason="unknown: configured usage window evidence missing or expired")
+                    if row["usage_status"] == "unknown":
+                        row["next_action"] = "Refresh the host's usage snapshot, then recheck."
+        return row, blockers
 
-    def _rule(self, host, kind, voting):
-        row = self._usage(host)
+    def _rule(self, observation, kind, voting):
+        row, blockers = observation
+        usage = row["usage"]
+        threshold_key = _threshold_key(kind, voting)
+        if "windows" in usage:
+            reset = blockers.get(threshold_key)
+            if reset:
+                next_action = "Wait for the window reset at " + reset + "; rerun this check."
+                return True, "usage reaches capacity threshold", next_action
+            if row["usage_status"] == "known":
+                return False, "usage below capacity threshold", row["next_action"]
         if row["usage_status"] != "known":
             return False, row["reason"], row["next_action"]
-        usage = row["usage"]
         if "credits_left" in usage:
             held = usage["credits_left"] == 0
             return held, "credits exhausted" if held else "credits available", "Replenish this host's credits, then recheck."
-        thresholds = row["thresholds"]
-        threshold = thresholds["route_pct"] if voting else thresholds["flex_route_pct"]
-        if kind == "writer":
-            threshold = thresholds["hold_pct"]
-        held = usage["window"]["used_pct"] >= threshold
+        held = usage["window"]["used_pct"] >= row["thresholds"][threshold_key]
         reason = "usage reaches capacity threshold" if held else "usage below capacity threshold"
         return held, reason, "Wait for the window reset at " + usage["window"]["resets_at"] + "; rerun this check."
 
@@ -209,9 +396,10 @@ class HostCapacity:
                                            layer="flags", file="<command-line>")
         plan = team_profile.plan(self.profile, kind, start_host=host)
         decision, reason, next_action, selected = self._decide(host, plan)
+        row, _ = self._observation(host)
         result = {"host": host, "kind": plan["kind"], "decision": decision, "reason": reason,
                   "next_action": next_action, "selected_host": selected,
-                  "exit_code": EXIT_CODES[decision.split(":", 1)[0]], "usage": self._usage(host)}
+                  "exit_code": EXIT_CODES[decision.split(":", 1)[0]], "usage": deepcopy(row)}
         if type(next_action) is list:
             result["next_action_parts"] = next_action
             result["next_action"] = "".join(part if type(part) is str else part["identifier"] for part in next_action)
@@ -230,10 +418,12 @@ class HostCapacity:
                     return "skip", held_reason + "; declared non-voting skip", "Record this job as skipped; continue the remaining required jobs.", host
                 break
             target = entry["host"]
-            held, reason, next_action = self._rule(target, plan["kind"], plan["voting"])
+            observation = self._observation(target)
+            held, reason, next_action = self._rule(observation, plan["kind"], plan["voting"])
             if not held:
                 if target == host:
-                    if self._usage(host)["usage_status"] == "known":
+                    row, _ = observation
+                    if row["usage_status"] == "known":
                         prefix, suffix = NEXT_ACTION_TEMPLATES["start"]
                         next_action = [prefix, {"identifier": host}, suffix]
                     return "go", reason, next_action, host
@@ -248,7 +438,18 @@ class HostCapacity:
 
     def usage(self):
         """Per-host measurements, with no aggregation across host accounts."""
-        return [dict(self._usage(host)) for host in self.settings["hosts"]]
+        return [deepcopy(self._observation(host)[0]) for host in self.settings["hosts"]]
+
+    def writer_capacity(self):
+        """Pair each measured row with its writer capacity state before routing."""
+        result = []
+        for host in self.settings["hosts"]:
+            observation = self._observation(host)
+            row, _ = observation
+            held, _, _ = self._rule(observation, "writer", False)
+            state = "at_limit" if held else "available" if row["usage_status"] == "known" else "unknown"
+            result.append((deepcopy(row), state))
+        return result
 
     def status(self):
         """List the same effective role decisions exposed by direct checks."""
@@ -260,5 +461,6 @@ class HostCapacity:
             jobs = [kind for kind, plan in plans.items()
                     if host in plan["admitted"]]
             decisions = [self.check(host, kind) for kind in [*jobs, "doc"]]
-            result.append({**self._usage(host), "decisions": decisions})
+            row, _ = self._observation(host)
+            result.append({**deepcopy(row), "decisions": decisions})
         return result

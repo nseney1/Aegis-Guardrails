@@ -168,12 +168,12 @@ generic object merge: the repository layer may only narrow them. See
 
 | Section | Area | Fields |
 | --- | --- | --- |
-| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family |
+| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
-| `policy` | `landing` | target_branch, strategy (combined-full/batch/direct), batch_max, signature_required_for array; publish object with remote and app |
+| `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
 | `model_settings` | `roles` | writer, reviewer.correctness, reviewer.security, lens.extra, research; each has hosts (an ordered declared chain), optional model and effort strings, optional and pinned_family booleans |
-| `model_settings` | `capacity` | Per declared host: usage_source (subscription-window/credits/none), thresholds (hold_pct/route_pct/flex_route_pct), fallback (per-kind arrays of declared hosts or hold/skip terminals) |
+| `model_settings` | `capacity` | Per declared host: usage_source (subscription-window/credits/none), thresholds (hold_pct/route_pct/flex_route_pct), window_thresholds (repository overrides by usage window), fallback (per-kind arrays of declared hosts or hold/skip terminals) |
 | `run_config` | `runners` | Named objects with cpus, image, provider; user-only pool, credentials and budget_usd_month |
 | `run_config` | `autopilot` | queue_full_on_ready, claim_next, resume_writer booleans; rulings |
 | `run_config` | `limits` | Repository-only writers_max, votes_max, research_max |
@@ -207,6 +207,24 @@ review lenses also refuse transitive review fallbacks that change family.
 Per-host usage is never summed; the host commands read configured usage through
 the adapter interface described below.
 
+The core review scheduler uses two optional repository settings:
+
+- `policy.review.vote_deadline_s` is the elapsed-time limit of one vote attempt.
+  It accepts integers from 1 to 86,400 seconds and defaults to 3,600. An
+  attempt still unfinished at its deadline is incomplete. A matching terminal
+  record releases the reservation and preserves any completed writer handoff.
+- `policy.review.recurrence_threshold` accepts integers from 1 to 100 and
+  defaults to 2. It counts distinct recorded passes of the same finding class
+  on one lineage before the scheduler records a measured comparison for a
+  coordinator decision to retain, replace, or retire the approach.
+
+The scheduler applies these defaults when a key is absent from the resolved
+profile. It uses the configured lens order, live capacity and actual reviewer
+family, retaining one slot for independent correctness when capacity is
+contested. Among eligible waiters it serves the oldest first and records the
+wait, skipped routes and actual reviewer. The caller supplies trusted terminal
+records and owns the scheduling state between calls.
+
 The signature floor always includes `main`, and rulings stay with the owner.
 All shipped presets retain `combined-full` and a full gate; the repository
 can explicitly select `direct` through a policy change. The entire
@@ -224,6 +242,71 @@ cannot override repository policy. Auth modes, credentials, runner pools and
 runner budgets remain user-layer-only. Token budgets use `run_config.token_budgets`
 outside the governed concurrency limits; the obsolete `limits.token_budgets` key
 is refused. For example, the user layer can set `{"run_config":{"token_budgets":{"writer":1000}}}`.
+
+### Landing policy
+
+This repository profile declares one registry and one job and inherits the
+rest of the landing policy from the shipped defaults and the `solo` preset.
+
+```json
+{
+  "version": 1,
+  "policy": {
+    "landing": {
+      "registries": [
+        {
+          "path": "tables/catalog.txt",
+          "encoding": "line_table",
+          "key": "name",
+          "separator": "|"
+        }
+      ],
+      "jobs": {
+        "verify": {
+          "marker_dir": "markers/verify",
+          "slot": "standard",
+          "encoding": "json_line"
+        }
+      }
+    }
+  }
+}
+```
+
+`registries` defaults to `[]` and accepts up to 32 entries. Each entry requires
+a repository-relative `path`, `encoding` (`line_table` or `whole_file`), a
+nonempty `key` without carriage returns, line feeds or NULs, and a `separator`
+of `|` or a tab (`"\t"` in JSON). A registry path is limited to 4,096 bytes in
+both UTF-8 and the native filesystem encoding.
+
+`jobs` defaults to `{}` and accepts up to 64 named entries. Job names and
+`slot` use the identifier grammar above. Each job also requires a `marker_dir`
+relative to the state directory and the encoding `json_line`. A marker
+directory may have up to 127 slash-separated components, each at most 255
+bytes in both UTF-8 and the native filesystem encoding. Use canonical relative
+paths without empty or `.` components or `..` sequences. Registry paths also
+exclude `.git` components.
+
+| Setting | Accepted values | Default |
+| --- | --- | --- |
+| `flake_rerun_count` | Integer 0–1 | `0` |
+| `requalify_repeats` | Integer 1–8 | `1` |
+| `speculative_wait_s` | Integer 0–3,600 seconds | `0` |
+| `speculative_enabled` | Boolean | `false` |
+| `reliable_slot` | Identifier | Absent, leaving the slot unchanged |
+| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent, leaving leg selection to the caller |
+
+Omitted `reliable_slot` and `required_legs` stay absent from the resolved
+profile. An explicit `required_legs: []` resolves as an empty list.
+
+The shipped resolver accepts these settings in `.aegis/team/profile.json`.
+User settings and flags that supply `policy.landing` are refused. Changes to
+the repository profile require approval before merge through the governance
+flow above.
+
+The owner CLI verbs `land plan`, `land run`, `land status` and `land recover`
+are planned under **BL-16-L13**. Today `aegis team config show --json` displays
+the resolved settings on platforms that support profile loading.
 
 ## Presets
 
@@ -397,8 +480,12 @@ KIND is `writer`, `research`, a declared reviewer role or lens, or generic `doc`
 Undeclared or disabled role/lens bindings refuse.
 
 Per-host `usage_source` is `subscription-window`, `credits` or `none` (default).
-Adapters normalize a subscription snapshot to `window.used_pct` and UTC
-`window.resets_at`, or a credit snapshot to `credits_left`; zero credits hold.
+Subscription adapters can return `windows`, an object with one to eight entries
+such as `5h` and `7d`. Each entry has `used_pct` (0–100) and `resets_at` in
+`YYYY-MM-DDTHH:MM:SSZ` format. Window keys are durations with a positive
+one- to eight-digit count and a suffix of `s`, `m`, `h`, `d`, `w`, or `mo`.
+The original `window` snapshot keeps its single-window threshold and decision
+semantics. A credit snapshot uses `credits_left`, and zero credits hold.
 `none` disables usage tracking. Real host readers are extension points: no
 credential reader ships here. An unconfigured, failing or malformed reader
 produces `unknown` for that host and does not block work by capacity advice alone;
@@ -410,6 +497,19 @@ Usage at or above the relevant threshold holds or follows a fallback. Profile
 overrides must satisfy `flex_route_pct <= route_pct <= hold_pct`; unspecified
 lower thresholds clamp to an explicitly lower hold/route value. User preferences
 that conflict with repository thresholds are recorded as ignored.
+
+The repository can set `model_settings.capacity.<host>.window_thresholds` for
+specific durations. Each window inherits the host's thresholds and may override
+any of the three values. The same ordering and clamping rules apply within
+each window.
+
+With a `windows` snapshot, any measurement that reaches the job's threshold
+before its reset can hold the job or advance its fallback chain. A hold names
+the latest reset among the windows that reached the threshold. At and after its
+reset, a measurement no longer counts toward the decision. With no current
+measurements, or when a configured duration is missing or expired, the usage
+status is `unknown`. A current measurement that reaches the threshold still
+holds or advances the chain when another window's evidence is unknown.
 
 Canonical role-specific fallback keys override generic chains, including empty
 overrides. Aliases resolve before key selection. The first `hold` or `skip`
@@ -445,3 +545,58 @@ Each decision includes its reason and next action. Writer decisions identify
 `selected_host` and that host's `write_scope` and `write_boundary`, including a
 fallback's weaker boundary: Claude reports `permission rules, not OS-enforced`.
 Status and doctor retain the same destination boundary information.
+
+### Attempt-bound route advice
+
+Repositories can opt into `model_settings.route_policy` for the Python
+`aegis_core.team_hosts.route_advice` API. The existing `hosts check`, `status`
+and `usage` commands continue to use host-level advice.
+
+| Key | Meaning |
+| --- | --- |
+| `bindings` | Inline `aegis.model-bindings/v1` registry. Rows use declared host aliases. The model-binding validator checks the registry and each selected tier must reference a selectable row with an admitted effort. |
+| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers require a measured `window`. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
+| `chains` | Ordered tier names keyed by canonical roles or lenses. The tier hosts follow the existing role plan, including its terminal and pin. A pinned chain considers its first tier only. |
+| `aliases` | Optional names for configured chains. An alias cannot shadow a job name, refer to another alias or redefine a built-in alias. |
+| `overrides` | Optional array of preferences with a canonical `role` and a `tier` already in its chain. A preference applies from `starts_at` through the second before `expires_at`. Both timestamps use integer UTC epoch seconds. |
+
+The registry is repository-only. Loading refuses malformed inputs, missing
+references, unsupported or unadmitted efforts, and tiers outside the role plan.
+Writer, research and doc chains use the registry's `implementer` declaration.
+Correctness and security reviewers, the extra lens and custom review lenses
+use `reviewer`, including non-voting lenses. Aliases use the declaration of
+their target chain. Every tier in a chain must match that declaration's model
+class and inclusive semantic effort band. A mismatch refuses at the chain
+entry during profile load, before any preference or capacity fallback.
+An override cannot bypass a pin. The weight accompanies the chosen binding for
+accounting and leaves chain order and capacity thresholds intact.
+
+Call `route_advice(resolved, role, capacity, attempt, now=...)` with a resolved
+profile, a mapping from tier names to normalized-input usage snapshots, and an
+attempt with `id`, `status` and `deadline`. Status is `current`, `settled` or
+`expired`. The caller supplies status and UTC epoch seconds for `now` and
+`deadline`. Supply `writer_family` for independent votes and `blind=True` to
+require a voting role and independence. The supplied family must belong to
+the current writer plan. An independent vote excludes every family the
+writer can use, including admitted writer destinations reached from another
+legal start. A pinned writer plan contributes only the first destination
+from each admitted start.
+
+A subscription reading must include the tier's own named window and a reset
+later than `now`. The host's thresholds for that window apply. A credit tier
+uses its own `credits_left` reading. Measured capacity is keyed by tier so a
+hold on one tier leaves another tier's reading available.
+
+| Decision | Meaning |
+| --- | --- |
+| `route` | Current attempt with an eligible binding and usable capacity. Includes the registry's base model, native effort, encoding, selected usage and profile source paths. |
+| `hold` | The consulted eligible tiers include exhausted capacity. `held_tiers` lists only tiers observed at their limit. |
+| `refused` | The attempt shape, role, route or voting policy disallows the request. |
+| `unavailable` | An eligible route lacks usable current capacity evidence. |
+| `historical` | A settled or expired attempt, including a current status at or past its deadline. There is no binding or route. |
+
+Decision text is fixed. The advice uses caller-supplied snapshots and reports
+profile provenance for the selected fields. A source whose copied value differs
+from the current profile is reported as unknown. The advice performs no host
+or storage operations. Integration with review reservations and exact-host
+model selection is planned for TP-6b-b-4.

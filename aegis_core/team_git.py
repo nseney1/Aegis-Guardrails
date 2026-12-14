@@ -12,23 +12,26 @@ then apply Git text conversions to descriptor-read bytes. Filter attributes
 (including LFS) are inert only with zero configured drivers; otherwise filter
 states and attribute-source tokens refuse. Unsupported descriptor platforms refuse snapshots, but can plan and
 commit already supplied trees. Submodules and special files refuse explicitly.
-All refusals have a stable code and a constant, input-free message. Conflict paths
-are display-only, canonicalized, redacted, then truncated; never use them as paths.
+All refusals have a stable code and a constant, input-free message. Conflict labels
+are canonicalized, redacted, then truncated; exact path bytes stay beside them.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 import errno
 import os
 from pathlib import Path
 import re
 import stat
+from sys import exc_info
 from threading import Lock
+from types import MappingProxyType
 from typing import Optional, Sequence, Tuple, Union
 
-from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git_snapshot
+from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, team_git_snapshot, team_landing_registry
 from aegis_core.errors import AegisError
+from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
 from aegis_core.team_git_snapshot import (
     GitRefusal, conversion_settings as _conversion_settings, decode_worktree as _decode_worktree,
     index_clean as _index_clean, index_records as _index_records, snapshot_entries as _snapshot_entries,
@@ -39,24 +42,74 @@ from aegis_core.redaction import redact_insight_text
 __all__ = ["CommitIdentity", "GitRefusal", "GitStore", "Plan", "UNKNOWN_OUTCOME_CODES",
            "cas_fast_forward", "commit_tested",
            "descriptor_support", "ref_oid", "plan_merge", "plan_pick", "plan_revert", "snapshot_tree",
-           "validate_oid", "validate_message",
+           "validate_oid", "validate_message", "object_read_argv", "object_read_env",
+           "MAX_OBJECT_READ_ENV_ENTRIES",
            # Export the internal runner-transfer surface for the lane guard's accounting.
            "_current", "_publish", "_require_runner", "_snapshot_baselines", "_snapshot_fallback_objects", "_write_snapshot"]
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 MAX_MESSAGE_BYTES = 64 * 1024
-MAX_PATH_BYTES = 4096
 MAX_PATHS = 10000
 MAX_PICKS = 256
 MAX_OBJECT_BYTES = 16 * 1024 * 1024
 MAX_OBJECTS = 20000
 MAX_RESPONSE_BYTES = MAX_PATHS * (MAX_PATH_BYTES + 1)
+MAX_OBJECT_READ_ENV_ENTRIES = 512
+_WINDOWS_OBJECT_READ_ENV = (
+    "SYSTEMROOT",  # Windows process startup, including side-by-side assemblies.
+    "WINDIR",      # Windows system-directory lookup at process startup.
+    "TEMP",        # Windows temporary-directory selection.
+    "TMP",         # Alternate Windows temporary-directory selection.
+)
 # One indeterminate-outcome set. Custody imports this object and never retries these codes.
 UNKNOWN_OUTCOME_CODES = frozenset(("ref_update_unknown", "git_cleanup_failed", "git_timeout", "git_output_limit"))
 _OID = team_git_snapshot.OID_PATTERN
 _DATE = re.compile(r"[0-9]{1,12} [+-](?:[01][0-9]|2[0-3])[0-5][0-9]\Z")
 _FORBIDDEN = re.compile(r"^\s*Aegis-(?:Approve(?:-Insight)?|Exempt-Test)\s*:", re.I | re.M)
+
+
+def object_read_argv(*arguments):
+    """Return arguments without the program for gitsafe.run; caller owns bounds."""
+    return ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
+            "-c", "protocol.allow=never", *arguments]
+
+
+def object_read_env(overrides=None, *, inherit_config=False, environ=None):
+    """Build a fixed read policy with only the platform's startup keys from input."""
+    action = "Supply bounded string environment entries, then retry the object read."
+    if type(inherit_config) is not bool:
+        raise GitRefusal("invalid_environment", next_action=action)
+    startup = _WINDOWS_OBJECT_READ_ENV if os.name == "nt" else ()
+    source = {}
+    try:
+        for values in (os.environ if environ is None else environ, overrides):
+            if values is None:
+                continue
+            if (type(values) not in (dict, MappingProxyType, gitsafe_policy.ENVIRON_TYPE)
+                    or len(values) > MAX_OBJECT_READ_ENV_ENTRIES):
+                raise GitRefusal("invalid_environment", next_action=action)
+            # os.environ already canonicalizes Windows names. Avoid its whole-map key snapshot.
+            keys = (key for key in startup if key in values) if type(values) is gitsafe_policy.ENVIRON_TYPE else values
+            for count, key in enumerate(keys, 1):
+                if (count > MAX_OBJECT_READ_ENV_ENTRIES or type(key) is not str or not key
+                        or len(key) > 256 or "=" in key or "\0" in key):
+                    raise GitRefusal("invalid_environment", next_action=action)
+                value = values[key]
+                if type(value) is not str or len(value) > 65536 or "\0" in value:
+                    raise GitRefusal("invalid_environment", next_action=action)
+                name = key.upper() if startup and key.isascii() else key
+                if name in startup:
+                    source[name] = value
+            if len(values) > MAX_OBJECT_READ_ENV_ENTRIES:
+                raise GitRefusal("invalid_environment", next_action=action)
+    except (KeyError, RuntimeError):
+        raise GitRefusal("invalid_environment", next_action=action) from None
+    fixed = {**gitsafe_policy.BASE_ENV, "GIT_PROTOCOL_FROM_USER": "0"}
+    if not inherit_config:
+        fixed.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    source.update(fixed)
+    return source
 
 
 def _error_code(exc, default="git_failed"):
@@ -90,6 +143,11 @@ class Plan:
     tree: Optional[str] = None
     commits: Tuple[str, ...] = ()
     conflicts: Tuple[str, ...] = ()
+    paths: Tuple[bytes, ...] = field(default=(), repr=False)
+    origin: str = "absent"
+    certainty: str = "unknown"
+    errno: Optional[int] = None
+    exit_status: Optional[int] = None
 
 
 def descriptor_support() -> bool:
@@ -161,13 +219,15 @@ def _lane_operation(function=None, *, effect_aware=False, requires_active=True):
             raise GitRefusal("lane_runner_required")
         if "effect_fds" in kwargs and not effect_aware:
             raise GitRefusal("effect_runner_refused")
+        ambient = exc_info()[1]
         try:
             effect_fds = kwargs.get("effect_fds") if effect_aware else None
             runner = store._lane if store._temp is not None and effect_fds is None else gitsafe.lane_runner(
                 store.repo, store.scratch, effect_fds=effect_fds, worktree_root=store.repo)
             return function(store, *args, _runner=runner, **kwargs)
         except AegisError as exc:
-            raise GitRefusal(_error_code(exc), next_action=getattr(exc, "next_action", None)) from None
+            raise GitRefusal(_error_code(exc), next_action=getattr(exc, "next_action", None),
+                             **team_git_snapshot.failure_cause(exc, ambient)) from None
     return wrapped
 
 
@@ -211,9 +271,9 @@ class GitStore:
             self.env = _runner.environment()
             self._run(["read-tree", "--empty"])
             return self
-        except OSError:
+        except OSError as exc:
             self.__exit__(None, None, None)
-            raise GitRefusal("git_failed") from None
+            raise GitRefusal("git_failed", errno=exc.errno) from None
         except (ValueError, RuntimeError):
             self.__exit__(None, None, None)
             raise GitRefusal("unsafe_scratch") from None
@@ -234,7 +294,7 @@ class GitStore:
         result = _runner.run(args, self.repo, stdin=stdin, _env=extra_env,
                              stdout_limit=stdout_limit, options=options, real_index=real_index)
         if result.returncode not in allowed:
-            raise GitRefusal("git_failed")
+            raise GitRefusal("git_failed", exit_status=result.returncode)
         return result
 
     @_lane_operation
@@ -246,6 +306,13 @@ class GitStore:
             raise GitRefusal("invalid_object")
         limit = MAX_OBJECT_BYTES if max_bytes is None else min(MAX_OBJECT_BYTES, max_bytes)
         return _runner.read_private_object(self.repo, oid, kind=kind, max_bytes=limit)
+
+    @_lane_operation
+    def _object_missing(self, oid: str, *, _runner=None) -> bool:
+        """Only an explicit absence from the validated metadata reader counts."""
+        _require_runner(_runner)
+        oid = validate_oid(oid)
+        return _runner.private_object_headers(self.repo, [oid])[oid] is None
 
     @_lane_operation
     def read_blob(self, tree: str, path: str, *, _runner=None) -> bytes:
@@ -268,6 +335,16 @@ class GitStore:
             raise GitRefusal("invalid_object")
         return self.object(fields[2].decode("ascii"), "blob")
 
+    @_lane_operation
+    def landing_git(self, *, _runner=None):
+        """Bind landing proof operations to this store, without a ref writer."""
+        return team_landing_registry.LandingGit(
+            self.object, lambda ref: ref_oid(self, ref), self._run,
+            lambda tip, head: _merge(self, tip, head, conflict_tree=True),
+            lambda entries: _write_snapshot(self, entries, _runner), self._snapshot_lock,
+            lambda *args: commit_tested(self, *args), object_missing=self._object_missing,
+        )
+
 
 def _require_active(store):
     if not isinstance(store, GitStore) or store._temp is None:
@@ -275,24 +352,22 @@ def _require_active(store):
 
 
 def _path_parts(raw: bytes) -> Tuple[str, ...]:
-    if len(raw) > MAX_PATH_BYTES or not raw:
-        raise GitRefusal("unsafe_path")
-    parts = raw.split(b"/")
-    if any(p in (b"", b".", b"..", b".git") or b"\0" in p
-           or (os.name == "nt" and (b"\\" in p or b":" in p)) for p in parts):
+    parts = tree_path_components(raw)
+    if parts is None:
         raise GitRefusal("unsafe_path")
     return tuple(os.fsdecode(p) for p in parts)
 
 
 def _close_descriptors(descriptors):
-    failed = False
+    failure = None
     for fd in descriptors:
         try:
             os.close(fd)
-        except OSError:
-            failed = True
-    if failed:
-        raise GitRefusal("descriptor_cleanup_failed") from None
+        except OSError as exc:
+            if failure is None or failure.errno is None:
+                failure = exc
+    if failure is not None:
+        raise GitRefusal("descriptor_cleanup_failed", errno=failure.errno) from None
 
 
 def _attribute_stamp(observed):
@@ -359,17 +434,18 @@ def _read_path(root_fd: int, raw: bytes, remaining: int, *, attribute=False, att
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise GitRefusal("worktree_changed")
         return mode, team_git_snapshot.STAT_CLEAN if clean else b"".join(chunks), before
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         if observed:
-            raise GitRefusal("conversion_unavailable" if attribute else "worktree_changed") from None
+            code = "conversion_unavailable" if attribute else "worktree_changed"
+            raise GitRefusal(code, errno=exc.errno) from None
         return None
     except OSError as exc:
         if attribute:
             if exc.errno == errno.ENOTDIR:
                 return None
-            raise GitRefusal("conversion_unavailable") from None
+            raise GitRefusal("conversion_unavailable", errno=exc.errno) from None
         code = "unsafe_path" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "path_unreadable"
-        raise GitRefusal(code) from None
+        raise GitRefusal(code, errno=exc.errno) from None
     finally:
         _close_descriptors(reversed(opened))
 
@@ -392,14 +468,15 @@ _CONFIG_QUERY = r"^core\.(autocrlf|safecrlf|filemode|symlinks|eol|trustctime|che
 
 def _conversion_run(store, argv, **kw):
     """Map conversion-observation transport failures to the stable refusal."""
+    ambient = exc_info()[1]
     try:
         return store._run(argv, **kw)
-    except OSError:
-        raise GitRefusal("conversion_unavailable") from None
+    except OSError as exc:
+        raise GitRefusal("conversion_unavailable", errno=exc.errno) from None
     except AegisError as exc:
         if _error_code(exc) not in ("git_failed", "git_timeout", "git_output_limit", "git_cleanup_failed"):
             raise
-        raise GitRefusal("conversion_unavailable") from None
+        raise GitRefusal("conversion_unavailable", **team_git_snapshot.failure_cause(exc, ambient)) from None
 
 
 def _snapshot_filters(store):
@@ -472,7 +549,7 @@ def _snapshot_attribute_candidates(root_fd, paths):
                     if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                         absent = directory
                         break
-                    raise GitRefusal("conversion_unavailable") from None
+                    raise GitRefusal("conversion_unavailable", errno=exc.errno) from None
                 opened.append(child)
                 components += (part,)
             if absent is not None:
@@ -626,8 +703,6 @@ def snapshot_tree(store: GitStore, *, _runner=None) -> str:
                              real_index=True).stdout
         tracked = store._run(["ls-files", "--stage", "--debug", "-z"],
                              real_index=True)
-        if tracked.returncode:
-            raise GitRefusal("git_failed")
         baseline = _index_records(tracked.stdout, max_paths=MAX_PATHS, max_path_bytes=MAX_PATH_BYTES,
                                   max_bytes=MAX_RESPONSE_BYTES)
         for path in baseline:
@@ -669,8 +744,8 @@ def snapshot_tree(store: GitStore, *, _runner=None) -> str:
             raise GitRefusal("conversion_unavailable")
         store._run(["read-tree", "--empty"])
         return _write_snapshot(store, entries, _runner)
-    except OSError:
-        raise GitRefusal("path_unreadable") from None
+    except OSError as exc:
+        raise GitRefusal("path_unreadable", errno=exc.errno) from None
     finally:
         try:
             if root_fd is not None:
@@ -711,10 +786,12 @@ def _check_ref(store: GitStore, ref: str) -> None:
 
 def _current(store: GitStore, ref: str, runner) -> Optional[str]:
     _require_runner(runner)
+    ambient = exc_info()[1]
     try:
         return runner.read_ref(store.repo, ref)
     except AegisError as exc:
-        raise GitRefusal(_error_code(exc, "ref_unreadable"), next_action=getattr(exc, "next_action", None)) from None
+        raise GitRefusal(_error_code(exc, "ref_unreadable"), next_action=getattr(exc, "next_action", None),
+                         **team_git_snapshot.failure_cause(exc, ambient)) from None
 
 
 @_lane_operation
@@ -727,8 +804,8 @@ def ref_oid(store: GitStore, ref: str, *, _runner=None) -> Optional[str]:
     _require_runner(_runner)
     try:
         return _current(store, ref, _runner)
-    except OSError:
-        raise GitRefusal("ref_unreadable") from None
+    except OSError as exc:
+        raise GitRefusal("ref_unreadable", errno=exc.errno) from None
 
 
 def _publish(store: GitStore, new: str, runner) -> None:
@@ -746,10 +823,10 @@ def _publish(store: GitStore, new: str, runner) -> None:
     pack = runner.run(["pack-objects", "--stdout"], store.repo, stdin=request,
                       stdout_limit=MAX_SNAPSHOT_BYTES)
     if pack.returncode:
-        raise GitRefusal("git_failed")
+        raise GitRefusal("git_failed", exit_status=pack.returncode)
     result = runner.publish(pack.stdout, shared=True)
     if result.returncode:
-        raise GitRefusal("git_failed")
+        raise GitRefusal("git_failed", exit_status=result.returncode)
 
 
 @_lane_operation(effect_aware=True)
@@ -783,67 +860,46 @@ def cas_fast_forward(store: GitStore, ref: str, expected: Optional[str], new: st
     if current == new:
         return "already"
     _publish(store, new, _runner)
+    ambient = exc_info()[1]
     try:
         status = _runner.cas(ref, new, expected)
         if status == "already":
             return "already"
     except AegisError as exc:
         code = _error_code(exc)
+        cause = team_git_snapshot.failure_cause(exc, ambient)
         if code not in UNKNOWN_OUTCOME_CODES and code not in ("git_failed", "ref_update_failed"):
-            raise GitRefusal(_error_code(exc), next_action=getattr(exc, "next_action", None)) from None
+            raise GitRefusal(code, next_action=getattr(exc, "next_action", None), **cause) from None
         if (effect_fds is not None
                 and (code in UNKNOWN_OUTCOME_CODES
                      or code == "git_failed" and getattr(exc, "process_started", None) is True)):
-            raise GitRefusal("ref_update_unknown") from None
+            raise GitRefusal("ref_update_unknown", **cause) from None
         observed = _current(store, ref, _runner)
         if observed == new:
             return "already"
         if observed != expected:
             raise GitRefusal("cas_mismatch") from None
         if code == "ref_update_failed" or (code == "git_failed" and getattr(exc, "process_started", None) is False):
-            raise GitRefusal("ref_update_failed") from None
-        raise GitRefusal("ref_update_unknown") from None
+            raise GitRefusal("ref_update_failed", **cause) from None
+        raise GitRefusal("ref_update_unknown", **cause) from None
     return "updated"
 
 
-def _merge_flags(store: GitStore) -> tuple:
-    """Version gate only; the runner owns the external-program checks."""
-    raw = store._run(["version"], stdout_limit=256).stdout
-    version = re.match(rb"git version ([0-9]{1,6})\.([0-9]{1,6})(?:\.|\s|$)", raw)
-    if version is None or tuple(map(int, version.groups())) < gitsafe.MERGE_TREE_MIN_VERSION[:2]:
-        raise GitRefusal("merge_unavailable")
-    return ()
-
-
-def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None) -> Plan:
+def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None, *, conflict_tree=False) -> Plan:
     validate_oid(tip)
     validate_oid(head)
     if base is not None:
         validate_oid(base)
-    flags = _merge_flags(store)
-    args = ["merge-tree", "--write-tree", "--name-only", "-z"]
-    if base is not None:
-        args.append("--merge-base=" + base)
-    args.extend((tip, head))
-    result = store._run(args, options=flags, allowed=(0, 1, 129))
-    if result.returncode == 129:
-        raise GitRefusal("merge_unavailable")
-    if len(result.stdout) > MAX_PATHS * (MAX_PATH_BYTES + 1):
-        raise GitRefusal("size_limit")
-    fields = result.stdout.split(b"\0")
-    if not fields:
-        raise GitRefusal("invalid_object")
-    tree = validate_oid(fields[0].decode("ascii"))
+    result = team_landing_registry.merge_tree_result(
+        store._run, tip, head, base, minimum_version=gitsafe.MERGE_TREE_MIN_VERSION,
+        response_limit=MAX_RESPONSE_BYTES)
+    oid, start = team_git_snapshot.merge_tree_oid(result.stdout)
+    tree = validate_oid(oid)
     if result.returncode == 0:
         return Plan("clean", tree)
-    paths = []
-    for path in fields[1:]:
-        if not path:
-            break
-        if len(paths) >= MAX_PATHS or len(path) > MAX_PATH_BYTES:
-            raise GitRefusal("size_limit")
-        paths.append(_display(path))
-    return Plan("conflict", conflicts=tuple(paths))
+    labels, exact = team_git_snapshot.conflict_paths(result.stdout, start, _display, MAX_PATHS, MAX_PATH_BYTES)
+    return Plan("conflict", tree if conflict_tree else None, conflicts=labels, paths=exact,
+                origin="conflict", certainty="confirmed")
 
 
 @_lane_operation
@@ -858,13 +914,7 @@ def _parents(store: GitStore, commit: str, *, records=None) -> Tuple[str, ...]:
     if records is not None and commit in records:
         return records[commit][0]
     data = store.object(commit, "commit")
-    end = data.find(b"\n\n", 0, MAX_MESSAGE_BYTES + 1)
-    if end < 0:
-        raise GitRefusal("invalid_object")
-    try:
-        parents = tuple(validate_oid(line[7:].decode("ascii")) for line in data[:end].splitlines() if line.startswith(b"parent "))
-    except UnicodeError:
-        raise GitRefusal("invalid_object") from None
+    _, parents, end = team_git_snapshot.parse_commit_header(data, len(commit), scan_limit=MAX_MESSAGE_BYTES + 1)
     if records is not None:
         # Keep only bounded message bytes; refusal remains after the merge/conflict.
         limit = MAX_MESSAGE_BYTES - len("\n\n(cherry picked from commit " + commit + ")\n")

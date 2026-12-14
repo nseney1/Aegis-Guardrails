@@ -10,6 +10,7 @@ Tokens are assembled at run time so push protection never sees a literal.
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import json
 import os
@@ -33,6 +34,7 @@ from tests.helpers_reviewed_sources import (
 )
 
 from aegis_cli.hooks.redaction import redact_secrets
+from aegis_core.redaction import redact_command_secrets
 from aegis_core import insights as insight_module
 from aegis_core.gitsafe_policy import LOCAL_ENV
 from aegis_core.insights import redact_insight_text
@@ -46,9 +48,9 @@ REPO = Path(real_path(__file__)).parents[3]
 REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_cli/check.py",
     "aegis_cli/doctor_git_report.py",
-    "aegis_cli/formatters/text.py",
     "aegis_cli/hooks/redaction.py",
     "aegis_cli/language_capabilities.py",
+    "aegis_cli/manager_adjudication.py",
     "aegis_cli/status.py",
     "aegis_cli/team.py",
     "aegis_cli/ui/theme.py",
@@ -61,7 +63,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_core/insights/__init__.py",
     "aegis_core/insights/capture.py",
     "aegis_core/insights/review.py",
-    "aegis_core/merge_queue.py",
+    "aegis_core/merge_queue_model.py",
     "aegis_core/model_select.py",
     "aegis_core/pathlookup_gitcache.py",
     "aegis_core/proposals/model.py",
@@ -69,13 +71,19 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_core/team_board.py",
     "aegis_core/team_claims.py",
     "aegis_core/team_custody_checks.py",
+    "aegis_core/team_gate.py",
     "aegis_core/team_git.py",
     "aegis_core/team_jobs_recipes.py",
-    "aegis_core/team_mailbox_primitives.py",
+    "aegis_core/team_land_plan.py",
+    "aegis_core/team_mailbox_refusals.py",
     "aegis_core/team_paths.py",
+    "aegis_core/team_lane.py",
+    "aegis_core/team_lane_brief.py",
+    "aegis_core/team_landing_runs.py",
     "aegis_core/team_profile_display.py",
     "aegis_core/team_qualify.py",
     "aegis_core/team_queue.py",
+    "aegis_core/team_review_copy.py",
     "aegis_core/team_session_wake.py",
     "aegis_core/team_supervisor.py",
     "aegis_core/team_supervisor_observe.py",
@@ -98,6 +106,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "tests/unit/core/test_primitives.py",
     "tests/unit/core/test_proposals_store.py",
     "tests/unit/core/test_redaction.py",
+    "tests/unit/core/test_team_gate.py",
     "tests/unit/core/test_team_queue.py",
     "tests/unit/verification/test_redaction_parity.py",
     "tests/unit/verification/test_scanners.py",
@@ -1401,6 +1410,42 @@ def test_a_line_with_two_secrets_loses_both():
     assert _scan(line) == [("aws-access-key-id", "gate", snippet), ("github-pat", "gate", snippet)]
 
 
+def test_hook_redaction_withholds_a_candidate_at_an_incomplete_control_boundary():
+    from aegis_core.redaction import MAX_LINE_LENGTH
+
+    key = _samples()["aws-access-key-id"]
+    command = f"echo {key[:8]}\x1b[" + "7" * (MAX_LINE_LENGTH + 1) + f"m{key[8:]} --after"
+
+    assert redact_secrets(command) == "echo ..."
+
+
+@pytest.mark.parametrize("suffix", ["", "\x1b[0m"], ids=["plain-suffix", "control-suffix"])
+def test_hook_redaction_keeps_its_assignment_mask_when_repeated(suffix: str):
+    key = _samples()["aws-access-key-id"]
+    command = f"echo token={key[:4]}\r{key[4:]} --after{suffix}"
+
+    masked = redact_secrets(command)
+
+    assert redact_secrets(masked) == masked
+    # ROUND-1g ruling: stored text ends at the first ESC, and "after" at that cut is withheld by the existing marker.
+    if suffix:
+        assert masked == "echo token=REDACTED --..."
+        assert "\x1b" not in masked
+    else:
+        assert masked == "echo token=REDACTED --after"
+
+
+def test_core_and_gate_sinks_differ_on_the_same_c1_command():
+    """ROUND-1h: whole-field replacement keeps the field; the gate cuts at the first C1."""
+    prefix = "AK" + "IA"
+    token = _samples()["github-pat"]
+    command = f"echo {prefix}\x80{token} --after"
+
+    assert redact_command_secrets(command) == f"echo {prefix}\x80ghp_REDACTED --after"
+    assert redact_secrets(command) == "echo ..."
+    assert token not in redact_secrets(command)
+
+
 # ── One definition, at L0 ─────────────────────────────────────────────────────
 
 def test_redaction_is_one_definition_at_l0():
@@ -1435,6 +1480,74 @@ def test_redaction_is_one_definition_at_l0():
     assert all(hasattr(redaction, name) for name in redaction.__all__)
     assert hook_redaction.SECRET_REPLACEMENTS is redaction.SECRET_REPLACEMENTS
     assert insights.redact_insight_text is redaction.redact_insight_text
+
+
+def test_ordered_credential_projections_match_pre_family_bytes():
+    from aegis_cli import hooks
+    from aegis_core import redaction_patterns as patterns
+
+    # Pattern source, numeric flags and replacement bytes at b86d10e5, in row order.
+    pre_family = {
+        "SECRET_REDACTIONS": (tuple, "162a11f47cc950c20fd8fc5f6d02595fd40b006687e5e75c8d9b284e8c0decd0"),
+        "SECRET_REPLACEMENTS": (list, "56cf9b40db65b51d95d2d9e998fda1b3f6e95786df9fe3b7088619736e701178"),
+        "TEXT_REDACTIONS": (tuple, "c73415fd5dfb9a80a026daba0ba0266c1338fcb959ab53281bc3a6cf6d7f7927"),
+        "TOKEN_REDACTIONS": (tuple, "8329a43ddf16a8fa09c690618bda9b152b537e2be533d73ad95bfb3a06544b81"),
+        "PII_REDACTIONS": (tuple, "a76d001a8458667ca8b9ab1235102eee725e49f43fc3bd62f183ec1e1137229a"),
+    }
+    for name, (container, digest) in pre_family.items():
+        projection = getattr(patterns, name)
+        assert type(projection) is container
+        assert all(type(row) is tuple for row in projection)
+        rows = [(pattern.pattern, int(pattern.flags), *values) for pattern, *values in projection]
+        baseline_bytes = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        assert hashlib.sha256(baseline_bytes).hexdigest() == digest, name
+
+    assert hooks.SECRET_REPLACEMENTS is patterns.SECRET_REPLACEMENTS
+    for family_row, triple, hook, text in zip(patterns.CREDENTIAL_RULES, patterns.SECRET_REDACTIONS,
+                                              patterns.SECRET_REPLACEMENTS, patterns.TEXT_REDACTIONS):
+        assert family_row[1] is triple[0] is hook[0] is text[0]
+    bearer, = [pattern for family, pattern, _, _ in patterns.CREDENTIAL_RULES
+               if family is patterns.CredentialFamily.BEARER]
+    assert any(pattern is bearer and text == "Bearer [REDACTED]" for pattern, text in patterns.TOKEN_REDACTIONS)
+    assert any(pattern is patterns.URL_USERINFO_RE for pattern, _, _ in patterns.SECRET_REDACTIONS)
+
+
+def test_credential_rule_construction_refuses_invalid_assignments_and_allows_retry():
+    from concurrent.futures import ThreadPoolExecutor
+    from aegis_core import redaction_patterns as patterns
+
+    family = patterns.CredentialFamily
+    rows = tuple((member, member.name, "hook", "text") for member in family)
+    bad_rows = (
+        (rows[1:], "missing_credential_family"),
+        ((*rows, ("SYNTHETIC", "example", "hook", "text")), "unknown_credential_family"),
+        ((*rows, ((family.TOKEN, family.BEARER), "example", "hook", "text")), "unknown_credential_family"),
+        ((*rows, rows[0]), "duplicate_credential_pattern"),
+        ((*rows, (family.TOKEN, family.PEM.name, "hook", "text")), "duplicate_credential_pattern"),
+    )
+
+    def refuse_then_retry(case):
+        invalid, reason = case
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            patterns._build_credential_rules(invalid)
+        return tuple(member for member, _, _, _ in patterns._build_credential_rules(rows))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(refuse_then_retry, bad_rows)) == [tuple(family)] * len(bad_rows)
+
+
+def test_hook_bytes_preserve_family_order_and_display_only_scheme():
+    cases = (
+        ("-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC\n-----END " + "PRIVATE KEY-----", "[REDACTED_PEM]"),
+        ("https://user:SYNTHETIC@example.test", "https://user:[REDACTED]@example.test"),
+        ("ghp_" + "A" * 20, "ghp_REDACTED"),
+        ("Authorization: Bearer " + "A" * 20, "Authorization: REDACTED REDACTED"),
+        ("password=SYNTHETIC", "password=REDACTED"),
+        ("the password is SYNTHETIC", "the password is REDACTED"),
+        ("Basic SYNTHETIC", "Basic SYNTHETIC"),
+    )
+    for raw, expected in cases:
+        assert redact_secrets(f"deploy {raw} --next").encode() == f"deploy {expected} --next".encode()
 
 
 def test_scanners_defines_no_redaction_table_and_no_redactor():

@@ -1,7 +1,9 @@
 """Pure isolation contracts: caller-owned observations, no filesystem probes."""
 import copy
+import dataclasses
 import errno
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,7 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import hosts
+from aegis_core import hosts, team_host_registry, team_isolation
+from tests.helpers_isolation_catalogue import catalogue_config_parts
 
 
 IMAGE = "localhost/aegis-teams@sha256:" + "a" * 64
@@ -31,9 +34,24 @@ def verifier():
     return importlib.import_module("aegis_core.team_isolation_verify")
 
 
-def facts(*paths):
-    """Model descriptor observations, including a second unchanged metadata sample."""
-    from pathlib import PurePosixPath
+def _catalogue_names(rows):
+    """Keep normalized top-level roots in their original case."""
+    return {parts[0] for parts in catalogue_config_parts(rows, "/owner")}
+
+
+def _non_teams_host(config_paths):
+    """Copy of a catalogue host outside the Teams registry, with injected paths."""
+    source = next(row for row in hosts.HOSTS if row.id not in team_host_registry.TEAM_HOSTS)
+    return dataclasses.replace(source, config_paths=config_paths)
+
+
+def _observation_names(catalogue):
+    minimum = {".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials", ".local"}
+    exact = _catalogue_names(hosts.HOSTS if catalogue is None else catalogue)
+    return minimum | exact | {name.casefold() for name in exact}
+
+
+def _facts(paths, names):
     result = {}
     for path in paths:
         value = PurePosixPath(path)
@@ -43,12 +61,15 @@ def facts(*paths):
             record = dict(device=1, inode=len(result) + 1, uid=1000, gid=1000,
                           mode=stat.S_IFDIR | 0o700, acl=None)
             result[str(part)] = dict(record, after=copy.deepcopy(record))
-    names = {".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials", ".local"}
-    names.update(p[2:].split("/")[0].casefold() for host in hosts.HOSTS for p in host.config_paths if p.startswith("~/"))
     owner = next((path for path in paths if path.endswith("/home") or path == "/owner"), "/owner")
     for name in names:
         result.setdefault(owner + "/" + name, None)
     return result
+
+
+def facts(*paths, catalogue=None):
+    """Model descriptor observations, including a second unchanged metadata sample."""
+    return _facts(paths, _observation_names(catalogue))
 
 
 def plan(core, **changes):
@@ -359,10 +380,9 @@ def test_malformed_field_shapes_use_the_public_refusal_contract(core, verifier):
                 refused_or_mismatched(invalid, wanted)
 
 
-def round2_facts(homes, *extra):
-    observed = facts("/work/run", "/work/project", "/source", "/venv", *homes.values(), *extra)
-    names = {".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials", ".local"}
-    names.update(p[2:].split("/")[0].casefold() for host in hosts.HOSTS for p in host.config_paths if p.startswith("~/"))
+def round2_facts(homes, *extra, catalogue=None):
+    names = _observation_names(catalogue)
+    observed = _facts(("/work/run", "/work/project", "/source", "/venv", *homes.values(), *extra), names)
     for home in homes.values():
         for name in names:
             observed.setdefault(home + "/" + name, None)
@@ -904,6 +924,236 @@ def test_deep_mount_alias_lookups_are_linear_per_pair(core, verifier, monkeypatc
     assert counts and sum(counts) <= len(counts) * 4 * 129
 
 
+@pytest.mark.parametrize("other_device", [False, True], ids=["unique-inodes", "different-devices"])
+def test_verify_skips_mixed_access_alias_comparisons_for_distinct_identities(
+        core, verifier, monkeypatch, other_device):
+    depth = "/" + "/".join(["branch"] * 40)
+    left, right, secret = "/left" + depth, "/right" + depth, "/owner/.ssh"
+    context = verification_context()
+    observed = facts(left, right, "/owner", secret)
+    if other_device:
+        observed[right].update(device=2, inode=observed[left]["inode"])
+        observed[right]["after"].update(device=2, inode=observed[left]["inode"])
+    context["observed"] = observed
+    wanted = round2_expected(verifier, context["owner_homes"], observed, [
+        dict(source=left, destination=left, rw=True),
+        dict(source=right, destination=right, rw=False),
+    ])
+    actual = inspected(core, verifier, wanted)
+    original, compared = core.aliases_overlap, []
+
+    def record_overlap(first, second, identities):
+        compared.append((str(first), str(second)))
+        return original(first, second, identities)
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts.aliases_overlap", record_overlap)
+    assert verifier.verify(actual, wanted, **context) == []
+    assert compared == [(left, secret), (right, secret)]
+
+
+@pytest.mark.parametrize("same_access", [True, False, None], ids=["writable", "read-only", "protected"])
+def test_verify_skips_alias_pairs_when_repeats_cannot_cross_access(core, verifier, monkeypatch, same_access):
+    left, twin, right = "/common/left", "/common/twin", "/common/right"
+    secret, other_secret = "/owner/.ssh", "/owner/.gnupg"
+    observed = facts(left, twin, right, "/owner", secret, other_secret)
+    if same_access is None:
+        original, duplicate = secret, other_secret
+    else:
+        original, duplicate = left, twin
+    observed[duplicate]["inode"] = observed[duplicate]["after"]["inode"] = observed[original]["inode"]
+    writable = same_access is not False
+    rows = [dict(source=path, destination=path, rw=rw)
+            for path, rw in ((left, writable), (right, not writable), (twin, writable))]
+    context = dict(verification_context(), observed=observed)
+    wanted = round2_expected(verifier, context["owner_homes"], observed, rows)
+    actual = inspected(core, verifier, wanted)
+    compare, compared = core.aliases_overlap, []
+
+    def record_overlap(first, second, identities):
+        compared.append((str(first), str(second)))
+        return compare(first, second, identities)
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts.aliases_overlap", record_overlap)
+    assert verifier.verify(actual, wanted, **context) == []
+    assert compared == [(row["source"], root) for row in rows for root in (other_secret, secret)]
+
+
+@pytest.mark.parametrize("overlaps", [False, True], ids=["disjoint", "overlapping"])
+def test_deep_cross_access_alias_compares_suffixes_within_budget(core, verifier, monkeypatch, overlaps):
+    depth = "/d" * 124
+    left = "/left" + depth + "/branch/child"
+    right = "/right" + depth + ("/branch" if overlaps else "/sibling")
+    distinct = facts(left, right, "/owner")
+    context = verification_context()
+    homes = context["owner_homes"]
+    rows = [dict(source=path, destination=path, rw=rw) for path, rw in ((left, True), (right, False))]
+    wanted = round2_expected(verifier, homes, distinct, rows)
+    actual = inspected(core, verifier, wanted)
+    compare, lookups = core.inside_alias, []
+    sources = {PurePosixPath(left), PurePosixPath(right)}
+
+    def counted(child, parent, identities):
+        if {child, parent} != sources:
+            return compare(child, parent, identities)
+        count = [0]
+        budget = len(child.parts) + len(parent.parts)
+
+        def lookup(key):
+            count[0] += 1
+            assert count[0] <= budget, "deep mount pair exceeded its ancestor identity lookup budget"
+            return identities.get(key)
+
+        result = compare(child, parent, SimpleNamespace(get=lookup))
+        lookups.append(count[0])
+        return result
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts.inside_alias", counted)
+
+    def verify_snapshot(observed):
+        return verifier.verify(actual, wanted, **dict(context, observed=observed))
+
+    changed = copy.deepcopy(distinct)
+    changed["/right"]["after"]["inode"] = changed["/left"]["inode"]
+    aliased = copy.deepcopy(changed)
+    aliased["/right"]["inode"] = aliased["/left"]["inode"]
+    assert verify_snapshot(distinct) == []
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$"):
+        verify_snapshot(changed)
+    assert lookups == []
+    errors = ["mounts"] if overlaps else []
+    assert verify_snapshot(aliased) == errors
+    assert len(lookups) == (1 if overlaps else 2)
+    assert all(count >= len(sources_path.parts) for count in lookups for sources_path in sources)
+    assert _refusal(core, aliased, homes, rows) == ("mount_overlap" if overlaps else "accepted")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(verify_snapshot, [distinct, aliased] * 2, timeout=10)) == [[], errors] * 2
+    assert verify_snapshot(distinct) == []
+
+
+@pytest.mark.parametrize("missing_tail", [False, True], ids=["mount-roots", "above-missing-tail"])
+def test_verify_rechecks_mixed_access_aliases_on_retry_and_in_parallel(core, verifier, missing_tail):
+    suffix = "/missing/nested" if missing_tail else ""
+    left, right = "/left" + suffix, "/right" + suffix
+    distinct = facts(left, right, "/owner")
+    if missing_tail:
+        for base, leaf in (("/left", left), ("/right", right)):
+            distinct[base + "/missing"] = None
+            del distinct[leaf]
+    context = verification_context()
+    wanted = round2_expected(verifier, context["owner_homes"], distinct, [
+        dict(source=left, destination=left, rw=True),
+        dict(source=right, destination=right, rw=False),
+    ])
+    actual = inspected(core, verifier, wanted)
+
+    def verify_snapshot(observed):
+        return verifier.verify(actual, wanted, **dict(context, observed=observed))
+
+    assert verify_snapshot(distinct) == []
+    changed = copy.deepcopy(distinct)
+    changed["/right"]["after"]["inode"] = changed["/left"]["inode"]
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$"):
+        verify_snapshot(changed)
+    aliased = copy.deepcopy(changed)
+    aliased["/right"]["inode"] = aliased["/left"]["inode"]
+    assert verify_snapshot(aliased) == ["mounts"]
+    assert _refusal(core, aliased, context["owner_homes"], wanted["mounts"]) == "mount_overlap"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(verify_snapshot, [distinct, aliased, distinct, aliased], timeout=10))
+    assert results == [[], ["mounts"], [], ["mounts"]]
+    assert verify_snapshot(distinct) == []
+
+
+def test_verify_compares_only_distinct_mount_alias_candidates(core, verifier, monkeypatch):
+    alpha, beta, gamma, delta = "/shared/alpha", "/shared/beta", "/shared/gamma", "/other/delta"
+    left_a, left_b = alpha + "/mid/write-a", beta + "/mid/write-b"
+    right_a, right_b = gamma + "/mid/read-a", delta + "/mid/read-b"
+    secret = "/owner/.ssh"
+    distinct = facts(left_a, left_b, right_a, right_b, "/owner", secret)
+    rows = [dict(source=path, destination=path, rw=rw)
+            for path, rw in ((left_a, True), (left_b, True), (right_a, False), (right_b, False))]
+    context = verification_context()
+    homes = context["owner_homes"]
+    wanted = round2_expected(verifier, homes, distinct, rows)
+    actual = inspected(core, verifier, wanted)
+
+    def snapshot(*aliases, missing=()):
+        observed = copy.deepcopy(distinct)
+        for source, target in aliases:
+            observed[target]["inode"] = observed[target]["after"]["inode"] = observed[source]["inode"]
+        for path in missing:
+            observed[path] = None
+        return observed
+
+    def verify_snapshot(observed):
+        return verifier.verify(actual, wanted, **dict(context, observed=observed))
+
+    sparse = snapshot((alpha, gamma), (alpha + "/mid", gamma + "/mid"))
+    shared = snapshot(("/shared", "/other"))
+    repeated = snapshot(("/shared", alpha), ("/shared", alpha + "/mid"))
+    dense = snapshot((alpha, beta), (alpha, gamma), (alpha, delta))
+    absent = snapshot((left_a, gamma + "/mid"), missing=(right_a,))
+    protected = snapshot((secret, left_a))
+
+    assert _refusal(core, absent, homes, rows) == "mount_overlap"
+    assert _refusal(core, protected, homes, rows) == "unsafe_mount"
+    lexical = rows + [dict(source="/shared", destination="/shared", rw=False)]
+    assert _refusal(core, sparse, homes, lexical) == "mount_overlap"
+    changed = copy.deepcopy(sparse)
+    changed[gamma]["after"]["inode"] = distinct[gamma]["inode"]
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$"):
+        verify_snapshot(changed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(verify_snapshot, [sparse, absent, dense, protected] * 2,
+                             timeout=10)) == [[], ["mounts"], [], ["mounts"]] * 2
+    assert verify_snapshot(distinct) == []
+
+    compared = []
+    compare = core.aliases_overlap
+
+    def record_overlap(first, second, identities):
+        compared.append((str(first), str(second)))
+        return compare(first, second, identities)
+
+    mount_order = sorted((left_a, left_b, right_a, right_b))
+    protected_checks = [(path, secret) for path in mount_order]
+    monkeypatch.setattr("aegis_core.team_isolation_mounts.aliases_overlap", record_overlap)
+    for observed, pairs in (
+        (distinct, []),
+        (sparse, [(left_a, right_a)]),
+        (shared, [(left_a, right_b), (left_b, right_b)]),
+        (repeated, [(left_a, right_a)]),
+        (dense, [(left, right) for left in (left_a, left_b) for right in (right_b, right_a)]),
+    ):
+        assert verify_snapshot(observed) == []
+        assert compared == protected_checks + pairs
+        compared.clear()
+    assert verify_snapshot(absent) == ["mounts"]
+    assert compared == protected_checks + [(left_a, right_a)]
+
+
+def test_direct_and_verify_keep_mount_and_home_error_precedence(core, verifier):
+    wanted = expected(core, verifier)
+    actual = inspected(core, verifier, wanted)
+    wanted["mounts"].append(dict(wanted["mounts"][0]))
+    context = verification_context()
+    observed, homes = context["observed"], context["owner_homes"]
+    credential = observed.pop("/owner/.ssh")
+    invalid_homes = dict(homes, password="")
+
+    assert _refusal(core, observed, invalid_homes, wanted["mounts"]) == "owner_homes"
+    with pytest.raises(core.IsolationRefusal, match="^owner_homes$"):
+        verifier.verify(actual, wanted, **dict(context, owner_homes=invalid_homes))
+    assert _refusal(core, observed, homes, wanted["mounts"]) == "mount_rows"
+    with pytest.raises(core.IsolationRefusal, match="^mount_metadata$"):
+        verifier.verify(actual, wanted, **context)
+    observed["/owner/.ssh"] = credential
+    assert verifier.verify(actual, wanted, **context) == ["mounts"]
+    wanted["mounts"].pop()
+    assert _validate(core, observed, homes, wanted["mounts"]) == wanted["mounts"]
+    assert verifier.verify(actual, wanted, **context) == []
+
+
 @pytest.mark.parametrize("changes", [{"project": "/source"}, {"source": "/work/project"},
                                     {"live_checkouts": ["/work/project"]}],
                          ids=["project-is-source", "source-is-project", "live-is-project"])
@@ -916,3 +1166,508 @@ def test_direct_duplicate_same_access_rows_keep_their_refusal(core):
     row = dict(source="/source", destination="/source", rw=False)
     with pytest.raises(core.IsolationRefusal, match="^mount_rows$"):
         core.mount_rows([row, dict(row)])
+
+
+def test_verify_uses_new_registry_owner_folder_for_expected_mounts(core, verifier):
+    context = verification_context()
+    registry = {**TABLE, "fixture": {"home": {"variable": "FIXTURE_STATE", "run_folder": "fixture-state",
+                                             "owner_folder": ".fixturestate"}}}
+    credential = "/owner/.fixturestate"
+    observed = facts("/work/run", "/work/project", "/source", "/venv", "/owner", credential)
+    context.update(host_table=registry, observed=observed)
+    image = [{"Id": "sha256:" + "b" * 64, "RepoDigests": [IMAGE], "Config": {"Env": []}}]
+    options = dict(run="/work/run", image_inspect=image, cpu_count=4, platform="linux", uid=1000, gid=1000)
+    wanted = verifier.expected_plan(ISOLATION, mounts=plan(core), **options, **context)
+    forbidden = [dict(source=credential, destination=credential, rw=False)]
+    with pytest.raises(core.IsolationRefusal, match="^unsafe_mount$"):
+        verifier.expected_plan(ISOLATION, mounts=forbidden, **options, **context)
+    assert verifier.verify({}, dict(wanted, mounts=forbidden), **context) == ["mounts"]
+
+
+@pytest.mark.parametrize("rw", [False, True], ids=["read-only", "writable"])
+@pytest.mark.parametrize("root", [
+    ".aws", ".claude", ".claude.json", ".codeium", ".codex", ".config", ".copilot", ".cursor",
+    ".docker", ".gemini", ".git-credentials", ".gnupg", ".kiro", ".kube", ".local", ".netrc", ".ssh",
+])
+def test_baseline_credential_roots_apply_without_registry_owner_folders(core, verifier, root, rw):
+    # TABLE intentionally omits owner_folder. The host catalogue supplies only the test oracle.
+    path = "/owner/" + root
+    observed = facts("/work/run", "/work/project", "/source", "/venv", "/owner", path)
+    if root in (".claude.json", ".git-credentials", ".netrc"):
+        observed[path]["mode"] = observed[path]["after"]["mode"] = stat.S_IFREG | 0o600
+    context = dict(home="/owner", owner_homes=verification_context()["owner_homes"],
+                   observed=observed, owner_uid=1000)
+    protected_names = core.host_policy(TABLE).protected_names
+    rows = [dict(source=path, destination=path, rw=rw)]
+    changes = {"project" if rw else "source": path}
+    with pytest.raises(core.IsolationRefusal, match="^unsafe_mount$"):
+        plan(core, protected_names=protected_names, **context, **changes)
+    with pytest.raises(core.IsolationRefusal, match="^unsafe_mount$"):
+        team_isolation.create_argv(ISOLATION, run="/work/run", mounts=rows, host_table=TABLE,
+                                   cpu_count=4, platform="linux", uid=1000, gid=1000, **context)
+    image = [{"Id": "sha256:" + "b" * 64, "RepoDigests": [IMAGE], "Config": {"Env": []}}]
+    options = dict(run="/work/run", image_inspect=image, cpu_count=4, platform="linux", uid=1000, gid=1000)
+    with pytest.raises(core.IsolationRefusal, match="^unsafe_mount$"):
+        verifier.expected_plan(ISOLATION, mounts=rows, host_table=TABLE, **options, **context)
+    wanted = verifier.expected_plan(ISOLATION, mounts=plan(core), host_table=TABLE, **options, **context)
+    actual = inspected(core, verifier, wanted)
+    assert verifier.verify(actual, dict(wanted, mounts=rows), host_table=TABLE, **context) == ["mounts"]
+    assert verifier.verify(actual, wanted, host_table=TABLE, **context) == []
+
+
+@pytest.mark.parametrize("mode", ["missing-root", "missing-observation", "invalid-name"])
+def test_incomplete_credential_metadata_refuses_mount_planning(core, mode):
+    names = core.secret_names()
+    observed = facts("/work/run", "/work/project", "/source", "/venv", "/owner")
+    if mode == "missing-root":
+        names = names - {".ssh"}
+    elif mode == "missing-observation":
+        del observed["/owner/.kiro"]
+    else:
+        names = names | {"../invalid"}
+    with pytest.raises(core.IsolationRefusal, match="^mount_metadata$"):
+        plan(core, protected_names=names, observed=observed)
+    assert plan(core)
+
+
+def _count_qualification(core, monkeypatch):
+    """Count uncached metadata reads, protected-root builds and resolutions."""
+    calls = {"metadata": 0, "roots": 0}
+    resolved = []
+    read = core._read_metadata
+
+    def count_read(*args, **kwargs):
+        calls["metadata"] += 1
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts._read_metadata", count_read)
+    roots = core._protected_roots
+
+    def count_roots(*args, **kwargs):
+        calls["roots"] += 1
+        return roots(*args, **kwargs)
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts._protected_roots", count_roots)
+    resolve = core._resolved_path
+
+    def count_resolve(path, *args, **kwargs):
+        resolved.append(str(path))
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr("aegis_core.team_isolation_mounts._resolved_path", count_resolve)
+    return calls, resolved
+
+
+def test_verify_reuses_qualified_metadata_and_protected_roots(core, verifier, monkeypatch):
+    # Build the fixture before installing counters so only one verify is measured.
+    wanted = expected(core, verifier)
+    actual = inspected(core, verifier, wanted)
+    calls, resolved = _count_qualification(core, monkeypatch)
+    assert verifier.verify(actual, wanted, **verification_context()) == []
+    # One operation qualifies each distinct metadata key once and walks roots once.
+    assert calls["metadata"] == 25
+    assert calls["roots"] == 1
+    assert resolved.count("/owner") == 1
+
+
+def test_equal_owner_homes_deduped_after_role_validation(core, verifier, monkeypatch):
+    wanted = expected(core, verifier)
+    calls, resolved = _count_qualification(core, monkeypatch)
+    incomplete = verification_context()
+    incomplete["owner_homes"] = {"explicit": "/owner", "ambient": "/owner", "password": ""}
+    with pytest.raises(core.IsolationRefusal, match="^owner_homes$") as error:
+        verifier.verify({}, wanted, **incomplete)
+    assert error.value.reason == "owner_homes"
+    assert resolved == []
+    assert calls["roots"] == 0
+    homes = {"explicit": "/owner", "ambient": "/alt", "password": "/owner"}
+    context = dict(host_table=TABLE, home="/owner", owner_uid=1000, owner_homes=homes,
+                   observed=round2_facts(homes))
+    result = verifier.verify({}, wanted, **context)
+    assert result[0] == "label"
+    assert "mounts" in result
+    assert resolved == ["/owner", "/alt"]
+    assert calls["roots"] == 1
+    # Public role validation still reports every role; dedupe happens after that.
+    assert core.validated_owner_homes("/owner", dict.fromkeys(
+        ("explicit", "ambient", "password"), "/owner")) == (PurePosixPath("/owner"),) * 3
+
+
+def test_absent_mounts_still_qualify_changed_observations(core, verifier):
+    wanted = expected(core, verifier)
+    del wanted["mounts"]
+    context = verification_context()
+    context["observed"]["/owner"]["after"]["inode"] += 1
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$") as error:
+        verifier.verify({}, wanted, **context)
+    assert error.value.reason == "mount_changed"
+    context["observed"]["/owner"]["after"]["inode"] -= 1
+    # A missing mounts field is an expected-record error once the context qualifies.
+    assert verifier.verify({}, wanted, **context) == ["mounts"]
+
+
+def test_mount_row_refusal_precedes_root_qualification(core):
+    observed = facts("/work/run", "/work/project", "/source", "/venv", "/owner")
+    del observed["/owner/.ssh"]
+    duplicate = dict(source="/work/run", destination="/work/run", rw=True)
+    with pytest.raises(core.IsolationRefusal, match="^mount_rows$") as error:
+        core.validate_mounts([duplicate, dict(duplicate)], home="/owner", observed=observed,
+                             owner_uid=1000,
+                             owner_homes=dict.fromkeys(("explicit", "ambient", "password"), "/owner"))
+    assert error.value.reason == "mount_rows"
+    with pytest.raises(core.IsolationRefusal, match="^mount_metadata$"):
+        core.validate_mounts([duplicate], home="/owner", observed=observed, owner_uid=1000,
+                             owner_homes=dict.fromkeys(("explicit", "ambient", "password"), "/owner"))
+
+
+def _secret_chain(observed, start, prefix, length, final):
+    links = [start] + ["/links/%s%d" % (prefix, index) for index in range(length - 1)]
+    for link, target in zip(links, links[1:] + [final]):
+        observed_link(observed, link, target)
+
+
+def test_reused_context_keeps_per_resolution_link_budgets(core, verifier):
+    homes = dict.fromkeys(("explicit", "ambient", "password"), "/owner")
+    observed = round2_facts(homes, "/vault/ssh", "/vault/gpg", "/links")
+    _secret_chain(observed, "/owner/.ssh", "s", 40, "/vault/ssh")
+    _secret_chain(observed, "/owner/.gnupg", "g", 40, "/vault/gpg")
+    # Two 40-follow resolutions in one operation must not share a budget.
+    assert round3_surface(core, verifier, "verify", homes, observed) == []
+    longer = round2_facts(homes, "/vault/ssh", "/links")
+    _secret_chain(longer, "/owner/.ssh", "t", 41, "/vault/ssh")
+    with pytest.raises(core.IsolationRefusal, match="^mount_metadata$") as error:
+        round3_surface(core, verifier, "verify", homes, longer)
+    assert error.value.reason == "mount_metadata"
+    assert round3_surface(core, verifier, "verify", homes, observed) == []
+
+
+def test_qualified_context_does_not_persist_across_operations(core, verifier):
+    wanted = expected(core, verifier)
+    actual = inspected(core, verifier, wanted)
+    context = verification_context()
+    assert verifier.verify(actual, wanted, **context) == []
+    context["observed"]["/source"]["after"]["inode"] += 1
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$") as error:
+        verifier.verify(actual, wanted, **context)
+    assert error.value.reason == "mount_changed"
+    context["observed"]["/source"]["after"]["inode"] -= 1
+    assert verifier.verify(actual, wanted, **context) == []
+
+    def attempt(token):
+        snapshot = verification_context()
+        if token == "bad":
+            snapshot["observed"]["/owner"]["after"]["inode"] += 1
+            try:
+                verifier.verify(actual, wanted, **snapshot)
+            except core.IsolationRefusal as refusal:
+                return refusal.reason
+        return verifier.verify(actual, wanted, **snapshot)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(attempt, ["ok", "bad", "ok", "bad"], timeout=10))
+    assert results == [[], "mount_changed", [], "mount_changed"]
+
+
+def _boundary_fixture(core):
+    """Group-writable /work plus a credential symlink whose target is mountable."""
+    homes = dict.fromkeys(("explicit", "ambient", "password"), "/owner")
+    observed = facts("/work/run", "/work/project", "/source", "/venv", "/owner", "/vault")
+    observed["/work"]["gid"] = observed["/work"]["after"]["gid"] = 2000
+    observed["/work"]["mode"] = observed["/work"]["after"]["mode"] = stat.S_IFDIR | 0o770
+    observed_link(observed, "/owner/.fixturestate", "/vault")
+    rows = [dict(source="/vault", destination="/vault", rw=False),
+            dict(source="/work/project", destination="/work/project", rw=True)]
+    return homes, observed, rows, core.secret_names()
+
+
+def _validate(core, observed, homes, rows, **extra):
+    kwargs = dict(home="/owner", observed=observed, owner_uid=1000, owner_homes=homes,
+                  private_gids=(2000,))
+    kwargs.update(extra)
+    return core.validate_mounts(rows, **kwargs)
+
+
+def _refusal(core, observed, homes, rows, **extra):
+    try:
+        _validate(core, observed, homes, rows, **extra)
+    except core.IsolationRefusal as refusal:
+        return refusal.reason
+    return "accepted"
+
+
+def test_exported_mount_entry_points_validate_fresh(core):
+    """Exported mount functions neither accept nor return an operation cache."""
+    entry_points = (
+        core.require, core.bounded_value, core.load_document, core.container_supported, core.engine,
+        core.image, core.cpus_limit, core.memory_bytes, core.pids_limit, core.read_isolation,
+        core.load_isolation, core.absolute_path, core.inside, core.system_mount, core.mount_rows,
+        core.host_policy, core.home_folders, core.container_env, core.metadata, core.foreign_write,
+        core.aliases_overlap, core.secret_names, core.credential_names, core.inside_alias,
+        core.link_target, core.resolved_path, core.path_identities, core.validated_owner_homes,
+        core.protected_roots, core.validate_mounts, core.assess_expected_mounts, core.mount_plan)
+    exported_functions = {name for name in core.__all__ if name[:1].islower()}
+    assert exported_functions == {fn.__name__ for fn in entry_points}
+    for fn in entry_points:
+        params = inspect.signature(fn).parameters
+        assert "qualified" not in params, fn.__name__
+        assert "context" not in params, fn.__name__
+    try:
+        core.mount_operation_context
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("mount_operation_context is still callable")
+    homes, observed, rows, _names = _boundary_fixture(core)
+    with pytest.raises(TypeError):
+        core.validate_mounts(rows, context=object(), home="/owner", observed=observed,
+                             owner_uid=1000, owner_homes=homes)
+    with pytest.raises(TypeError):
+        core.metadata(PurePosixPath("/owner"), observed, qualified=object())
+    with pytest.raises(TypeError):
+        core.resolved_path(PurePosixPath("/owner"), observed, qualified=object())
+    with pytest.raises(TypeError):
+        core.path_identities(PurePosixPath("/owner"), observed, {}, qualified=object())
+    with pytest.raises(TypeError):
+        core.protected_roots((PurePosixPath("/owner"),), observed, {}, qualified=object())
+    accepted = _validate(core, observed, homes, rows)
+    assert type(accepted) is list and all(type(row) is dict for row in accepted)
+    checked, structural = core.assess_expected_mounts(
+        rows, home="/owner", observed=observed, owner_uid=1000, owner_homes=homes, private_gids=(2000,))
+    assert structural is None and [row["source"] for row in checked] == ["/vault", "/work/project"]
+    duplicate = dict(source="/vault", destination="/vault", rw=False)
+    missing, code = core.assess_expected_mounts(
+        [duplicate, dict(duplicate)], home="/owner", observed=observed, owner_uid=1000, owner_homes=homes,
+        private_gids=(2000,))
+    assert missing is None and code == "mount_rows"
+    observed["/vault"]["after"]["inode"] += 1
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$") as error:
+        core.assess_expected_mounts(rows, home="/owner", observed=observed, owner_uid=1000,
+                                    owner_homes=homes, private_gids=(2000,))
+    assert error.value.reason == "mount_changed"
+    observed["/vault"]["after"]["inode"] -= 1
+
+
+def test_public_mount_boundary_rechecks_refreshed_facts_and_policy(core):
+    """A later public call enforces the facts and policy arguments of that call."""
+    homes, observed, rows, names = _boundary_fixture(core)
+    assert [row["source"] for row in _validate(core, observed, homes, rows)] == ["/vault", "/work/project"]
+    observed["/vault"]["after"]["inode"] += 1
+    fresh = copy.deepcopy(observed)
+    assert _refusal(core, observed, homes, rows) == _refusal(
+        core, fresh, homes, rows) == "mount_changed"
+    observed["/vault"]["after"]["inode"] -= 1
+    assert _validate(core, observed, homes, rows)
+    with pytest.raises(core.IsolationRefusal, match="^mount_changed$"):
+        core.metadata(PurePosixPath("/vault"), fresh)
+    fresh["/vault"]["after"]["inode"] -= 1
+    assert core.metadata(PurePosixPath("/vault"), fresh)["inode"] == fresh["/vault"]["inode"]
+    assert core.resolved_path(PurePosixPath("/vault"), fresh) == PurePosixPath("/vault")
+    assert _refusal(core, observed, homes, rows, owner_uid=1000.0) == "mount_metadata"
+    assert _refusal(core, observed, homes, rows, private_gids=(2000.0,)) == "mount_metadata"
+    assert _refusal(core, observed, homes, rows, private_gids=()) == "unsafe_mount"
+    assert _refusal(core, observed, homes, rows, home="/alt") == "owner_homes"
+    assert _refusal(core, observed, homes, rows,
+                    owner_homes=dict(homes, ambient="/alt")) == "mount_metadata"
+    assert _refusal(core, observed, homes, rows,
+                    protected_names=names | {".fixturestate"}) == "unsafe_mount"
+    owners = core.validated_owner_homes("/owner", homes)
+    roots = core.protected_roots(owners, observed, {}, protected_names=names | {".fixturestate"})
+    assert ("/vault", "secret") in [(str(path), kind) for path, kind in roots]
+    assert _validate(core, observed, homes, rows, protected_names=names)
+
+    def attempt(token):
+        snap = copy.deepcopy(observed)
+        extra = {}
+        if token == "changed":
+            snap["/vault"]["after"]["inode"] += 1
+        elif token == "float":
+            extra["owner_uid"] = 1000.0
+        elif token == "gids":
+            extra["private_gids"] = ()
+        elif token == "names":
+            extra["protected_names"] = names | {".fixturestate"}
+        elif token == "home":
+            extra["home"] = "/alt"
+        return _refusal(core, snap, homes, rows, **extra) if token != "ok" else (
+            "ok" if _validate(core, snap, homes, rows) else "rejected")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(attempt, ["ok", "changed", "float", "gids", "names", "home", "ok"],
+                                 timeout=10))
+    assert results == ["ok", "mount_changed", "mount_metadata", "unsafe_mount", "unsafe_mount",
+                       "owner_homes", "ok"]
+
+
+@pytest.mark.parametrize("config_path", ["~/.", "~/./.", "~/foo/..", "~/"])
+def test_catalogue_entry_that_is_the_home_directory_is_a_catalogue_defect(config_path):
+    """Observation setup fails a home-relative entry that normalizes to HOME."""
+    host = _non_teams_host((config_path,))
+    assert host.id not in team_host_registry.TEAM_HOSTS
+    message = "catalogue-defect: config path normalizes to the home directory"
+    with pytest.raises(AssertionError) as caught:
+        _catalogue_names((host,))
+    assert str(caught.value) == message
+    with pytest.raises(AssertionError) as observed:
+        facts("/owner", catalogue=(host,))
+    assert str(observed.value) == message
+    homes = dict.fromkeys(("explicit", "ambient", "password"), "/owner")
+    with pytest.raises(AssertionError) as recorded:
+        round2_facts(homes, catalogue=(host,))
+    assert str(recorded.value) == message
+
+
+@pytest.mark.parametrize("config_path", ["~/..", "~/../.next-host", "~/foo/../.."])
+def test_catalogue_entry_outside_home_is_a_catalogue_defect(config_path):
+    """Observation setup fails a home-relative entry that normalizes outside HOME."""
+    host = _non_teams_host((config_path,))
+    message = "catalogue-defect: config path normalizes outside the home directory"
+    with pytest.raises(AssertionError) as caught:
+        _catalogue_names((host,))
+    assert str(caught.value) == message
+    with pytest.raises(AssertionError) as observed:
+        facts("/owner", catalogue=(host,))
+    assert str(observed.value) == message
+    homes = dict.fromkeys(("explicit", "ambient", "password"), "/owner")
+    with pytest.raises(AssertionError) as recorded:
+        round2_facts(homes, catalogue=(host,))
+    assert str(recorded.value) == message
+
+
+def test_catalogue_row_shapes_in_observations():
+    """Malformed rows fail before yielding, and valid rows only add normalized roots."""
+    path = "~/other/../.next-host/config"
+    item_error = "catalogue-defect: config_paths members must be strings"
+    cases = [(path, "catalogue-defect: config_paths must be a list or tuple", ())]
+    for sequence in (list, tuple):
+        cases.extend([
+            (sequence([None, path]), item_error, ()),
+            (sequence([path, None]), item_error, ()),
+            (sequence(), None, ()),
+            (sequence(["/outside"]), None, ()),
+            (sequence([path]), None, ((".next-host", "config"),)),
+        ])
+    homes = {"explicit": "/owner", "ambient": "/alternate", "password": "/other"}
+    basic = facts("/owner", catalogue=())
+    complete = round2_facts(homes, catalogue=())
+
+    def check(case):
+        paths, error, expected = case
+        rows = (_non_teams_host(paths),)
+        parts = catalogue_config_parts(rows, "/owner")
+        if error is not None:
+            with pytest.raises(AssertionError) as direct:
+                next(parts)
+            with pytest.raises(AssertionError) as observed:
+                facts("/owner", catalogue=rows)
+            with pytest.raises(AssertionError) as recorded:
+                round2_facts(homes, catalogue=rows)
+            assert str(direct.value) == str(observed.value) == str(recorded.value) == error
+            return
+
+        assert tuple(parts) == expected
+        extra = {"/owner/.next-host": None} if expected else {}
+        assert facts("/owner", catalogue=rows) == basic | extra
+        extra = {home + "/.next-host": None for home in homes.values()} if expected else {}
+        assert round2_facts(homes, catalogue=rows) == complete | extra
+
+    for case in cases:
+        check(case)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check, cases, timeout=10))
+
+
+_DOTTED_NEXT = ("~/./.next-host", "~/a/../.next-host", "~//.next-host", "~///.next-host")
+
+
+@pytest.mark.parametrize("spelling", _DOTTED_NEXT,
+                         ids=["dot-slash", "parent-dotdot", "double-slash", "triple-slash"])
+def test_dotted_catalogue_spelling_is_observed_as_the_normalized_root(spelling):
+    """~/./.next-host is observed as .next-host, then again on a fresh call."""
+    host = _non_teams_host((spelling,))
+    assert host.id not in team_host_registry.TEAM_HOSTS
+    assert _catalogue_names((host,)) == {".next-host"}
+    observed = facts("/owner", catalogue=(host,))
+    assert "/owner/.next-host" in observed
+    assert observed["/owner/.next-host"] is None
+    assert "/owner/.NEXT-HOST" not in observed
+    assert "/owner/." not in observed
+    again = facts("/owner", catalogue=(host,))
+    assert again["/owner/.next-host"] is None
+    assert "/owner/." not in again
+    homes = dict.fromkeys(("explicit", "ambient", "password"), "/owner")
+    recorded = round2_facts(homes, catalogue=(host,))
+    assert recorded["/owner/.next-host"] is None
+    assert "/owner/.NEXT-HOST" not in recorded
+    assert "/owner/." not in recorded
+
+
+def test_dotted_catalogue_observations_are_isolated_under_concurrency():
+    """Concurrent dotted spellings observe .next-host, and a bad entry still fails."""
+    def once(spelling):
+        host = _non_teams_host((spelling,))
+        try:
+            observed = facts("/owner", catalogue=(host,))
+            names = _catalogue_names((host,))
+        except AssertionError as exc:
+            return "defect" if str(exc).startswith("catalogue-defect:") else spelling
+        if names == {".next-host"} and observed.get("/owner/.next-host") is None and "/owner/." not in observed:
+            return "ok"
+        return spelling
+
+    spellings = [*_DOTTED_NEXT, "~/.", "~/.."] * 3
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(once, spellings, timeout=10)) == (["ok"] * 4 + ["defect", "defect"]) * 3
+
+
+@pytest.mark.parametrize(("present", "absent"), [
+    ("/owner/.NEXT-HOST", "/owner/.next-host"),
+    ("/owner/.next-host", "/owner/.NEXT-HOST"),
+], ids=["exact-present", "folded-present"])
+def test_mixed_case_catalogue_observations_preserve_explicit_metadata(present, absent):
+    catalogue = (_non_teams_host(("~/a/../.NEXT-HOST",)),)
+    homes = {"explicit": "/owner", "ambient": "/ambient/home", "password": "/password-home"}
+    plain = facts("/owner", catalogue=catalogue)
+    assert plain["/owner/.NEXT-HOST"] is None
+    assert plain["/owner/.next-host"] is None
+
+    observed = facts("/owner", present, catalogue=catalogue)
+    assert observed[present] == facts("/owner", present, catalogue=())[present]
+    assert stat.S_ISDIR(observed[present]["mode"])
+    assert observed[absent] is None
+
+    recorded = round2_facts(homes, present, catalogue=catalogue)
+    assert recorded[present] == round2_facts(homes, present, catalogue=())[present]
+    assert stat.S_ISDIR(recorded[present]["mode"])
+    assert all(recorded[path] is None for path in (
+        absent, "/ambient/home/.NEXT-HOST", "/ambient/home/.next-host",
+        "/password-home/.NEXT-HOST", "/password-home/.next-host",
+    ))
+
+
+def test_exact_catalogue_evidence_qualifies_public_mount_plan(core):
+    catalogue = (*hosts.HOSTS, _non_teams_host(("~/a/../.NEXT-HOST",)))
+    homes = {"explicit": "/owner", "ambient": "/ambient/home", "password": "/password-home"}
+    names = core.secret_names() | {".NEXT-HOST"}
+    eligible = "/owner/eligible"
+    expected = [
+        {"source": "/owner/eligible", "destination": "/owner/eligible", "rw": True},
+        {"source": "/source", "destination": "/source", "rw": False},
+        {"source": "/venv", "destination": "/venv", "rw": False},
+        {"source": "/work/run", "destination": "/work/run", "rw": True},
+    ]
+
+    def attempt(_):
+        observed = round2_facts(homes, eligible, catalogue=catalogue)
+        assert round2_plan(core, homes, observed, project=eligible, protected_names=names) == expected
+        incomplete = dict(observed)
+        del incomplete["/ambient/home/.NEXT-HOST"]
+        assert incomplete["/ambient/home/.next-host"] is None
+        with pytest.raises(core.IsolationRefusal, match="^mount_metadata$") as refused:
+            round2_plan(core, homes, incomplete, project=eligible, protected_names=names)
+        assert refused.value.message == core.REFUSALS["mount_metadata"]
+        fresh = round2_facts(homes, eligible, catalogue=catalogue)
+        assert round2_plan(core, homes, fresh, project=eligible, protected_names=names) == expected
+
+    attempt(None)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(attempt, range(6), timeout=10))

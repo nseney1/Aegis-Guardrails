@@ -2,9 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -196,6 +198,110 @@ def test_credits_capacity(tmp_path, services, credits, state):
     assert rows["usage"]["hosts"][0]["usage"] == {"credits_left": credits}
 
 
+def test_plural_window_observation_reports_the_weekly_limit(tmp_path, services):
+    snapshot = {"windows": {
+        "5h": {"used_pct": 10, "resets_at": "1970-01-01T05:00:00Z"},
+        "7d": {"used_pct": 100, "resets_at": "1970-01-08T00:00:00Z"},
+    }, "tokens": 40, "runs": 2}
+    reader = adapter(pair=True)
+    reader.snapshots["primary"] = snapshot
+    rows = observations(run(tmp_path, profile(pair=True), reader))
+    assert rows["usage"]["state"] == "known"
+    assert rows["usage"]["hosts"][0] == {
+        "host": "primary", "state": "known", "source": "subscription-window", "usage": snapshot,
+    }
+    assert rows["capacity"] == {"state": "at_limit", "hosts": [
+        {"host": "primary", "state": "at_limit"},
+        {"host": "review", "state": "available"},
+    ]}
+    assert reader.calls == [(host, "subscription-window") for host in ("primary", "review")]
+
+
+@pytest.mark.parametrize("short", ["absent", "expires"])
+def test_plural_window_observation_preserves_partial_evidence_and_known_blockers(tmp_path, services, short):
+    resolved = team_profile.resolve(preset="pair", repo={"model_settings": {"capacity": {
+        "primary": {"usage_source": "subscription-window", "window_thresholds": {
+            "5h": {}, "7d": {"hold_pct": 95},
+        }},
+        "review": {"usage_source": "subscription-window"},
+    }}})
+
+    def observe_window(used, now=100, *, renew=False):
+        windows = {"7d": {"used_pct": used, "resets_at": "1970-01-08T00:00:00Z"}}
+        if short == "expires" or renew:
+            reset = "1970-01-01T05:00:00Z" if renew else "1970-01-01T00:01:40Z"
+            windows["5h"] = {"used_pct": 10, "resets_at": reset}
+        snapshot = {"windows": windows}
+        reader = adapter(pair=True)
+        reader.snapshots["primary"] = snapshot
+        rows = observations(run(tmp_path, resolved, reader, now=now))
+        assert reader.calls == [(host, "subscription-window") for host in ("primary", "review")]
+        assert rows["usage"]["hosts"][0]["usage"] == snapshot
+        return rows
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        limited = workers.submit(observe_window, 95)
+        incomplete = workers.submit(observe_window, 94)
+        held, clear = limited.result(timeout=5), incomplete.result(timeout=5)
+
+    for rows, capacity in ((held, "at_limit"), (clear, "unknown")):
+        assert rows["usage"]["state"] == rows["usage"]["hosts"][0]["state"] == "unknown"
+        assert rows["usage"]["hosts"][0]["source"] == "subscription-window"
+        assert rows["capacity"]["state"] == rows["capacity"]["hosts"][0]["state"] == capacity
+        assert rows["capacity"]["hosts"][1] == {"host": "review", "state": "available"}
+
+    retried = observe_window(94, now=101, renew=True)
+    assert retried["usage"]["state"] == retried["usage"]["hosts"][0]["state"] == "known"
+    assert retried["capacity"]["state"] == retried["capacity"]["hosts"][0]["state"] == "available"
+    if short == "expires":
+        before_reset = observe_window(94, now=99)
+        assert before_reset["usage"]["state"] == "known"
+        assert before_reset["capacity"]["state"] == "available"
+
+
+@pytest.mark.parametrize("policy,baseline", [
+    ("default", ("available", "available", "available")),
+    ("override", ("at_limit", "unknown", "unknown")),
+    ("legacy", ("at_limit", "at_limit", "at_limit")),
+    ("multiple", ("at_limit", "at_limit", "at_limit")),
+])
+def test_supervisor_keeps_direct_capacity_parity_across_reset(tmp_path, services, policy, baseline):
+    reset = "1970-01-01T00:01:40Z"
+    later_reset = "1970-01-08T00:00:00Z"
+    short = {"used_pct": 95, "resets_at": reset}
+    long = {"used_pct": 80, "resets_at": later_reset}
+    config = {"usage_source": "subscription-window"}
+    snapshot = {"windows": {"5h": short, "7d": long}}
+    if policy == "override":
+        config["window_thresholds"] = {"5h": {"hold_pct": 95}}
+    elif policy == "legacy":
+        config["thresholds"] = {"hold_pct": 95}
+        snapshot = {"window": short}
+    elif policy == "multiple":
+        config["window_thresholds"] = {"5h": {}}
+        short["used_pct"] = long["used_pct"] = 100
+    body = team_profile.resolve(repo={"model_settings": {"capacity": {"primary": config}}})
+    reader = team_hosts.FakeUsageAdapter({"primary": snapshot})
+    for now, expected in zip((99, 100, 101), baseline):
+        service = team_hosts.HostCapacity(body, adapter=reader, now=datetime.fromtimestamp(now, timezone.utc))
+        decision = service.check("primary", "writer")
+        direct_row, direct_state = service.writer_capacity()[0]
+        rows = observations(run(tmp_path, body, reader, now=now))
+        assert rows["capacity"]["state"] == direct_state == expected
+        usage_status = "unknown" if policy in ("override", "multiple") and now >= 100 else "known"
+        assert rows["usage"]["state"] == direct_row["usage_status"] == usage_status
+        assert rows["usage"]["hosts"][0]["usage"] == direct_row["usage"] == snapshot
+        assert decision["decision"] == ("hold" if expected == "at_limit" else "go")
+        if expected == "at_limit":
+            blocking_reset = later_reset if policy == "multiple" else reset
+            assert decision["next_action"] == f"Wait for the window reset at {blocking_reset}; rerun this check."
+        rows["usage"]["hosts"][0]["usage"].clear()
+        retried = observations(run(tmp_path, body, reader, now=now))
+        assert retried["usage"]["hosts"][0]["usage"] == snapshot
+        assert retried["capacity"] == rows["capacity"]
+    assert reader.calls == [("primary", "subscription-window")] * 9
+
+
 @pytest.mark.parametrize("source", ["none", "missing", "bad", "raises"])
 def test_missing_disabled_or_bad_usage_never_healthy(tmp_path, services, source):
     body = profile("none") if source == "none" else profile()
@@ -312,7 +418,7 @@ def test_all_borrowed_descriptors_close_on_service_and_disk_errors(tmp_path, mon
     @contextmanager
     def tracked(*args, **kwargs):
         with original(*args, **kwargs) as handle:
-            opened.append(handle._parent)
+            opened.append(handle.parent_fd)
             yield handle
     def failed(*args, **kwargs):
         raise OSError("TOKEN=secret")
@@ -747,3 +853,141 @@ def test_multiline_lane_is_omitted_and_blocks_aggregate_death(tmp_path, monkeypa
     assert "REDACTED" in shown
     assert len(shown) == 63
     assert "\n" not in shown
+
+
+class _DiskBorrow:
+    """Public parent_fd only. The test owns the descriptor."""
+
+    def __init__(self, fd, open_borrow=True, seen=None):
+        self._fd = fd
+        self._open = open_borrow
+        self._seen = seen
+
+    def parent_stat(self):
+        return SimpleNamespace(st_dev=1, st_ino=1)
+
+    @property
+    def parent_fd(self):
+        if self._seen is not None:
+            self._seen.append(self._fd)
+        if not self._open:
+            raise storage_confined.ConfinedFileError("closed")
+        return self._fd
+
+
+def _borrowed_disk(monkeypatch, factory, statvfs, close):
+    @contextmanager
+    def confined(root, parts):
+        yield factory()
+
+    monkeypatch.setattr(module, "descriptor_supported", lambda: True)
+    monkeypatch.setattr(module, "disk_supported", lambda: True)
+    monkeypatch.setattr(module, "storage_confined", SimpleNamespace(
+        **{**vars(storage_confined), "confined_file": confined}))
+    monkeypatch.setattr(module, "os", SimpleNamespace(
+        **{**vars(os), "statvfs": statvfs, "close": close}))
+
+
+def test_closed_parent_borrow_refuses_workspace_then_retry_succeeds(tmp_path, monkeypatch, services):
+    """A closed parent_fd refuses the workspace; the next open borrow can be read."""
+    state = {"open": False}
+    seen, closed = [], []
+
+    def statvfs(fd):
+        assert fd == 42
+        return SimpleNamespace(f_bavail=5000, f_frsize=1024 * 1024)
+
+    def track_close(fd):
+        closed.append(fd)
+        if fd != 42:
+            os.close(fd)
+
+    _borrowed_disk(monkeypatch, lambda: _DiskBorrow(42, state["open"], seen), statvfs, track_close)
+    root = tmp_path.resolve()
+    rows = observations(run(root))
+    assert rows["disk"] == {"state": "unknown", "reason": "workspace_unavailable"}
+    assert rows["audit"] == {"state": "unknown", "reason": "workspace_unavailable"}
+    assert rows["writer_dead"]["leases"] == {"state": "unknown", "reason": "workspace_unavailable"}
+    assert "confined file context is closed" not in repr(rows)
+    assert seen == [42]
+    state["open"] = True
+    assert observations(run(root))["disk"] == {
+        "state": "healthy", "free_bytes": 5000 * 1024 * 1024, "floor_mib": 4096}
+    assert 42 not in closed
+
+
+def test_statvfs_failure_leaves_parent_borrow_open_for_retry(tmp_path, monkeypatch, services):
+    """statvfs failure is disk_unavailable and does not close or consume the borrow."""
+    seen, closed, calls = [], [], []
+
+    def statvfs(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError("TOKEN=secret")
+        return SimpleNamespace(f_bavail=5000, f_frsize=1024 * 1024)
+
+    def track_close(fd):
+        closed.append(fd)
+        if fd != 42:
+            os.close(fd)
+
+    _borrowed_disk(monkeypatch, lambda: _DiskBorrow(42, True, seen), statvfs, track_close)
+    root = tmp_path.resolve()
+    first = observations(run(root))
+    assert first["disk"] == {"state": "unknown", "reason": "disk_unavailable"}
+    assert first["audit"] == {"state": "clean", "findings": 0}
+    assert "secret" not in repr(first)
+    assert calls == [42] and seen == [42] and 42 not in closed
+    assert observations(run(root))["disk"] == {
+        "state": "healthy", "free_bytes": 5000 * 1024 * 1024, "floor_mib": 4096}
+    assert calls == [42, 42] and seen == [42, 42] and 42 not in closed
+
+
+def test_concurrent_disk_borrows_stay_distinct_and_unclosed(tmp_path, monkeypatch, services):
+    """Concurrent observations borrow distinct parent descriptors and close none of them."""
+    local = threading.local()
+    seen, closed = [], []
+    lock = threading.Lock()
+
+    class Handle:
+        def parent_stat(self):
+            return SimpleNamespace(st_dev=local.fd, st_ino=local.fd)
+
+        @property
+        def parent_fd(self):
+            with lock:
+                seen.append(local.fd)
+            return local.fd
+
+    def statvfs(fd):
+        if fd != local.fd:
+            raise OSError("crossed borrow")
+        return SimpleNamespace(f_bavail=5000, f_frsize=1024 * 1024)
+
+    def track_close(fd):
+        with lock:
+            closed.append(fd)
+        if fd not in (11, 12, 13):
+            os.close(fd)
+
+    @contextmanager
+    def confined(root, parts):
+        yield Handle()
+
+    monkeypatch.setattr(module, "descriptor_supported", lambda: True)
+    monkeypatch.setattr(module, "disk_supported", lambda: True)
+    monkeypatch.setattr(module, "storage_confined", SimpleNamespace(
+        **{**vars(storage_confined), "confined_file": confined}))
+    monkeypatch.setattr(module, "os", SimpleNamespace(
+        **{**vars(os), "statvfs": statvfs, "close": track_close}))
+
+    def one(fd):
+        local.fd = fd
+        assert observations(run(tmp_path.resolve()))["disk"]["state"] == "healthy"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(one, fd) for fd in (11, 12, 13)]
+        for future in futures:
+            future.result(timeout=5)
+    assert sorted(seen) == [11, 12, 13]
+    assert not any(fd in (11, 12, 13) for fd in closed)

@@ -67,6 +67,14 @@ _DESCRIPTOR_OPERATIONS = _OS_OPERATIONS | {"path.rename", "path.replace"}
 # exact-count ceilings. New writers are never learned automatically by the hook.
 # This file is the single registry read by both the static ratchet and census.
 AUDIT_WRITERS = {
+    ('tools/hierarchy_board.py', 'Board._board_exclusion'): 'BOARD-CURSOR-ENCODING: acquire and release the tool board exclusion, by held root descriptor for cursor operations.',
+    ('aegis_core/team_board.py', 'Board._discard_cursor_stage'): 'BOARD-CURSOR-ENCODING: unlink only the selected cursor staging name by held positions descriptor under exclusion.',
+    ('tools/hierarchy_board.py', 'Board._discard_position_stage'): 'BOARD-CURSOR-ENCODING: unlink only the selected cursor staging name by held positions descriptor under exclusion.',
+    ('tools/hierarchy_board.py', 'Board._advance_position'): 'BOARD-CURSOR-ENCODING: write and fsync a private exclusive cursor staging file by held positions descriptor.',
+    ('tools/hierarchy_board.py', 'Board._replace_position'): 'BOARD-CURSOR-ENCODING: replace or restore a validated cursor by basename within the held positions descriptor under exclusion.',
+    ('aegis_core/team_board.py', 'Board._replace_position'): 'BOARD-CURSOR-ENCODING: replace or restore a validated cursor by basename within the held positions directory under board exclusion.',
+    ('aegis_core/message_codec_store.py', 'Store.rollback'): "RF-44: under the mailbox publication lease, unlink only this attempt's inode-checked payload and remove only its matching empty shard through held descriptors",
+    ('aegis_core/message_codec_store.py', 'Store._shard'): 'RF-44: create a mode-0700 two-hex directory beneath the anchored, owner-checked store root only on the write path',
     ("aegis_core/gitsafe_run.py", "capture"): "GM-5 bounded custody: anonymous capped stdin scratch and subprocess DEVNULL; handles closed on failure and completion",
     ("aegis_core/gitsafe_run.py", "execute"): "GM-5 extracted legacy subprocess DEVNULL recipe; unchanged default behavior",
     ("aegis_cli/doctor_repair.py", "_apply_files"): "existing unlink; source lines 236",
@@ -82,6 +90,7 @@ AUDIT_WRITERS = {
     ("aegis_cli/install_hosts.py", "_run_cli"): "existing TemporaryDirectory, subprocess DEVNULL; source lines 942, 943",
     ("aegis_cli/install_hosts.py", "private_dirs"): "existing mkdir; source lines 462",
     ("aegis_cli/install_hosts.py", "remove_managed_block"): "existing unlink; source lines 376",
+    ("aegis_cli/team_isolation.py", "inspect_image"): "TA-6c: subprocess DEVNULL for stdin and stderr during bounded image inspection.",
     ("aegis_core/ast/batch.py", "BatchDriver._start"): "existing TemporaryDirectory; source lines 82",
     ("aegis_core/ast/batch.py", "BatchDriver.close"): "cleans the aegis-ast-v2-* TemporaryDirectory allocated by BatchDriver._start after stopping the driver and readers",
     ("aegis_core/ast/gobuild.py", "_cache_directory"): "existing mkdir; source lines 96",
@@ -107,9 +116,16 @@ AUDIT_WRITERS = {
     ("aegis_core/lifecycle/creation.py", "create_rule"): "existing mkdir; source lines 168",
     ("aegis_core/lifecycle/promotion.py", "_move"): "existing mkdir; source lines 121",
     ("aegis_core/lifecycle/selection.py", "_park"): "existing mkdir, replace; source lines 87, 93",
+    ("aegis_core/manager_adjudication.py", "_bounded_git"): "Private temporary scratch directory for bounded Git reads during owner adjudication. The context cleans up on success and refusal.",
     ("aegis_core/manager_config.py", "initialize.create"): "existing mkdir; source lines 110, 116",
     ("aegis_core/manager_config.py", "verify_owner"): "existing TemporaryDirectory; source lines 144",
-    ("aegis_core/manager_store.py", "ManagerStore._anchor"): "existing mkdir; source lines 138",
+    ("aegis_core/manager_runtime.py", "_export"): "Makes only the authenticated private build export writable through directory descriptors with symlink traversal disabled.",
+    ("aegis_core/manager_runtime.py", "_place_packages"): "Remove only known generated launch scripts in private scratch through a held directory and rename the private staged package directory into the candidate site before pin validation and publication.",
+    ("aegis_core/manager_runtime.py", "_run"): "Opens the system null device for unused streams of a checked, bounded Python child.",
+    ("aegis_core/manager_runtime.py", "_stage"): "Creates private candidate generations under held roots and removes only those generations on failed staging.",
+    ("aegis_core/manager_runtime.py", "_verified_pin"): "Allocates and cleans the private verification scratch directory for API verification and host bootstrap.",
+    ("aegis_core/manager_runtime.py", "build_pin"): "Allocates and cleans the private per-build scratch directory under the validated output root.",
+    ("aegis_core/manager_store.py", "ManagerStore._anchor.missing"): "RF-32: mkdir mode 0700 relative to the held parent, after _anchor_check of the already opened prefix; fsync parent; concurrent creator is reopened without following links",
     ("aegis_core/manager_store.py", "ManagerStore._append"): "existing _audit; source lines 257",
     ("aegis_core/manager_store.py", "ManagerStore._check"): "existing mkdir; source lines 82",
     ("aegis_core/migrate.py", "apply"): "existing mkdtemp, chmod; source lines 250, 251",
@@ -122,7 +138,7 @@ AUDIT_WRITERS = {
     ("aegis_core/sync.py", "_commit"): "existing TemporaryDirectory; source lines 450",
     ("aegis_core/sync.py", "_restore"): "existing , rmdir; source lines 423, 426, 432",
     ("aegis_core/sync.py", "_write_examples"): "existing mkdir; source lines 265",
-    ("aegis_core/team_board.py", "Board.move_position"): "TA-1d: replace the validated endpoint/channel cursor by descriptor within the held positions directory; remove only this attempt's unpublished pending file on replacement failure.",
+    ("aegis_core/team_board.py", "Board._reap_stale_pending"): "BOARD-PARITY-1b: under the held board write lock, unlink events names that fullmatch the exact staging pattern through the held events directory descriptor before the entry census.",
     ("aegis_core/team_board.py", "Board.tombstone"): "TA-1d: descriptor-relative unlink of the selected tombstoned content file under board exclusion and a held content directory; missing content is an idempotent retry, other deletion failure rolls back this attempt's event.",
     ("aegis_core/team_gitops.py", "GitOpsJournal._transaction"): "GM-4: open the private no-follow journal under its descriptor-relative writer lock and enforce file mode 0600",
     ("aegis_core/team_gitops.py", "_acquire_effect"): "GM-4: create and chmod a private single-link per-request kernel flock below the anchored journal directory",
@@ -133,14 +149,46 @@ AUDIT_WRITERS = {
     ("aegis_core/team_gitops.py", "_compact"): "GM-4b: exclusive 0600 temporary, whole journal replace, scratch unlink; all under gitops.lock and the anchored directory",
     ("aegis_core/team_gitops.py", "_retire_effect"): "GM-4b: unlink only a terminal request's verified named inode while holding its flock, after successful compact publication",
     ("aegis_core/gitops_checkpoint.py", "reset"): "GM-4b extraction: truncate only the caller-held checkpoint descriptor for unavailable observation rollback or verified retired reset",
+    ("aegis_core/team_jobs_source.py", "_clear_directory"): "TA-5b descriptor chmod and unlinks/rmdirs confined to this refused attempt's private stage.",
+    ("aegis_core/team_jobs_source.py", "_descend"): "TA-5b optional mode-0700 child directory creation relative to held private export staging parent.",
+    ("aegis_core/team_jobs_source.py", "_git_stub"): "TA-5b creates the fixed .git skeleton inside the private export stage and seals the stub descriptor.",
+    ("aegis_core/team_jobs_source.py", "_install_links"): "TA-5b installs already validated symlinks relative to held private stage directories.",
+    ("aegis_core/team_jobs_source.py", "_seal_export"): "TA-5b descriptor chmod to seal the owned staged export directories.",
+    ("aegis_core/team_jobs_source.py", "_staged_export"): "TA-5b exclusive stage and target reservation, descriptor-relative publish and own-name rollback in the held owner export parent.",
+    ("aegis_core/team_jobs_source.py", "_write_file"): "TA-5b exclusive staged file open and bounded descriptor writes for committed bytes or fixed Git stub.",
+    ("aegis_core/team_landing.py", "_publish"): "BL-16-L5 publishes the private 0o600 landing document by descriptor-relative no-follow replacement under team_queue.locked and appends immutable checkpoints from the held state directory.",
+    ("aegis_core/team_landing_runs.py", "_publish_marker"): "BL-16-L10 publishes one immutable 0o600 marker per reserved attempt through the descriptor-held state directory.",
+    ("aegis_core/team_landing_runs.py", "_recover"): "BL-16-L10 provisions profile marker directories through confined storage after a fresh durable landing reservation.",
+    ("aegis_core/team_landing_runs.py", "_withdrawal_record"): "BL-16-L10 persists an immutable 0o600 disposition bound to the exact landing reservation before issued withdrawal, using descriptor-relative confined storage in the private owner namespace.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
-    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a: descriptor-relative private directory creation and rollback of only directories created by this context",
+    ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a / MAILBOX-INIT-ONE-WALK: create private directories under held descriptors and roll back only owned entries. The selected-parent board root claim refuses a competing mkdir.",
     ("aegis_core/team_mailbox_store.py", "Store.lock"): "TA-1a: exclusive private lock creation and cleanup under a held directory; typed BusyError",
     ("aegis_core/team_mailbox_store.py", "Store.publish"): "TA-1a: bounded private temporary write, no-replace publication and temporary cleanup under a held parent",
-    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a: exclusive new root and private manifest/folders, with descriptor-relative rollback of owned entries",
+    ("aegis_core/team_mailbox_store.py", "initialize_store"): "TA-1a / MAILBOX-INIT-ONE-WALK: claim the mailbox root exclusively under Store.from_parent and publish private manifest and folders with descriptor-relative rollback.",
+    ("aegis_core/team_native_bridge.py", "_evidence_child"): "TA-3h round 1d: descriptor-relative 0700 mkdir of missing evidence ancestors and exclusive per-call UUID directories, with descriptor-relative rmdir rollback of directories created by this attempt under held private parents.",
+    ("aegis_core/team_native_bridge.py", "_file"): "TA-3h: bounded evidence-only request/stdout/stderr/result leaves beneath the held no-follow per-call directory; exclusive private creation and descriptor closure on every path",
     ("aegis_core/team_queue.py", "_publish"): "Publishes bounded owner-managed team-queue.json through the reviewed atomic storage writer; callers hold the workspace lock.",
+    ("aegis_core/team_queue.py", "_publish_claim"): "Restores the bounded private unclaim receipt by exclusive descriptor-confined publication during claim rollback.",
+    ("aegis_core/team_review_copy.py", "_create_file"): "TA-5g exclusive no-follow file creation inside a held review staging directory",
+    ("aegis_core/team_review_copy.py", "_discard"): "TA-5g bounded-name cleanup of the private review staging directory relative to the held output parent",
+    ("aegis_core/team_review_copy.py", "_export_side"): "TA-5g create a fixed side directory under the held review staging descriptor",
+    ("aegis_core/team_review_copy.py", "_lock_tree"): "TA-5g lock review content through held, no-follow descriptors before publication",
+    ("aegis_core/team_review_copy.py", "_mkdir_open"): "TA-5g create a validated tree component under the held review side descriptor",
+    ("aegis_core/team_review_copy.py", "_output_parent"): "TA-5g descriptor-relative ancestor creation and rollback of newly created, matching empty ancestors",
+    ("aegis_core/team_review_copy.py", "_publish"): "TA-5g create and lock owner-private review staging before descriptor-relative publication",
+    ("aegis_core/team_review_copy.py", "_purge_tree"): "TA-5g descriptor-relative directory chmod and unlink/rmdir in a checked review copy or private stage",
+    ("aegis_core/team_review_copy.py", "_remove_impl"): "TA-5g unlock and remove the checked review-copy root using held directory descriptors",
+    ("aegis_core/team_review_copy.py", "_rename_at"): "TA-5g publish the locked review stage within the bound output parent",
+    ("aegis_core/team_session_census.py", "SessionCensus.directory_descriptor"): "TA-2d optional private-directory creation beneath held no-follow ancestors; verify every retained edge",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.clear_running_wake"): "TA-2d expected-record and namespace checks before descriptor-relative unlink/fsync",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.descriptor_stream"): "TA-2d record writers borrow a non-owning stream; own/close the descriptor even when fdopen raises",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.publish_wake_record"): "TA-2d bounded validated running-wake publication and temporary cleanup beneath a held launch descriptor",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.write_resume_admission"): "TA-2d bounded validated resume sidecar staged and renamed beneath held no-follow parents",
+    ("aegis_core/team_session_custody.py", "StopCustody.lock"): "TA-2d private no-follow lock creation and nonblocking flock; close refused lock handles",
+    ("aegis_core/team_session_custody.py", "StopCustody.prepare_directory"): "TA-2d private custody-directory creation/durability; prepare closes every partial chain on failure",
+    ("aegis_core/team_session_custody.py", "StopCustody.save"): "TA-2d validate resulting schema and exact JSON size before exclusive temporary write, fsync and anchored replacement",
     ("aegis_core/team_session_wake.py", "_Marker.unlink"): "TA-2b: remove the wake marker relative to its held mailbox root after confirmed completion.",
     ("aegis_core/team_session_wake.py", "_capture"): "TA-2b: anonymous bounded-output temporary streams and subprocess DEVNULL at the owner host/process boundary.",
     ("aegis_core/team_session_wake.py", "_launch_files"): "TA-2b: private exclusive no-follow launch logs; close every descriptor and roll back only logs created by this failed attempt.",
@@ -148,6 +196,8 @@ AUDIT_WRITERS = {
     ("aegis_core/team_session_wake.py", "save_terminal_output"): "TA-2b: append only canonicalized/redacted bounded terminal text through a no-follow regular log descriptor.",
     ("aegis_core/team_session_wake.py", "start_turn"): "TA-2b: subprocess DEVNULL descriptor at the owner host boundary; stdout/stderr are already held private log descriptors.",
     ("aegis_core/team_supervisor_start.py", "_spawn"): "SUPERVISOR-START-1: subprocess DEVNULL descriptors for explicit owner component startup; no pipes or captured output; Popen closes setup descriptors, and failed identity registration kills/reaps the owned child.",
+    ("aegis_core/team_workspace_store.py", "WorkspaceStore.lock"): "TA-4c: exclusive private workspace lock and bounded lock record under a held root; closes descriptor and removes its own lock on exit.",
+    ("aegis_core/team_workspace_store.py", "WorkspaceStore.publish"): "TA-4c: bounded temporary event, no-replace hard-link publication and rollback/temporary cleanup beneath a held events directory.",
     ("aegis_core/testexec.py", "run_pytest_snapshot"): "existing mkdir; source lines 464, 465",
     ("aegis_core/treeid.py", "_spawn"): "existing subprocess DEVNULL; source lines 160",
     ("aegis_core/treeid.py", "BoundTree.__init__"): "existing mkdir; source lines 258",
@@ -171,8 +221,6 @@ AUDIT_WRITERS = {
     ("aegis_core/workspace/confinement.py", "finish_file_move"): "existing unlink, rmdir; source lines 163, 165",
     ("aegis_core/workspace/scaffold.py", "scaffold_workspace"): "existing mkdir; source lines 39",
     ("tools/hierarchy_board.py", "Board.initialize"): "existing mkdir; source lines 347, 348, 349, 350",
-    ("tools/hierarchy_board.py", "Board.lock"): "existing open, unlink; source lines 285, 297",
-    ("tools/hierarchy_board.py", "Board.move_position"): "existing write_bytes; source lines 438",
     ("tools/hierarchy_board.py", "Board.publish"): "existing unlink; source lines 518",
     ("tools/hierarchy_board.py", "Board.tombstone"): "existing unlink; source lines 569, 572",
     ("tools/hierarchy_container.py", "main"): "existing subprocess DEVNULL; source lines 390",
@@ -187,10 +235,12 @@ AUDIT_WRITERS = {
     ("tools/hierarchy_jobs.py", "export_commit"): "existing mkdir, TemporaryFile, chmod; source lines 697, 700, 745",
     ("tools/hierarchy_jobs.py", "job_environment"): "existing , mkdir; source lines 1789, 1791, 1802",
     ("tools/hierarchy_jobs.py", "Job.claim"): "existing mkdir; source lines 1416, 1418",
+    ("tools/hierarchy_jobs.py", "Job.claim_withdrawal"): "Create and anchor the exclusive queued withdrawal claim beneath the trusted store directory.",
     ("tools/hierarchy_jobs.py", "Job.disposition"): "existing open; source lines 1449",
     ("tools/hierarchy_jobs.py", "Job.publish_execution_claim"): "JOBS-2 descriptor-anchored execution-claim publication: bounded private open, no-replace link and pending-file cleanup",
     ("tools/hierarchy_jobs.py", "keep_evidence"): "existing unlink; source lines 1716",
     ("tools/hierarchy_jobs.py", "merge_steps"): "existing mkdir, write_text; source lines 1963, 1964",
+    ("tools/hierarchy_jobs.py", "publish_job_metadata"): "Publish bounded claim, withdrawal or result bytes without replacement and remove the private staging file.",
     ("tools/hierarchy_jobs.py", "python_info"): "existing subprocess DEVNULL; source lines 321",
     ("tools/hierarchy_jobs.py", "record_process"): "existing write_bytes; source lines 2006",
     ("tools/hierarchy_jobs.py", "remove_work_folders"): "existing chmod, rmtree; source lines 1663, 1668, 1669",
@@ -325,6 +375,13 @@ AUDIT_FORWARDER_OPERATIONS = {
 # These operations do not own a mutation in the approving frame: read-only I/O
 # or delegation to an independently registered writer/storage boundary.
 AUDIT_READ_ONLY_OPERATIONS = {
+    ("aegis_core/gitsafe_bound.py", "_Namespace.__init__", "os.open"): "Read-only descriptor for the trusted Linux root.",
+    ("aegis_core/gitsafe_bound.py", "_Namespace.directory", "os.open"): "Read-only descriptor for the observed directory identity.",
+    ("aegis_core/gitsafe_bound.py", "_Namespace.regular_marker", "os.open"): "Read-only descriptor for bounded inspection of the observed Git marker.",
+    ("aegis_core/workspace/hooks.py", "_watch_directory", "os.open"): "HOOKS-GITFILE-CONFINED-READ bind and retain witnessed root and child directory descriptors without duplicate reopens.",
+    ("aegis_core/workspace/hooks.py", "_read_git_record", "os.open"): "HOOKS-GITFILE-CONFINED-READ read an existing Git metadata leaf through bounded portable and parent-anchored opens.",
+    ("aegis_core/workspace/hooks.py", "_select_target", "aegis_core.workspace.hooks._watch_directory"): "HOOKS-GITFILE-CONFINED-READ bind witnessed checkout, directory .git, gitdir/commondir, and parent-step targets.",
+    ('aegis_core/message_codec_store.py', 'Store._shard', 'os.open'): 'RF-44: inspect the selected shard with a read-only directory open and check its identity under the bound root',
     ("aegis_core/team_git.py", "_read_path", "os.open"): "GM-5 O_RDONLY no-follow parent and regular-leaf opens from the held trusted root; read-only snapshot inspection, every descriptor closed",
     ("aegis_core/team_git.py", "_snapshot_attribute_candidates", "os.open"): "GM-5-ATTR-CONTEXT r2 (coordinator-applied): read-only no-follow directory open for attribute candidate capture from the held trusted root; no create or mutation; descriptors closed in finally",
     ("aegis_core/team_git.py", "snapshot_tree", "os.open"): "GM-5 O_RDONLY no-follow trusted root descriptor for private snapshots; read-only, closed in finally",
@@ -334,6 +391,7 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_cli/language_capabilities.py", "runner_suggestion", "aegis_cli.language_capabilities._package"): "read package metadata for the suggested language runner; this approved call requests read-only inspection",
     ("aegis_cli/msg.py", "_open_store", "aegis_core.message_codec_store.Store.__init__"): "bind the explicit caller-selected message store through its public re-export; this approved call requests read-only inspection",
     ("aegis_cli/msg.py", "_open_store", "aegis_core.storage.message_store"): "use the required storage boundary for a workspace-bound message store; any mutation belongs to the deeper registered writer/storage frame",
+    ("aegis_cli/team_isolation.py", "_Observations.add", "os.open"): "TA-6c: O_PATH no-follow metadata sampling only, with no creation or mutation.",
     ("aegis_cli/verify.py", "_run_calibration", "aegis_core.storage.read_jsonl"): "read calibration predictions through the storage boundary; this approved call requests read-only inspection",
     ("aegis_core/config.py", "RepoConfig.load", "aegis_core.config._read_json"): "read-only bounded repository or user config inspection; this approved call requests read-only inspection",
     ("aegis_core/config.py", "UserConfig.load", "aegis_core.config._read_json"): "read-only bounded repository or user config inspection; this approved call requests read-only inspection",
@@ -341,7 +399,7 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/config.py", "update_repo_config", "aegis_core.config._read_json"): "read-only bounded repository or user config inspection; this approved call requests read-only inspection",
     ("aegis_core/checkrun.py", "record", "aegis_core.storage.read_jsonl"): "read earlier check records through the storage boundary; this approved call requests read-only inspection",
     ("aegis_core/credit.py", "_read_ledger_events_with_report", "aegis_core.storage.read_jsonl"): "read credit ledger events through the storage boundary; this approved call requests read-only inspection",
-    ("aegis_core/credit_memo.py", "_snapshot", "aegis_core.atomicio._open_regular"): "O_RDONLY ancestor walk and regular-file snapshot",
+    ("aegis_core/credit_memo.py", "_snapshot", "aegis_core.atomicio.open_regular"): "RF-32: public delegate receives O_RDONLY for optional snapshot evidence; no creation or publication",
     ("aegis_core/credit_memo.py", "before_read", "aegis_core.credit_memo.filesystem_now"): "sample the held lock file's filesystem clock for ledger evidence; any mutation belongs to the deeper registered writer/storage frame",
     ("aegis_core/credit_memo.py", "contains", "aegis_core.credit_memo._snapshot"): "read-only persisted-ledger generation snapshot; this approved call requests read-only inspection",
     ("aegis_core/credit_memo.py", "remember", "aegis_core.credit_memo._snapshot"): "read-only persisted-ledger generation snapshot; this approved call requests read-only inspection",
@@ -361,6 +419,9 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/lane_gate.py", "check_lane", "aegis_core.team.load_team"): "read-only team policy for lane admission; this approved call requests read-only inspection",
     ("aegis_core/manager_config.py", "initialize", "aegis_core.manager_config.public_file"): "read-only bounded public signer or private manager config inspection; this approved call requests read-only inspection",
     ("aegis_core/manager_config.py", "load_config", "aegis_core.manager_config.public_file"): "read-only bounded public signer or private manager config inspection; this approved call requests read-only inspection",
+    ("aegis_core/manager_runtime.py", "_directory", "os.open"): "Open a bound runtime directory read-only with O_DIRECTORY and O_NOFOLLOW. The anchor or recursive caller closes it.",
+    ("aegis_core/manager_runtime.py", "_open_python", "os.open"): "Read-only executable descriptor used for digest verification and process launch. The context owns closure.",
+    ("aegis_core/manager_store.py", "ManagerStore._anchor", "os.open"): "RF-32: fixed read-only directory callback; mutation belongs to separately registered ManagerStore._anchor.missing",
     ("aegis_core/manager_store.py", "ManagerStore._locked", "aegis_core.manager_store.ManagerStore._anchor"): "bind directory descriptors for the separate manager audit store; any mutation belongs to the deeper registered writer/storage frame",
     ("aegis_core/manager_store.py", "ManagerStore._read", "aegis_core.manager_store.ManagerStore._audit"): "passes O_RDONLY to the generic audit opener; no append/create flags",
     ("aegis_core/manager_store.py", "ManagerStore.read", "aegis_core.manager_store.ManagerStore._anchor"): "bind directory descriptors for the separate manager audit store; any mutation belongs to the deeper registered writer/storage frame",
@@ -389,6 +450,8 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/team_host_registry.py", "_transcript_walk", "os.open"): "Read-only held-parent directory discovery (TA-4a); no create flags; descriptor closes in finally.",
     ("aegis_core/team_jobs_recipes.py", "Recipes._checkout_exists", "os.open"): "TA-5a r1b: only O_RDONLY|O_DIRECTORY|O_NOFOLLOW relative directory inspection; no file content reads, mode changes or mutation; descriptors close on every path",
     ("aegis_core/team_jobs_recipes.py", "Recipes._checkout_root", "os.open"): "TA-5a r1b: only O_RDONLY|O_DIRECTORY|O_NOFOLLOW root/ancestor inspection; no create or mutation; descriptors close on every path",
+    ("aegis_core/team_jobs_source.py", "_directory", "os.open"): "TA-5b fixed read-only directory anchor and descendant opens.",
+    ("aegis_core/team_jobs_source.py", "_hash_file", "os.open"): "TA-5b fixed bounded read-only checkout fingerprint leaf.",
     ("aegis_core/team_lease_custody.py", "_child", "os.open"): "BL-16d: read-only child-directory open below an anchored parent; mkdir belongs to separately classified descriptor-binding scope",
     ("aegis_core/team_lease_custody.py", "_record", "os.open"): "BL-16d: bounded read-only .git/HEAD/commondir record; never creates or truncates a file",
     ("aegis_core/team_mailbox_records.py", "_RecordCodec.Store", "aegis_core.message_codec_store.Store.__init__"): "TA-1c: Store constructor binds and checks existing directories only; no file or directory mutation",
@@ -402,7 +465,25 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/team_mailbox_store.py", "Store._initialize", "os.open"): "STORE-PARENT-ANCHOR: bind an existing mailbox root read-only under its held parent; selected-parent construction reuses the separately reviewed absolute walker; no mutation.",
     ("aegis_core/team_mailbox_store.py", "Store.read", "os.open"): "TA-1a: bounded read of regular singly linked file; no mutation.",
     ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): "TA-1a: root/ancestor directory binding only; no mutation.",
+    ("aegis_core/team_meter.py", "_opened", "os.open"): "TA-4e: descriptor-confined transcript metadata/content reads only; no write capability or durable state changes.",
+    ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): "TA-3c round 1b: metadata-only O_PATH binding of the fixed root and each directory from its held parent. Closure is registered on acquisition.",
+    ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): "TA-3c round 1b: held-parent O_PATH metadata inspection for regular files and sockets, or a nonblocking read-only regular-byte open. Both modes close through ExitStack.",
+    ("aegis_core/team_native_rollout.py", "rollout_records", "os.open"): "TA-3f: existing diagnostic rollout read only; no create, write, publication or execution; anchored directory and leaf released on every exit.",
+    ("aegis_core/team_review_copy.py", "_open_directory", "os.open"): "TA-5g read-only no-follow directory descent, no mutation",
+    ("aegis_core/team_review_copy.py", "_open_readonly", "os.open"): "TA-5g read-only no-follow leaf access, no mutation",
+    ("aegis_core/team_review_copy.py", "_open_root", "os.open"): "TA-5g read-only absolute anchor, no mutation",
+    ("aegis_core/team_session_census.py", "SessionCensus.launch_directory", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.custody_namespace", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.read_launch_record", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.read_resume_admission", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
+    ("aegis_core/team_session_custody.py", "StopCustody.read_committed_bytes", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
+    ("aegis_core/team_session_custody.py", "StopCustody.read_pinned_evidence", "os.open"): "TA-2d round-1c handoff: verified O_RDONLY|O_NOFOLLOW opens (coordinator AST check 15:2xZ)",
     ("aegis_core/team_supervisor.py", "_open_leaf", "os.open"): "BL-16e: read-only no-follow leaf open of the supervisor state file relative to its held parent descriptor; owner-only regular file required; no mutation.",
+    ("aegis_core/team_workspace_store.py", "_Files.directory", "os.open"): "TA-4c r1d: read-only no-follow trusted ancestor walk and held-root descendants; no creation or mutation.",
+    ("aegis_core/team_workspace_store.py", "_Files.read", "os.open"): "TA-4c r1d: bounded read-only no-follow regular event or evidence leaf, with metadata and publication-pair validation.",
+    ("aegis_core/team_writer_binding.py", "_binding_map", "aegis_core.team_writer_binding._observed_config"): "UNCLAIM-WRITER-VERDICT-ONCE: reads the binding map once through the read-only _observed_config walk; no mutation; DirectoryAnchor closes the walk",
+    ("aegis_core/team_writer_binding.py", "_observed_config", "os.open"): "UNCLAIM-WRITER-VERDICT-ONCE: fixed read-only directory callback; no mutation; DirectoryAnchor closes the walk",
+    ("aegis_core/team_writer_binding.py", "_open_config_child", "os.open"): "UNCLAIM-WRITER-VERDICT-ONCE: fixed two-name allowlist; dir_fd-relative O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC open; no create, unlink or rename; descriptor closed by _close_owned on every failure path and owned by the caller's walk on success",
     ("aegis_core/telemetry_engine/ledger.py", "_read_worktree_ledger", "aegis_core.storage.read_jsonl"): "read the worktree ledger through the storage boundary; this approved call requests read-only inspection",
     ("aegis_core/telemetry_engine/ledger.py", "merge_rows_report", "aegis_core.storage.read_jsonl"): "read existing merge rows through the storage boundary; this approved call requests read-only inspection",
     ("aegis_core/telemetry_engine/ledger.py", "read", "aegis_core.storage.read_jsonl"): "read ledger rows through the storage boundary; this approved call requests read-only inspection",
@@ -425,7 +506,6 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/manager_config.py", "public_file", "os.open"): "read-only public manager config inspection; this approved call requests read-only inspection",
     ("aegis_core/manager_store.py", "_sync_directory", "os.open"): "read-only directory descriptor for audit durability; this approved call requests read-only inspection",
     ("aegis_core/message_codec_store.py", "Store.__init__", "os.open"): "read-only directory walk binding the message store root; this approved call requests read-only inspection",
-    ("aegis_core/message_codec_store.py", "Store._resolve", "os.open"): "read-only directory descriptor for message reference lookup; this approved call requests read-only inspection",
     ("aegis_core/model_select.py", "_decision_directory", "os.open"): "read-only directory walk binding the caller's decision log directory; this approved call requests read-only inspection",
     ("aegis_core/model_select.py", "_open_log", "os.open"): "read-only decision log inspection; this approved call requests read-only inspection",
     ("aegis_core/model_select.py", "_open_regular", "os.open"): "read-only ancestor walk and decision config inspection; this approved call requests read-only inspection",
@@ -445,8 +525,14 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/verification/runner.py", "_identical_work_file", "os.open"): "read-only working file comparison; this approved call requests read-only inspection",
     ("aegis_core/verification/scanners.py", "_SarifLineCache.fill", "os.open"): "read-only SARIF root directory descriptor; this approved call requests read-only inspection",
     ("aegis_core/verification/scanners.py", "_sarif_open_artifact", "os.open"): "read-only confined SARIF artifact directory walk and file inspection; this approved call requests read-only inspection",
+    ("aegis_core/verification/snapshot_tests.py", "_has_pytest_settings", "aegis_core.rule_inventory.read_rule_file"): "Bounded read-only pytest settings capture rooted at the exported snapshot before decoding.",
+    ("aegis_core/verification/snapshot_tests.py", "_inventory_directory", "os.open"): "Read-only no-follow directory open for snapshot inventory from the admitted root or its held parent.",
     ("aegis_core/workspace/confinement.py", "read_confined_bytes", "os.open"): "read-only bounded confined file inspection; this approved call requests read-only inspection",
     ("aegis_core/yaml_engine/frontmatter.py", "_read_rule_text", "aegis_core.rule_inventory.read_rule_file"): "FRONTMATTER-BOUNDED-READ: one bounded read-only rule snapshot before text decoding/parsing.",
+    ("aegis_mcp/queue_role.py", "Grant.claim", "aegis_mcp.queue_role.authority"): "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock",
+    ("aegis_mcp/queue_role.py", "authority", "os.open"): "QUEUE-ROLE-CLAIM-COST: one shared open_directory read-only callback; leaf descriptor only; DirectoryAnchor closes it; no second opener",
+    ("aegis_mcp/queue_role.py", "bind", "aegis_mcp.queue_role.authority"): "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock",
+    ("aegis_mcp/queue_role.py", "issue", "aegis_mcp.queue_role.authority"): "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock",
 }
 
 # These atomicio wrappers expose its descriptor opener transitively. Other
@@ -460,6 +546,7 @@ _ATOMIC_WRAPPERS = {
 # Opener -> flags position in a function/bound-method call; None means no flags
 # parameter. Fixed-flag readers may remain declared so their calls stay reviewed.
 FORWARDING_OPENERS = dict.fromkeys(_ATOMIC_WRAPPERS, None) | {
+    "aegis_core.workspace.hooks._watch_directory": None,
     "aegis_cli.language_capabilities._package": None,
     "aegis_core.atomicio._open_regular": 1,
     "aegis_core.atomicio.open_regular": 1,
@@ -493,11 +580,13 @@ FORWARDING_OPENERS = dict.fromkeys(_ATOMIC_WRAPPERS, None) | {
     "aegis_core.team.load_team": None,
     "aegis_core.team_mailbox_records._directory": None,
     "aegis_core.team_mailbox_records.record_store": None,
+    "aegis_core.team_writer_binding._observed_config": None,
     "aegis_core.testexec._inspect_junit": None,
     "aegis_core.verification.runner._identical_work_file": None,
     "aegis_core.verification.scanners._SarifLineCache.fill": None,
     "aegis_core.verification.scanners._sarif_open_artifact": None,
     "aegis_core.workspace.confinement.read_confined_bytes": None,
+    "aegis_mcp.queue_role.authority": None,
 }
 _PARTIAL_OPENERS = {
     "aegis_core.migrate._input": "aegis_core.rule_inventory.read_rule_file",
@@ -511,8 +600,26 @@ _CAPABILITY_PROBE = ast.dump(ast.parse(
     mode="eval",
 ).body)
 CALLBACK_EXCEPTIONS = {
-    ("aegis_core/model_select.py", "_decision_directory", "os.open", "_path_call"): (
-        3, "O_RDONLY|O_DIRECTORY|O_NOFOLLOW directory walk through the reviewed path-error boundary",
+    ("aegis_core/credit_memo.py", "_snapshot", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags from storage_confined",
+    ),
+    ("aegis_core/credit_memo.py", "filesystem_now", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags from storage_confined",
+    ),
+    ("aegis_core/manager_store.py", "ManagerStore._anchor", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags; creation is separately classified",
+    ),
+    ("aegis_core/message_codec_store.py", "Store.__init__", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags; caller retains ownership instrumentation",
+    ),
+    ("aegis_core/model_select.py", "_decision_directory", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags; caller retains refusal mapping",
+    ),
+    ("aegis_core/model_select.py", "_open_regular", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags for configuration-parent binding",
+    ),
+    ("aegis_core/storage.py", "message_store", "os.open", "open_directory"): (
+        1, "RF-32: trusted opener receives fixed read-only no-follow directory flags for workspace binding",
     ),
     ("aegis_core/model_select.py", "_open_log", "os.open", "_path_call"): (
         1, "reviewed decision-log reader opens O_RDONLY|O_NOFOLLOW|O_NONBLOCK through the path-error boundary",
@@ -526,12 +633,23 @@ CALLBACK_EXCEPTIONS = {
     ("aegis_core/model_select.py", "_publish", "os.unlink", "_path_call"): (
         1, "reviewed writer removes its unpublished temporary log through the deferred cleanup boundary",
     ),
+    ("aegis_core/team_writer_binding.py", "_observed_config", "os.open", "open_directory"): (1, "UNCLAIM-WRITER-VERDICT-ONCE: one read-only no-follow walk of the passwd home and config ancestors; opener receives storage_confined's fixed directory flags; absence is only a missing child of a verified parent; DirectoryAnchor closes every descriptor"),
+    ("aegis_mcp/queue_role.py", "authority", "os.open", "open_directory"): (
+        1, "QUEUE-ROLE-CLAIM-COST: trusted opener receives fixed read-only no-follow directory flags from storage_confined; one walk; no mutation",
+    ),
 }
 
 # (file, scope, operation) -> (exact call sites, reason). No scope-wide bypass:
 # another call in an already reviewed function still requires explicit review.
 REVIEWED_DESCRIPTOR_OPERATIONS = {
-    ("aegis_core/team_board.py", "Board.move_position", "os.replace"): (1, "TA-1d: one atomic replacement with both names relative to the held positions descriptor; no pathname traversal or symlink following."),
+    ('aegis_core/team_board.py', 'Board._replace_position', 'os.replace'): (1, 'BOARD-CURSOR-ENCODING: replace or restore a validated cursor by basename within the held positions directory under board exclusion.'),
+    ("aegis_core/gitsafe_bound.py", "_Namespace.__init__", "os.open"): (1, "Open the trusted Linux root read-only with directory and no-follow flags. ExitStack closes it."),
+    ("aegis_core/gitsafe_bound.py", "_Namespace.directory", "os.open"): (1, "Bind an observed directory relative to its held parent. Reuse descriptors by identity and close through ExitStack."),
+    ("aegis_core/gitsafe_bound.py", "_Namespace.regular_marker", "os.open"): (1, "Open the observed regular Git marker read-only and no-follow relative to the held checkout. ExitStack closes it."),
+    ("aegis_core/workspace/hooks.py", "_watch_directory", "os.open"): (2, "HOOKS-GITFILE-CONFINED-READ read-only no-follow root and child-directory opens; ExitStack closes every descriptor."),
+    ("aegis_core/workspace/hooks.py", "_read_git_record", "os.open"): (2, "HOOKS-GITFILE-CONFINED-READ read-only no-follow portable and parent-anchored Git metadata leaf opens; finally closes every descriptor."),
+    ("aegis_core/workspace/hooks.py", "_select_target", "aegis_core.workspace.hooks._watch_directory"): (1, "HOOKS-GITFILE-CONFINED-READ single witness-carrying binder for checkout, directory .git, gitdir/commondir, and ancestor steps."),
+    ('aegis_core/message_codec_store.py', 'Store._shard', 'os.open'): (1, 'RF-44: read-only directory open beneath the bound root with O_DIRECTORY and O_NOFOLLOW, followed by identity and privacy checks'),
     ("aegis_core/team_git.py", "_read_path", "os.open"): (2, "GM-5 O_RDONLY no-follow parent and regular-leaf opens from the held trusted root; every descriptor closed"),
     ("aegis_core/team_git.py", "_snapshot_attribute_candidates", "os.open"): (1, "GM-5-ATTR-CONTEXT r2 (coordinator-applied): one O_RDONLY|O_DIRECTORY|O_NOFOLLOW directory open relative to the held trusted root or the active chain parent while capturing attribute candidates; read-only, at most the active chain held, every descriptor closed in finally"),
     ("aegis_core/team_git.py", "snapshot_tree", "os.open"): (1, "GM-5 O_RDONLY no-follow trusted root descriptor for private snapshots; closed in finally"),
@@ -541,6 +659,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_cli/language_capabilities.py", "runner_suggestion", "aegis_cli.language_capabilities._package"): (1, "read package metadata for the suggested language runner"),
     ("aegis_cli/msg.py", "_open_store", "aegis_core.message_codec_store.Store.__init__"): (1, "bind the explicit caller-selected message store through its public re-export"),
     ("aegis_cli/msg.py", "_open_store", "aegis_core.storage.message_store"): (1, "use the required storage boundary for a workspace-bound message store"),
+    ("aegis_cli/team_isolation.py", "_Observations.add", "os.open"): (1, "TA-6c: sample metadata through a no-follow O_PATH descriptor relative to the held parent, or the fixed filesystem root; close through ExitStack."),
     ("aegis_cli/verify.py", "_run_calibration", "aegis_core.storage.read_jsonl"): (1, "read calibration predictions through the storage boundary"),
     ("aegis_core/atomicio.py", "atomic_write_and_unlink", "aegis_core.atomicio.atomic_write_text"): (1, "atomic L0 publication delegated to by atomic_write_and_unlink"),
     ("aegis_core/atomicio.py", "atomic_write_text", "aegis_core.atomicio.atomic_write_bytes"): (1, "atomic L0 publication for the delegate or git tree export targets"),
@@ -552,7 +671,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/config.py", "update_repo_config", "aegis_core.config._read_json"): (1, "read-only bounded repository or user config inspection"),
     ("aegis_core/checkrun.py", "record", "aegis_core.storage.read_jsonl"): (1, "read earlier check records through the storage boundary"),
     ("aegis_core/credit.py", "_read_ledger_events_with_report", "aegis_core.storage.read_jsonl"): (1, "read credit ledger events through the storage boundary"),
-    ("aegis_core/credit_memo.py", "_snapshot", "aegis_core.atomicio._open_regular"): (1, "shared L0 regular-file descriptor delegate; caller supplies the reviewed read or private-create flags"),
+    ("aegis_core/credit_memo.py", "_snapshot", "aegis_core.atomicio.open_regular"): (1, "RF-32: public O_RDONLY regular-file delegate for the unchanged portable snapshot branch"),
     ("aegis_core/credit_memo.py", "before_read", "aegis_core.credit_memo.filesystem_now"): (1, "sample the held lock file's filesystem clock for ledger evidence"),
     ("aegis_core/credit_memo.py", "contains", "aegis_core.credit_memo._snapshot"): (1, "read-only persisted-ledger generation snapshot"),
     ("aegis_core/credit_memo.py", "remember", "aegis_core.credit_memo._snapshot"): (1, "read-only persisted-ledger generation snapshot"),
@@ -612,6 +731,10 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_host_registry.py", "_transcript_walk", "os.open"): (1, "TA-4a read-only no-follow child directories from held parents, closed in finally"),
     ("aegis_core/team_jobs_recipes.py", "Recipes._checkout_exists", "os.open"): (1, "TA-5a r1b: read-only no-follow child-directory traversal below the held checkout root; in-root symlinks resolved explicitly; all child descriptors closed"),
     ("aegis_core/team_jobs_recipes.py", "Recipes._checkout_root", "os.open"): (2, "TA-5a r1b: read-only no-follow anchor and ancestor walk binding the once-resolved caller-trusted checkout; all descriptors closed"),
+    ("aegis_core/team_jobs_source.py", "_directory", "os.open"): (1, "TA-5b fixed O_RDONLY|O_DIRECTORY|O_NOFOLLOW open for bound anchor and descendant walks. All descriptors close through the owning anchor, context or finally."),
+    ("aegis_core/team_jobs_source.py", "_hash_file", "os.open"): (1, "TA-5b fixed read-only no-follow nonblocking leaf open relative to held checkout parent. Identity and bounded size are verified and the fd closes in finally."),
+    ("aegis_core/team_jobs_source.py", "_staged_export", "os.rename"): (1, "TA-5b same-parent descriptor rename of a sealed owned stage over this attempt's own exclusive empty reservation."),
+    ("aegis_core/team_jobs_source.py", "_write_file", "os.open"): (1, "TA-5b exclusive no-follow create of a staged blob or fixed Git stub file relative to a held private directory with bounded writes and finally-close."),
     ("aegis_core/team_lease_custody.py", "_child", "os.open"): (1, "BL-16d: O_RDONLY O_DIRECTORY O_NOFOLLOW child-directory open relative to a held parent fd; ExitStack owns every successful open"),
     ("aegis_core/team_lease_custody.py", "_record", "os.open"): (1, "BL-16d: Windows fallback bounded read-only metadata record; fstat size/type/identity before read, closed in finally, no fdopen handoff"),
     ("aegis_core/team_mailbox_records.py", "_RecordCodec.Store", "aegis_core.message_codec_store.Store.__init__"): (1, "TA-1c: closed codec factory binds the existing anchored Store; callers retain existing ExitStack close and identity checks"),
@@ -639,12 +762,46 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_mailbox_store.py", "Store.publish", "os.open"): (1, "TA-1a: exclusive 0600 temporary beneath held parent; bounded write; always closed."),
     ("aegis_core/team_mailbox_store.py", "Store.read", "os.open"): (1, "TA-1a: nonblocking no-follow regular single-link leaf; fstat size before read; always closed."),
     ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): (2, "TA-1a: read-only no-follow root/ancestor walk; all descriptors closed."),
-    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a: no-follow created root, relative child directories and exclusive private manifest; descriptors close on success/failure."),
+    ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a / MAILBOX-INIT-ONE-WALK: three no-follow opens for the claimed root under Store.from_parent, its child directories and the exclusive private manifest. All descriptors close on success and failure."),
+    ("aegis_core/team_meter.py", "_opened", "os.open"): (3, "TA-4e: O_RDONLY no-follow anchor, parent-component and regular-leaf opens under retained descriptors; no create or mutation; every fd closed in finally or parent turnover."),
+    ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): (2, "TA-3c round 1b: fixed root and descriptor-relative directory opens use O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC. The ExitStack closes the held chain."),
+    ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): (2, "TA-3c round 1b: O_PATH metadata inspection and O_RDONLY|O_NONBLOCK bounded regular-byte reads, both with O_NOFOLLOW|O_CLOEXEC relative to a held parent. The ExitStack closes the leaf."),
+    ("aegis_core/team_native_bridge.py", "_file", "os.open"): (1, "TA-3h: exclusive 0600 O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW evidence leaf creation relative to a held Store directory; one closer in finally; no fdopen."),
+    ("aegis_core/team_native_rollout.py", "rollout_records", "os.open"): (1, "TA-3f: read-only O_NOFOLLOW|O_NONBLOCK leaf relative to a Store-held directory; regular singly linked file and byte ceiling checked before stream allocation; raw descriptor closed in finally including fdopen failure."),
     ("aegis_core/team_queue.py", "_publish", "aegis_core.atomicio.atomic_write_bytes"): (1, "BL-16a fixed owner-managed queue-state publication through the reviewed atomic storage boundary"),
+    ("aegis_core/team_review_copy.py", "_create_file", "os.open"): (1, "TA-5g exclusive no-follow review file creation relative to the held staging parent"),
+    ("aegis_core/team_review_copy.py", "_open_directory", "os.open"): (1, "TA-5g read-only no-follow directory open relative to the held parent"),
+    ("aegis_core/team_review_copy.py", "_open_readonly", "os.open"): (1, "TA-5g nonblocking read-only no-follow leaf open relative to the held parent"),
+    ("aegis_core/team_review_copy.py", "_open_root", "os.open"): (1, "TA-5g read-only no-follow open of the absolute POSIX anchor"),
+    ("aegis_core/team_review_copy.py", "_rename_at", "os.rename"): (1, "TA-5g publish the locked staging directory within the held output parent"),
+    ("aegis_core/team_session_census.py", "SessionCensus.directory_descriptor", "os.open"): (2, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_census.py", "SessionCensus.launch_directory", "os.open"): (2, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.custody_namespace", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.publish_wake_record", "os.link"): (1, "TA-2d no-replace running-wake publication beneath the same held launch descriptor"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.publish_wake_record", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.publish_wake_record", "os.rename"): (1, "TA-2d atomic metadata publication with both names relative to the same held parent"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.read_launch_record", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.read_resume_admission", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.write_resume_admission", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "CustodyRuntime.write_resume_admission", "os.rename"): (1, "TA-2d atomic metadata publication with both names relative to the same held parent"),
+    ("aegis_core/team_session_custody.py", "StopCustody.lock", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "StopCustody.prepare_directory", "os.open"): (2, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "StopCustody.read_committed_bytes", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "StopCustody.read_pinned_evidence", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "StopCustody.save", "os.open"): (1, "TA-2d no-follow trusted-root directory/file descriptor; bounded reads and explicit closure"),
+    ("aegis_core/team_session_custody.py", "StopCustody.save", "os.replace"): (1, "TA-2d atomic metadata publication with both names relative to the same held parent"),
     ("aegis_core/team_session_wake.py", "_launch_files", "os.open"): (1, "TA-2b: one source site for the two exclusive 0600 log leaves under held parents; ExitStack closes all paths."),
     ("aegis_core/team_session_wake.py", "claim_wake", "os.open"): (1, "TA-2b: exclusive 0600 marker relative to the held mailbox directory, with close and rollback."),
     ("aegis_core/team_session_wake.py", "save_terminal_output", "os.open"): (1, "TA-2b: no-follow nonblocking append leaf under the held trusted parent; regular singly linked file checked and closed."),
     ("aegis_core/team_supervisor.py", "_open_leaf", "os.open"): (1, "BL-16e: one read-only O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC leaf open relative to the held supervisor-state parent descriptor; requires an owner-only regular file; no create, write or mutation. Confined storage has no dir_fd-relative read opener."),
+    ("aegis_core/team_workspace_store.py", "WorkspaceStore.lock", "os.open"): (1, "TA-4c: exclusive 0600 no-follow lock relative to a held root; descriptor closes in finally."),
+    ("aegis_core/team_workspace_store.py", "WorkspaceStore.publish", "os.link"): (1, "TA-4c: same-held-parent no-replace event publication; rollback on sync/cleanup failure."),
+    ("aegis_core/team_workspace_store.py", "WorkspaceStore.publish", "os.open"): (1, "TA-4c: exclusive 0600 no-follow pending event beneath a held directory; bounded write and finally-close."),
+    ("aegis_core/team_workspace_store.py", "_Files.directory", "os.open"): (2, "TA-4c r1d: read-only no-follow filesystem-root and descriptor-relative child directory opens; validate trusted ownership/mode for every ancestor; finally-close on all paths."),
+    ("aegis_core/team_workspace_store.py", "_Files.read", "os.open"): (1, "TA-4c r1d: nonblocking no-follow regular leaf under a held trusted directory; bound before reading; validate publication-only hard-link pair and file metadata; finally-close."),
+    ("aegis_core/team_writer_binding.py", "_binding_map", "aegis_core.team_writer_binding._observed_config"): (1, "UNCLAIM-WRITER-VERDICT-ONCE: the single read of the binding map through the declared read-only _observed_config walk; no create, unlink or rename; DirectoryAnchor closes every descriptor"),
+    ("aegis_core/team_writer_binding.py", "_observed_config", "os.open"): (1, "UNCLAIM-WRITER-VERDICT-ONCE: one open_directory read-only callback for the binding config walk; no create, unlink, or rename; every descriptor closed by DirectoryAnchor"),
+    ("aegis_core/team_writer_binding.py", "_open_config_child", "os.open"): (1, "UNCLAIM-WRITER-VERDICT-ONCE: one dir_fd-relative O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC open of the fixed two-name allowlist; no create, unlink or rename; descriptor closed by _close_owned on every failure path and owned by the caller's walk on success"),
     ("aegis_core/telemetry_engine/ledger.py", "_read_worktree_ledger", "aegis_core.storage.read_jsonl"): (1, "read the worktree ledger through the storage boundary"),
     ("aegis_core/telemetry_engine/ledger.py", "merge_rows_report", "aegis_core.storage.read_jsonl"): (1, "read existing merge rows through the storage boundary"),
     ("aegis_core/telemetry_engine/ledger.py", "read", "aegis_core.storage.read_jsonl"): (1, "read ledger rows through the storage boundary"),
@@ -661,6 +818,8 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/verification/scanners.py", "_SarifLineCache.fill", "aegis_core.verification.scanners._sarif_open_artifact"): (1, "read-only descriptor-confined SARIF artifact inspection"),
     ("aegis_core/verification/scanners.py", "_sarif_open_by_path", "aegis_core.atomicio.open_regular"): (1, "read-only regular-file descriptor for bounded ledger or SARIF inspection"),
     ("aegis_core/verification/scanners.py", "ingest_sarif", "aegis_core.verification.scanners._SarifLineCache.fill"): (1, "read-only batched source excerpts for SARIF findings"),
+    ("aegis_core/verification/snapshot_tests.py", "_has_pytest_settings", "aegis_core.rule_inventory.read_rule_file"): (1, "Bounded read-only pytest settings capture rooted at the exported snapshot before decoding."),
+    ("aegis_core/verification/snapshot_tests.py", "_inventory_directory", "os.open"): (1, "Read-only no-follow directory open for snapshot inventory from the admitted root or its held parent."),
     ("aegis_core/workspace/confinement.py", "finish_file_move", "path.rename"): (1, "normalize directory case for the same existing source and target directory during file migration"),
     ("aegis_mcp/handlers/msg.py", "_store", "aegis_core.storage.message_store"): (1, "use the required storage boundary for a workspace-bound message store"),
     ("aegis_cli/language_capabilities.py", "_package", "os.open"): (1, "read-only package metadata inspection"),
@@ -670,23 +829,25 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/atomicio.py", "atomic_write_bytes", "os.open"): (1, "shared L0 temporary-file writer re-exported by storage"),
     ("aegis_core/atomicio.py", "fsync_dir", "os.open"): (1, "read-only directory descriptor for storage's durability primitive"),
     ("aegis_core/config.py", "_read_json", "os.open"): (1, "read-only bounded config inspection"),
-    ("aegis_core/credit_memo.py", "_snapshot", "os.open"): (3, "read-only ancestor walk and credit memo snapshot"),
-    ("aegis_core/credit_memo.py", "filesystem_now", "os.open"): (3, "read-only ancestor walk and file timestamp inspection"),
+    ("aegis_core/credit_memo.py", "_snapshot", "os.open"): (2, "RF-32: one read-only directory-opener callback and one anchored regular-leaf open"),
+    ("aegis_core/credit_memo.py", "filesystem_now", "os.open"): (2, "RF-32: one read-only directory-opener callback and one anchored clock-file open; utime ownership remains explicit"),
     ("aegis_core/insights/keys.py", "_ensure_private_dir", "os.open"): (1, "read-only directory descriptor for permission checks"),
     ("aegis_core/insights/keys.py", "create_link_key", "os.open"): (1, "read-only verification of the key created through storage"),
     ("aegis_core/insights/keys.py", "read_link_key", "os.open"): (1, "read-only link key inspection"),
     ("aegis_core/language_runtime.py", "read_runtime_report", "os.open"): (1, "read-only bounded runtime report inspection"),
     ("aegis_core/lifecycle/selection.py", "_park", "os.replace"): (1, "existing rule archival moves a rule into its archive; no new content is authored"),
     ("aegis_core/manager_config.py", "public_file", "os.open"): (1, "read-only public manager config inspection"),
-    ("aegis_core/manager_store.py", "ManagerStore._anchor", "os.open"): (3, "read-only directory walk for the separate manager audit store"),
+    ("aegis_core/manager_runtime.py", "_directory", "os.open"): (1, "Read-only no-follow anchored directory open for runtime roots and installed package traversal"),
+    ("aegis_core/manager_runtime.py", "_open_python", "os.open"): (1, "Open a regular executable read-only beneath a held physical parent with no-follow and nonblocking flags for identity checks and descriptor execution."),
+    ("aegis_core/manager_runtime.py", "_place_packages", "os.rename"): (1, "Move the private pip staging directory to the candidate site through held source and destination parents."),
+    ("aegis_core/manager_store.py", "ManagerStore._anchor", "os.open"): (1, "RF-32: shared read-only directory-opener callback; directory creation belongs to the missing callback"),
     ("aegis_core/manager_store.py", "ManagerStore._audit", "os.open"): (1, "manager audit log outside repository worktrees; read/append flags supplied by callers"),
     ("aegis_core/manager_store.py", "_sync_directory", "os.open"): (1, "read-only directory descriptor for audit durability"),
-    ("aegis_core/message_codec_store.py", "Store.__init__", "os.open"): (3, "read-only directory walk binding the message store root"),
+    ("aegis_core/message_codec_store.py", "Store.__init__", "os.open"): (1, "RF-32: shared read-only directory-opener callback with caller-specific privacy policy"),
     ("aegis_core/message_codec_store.py", "Store._open", "os.open"): (1, "MC-1 stdlib-only message store opener used by its reviewed writer and readers"),
-    ("aegis_core/message_codec_store.py", "Store._resolve", "os.open"): (1, "read-only directory descriptor for message reference lookup"),
-    ("aegis_core/model_select.py", "_decision_directory", "os.open"): (3, "read-only directory walk binding the caller's decision log directory"),
+    ("aegis_core/model_select.py", "_decision_directory", "os.open"): (1, "RF-32: shared read-only directory-opener callback with decision-directory policy"),
     ("aegis_core/model_select.py", "_open_log", "os.open"): (1, "read-only decision log inspection"),
-    ("aegis_core/model_select.py", "_open_regular", "os.open"): (3, "read-only ancestor walk and decision config inspection"),
+    ("aegis_core/model_select.py", "_open_regular", "os.open"): (2, "RF-32: one read-only directory-opener callback and one anchored configuration-leaf open"),
     ("aegis_core/model_select.py", "_publish", "os.open"): (1, "descriptor-confined temporary decision log in a caller-selected directory"),
     ("aegis_core/model_select.py", "_publish", "os.rename"): (1, "publish the decision log within the same bound directory"),
     ("aegis_core/pathlookup_fence.py", "open_directory", "os.open"): (1, "GITSAFE-ORDINARY-OUTSIDE r6 (coordinator-applied, writer proposal): read-only no-follow directory open from an absolute root or held parent; fixed O_PATH/O_SEARCH/read-only flags; descriptor closed on every path."),
@@ -719,6 +880,10 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/verification/scanners.py", "_sarif_open_artifact", "os.open"): (2, "read-only confined SARIF artifact directory walk and file inspection"),
     ("aegis_core/workspace/confinement.py", "read_confined_bytes", "os.open"): (1, "read-only bounded confined file inspection"),
     ("aegis_core/yaml_engine/frontmatter.py", "_read_rule_text", "aegis_core.rule_inventory.read_rule_file"): (1, "FRONTMATTER-BOUNDED-READ: one bounded read-only rule snapshot before text decoding/parsing."),
+    ("aegis_mcp/queue_role.py", "Grant.claim", "aegis_mcp.queue_role.authority"): (1, "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock"),
+    ("aegis_mcp/queue_role.py", "authority", "os.open"): (1, "QUEUE-ROLE-CLAIM-COST: one shared open_directory read-only callback; leaf descriptor only; DirectoryAnchor closes it; no second opener"),
+    ("aegis_mcp/queue_role.py", "bind", "aegis_mcp.queue_role.authority"): (1, "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock"),
+    ("aegis_mcp/queue_role.py", "issue", "aegis_mcp.queue_role.authority"): (1, "QUEUE-ROLE-CLAIM-COST: one confined authority walk; lock creation belongs to storage.file_lock"),
 }
 
 
@@ -1142,10 +1307,13 @@ def test_aliases_and_noncall_os_references_are_refused(monkeypatch, operation, f
 
 def test_reviewed_callbacks_are_allowed_and_still_counted_as_operations():
     visitor = _Writes("aegis_core/model_select.py")
-    visitor.visit(ast.parse("def _decision_directory():\n" + "    _path_call(os.open, path, flags)\n" * 3))
+    visitor.visit(ast.parse("def _decision_directory():\n"
+                            "    open_directory(os.open, path)\n"
+                            "    os.open(path, os.O_RDONLY)\n"
+                            "    os.open(path, os.O_RDONLY)\n"))
     assert visitor.errors == []
     assert visitor.found == [("_decision_directory", line, "os.open") for line in (2, 3, 4)]
-    key = ("aegis_core/model_select.py", "_decision_directory", "os.open", "_path_call")
+    key = ("aegis_core/model_select.py", "_decision_directory", "os.open", "open_directory")
     assert _callback_errors(visitor.callbacks, {key: CALLBACK_EXCEPTIONS[key]}) == []
 
 
@@ -1176,8 +1344,8 @@ def test_deferred_cleanup_callback_refuses_other_contexts_and_counts(scope, wrap
 @pytest.mark.parametrize("rel,scope,operation,callee,count,reason", [
     ("aegis_core/model_select.py", "new_scope", "os.open", "_path_call", 1, "unreviewed OS callback"),
     ("aegis_core/new.py", "_decision_directory", "os.open", "_path_call", 3, "unreviewed OS callback"),
-    ("aegis_core/model_select.py", "_decision_directory", "os.open", "_path_call", 4, "reviewed callback count 3 -> 4"),
-    ("aegis_core/model_select.py", "_decision_directory", "os.open", "_path_call", 2, "reviewed callback count 3 -> 2"),
+    ("aegis_core/model_select.py", "_decision_directory", "os.open", "open_directory", 4, "reviewed callback count 1 -> 4"),
+    ("aegis_core/model_select.py", "_decision_directory", "os.open", "open_directory", 2, "reviewed callback count 1 -> 2"),
     ("aegis_core/model_select.py", "_publish", "os.rename", "_other_helper", 1, "unreviewed OS callback"),
 ])
 def test_callback_exceptions_refuse_other_sites_callees_and_counts(monkeypatch, rel, scope, operation, callee, count, reason):
@@ -1663,6 +1831,22 @@ def test_every_descriptor_approval_has_runtime_classification():
     assert not missing, 'descriptor approvals lack runtime classification: ' + repr(missing)
     assert not (set(readers) | set(forwarded)) - set(REVIEWED_DESCRIPTOR_OPERATIONS)
     assert all(readers.values()), 'read-only classifications need explicit reasons'
+
+
+@pytest.mark.parametrize("rel, initializer", [
+    ("aegis_core/team_mailbox_store.py", "initialize_store"),
+    ("aegis_core/team_board.py", "initialize"),
+])
+def test_store_initializers_use_the_reviewed_parent_walk(rel, initializer):
+    tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == initializer)
+    calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+    assert any(isinstance(call.func, ast.Attribute) and call.func.attr == "from_parent"
+               and isinstance(call.func.value, ast.Name) and call.func.value.id == "Store" for call in calls)
+    for call in calls:
+        assert not (isinstance(call.func, ast.Name) and call.func.id == "_open_absolute")
+        if _Writes._descriptor_operation(call.func) == "os.open":
+            assert any(keyword.arg == "dir_fd" for keyword in call.keywords)
 
 
 _PATH_LITERAL = re.compile(r"^[~/\\]*\.aegis(?:[/\\][^\s]*)?$")

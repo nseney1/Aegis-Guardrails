@@ -176,6 +176,9 @@ def _json_text(raw: Union[str, bytes], max_bytes: int) -> str:
     return raw
 
 
+_JSON_STRING_RUN = re.compile(r'[^"\\]+')
+
+
 def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
                    max_nodes: int, max_items: int, max_string: int,
                    string_units: str = "escaped", max_atom: Optional[int] = None) -> str:
@@ -193,7 +196,10 @@ def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
     depth, nodes, chars, unicode_left, atom_chars = 0, 0, 0, 0, 0
     quoted, escaped, atom = False, False, False
     containers = []  # [entry count, awaiting first token of the next entry]
-    for char in text:
+    index, length = 0, len(text)
+    while index < length:
+        char = text[index]
+        index += 1
         if not quoted and containers and containers[-1][1] and char not in " \t\r\n]}":
             containers[-1][0] += 1
             containers[-1][1] = False
@@ -201,26 +207,26 @@ def json_preflight(raw: Union[str, bytes], *, max_bytes: int, max_depth: int,
                 raise ValueError("container")
         if quoted:
             if string_units == "source":
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    quoted = False
                 chars += 1
-            elif unicode_left:
+            if unicode_left:
                 unicode_left -= 1
             elif escaped:
                 escaped = False
-                if char == "u":
+                if string_units == "escaped" and char == "u":
                     unicode_left = 4
             elif char == "\\":
                 escaped = True
-                chars += 1
+                if string_units == "escaped":
+                    chars += 1
             elif char == '"':
                 quoted = False
             else:
-                chars += 1
+                if string_units == "escaped":
+                    chars += 1
+                run = _JSON_STRING_RUN.match(text, index, max(index, min(length, index + max_string - chars + 1)))
+                if run:
+                    chars += run.end() - index
+                    index = run.end()
             if chars > max_string:
                 raise ValueError("string")
         elif char == '"':
@@ -341,9 +347,9 @@ def parse_utc(value: object, *, lenient: bool = False) -> Optional[datetime]:
     if lenient:
         try:
             parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-        except ValueError:
+            return parsed.replace(tzinfo=timezone.utc) if parsed.utcoffset() is None else parsed.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             return None
-        return parsed.replace(tzinfo=timezone.utc) if parsed.utcoffset() is None else parsed.astimezone(timezone.utc)
     found = _CANONICAL_TS.fullmatch(value)
     if found:
         try:
@@ -590,17 +596,10 @@ def _display_secret_masks(canonical, deleted, separator_segments, deleted_segmen
 
 
 def redact_display_secrets(text, *, limit, on_replacements=None, bound=False, extra_spans=(), protected_spans=(), scan_text=None,
-                           tail_candidates=None):
-    """Bound before parsing; union original-coordinate spans before one replacement.
-
-    ``bound`` means the caller supplied an input head, not a complete field.
-    The word, unfinished-family and PEM guards all constrain the same source cut.
-    The trusted ``tail_candidates`` callback selects a deleted-view token, then
-    parser maps carry its first character back to the bounded original source.
-    Initial withholding is separate from replacement events. The observer sees
-    only changed spans that survive the cut, once, before any replacement.
-    """
-    if type(bound) is not bool or type(text) is not str or type(limit) is not int or limit < 0 or len(text) > limit:
+                           tail_candidates=None, secret_tail=False):
+    """Bound before parsing, then replace source spans and notify the observer once."""
+    if (type(bound) is not bool or type(secret_tail) is not bool or (bound and secret_tail)
+            or type(text) is not str or type(limit) is not int or limit < 0 or len(text) > limit):
         raise RedactionRefusal('too_large' if type(text) is str and type(limit) is int
                                and limit >= 0 and len(text) > limit else 'invalid')
     if tail_candidates is not None and (not bound or not callable(tail_candidates)):
@@ -615,7 +614,7 @@ def redact_display_secrets(text, *, limit, on_replacements=None, bound=False, ex
             raise RedactionRefusal('invalid')
     raw_spans = (*_display_secret_spans(text, ()), *protected_spans)
     control = _DISPLAY_CONTROLS.search(text)
-    if control is None and not bound and not raw_spans and not extra_spans:
+    if control is None and not bound and not secret_tail and not raw_spans and not extra_spans:
         return text
     index = control.start() if control is not None else len(text)
     views = _display_views(text, index)
@@ -627,10 +626,11 @@ def redact_display_secrets(text, *, limit, on_replacements=None, bound=False, ex
     spans = _display_secret_masks(*views, source=(text, index), source_spans=True,
                                   raw_spans=raw_spans, extra_spans=extra_spans, scan_text=scan_text)
     stop, marker = len(text), ''
-    if bound:
+    if bound or secret_tail:
         stop, marker = bound_redaction_spans(text, spans,
             (*detection_views[:2], views[0], views[1], (text, (), [(0, 0, len(text))])), _display_matches,
-            _display_render_spans(text, index, detection=True), tail_candidates)
+            _display_render_spans(text, index, detection=True), tail_candidates,
+            secret_tail=secret_tail)
         spans = tuple(span for span in spans if span[1] <= stop)
     spans = tuple(span for span in spans if text[span[0]:span[1]] != span[2])
     if on_replacements is not None and spans:

@@ -1,11 +1,12 @@
 """Queue behaviour through its service, with real storage and process races."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 import json
 import multiprocessing
 import os
 import shutil
-import subprocess
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch as queue_patch
@@ -13,8 +14,11 @@ from unittest.mock import patch as queue_patch
 import pytest
 
 from conftest import symlink_or_skip
-from aegis_core import atomicio, primitives, storage, storage_confined, team, team_queue as queue
+from aegis_core import atomicio, primitives, storage, storage_confined, team, team_paths, team_queue as queue
+from aegis_core import team_claims as queue_claims
 from aegis_core.redaction import redact_command_secrets
+from tests.helpers_team_git import owned_commit, owned_git
+from tests.unit.core.test_gitsafe import check_fixture_git_environment
 
 
 _RACE_CONTROL = SimpleNamespace()
@@ -1225,6 +1229,14 @@ def test_json_inline_refusal_golden(raw):
     }
 
 
+def build_queue_checkout(root):
+    root.mkdir()
+    owned_git(root, "init", "-q")
+    (root / ".aegis").mkdir()
+    (root / ".aegis" / "team.json").write_text(json.dumps({
+        "v": 1, "lanes": {"alpha": ["src/**"], "beta": ["docs/**"]}}), encoding="utf-8")
+
+
 @pytest.fixture
 def make_store(tmp_path):
     if not queue.descriptor_supported():
@@ -1232,16 +1244,35 @@ def make_store(tmp_path):
     if shutil.which("git") is None:
         pytest.skip("requires git")
     root = tmp_path / "repo"
-    root.mkdir()
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
-    (root / ".aegis").mkdir()
-    (root / ".aegis" / "team.json").write_text(json.dumps({
-        "v": 1, "lanes": {"alpha": ["src/**"], "beta": ["docs/**"]}}), encoding="utf-8")
+    build_queue_checkout(root)
     home = tmp_path / "home"
     home.mkdir()
     # Restored by the repository's autouse environment-isolation fixture.
     os.environ.update({"HOME": str(home), "USERPROFILE": str(home)})
     return root
+
+
+def test_queue_fixture_git_ignores_launcher_environment(tmp_path):
+    check_fixture_git_environment(tmp_path, """
+from pathlib import Path
+from tests.helpers_team_git import git, queue_seed_env
+from tests.unit.core.test_team_queue import build_queue_checkout, seed_queue_branch
+
+repo = Path(sys.argv[2])
+build_queue_checkout(repo)
+seed_queue_branch(repo)
+assert not (repo / '.git/hooks/pre-commit').exists()
+env = queue_seed_env(repo)
+tree = git(repo, 'rev-parse', 'HEAD^{tree}', env=env)
+assert git(repo, 'rev-parse', 'HEAD^{tree}', env=env) == tree
+identity = git(repo, 'log', '-1', '--format=%an <%ae>', env=env)
+assert identity.splitlines() == [b'Queue Test <queue@example.test>']
+config = Path(env['HOME']) / '.gitconfig'
+config.write_bytes(Path(sys.argv[3]).read_bytes())
+env['GIT_CONFIG_GLOBAL'] = str(config)
+assert git(repo, 'config', '--get', 'core.hooksPath', env=env).splitlines() == [b'launcher-hooks']
+print(json.dumps([tree.decode(), identity.decode()]))
+""")
 
 
 def item(identifier="ONE", **fields):
@@ -1358,9 +1389,724 @@ def claim(root, revision, identifier="ONE", lane="alpha", now=101, ttl_s=10, bra
                        capabilities=["core"], ttl_s=ttl_s, now=now, branch=branch)
 
 
+def test_claim_item_preconditions_precede_unreadable_branch(make_store):
+    from aegis_core import events
+
+    root = make_store
+    owned_commit(root, "seed.txt", b"seed")
+    owned_git(root, "branch", "base")
+    branch_ref = "refs/heads/lane/alpha"
+    owned_git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    revision = add(root)
+    state = storage.state_dir(root) / "team-queue.json"
+    receipt = events.events_path(root)
+    before = state.read_bytes(), receipt.read_bytes()
+
+    stale = claim(root, "0" * 64)
+    missing = claim(root, revision, "MISSING")
+    eligible = claim(root, revision)
+    assert (stale["reason"], missing["reason"], eligible["reason"]) == (
+        "stale_revision", "item_missing", "queue_io_unavailable")
+    assert all(result["exit_code"] == 1 for result in (stale, missing, eligible))
+    assert (state.read_bytes(), receipt.read_bytes()) == before
+
+    owned_git(root, "symbolic-ref", "--delete", branch_ref)
+    owned_git(root, "branch", "lane/alpha", "base")
+    claimed = claim(root, revision)
+    assert claimed["refused"] is False
+    assert claimed["item"]["branch"] == "lane/alpha"
+
+    done = queue.done(root, "ONE", expect=claimed["item"]["revision"], lane="alpha", now=102)
+    assert done["refused"] is False
+    assert queue.compact(root, now=103)["removed_ids"] == ["ONE"]
+    owned_git(root, "branch", "-D", "lane/alpha")
+    owned_git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    before = state.read_bytes(), receipt.read_bytes()
+    completed = claim(root, done["item"]["revision"], now=104)
+    assert (completed["exit_code"], completed["reason"]) == (1, "item_done")
+    assert (state.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("case", [
+    "item_done", "already_claimed", "lane_busy", "capability_mismatch",
+    "lease_overlap_wait", "lease_overlap_hold", "blocked_hold", "blocked_owner",
+    "blocked_dependency", "blocked_lane", "profile_unavailable", "registry_conflict", "capacity_full",
+])
+def test_claim_admission_preconditions_precede_unreadable_branch(make_store, case):
+    from aegis_core import events, team_profile
+
+    root = make_store
+    owned_commit(root, "seed.txt", b"seed")
+    owned_git(root, "branch", "base")
+    identifier, lane = "ONE", "alpha"
+    item_fields = {
+        "blocked_hold": {"hold": "Await decision"},
+        "blocked_owner": {"hold_until": [{"kind": "owner"}]},
+        "blocked_dependency": {"after": ["MISSING"]},
+    }
+    revision = add(root, **item_fields.get(case, {}))
+    if case in ("item_done", "already_claimed", "lane_busy", "capacity_full"):
+        claimed = claim(root, revision)
+        assert claimed["exit_code"] == 0
+        revision = claimed["item"]["revision"]
+    if case == "item_done":
+        done = queue.done(root, identifier, expect=revision, lane=lane, now=102)
+        assert done["exit_code"] == 0
+        revision = done["item"]["revision"]
+    elif case == "already_claimed":
+        lane = "beta"
+    elif case in ("lane_busy", "capacity_full"):
+        identifier = "TWO"
+        revision = add(root, identifier, paths=["docs/**"])
+        if case == "capacity_full":
+            lane = "beta"
+    elif case in ("lease_overlap_wait", "lease_overlap_hold"):
+        ttl_s = 10 if case == "lease_overlap_wait" else 1
+        team.claim(root, "beta", ["src/**"], owner="owner", branch="base", now=100, ttl_s=ttl_s)
+    elif case == "blocked_lane":
+        lane = "gamma"
+    elif case in ("profile_unavailable", "registry_conflict"):
+        profile = root.joinpath(*team_profile.REPO_PATH)
+        profile.parent.mkdir()
+        registries = [{"path": "src/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}]
+        config = {"version": 1, "policy": {"landing": {"registries": registries}}}
+        profile.write_text("{" if case == "profile_unavailable" else json.dumps(config), encoding="utf-8")
+
+    branch_ref = "refs/heads/unreadable"
+    owned_git(root, "branch", "unreadable", "base")
+    path = storage.state_dir(root) / "team-queue.json"
+    receipt = events.events_path(root)
+    before = path.read_bytes(), receipt.read_bytes()
+
+    def attempt(capabilities):
+        return queue.claim(root, identifier, expect=revision, lane=lane, capabilities=capabilities,
+                           branch="unreadable", now=103)
+
+    reason = "blocked" if case.startswith("blocked_") else case
+    capabilities = [] if case in ("item_done", "already_claimed", "lane_busy", "capability_mismatch") else ["core"]
+    readable = attempt(capabilities)
+    assert (readable["exit_code"], readable["reason"]) == (1, reason)
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+
+    owned_git(root, "branch", "-D", "unreadable")
+    owned_git(root, "symbolic-ref", branch_ref, "refs/heads/base")
+    refused = attempt(capabilities)
+    assert (refused["exit_code"], refused["reason"]) == (1, reason)
+    assert refused == readable
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+
+    owned_git(root, "symbolic-ref", "--delete", branch_ref)
+    owned_git(root, "branch", "unreadable", "base")
+    retried = attempt(capabilities)
+    assert (retried["exit_code"], retried["reason"]) == (1, reason)
+    assert (path.read_bytes(), receipt.read_bytes()) == before
+    if reason == "capability_mismatch":
+        assert attempt(["core"])["exit_code"] == 0
+
+
+def test_full_list_registry_blocker_uses_fingerprint_policy_snapshot(make_store):
+    from aegis_core import events, team_profile
+
+    root = make_store
+    source = add(root, "SOURCE")
+    docs = add(root, "DOCS", paths=["docs/**"])
+    queue_path = storage.state_dir(root) / "team-queue.json"
+    event_path = events.events_path(root)
+    before = queue_path.read_bytes(), event_path.read_bytes()
+    profile = root.joinpath(*team_profile.REPO_PATH)
+    profile.parent.mkdir(exist_ok=True)
+
+    def set_registries(*paths):
+        registries = [{"path": path, "encoding": "line_table", "key": "name", "separator": "|"} for path in paths]
+        profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": registries}}}),
+                           encoding="utf-8")
+
+    set_registries("src/first.txt", "src/second.txt")
+    compact = queue.list(root, view="fingerprint", include_done=True, now=101)
+    assert compact["refused"] is False and compact["view"] == "fingerprint"
+    assert compact["omitted"] == ["items", "completed_ids"]
+    assert "items" not in compact and "completed_ids" not in compact
+    refused = claim(root, source, "SOURCE")
+    advice = "Exclude shared registry files from the write scope and submit reviewed rows separately."
+    assert (refused["reason"], refused["next_action"]) == ("registry_conflict", advice)
+    assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+    expected = [{"refused": True, "reason": "registry_conflict", "next_action": advice}]
+
+    profile_read, resume = threading.Event(), threading.Event()
+
+    def pause_after_load(path):
+        snapshot = team_profile.load(path)
+        profile_read.set()
+        assert resume.wait(10), "list did not resume after reading the profile"
+        return snapshot
+
+    profile_reader = SimpleNamespace(load=pause_after_load, ProfileError=team_profile.ProfileError)
+    with queue_patch.object(queue, "team_profile", profile_reader), ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(queue.list, root, now=101)
+        try:
+            assert profile_read.wait(10), "list did not read the profile"
+            set_registries("docs/index.txt")
+        finally:
+            resume.set()
+        full = pending.result(timeout=10)
+
+    def assert_rows(result, blocked, ready):
+        assert result["refused"] is False
+        rows = {row["id"]: row for row in result["items"]}
+        assert rows[blocked]["conditions_met"] is False
+        assert rows[blocked]["blockers"] == expected
+        assert rows[ready]["conditions_met"] is True
+        assert rows[ready]["blockers"] == []
+
+    assert full["claimable_fingerprint"] == compact["claimable_fingerprint"]
+    assert_rows(full, "SOURCE", "DOCS")
+    fresh = queue.list(root, now=101)
+    assert_rows(fresh, "DOCS", "SOURCE")
+    assert fresh["claimable_fingerprint"] != compact["claimable_fingerprint"]
+    assert fresh["claimable_fingerprint"] == queue.list(root, view="fingerprint", now=101)["claimable_fingerprint"]
+    assert claim(root, docs, "DOCS", lane="beta")["reason"] == "registry_conflict"
+    assert (queue_path.read_bytes(), event_path.read_bytes()) == before
+    assert claim(root, source, "SOURCE")["refused"] is False
+
+
+def test_scope_comparisons_reuse_only_the_current_observation(make_store, monkeypatch):
+    from aegis_core import team_profile
+
+    root = make_store
+    paths = {
+        "SOURCE": ["src/**"], "SOURCE-TWO": ["src/**"],
+        "POLICY": ["policy/**"], "POLICY-TWO": ["policy/**"],
+        "DOCS": ["docs/**"], "NOTES": ["notes/**"],
+    }
+    condition = {"kind": "lease_free", "paths": paths["SOURCE"]}
+    revisions = {key: add(root, key, paths=scope, hold_until=[condition] if key == "SOURCE" else [])
+                 for key, scope in paths.items()}
+    legacy = team.claim(root, "m-legacy", ["README.md"], owner="legacy",
+                        branch="lane/legacy", now=70, ttl_s=10)
+    expired = team.claim(root, "z-expired", paths["SOURCE"], owner="expired",
+                         branch="lane/expired", now=90, ttl_s=10)
+    team.claim(root, "a-live", paths["SOURCE"], owner="live", now=100, ttl_s=10)
+    state_path = storage.state_dir(root) / "team-queue.json"
+    before = state_path.read_bytes()
+
+    profile_path = root.joinpath(*team_profile.REPO_PATH)
+    profile_path.parent.mkdir(exist_ok=True)
+
+    def set_registry(path):
+        profile_path.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
+            {"path": path, "encoding": "line_table", "key": "name", "separator": "|"}
+        ]}}}), encoding="utf-8")
+
+    prefixes, matches, claimable_sets = [], [], []
+    original_prefix = getattr(team_paths, "_literal_prefix")
+    original_match = team_paths.first_match
+    original_fingerprint = queue_claims.fingerprint
+
+    def observe_prefix(glob):
+        prefixes.append(glob)
+        return original_prefix(glob)
+
+    def observe_match(scope, path):
+        matches.append((scope.matching, path))
+        return original_match(scope, path)
+
+    def observe_fingerprint(state, found, now, claimable, lanes, policy, leases_checked):
+        claimable_sets.append(claimable)
+        return original_fingerprint(state, found, now, claimable, lanes, policy, leases_checked)
+
+    monkeypatch.setattr(team_paths, "_literal_prefix", observe_prefix)
+    monkeypatch.setattr(team_paths, "first_match", observe_match)
+    monkeypatch.setattr(queue_claims, "fingerprint", observe_fingerprint)
+    refused = claim(root, revisions["SOURCE"], "SOURCE")
+    assert (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
+    assert [(row["reason"], row.get("lane")) for row in refused["blockers"]] == [
+        ("lease_free", None), ("foreign_lease", "a-live"),
+        ("foreign_lease", "m-legacy"), ("foreign_lease", "z-expired"),
+    ]
+    assert state_path.read_bytes() == before
+    assert Counter(prefixes) == {"src/**": 1, "README.md": 1}
+
+    prefixes.clear()
+    listed = queue.list(root, now=101)
+    assert not listed["refused"], listed
+    source = next(row for row in listed["items"] if row["id"] == "SOURCE")
+    assert source["conditions_met"] is False
+    assert Counter(prefixes) == dict.fromkeys(("src/**", "policy/**", "docs/**", "notes/**", "README.md"), 1)
+    claimable_sets.clear()
+
+    team.release(root, "m-legacy", legacy.oid, caller="legacy")
+    team.release(root, "z-expired", expired.oid, caller="expired")
+    prefixes.clear()
+    retry = claim(root, revisions["SOURCE"], "SOURCE")
+    assert retry["reason"] == "lease_overlap_hold"
+    assert [row.get("lane") for row in retry["blockers"]] == [None, "a-live"]
+    assert Counter(prefixes) == {"src/**": 1}
+    assert state_path.read_bytes() == before
+
+    def fingerprint():
+        result = queue.list(root, view="fingerprint", now=111)
+        assert not result["refused"], result
+        return result["claimable_fingerprint"]
+
+    set_registry("policy/index.txt")
+    baseline = fingerprint()
+    expected = [[key, revisions[key]] for key in ("DOCS", "NOTES", "SOURCE", "SOURCE-TWO")]
+    assert claimable_sets == [expected]
+    scope_keys = {tuple(scope) for scope in paths.values()}
+    assert Counter(matches) == {(scope, "policy/index.txt"): 1 for scope in scope_keys}
+
+    matches.clear()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(fingerprint) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == [baseline, baseline]
+    assert claimable_sets == [expected] * 3
+    assert Counter(matches) == {(scope, "policy/index.txt"): 2 for scope in scope_keys}
+
+    matches.clear()
+    set_registry("docs/index.txt")
+    assert fingerprint() != baseline
+    assert claimable_sets[-1] == [[key, revisions[key]]
+                                  for key in ("NOTES", "POLICY", "POLICY-TWO", "SOURCE", "SOURCE-TWO")]
+    assert Counter(matches) == {(scope, "docs/index.txt"): 1 for scope in scope_keys}
+    assert claim(root, revisions["DOCS"], "DOCS", now=111)["reason"] == "registry_conflict"
+    assert state_path.read_bytes() == before
+    assert not claim(root, revisions["SOURCE"], "SOURCE", now=111)["refused"]
+
+
+def test_claim_admission_snapshot(make_store):
+    from aegis_core import events, team_profile
+
+    root = make_store
+    first = owned_commit(root, "sample.txt", b"first")
+    second = owned_commit(root, "sample.txt", b"second")
+    branch = "work/paint"
+    owned_git(root, "branch", branch, first)
+    revision = add(root, "PAINT", paths=["art/**"])
+    state = storage.state_dir(root) / "team-queue.json"
+    receipt = events.events_path(root)
+    before, events_before = state.read_bytes(), receipt.read_bytes()
+    profile_path = root.joinpath(*team_profile.REPO_PATH)
+    profile_path.parent.mkdir(exist_ok=True)
+    config = {"version": 1, "policy": {"landing": {"registries": [
+        {"path": "art/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+    ]}}}
+    load = team_profile.load
+
+    def change_after_read(change):
+        def observe(path):
+            snapshot = load(path)
+            change()
+            return snapshot
+        return SimpleNamespace(load=observe, ProfileError=team_profile.ProfileError)
+
+    with queue_patch.object(queue, "team_profile", change_after_read(lambda: owned_git(root, "branch", "-f", branch, second))):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed"
+    assert state.read_bytes() == before and receipt.read_bytes() == events_before
+
+    def set_registry():
+        profile_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with queue_patch.object(queue, "team_profile", change_after_read(set_registry)):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed"
+    conflict = claim(root, revision, "PAINT", branch=branch)
+    assert conflict["reason"] == "registry_conflict"
+    assert state.read_bytes() == before and receipt.read_bytes() == events_before
+
+    profile_path.unlink()
+    held = json.loads(before)
+    held["items"]["PAINT"]["item"]["hold"] = "Review the scope"
+    hold_bytes = json.dumps(held).encode("utf-8")
+    with queue_patch.object(queue, "team_profile", change_after_read(lambda: state.write_bytes(hold_bytes))):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed"
+    queue_advice = "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+    assert changed["next_action"] == queue_advice
+    assert claim(root, revision, "PAINT", branch=branch)["reason"] == "blocked"
+    assert state.read_bytes() == hold_bytes and receipt.read_bytes() == events_before
+
+    lane_path = root / ".aegis" / "team.json"
+    original_lanes = lane_path.read_bytes()
+
+    def change_queue_and_lanes():
+        state.write_bytes(hold_bytes)
+        lane_path.write_text(json.dumps({"v": 1, "lanes": {"alpha": ["private-scope/**"]}}), encoding="utf-8")
+
+    state.write_bytes(before)
+    with queue_patch.object(queue, "team_profile", change_after_read(change_queue_and_lanes)):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed" and changed["exit_code"] == 1
+    assert changed["next_action"] == queue_advice
+    assert state.read_bytes() == hold_bytes and receipt.read_bytes() == events_before
+    lane_path.write_bytes(original_lanes)
+    state.write_bytes(before)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100)
+    moved = []
+
+    def transfer_once():
+        if not moved:
+            moved.append(team.transfer(root, "alpha", lease.oid, owner="recipient", now=101))
+
+    with queue_patch.object(queue, "team_profile", change_after_read(transfer_once)):
+        changed = claim(root, revision, "PAINT", branch=branch)
+    assert changed["reason"] == "claim_inputs_changed"
+    assert state.read_bytes() == before
+    with pytest.raises(team.LeaseRefused) as refused:
+        team.transfer(root, "alpha", lease.oid, owner="competing", now=101)
+    assert refused.value.reason == "stale"
+    current = team.read_leases(root).get("alpha")
+    assert current.oid == moved[0].oid
+    assert (current.branch, current.paths, current.expires_at) == (branch, lease.lease.paths, lease.lease.expires_at)
+    _assert_transfer_exclusion(root, branch, first, current)
+
+    stale = claim(root, "0" * 64, "PAINT", branch=branch)
+    assert stale["reason"] == "stale_revision"
+    assert not claim(root, revision, "PAINT", branch=branch)["refused"]
+    assert claim(root, revision, "PAINT", branch=branch)["reason"] == "stale_revision"
+
+
+def _assert_transfer_exclusion(root, branch, first, current):
+    sampled, resume = threading.Event(), threading.Event()
+    branch_tip = team.branch_tip
+
+    def pause_branch_read(path, name):
+        tip = branch_tip(path, name)
+        if name == branch and not sampled.is_set():
+            sampled.set()
+            assert resume.wait(5)
+        return tip
+
+    with queue_patch.object(team, "branch_tip", pause_branch_read), ThreadPoolExecutor(max_workers=1) as workers:
+        transfer = workers.submit(team.transfer, root, "alpha", current.oid, owner="next", now=102)
+        try:
+            assert sampled.wait(5)
+            with queue_patch.object(team, "_TRANSFER_LOCK_TIMEOUT_S", 0.05), pytest.raises(team.LeaseRefused) as busy:
+                team.transfer(root, "alpha", current.oid, owner="competing", now=102)
+            assert busy.value.reason == "lease_unavailable"
+            owned_git(root, "branch", "-f", branch, first)
+        finally:
+            resume.set()
+        with pytest.raises(team.LeaseRefused) as changed:
+            transfer.result(timeout=5)
+        assert changed.value.reason == "branch_changed"
+    assert team.read_leases(root).get("alpha") == current
+
+    replacement = team.transfer(root, "alpha", current.oid, owner="next", now=102)
+    assert replacement.lease.owner == "next" and replacement.lease.branch == branch
+
+
 def race_claim(arguments):
     root, revision = arguments
     return claim(root, revision)
+
+
+@pytest.mark.parametrize("phase", ["reconcile", "write"])
+@pytest.mark.parametrize("change, advice", [
+    ("lease", "Lease refs changed. Reconcile Git custody before retrying."),
+    ("transfer", "Lease refs changed. Reconcile Git custody before retrying."),
+    ("registry", "Claim policy changed. Inspect the team profile before retrying."),
+    ("branch", "Branch tip changed. Reconcile Git custody before retrying."),
+    ("lanes", "Lane configuration changed. Inspect the team lanes before retrying."),
+    ("lanes-and-registry", "Lane configuration changed. Inspect the team lanes before retrying."),
+    ("registry-and-lease", "Claim policy changed. Inspect the team profile before retrying."),
+    ("lease-and-branch", "Lease refs changed. Reconcile Git custody before retrying."),
+], ids=["lease", "transfer", "registry", "branch", "lanes", "lanes-and-registry", "registry-and-lease", "lease-and-branch"])
+def test_claim_refuses_publication_drift(make_store, phase, change, advice):
+    from aegis_core import events, gitsafe, team_claims, team_profile
+
+    root = make_store
+    first = owned_commit(root, "sample.txt", b"first")
+    second = owned_commit(root, "sample.txt", b"second")
+    branch = "work/paint"
+    owned_git(root, "branch", branch, first)
+    revision = add(root, "PAINT", paths=["art/**"])
+    path = storage.state_dir(root) / "team-queue.json"
+    # Deliberately use a noncanonical representation to require byte restoration.
+    path.write_text(json.dumps(json.loads(path.read_bytes()), indent=2), encoding="utf-8")
+    before = path.read_bytes()
+    lease = (team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100)
+             if change == "transfer" else None)
+    profile = root.joinpath(*team_profile.REPO_PATH)
+    changes = change.split("-and-")
+    applied = []
+
+    def apply_change():
+        if applied:
+            return
+        if "lease" in changes:
+            team.claim(root, "beta", ["/art/paint.txt"], owner="peer", now=100)
+        if change == "transfer":
+            team.transfer(root, "alpha", lease.oid, owner="recipient", now=101)
+        if "registry" in changes:
+            profile.parent.mkdir(exist_ok=True)
+            profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
+                {"path": "art/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+            ]}}}), encoding="utf-8")
+        if "branch" in changes:
+            owned_git(root, "branch", "-f", branch, second)
+        if "lanes" in changes:
+            (root / ".aegis" / "team.json").write_text(
+                json.dumps({"v": 1, "lanes": {"alpha": ["private-scope/**"]}}), encoding="utf-8")
+        applied.append((gitsafe.list_refs(root, team.LANES_REF), events.events_path(root).read_bytes()))
+
+    def after_reconcile(workspace, row, decode):
+        team_claims.reconcile_completed(workspace, row, decode)
+        apply_change()
+
+    write = queue.atomic_write_bytes
+
+    def after_write(target, raw, **kwargs):
+        write(target, raw, **kwargs)
+        apply_change()
+
+    if phase == "reconcile":
+        proxy = SimpleNamespace(**{**vars(team_claims), "reconcile_completed": after_reconcile})
+        with queue_patch.object(queue, "team_claims", proxy):
+            result = claim(root, revision, "PAINT", branch=branch)
+    else:
+        with queue_patch.object(queue, "atomic_write_bytes", after_write):
+            result = claim(root, revision, "PAINT", branch=branch)
+    assert result.get("reason") == "claim_inputs_changed", result
+    assert result["exit_code"] == 1 and result["next_action"]
+    assert result["next_action"] == advice
+    assert "private-scope" not in json.dumps(result) and "art/index.txt" not in json.dumps(result)
+    assert path.read_bytes() == before
+    assert (gitsafe.list_refs(root, team.LANES_REF), events.events_path(root).read_bytes()) == applied[0]
+
+    if "lease" in changes:
+        team.release(root, "beta", applied[0][0][0][1], caller="peer")
+    if "registry" in changes:
+        profile.unlink()
+    assert claim(root, revision, "PAINT", branch=branch)["exit_code"] == 0
+    assert claim(root, revision, "PAINT", branch=branch)["reason"] == "stale_revision"
+
+
+def test_unclaim_uses_one_locked_queue_read_for_refusal_and_rollback(make_store):
+    from aegis_core import gitsafe
+
+    root = make_store
+    expect = claim(root, add(root))["item"]["revision"]
+    path = storage.state_dir(root) / "team-queue.json"
+    before = (json.dumps(json.loads(path.read_bytes()), indent=2) + "\n").encode("utf-8")
+    path.write_bytes(before)
+    replacement = path.with_suffix(".replacement")
+    reads = []
+
+    @contextmanager
+    def observed_file(workspace, parts):
+        with storage.confined_file(workspace, parts) as handle:
+            yield handle
+        if parts == (".aegis", "state", path.name):
+            reads.append(parts)
+            if replacement.exists():
+                replacement.replace(path)
+
+    def fail_after_publication(workspace, **kwargs):
+        if "unclaim" in json.loads(path.read_bytes()):
+            raise gitsafe.GitError("injected after intent publication")
+        return team.read_leases(workspace, **kwargs)
+
+    def unclaim(identifier):
+        return queue.unclaim(root, identifier, expect=expect, lane="alpha",
+                             writer_stopped=True, caller="owner", now=102)
+
+    storage_proxy = SimpleNamespace(
+        confined_file=observed_file, confined_descriptor_supported=storage.confined_descriptor_supported,
+        ConfinedFileError=storage.ConfinedFileError, LockTimeoutError=storage.LockTimeoutError,
+        state_dir=storage.state_dir,
+    )
+    lease_proxy = SimpleNamespace(**{**vars(team), "read_leases": fail_after_publication})
+    with queue_patch.object(queue, "storage", storage_proxy):
+        missing = unclaim("MISSING")
+        missing_reads = len(reads)
+        assert missing["reason"] == "item_missing"
+        assert path.read_bytes() == before
+
+        reads.clear()
+        replacement.write_bytes(before + b"\n")
+        with queue_patch.object(queue_claims, "team", lease_proxy):
+            interrupted = unclaim("ONE")
+        assert interrupted["reason"] == "queue_io_unavailable"
+        assert path.read_bytes() == before
+        assert len(reads) == missing_reads == 1
+
+    assert not unclaim("ONE")["refused"]
+    assert queue.list(root, now=103)["items"][0]["state"] == "queued"
+
+
+def test_refused_claim_preserves_completed_unclaim_receipt(make_store):
+    from aegis_core import team_claims
+
+    root = make_store
+    selected = claim(root, add(root))
+    expect = selected["item"]["revision"]
+    publish = queue._publish
+
+    def stop_after_unclaim(workspace, state, **kwargs):
+        publish(workspace, state, **kwargs)
+        if "unclaim" not in state:
+            raise OSError("interrupted after final queue write")
+
+    def unclaim():
+        return queue.unclaim(root, "ONE", expect=expect, lane="alpha", reason="Paused",
+                             writer_stopped=True, caller="owner", now=102)
+
+    with queue_patch.object(queue, "_publish", stop_after_unclaim):
+        assert unclaim()["reason"] == "unclaim_recovery_required"
+    revision = queue.list(root, now=103)["items"][0]["revision"]
+    directory = storage.state_dir(root)
+    path = directory / "team-queue.json"
+    receipt = directory / "unclaim-receipts" / (revision + ".json")
+    before, receipt_before = path.read_bytes(), receipt.read_bytes()
+
+    def reconcile(workspace, row, decode):
+        team_claims.reconcile_completed(workspace, row, decode)
+        team.claim(root, "beta", ["/src/file.py"], owner="peer", now=102)
+
+    proxy = SimpleNamespace(**{**vars(team_claims), "reconcile_completed": reconcile})
+    with queue_patch.object(queue, "team_claims", proxy):
+        result = claim(root, revision, now=103)
+    assert result.get("reason") == "claim_inputs_changed", result
+    assert path.read_bytes() == before and receipt.read_bytes() == receipt_before
+    assert unclaim()["exit_code"] == 0
+    assert not receipt.exists()
+
+
+def test_transfer_rechecks_expiry_after_branch_reads(make_store):
+    from aegis_core import events, gitsafe
+
+    root = make_store
+    tip = owned_commit(root, "sample.txt", b"seed")
+    branch = "work/paint"
+    owned_git(root, "branch", branch, tip)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100, ttl_s=10)
+    ref = team.lane_ref("alpha")
+    event_log = events.events_path(root)
+    before = event_log.read_bytes()
+    reads = []
+    branch_tip = team.branch_tip
+
+    def observe_branch(workspace, name):
+        observed = branch_tip(workspace, name)
+        reads.append(observed)
+        return observed
+
+    clock = SimpleNamespace(time=lambda: lease.lease.expires_at if len(reads) >= 2 else 101)
+    with queue_patch.object(team, "time", clock), queue_patch.object(team, "branch_tip", observe_branch):
+        with pytest.raises(team.LeaseRefused, match="claim or renew it instead") as refused:
+            team.transfer(root, "alpha", lease.oid, owner="next")
+        assert (refused.value.reason, refused.value.current) == ("expired", lease.oid)
+        assert reads == [tip, tip]
+        assert gitsafe.read_ref(root, ref) == lease.oid
+        assert event_log.read_bytes() == before
+
+        moved = team.transfer(root, "alpha", lease.oid, owner="next", now=101)
+    assert moved.action == "transferred" and moved.previous == lease.oid
+    assert moved.lease.expires_at == lease.lease.expires_at
+    assert gitsafe.read_ref(root, ref) == moved.oid
+
+
+@pytest.mark.parametrize("effect_read,effect,expiry_read,reason", [
+    pytest.param(1, "error", 1, "expired", id="first-read-error-at-expiry"),
+    pytest.param(2, "error", 1, "expired", id="second-read-error-after-expiry"),
+    pytest.param(2, "change", 1, "expired", id="second-read-change-after-expiry"),
+    pytest.param(2, "error", 2, "expired", id="second-read-error-at-expiry"),
+    pytest.param(2, "change", 2, "expired", id="second-read-change-at-expiry"),
+    pytest.param(2, "error", None, "git_failed", id="second-read-error-while-live"),
+    pytest.param(2, "change", None, "branch_changed", id="second-read-change-while-live"),
+])
+def test_transfer_checks_expiry_before_using_branch_evidence(make_store, effect_read, effect, expiry_read, reason):
+    from aegis_core import events, gitsafe
+
+    root = make_store
+    first = owned_commit(root, "sample.txt", b"first")
+    second = owned_commit(root, "sample.txt", b"second")
+    branch = "work/paint"
+    owned_git(root, "branch", branch, first)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100, ttl_s=10)
+    ref = team.lane_ref("alpha")
+    event_log = events.events_path(root)
+    ref_before = owned_git(root, "show-ref", "--verify", ref)
+    lease_before = owned_git(root, "cat-file", "blob", ref)
+    events_before = event_log.read_bytes()
+    branch_tip = team.branch_tip
+    reads = []
+
+    def observe_branch(workspace, name):
+        reads.append(name)
+        if len(reads) == effect_read:
+            if effect == "error":
+                raise gitsafe.GitError("branch evidence unavailable", code="git_failed")
+            owned_git(root, "branch", "-f", branch, second)
+        return branch_tip(workspace, name)
+
+    def time_now():
+        if expiry_read is not None and len(reads) >= expiry_read:
+            return lease.lease.expires_at
+        return 101
+
+    with queue_patch.object(team, "time", SimpleNamespace(time=time_now)), (
+            queue_patch.object(team, "branch_tip", observe_branch)):
+        if reason == "git_failed":
+            with pytest.raises(gitsafe.GitError, match=r"\Abranch evidence unavailable\Z") as refused:
+                team.transfer(root, "alpha", lease.oid, owner="next")
+            assert refused.value.code == reason
+        else:
+            match = "claim or renew it instead" if reason == "expired" else r"\Abranch_changed\Z"
+            with pytest.raises(team.LeaseRefused, match=match) as refused:
+                team.transfer(root, "alpha", lease.oid, owner="next")
+            assert refused.value.reason == reason
+            if reason == "expired":
+                assert refused.value.current == lease.oid
+
+    assert reads == [branch] * (expiry_read if expiry_read is not None else effect_read)
+    assert owned_git(root, "show-ref", "--verify", ref) == ref_before
+    assert owned_git(root, "cat-file", "blob", ref) == lease_before
+    assert event_log.read_bytes() == events_before
+
+    retry_now = 102
+    if expiry_read is not None:
+        retry_now = lease.lease.expires_at + 1
+        lease = team.renew(root, "alpha", lease.oid, now=retry_now)
+    moved = team.transfer(root, "alpha", lease.oid, owner="next", now=retry_now)
+    assert (moved.action, moved.previous, moved.lease.expires_at) == ("transferred", lease.oid, lease.lease.expires_at)
+    assert gitsafe.read_ref(root, ref) == moved.oid
+
+
+@pytest.mark.parametrize("third_value", [False, True], ids=["restore", "stale"])
+def test_transfer_verifies_branch_after_ref_write(make_store, third_value):
+    from aegis_core import events, gitsafe
+
+    root = make_store
+    first = owned_commit(root, "sample.txt", b"first")
+    second = owned_commit(root, "sample.txt", b"second")
+    branch = "work/paint"
+    owned_git(root, "branch", branch, first)
+    lease = team.claim(root, "alpha", ["/art/paint.txt"], owner="original", branch=branch, now=100)
+    ref = team.lane_ref("alpha")
+    event_log = events.events_path(root)
+    competing = []
+    write = team._write
+
+    def change_after_write(*args, **kwargs):
+        result = write(*args, **kwargs)
+        owned_git(root, "branch", "-f", branch, second)
+        if third_value:
+            # Advance the same ref through the ordinary renew path without
+            # re-entering the test's transfer-only patch.
+            with queue_patch.object(team, "_write", write):
+                competing.append(team.renew(root, "alpha", result[2].oid, now=102).oid)
+        return result
+
+    with queue_patch.object(team, "_write", change_after_write):
+        with pytest.raises(team.LeaseRefused) as refused:
+            team.transfer(root, "alpha", lease.oid, owner="next", now=101)
+    assert refused.value.reason == ("stale" if third_value else "branch_changed")
+    oid = competing[0] if third_value else lease.oid
+    assert gitsafe.read_ref(root, ref) == oid
+    assert b'"transferred"' not in event_log.read_bytes()
+    assert team.transfer(root, "alpha", oid, owner="next", now=103).lease.paths == lease.lease.paths
 
 
 @pytest.mark.parametrize("spelling,accepted", [
@@ -1453,7 +2199,7 @@ def test_milestone_and_lease_free_evaluated_at_claim(make_store):
     document = json.loads(state.read_text(encoding="utf-8"))
     document["milestones"] = ["landed"]
     state.write_text(json.dumps(document), encoding="utf-8")
-    assert claim(root, revision)["reason"] == "blocked"
+    assert claim(root, revision)["reason"] == "lease_overlap_hold"
     assert not claim(root, revision, now=110)["refused"]
     assert lease.lease.expired(110)
 
@@ -1472,7 +2218,13 @@ def test_repository_lease_free_uses_lease_path_semantics_and_expiry(make_store, 
     team.claim(root, "beta", [held], owner="owner", now=100, ttl_s=10)
     result = claim(root, revision)
     if blocked:
-        assert result["reason"] == "blocked"
+        if (held, wanted) == ("pyproject.toml", "/nested/pyproject.toml"):
+            assert (result["status"], result["reason"]) == ("hold", "lease_overlap_hold")
+            condition, overlap = result["blockers"]
+            assert condition["reason"] == "lease_free"
+            assert (overlap["reason"], overlap["lane"], overlap["holder"]) == ("foreign_lease", "beta", "owner")
+        else:
+            assert result["reason"] == "blocked"
         assert any(row["reason"] == "lease_free" for row in result["blockers"])
     else:
         # The external lane still occupies the default writer slot, even when
@@ -1499,8 +2251,14 @@ def test_queue_lease_paths_gate_scope_and_holds_with_release_retry(make_store, h
     assert not active["refused"]
     result = claim(root, second, "TWO", lane="beta")
     if blocked:
-        assert result["reason"] == "blocked"
         expected = "scope_overlap" if judgment == "scope" else "lease_free"
+        if (judgment, held, wanted) == ("lease_free", "pyproject.toml", "/nested/pyproject.toml"):
+            assert (result["status"], result["reason"]) == ("hold", "lease_overlap_hold")
+            condition, overlap = result["blockers"]
+            assert condition["reason"] == "lease_free"
+            assert (overlap["reason"], overlap["item_id"], overlap["holder"]) == ("scope_overlap", "ONE", "alpha")
+        else:
+            assert result["reason"] == ("lease_overlap_wait" if judgment == "scope" else "blocked")
         assert any(row["reason"] == expected for row in result["blockers"])
     else:
         assert result["reason"] == "capacity_full"
@@ -1520,9 +2278,85 @@ def test_concurrent_overlapping_lease_scopes_have_one_winner(make_store):
     results = _spawn_race(race_scoped_claim, [(root, first, "ONE", "alpha"),
                                             (root, second, "TWO", "beta")])
     assert sorted(row["refused"] for row in results) == [False, True]
+    winner = next(row["item"] for row in results if not row["refused"])
     loser = next(row for row in results if row["refused"])
-    assert loser["reason"] == "blocked"
-    assert any(row["reason"] == "scope_overlap" for row in loser["blockers"])
+    assert (loser["status"], loser["reason"]) == ("wait", "lease_overlap_wait")
+    assert loser["wait_until"] == winner["expires_at"]
+    blocker, = loser["blockers"]
+    assert blocker["reason"] == "scope_overlap"
+    assert blocker["item_id"] == winner["id"]
+    assert blocker["lane"] == blocker["holder"] == winner["lane"]
+    assert blocker["expires_at"] == winner["expires_at"]
+    identifier, revision, lane = ("TWO", second, "beta") if winner["id"] == "ONE" else ("ONE", first, "alpha")
+    before = storage.state_dir(root).joinpath("team-queue.json").read_bytes()
+    assert claim(root, revision, identifier, lane=lane) == loser
+    assert storage.state_dir(root).joinpath("team-queue.json").read_bytes() == before
+    assert not queue.release(root, winner["id"], expect=winner["revision"], lane=winner["lane"], now=102)["refused"]
+    assert loser["blockers"][0]["holder"] == winner["lane"]
+    assert not claim(root, revision, identifier, lane=lane, now=103)["refused"]
+
+
+def test_typed_claim_uses_earliest_expiry_and_retains_snapshot_on_release(make_store, monkeypatch, capsys):
+    from aegis_core import events, gitsafe
+    from aegis_cli.cli import main
+    import shlex
+
+    root = make_store
+    (root / ".aegis/rules").mkdir()
+    revision = add(root, "RENDER", paths=["art/**"])
+    long = team.claim(root, "paint", ["/art/sky.png"], owner="Sky keeper", now=100, ttl_s=30)
+    short = team.claim(root, "shade", ["/art/pond.png"], owner="Pond keeper", now=100, ttl_s=10)
+    queue_file = storage.state_dir(root) / "team-queue.json"
+    event_file = events.events_path(root)
+    before = queue_file.read_bytes()
+    event_before = event_file.read_bytes() if event_file.exists() else None
+
+    waiting = claim(root, revision, "RENDER")
+    assert (waiting["status"], waiting["reason"], waiting["exit_code"]) == ("wait", "lease_overlap_wait", 1)
+    assert waiting["wait_until"] == 110
+    assert waiting["next_action"] == (
+        f"aegis team queue claim RENDER --expect {revision} --lane alpha --capability core --branch lane/alpha --ttl 10"
+    )
+    assert [(block["lane"], block["holder"], block["expires_at"]) for block in waiting["blockers"]] == [
+        ("paint", "Sky keeper", 130), ("shade", "Pond keeper", 110),
+    ]
+    assert claim(root, "0" * 64, "RENDER")["reason"] == "stale_revision"
+    assert queue_file.read_bytes() == before
+    assert (event_file.read_bytes() if event_file.exists() else None) == event_before
+
+    missing = json.loads(gitsafe.read_object(root, short.oid, team.MAX_LEASE_BYTES))
+    del missing["ttl_s"]
+    broken = gitsafe.write_blob(root, json.dumps(missing).encode("utf-8"))
+    gitsafe.update_ref(root, team.lane_ref("shade"), broken, short.oid)
+    mixed = claim(root, revision, "RENDER")
+    assert (mixed["status"], mixed["reason"]) == ("hold", "lease_overlap_hold")
+    assert "wait_until" not in mixed
+    by_lane = {block["lane"]: block for block in mixed["blockers"]}
+    assert by_lane["paint"] == waiting["blockers"][0]
+    assert by_lane["shade"]["readable"] is False
+    assert "holder" not in by_lane["shade"] and "expires_at" not in by_lane["shade"]
+    assert queue_file.read_bytes() == before
+
+    team.release(root, "shade", broken, caller="owner")
+    team.release(root, "paint", long.oid, caller="owner")
+    assert waiting["wait_until"] == 110 and waiting["blockers"][1]["holder"] == "Pond keeper"
+    monkeypatch.setattr(queue, "time", SimpleNamespace(time=lambda: 102))
+    retry = shlex.split(waiting["next_action"])
+    code = main(["--workspace", str(root), *retry[1:], "--json"])
+    response = json.loads(capsys.readouterr().out)
+    assert code == 0 and not response["refused"], response
+    assert response["item"]["branch"] == "lane/alpha" and response["item"]["expires_at"] == 112
+
+
+def test_wait_does_not_emit_a_retry_with_a_redacted_branch(make_store):
+    root = make_store
+    revision = add(root)
+    team.claim(root, "beta", ["src/**"], owner="owner", now=100, ttl_s=10)
+    private_branch = "lane/token=" + "private-value"
+    result = claim(root, revision, branch=private_branch)
+    assert (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
+    assert result["next_action"] == "Retry the claim with the current revision after the covering leases clear."
+    assert "private-value" not in json.dumps(result)
 
 
 def test_audit_identifies_satisfied_conditions_and_judgment_hold(make_store):
@@ -2026,7 +2860,8 @@ def test_claim_preflight_rechecks_repository_leases_after_list(make_store, mode)
         gitsafe.update_ref(make_store, team.lane_ref(lane), blob, lease.oid)
     result = claim(make_store, revision)
     if mode in ("foreign", "unreadable"):
-        assert result["reason"] == "blocked"
+        expected = "lease_overlap_wait" if mode == "foreign" else "lease_overlap_hold"
+        assert result["reason"] == expected
         assert result["blockers"][0]["reason"] == "foreign_lease"
         assert queue.list(make_store, now=102)["items"][0]["revision"] == revision
         current = team.read_leases(make_store)
@@ -2187,17 +3022,21 @@ def test_claim_branch_comes_from_lane_and_audit_never_uses_head(make_store, bran
     assert not claimed["refused"], claimed
     assert claimed["item"]["branch"] == "lane/alpha"
     team.claim(make_store, "alpha", ["src/**"], owner="owner", branch="lane/alpha", now=100)
-    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=make_store, check=True)
+    owned_git(make_store, "symbolic-ref", "HEAD", "refs/heads/main")
     assert queue.audit(make_store, now=102)["findings"] == []
+
+
+def seed_queue_branch(root):
+    # This history belongs entirely to the temporary repo, not the source checkout.
+    owned_git(root, "symbolic-ref", "HEAD", "refs/heads/seed")
+    owned_git(root, "-c", "user.name=Queue Test", "-c", "user.email=queue@example.test",
+              "commit", "--allow-empty", "-q", "-m", "seed")
+    owned_git(root, "checkout", "--detach", "-q")
 
 
 @pytest.mark.parametrize("mode", ["null", "absent"])
 def test_unknown_claim_branch_cannot_be_replaced_by_later_checkout(make_store, mode):
-    # This history belongs entirely to the temporary repo, not the source checkout.
-    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/seed"], cwd=make_store, check=True)
-    subprocess.run(["git", "-c", "user.name=Queue Test", "-c", "user.email=queue@example.test",
-                    "commit", "--allow-empty", "-q", "-m", "seed"], cwd=make_store, check=True)
-    subprocess.run(["git", "checkout", "--detach", "-q"], cwd=make_store, check=True)
+    seed_queue_branch(make_store)
     revision = add(make_store)
     claimed = claim(make_store, revision, branch=None)
     assert not claimed["refused"], claimed
@@ -2207,7 +3046,7 @@ def test_unknown_claim_branch_cannot_be_replaced_by_later_checkout(make_store, m
         document = json.loads(path.read_text())
         document["items"]["ONE"].pop("branch", None)
         path.write_text(json.dumps(document), encoding="utf-8")
-    subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=make_store, check=True)
+    owned_git(make_store, "checkout", "-q", "-b", "main")
     team.claim(make_store, "alpha", ["src/**"], owner="owner", branch="main", now=100)
     result = queue.audit(make_store, now=102)
     assert [row["code"] for row in result["findings"]] == ["CLAIM-BRANCH-UNKNOWN"]
