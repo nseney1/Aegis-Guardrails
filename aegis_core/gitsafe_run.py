@@ -110,6 +110,8 @@ __all__ = ["BASE_ENV", "DEFAULT_HARDENING", "HARDENING_KEEP_HOOKS_PATH", "LOCAL_
            "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET"]
 _SCRUB = contextvars.ContextVar("aegis_git_scrub", default=False)
 _CUSTODY = contextvars.ContextVar("aegis_git_custody", default=None)
+# Mailbox launches require a proved directory. Other custody callers leave this unset.
+mailbox_program_root = contextvars.ContextVar("aegis_mailbox_program_root", default=False)
 REPLACEMENT_UNSET = object()
 _MAX_CAPTURE = 128 * 1024 * 1024
 _MAX_INPUT = 128 * 1024 * 1024
@@ -191,9 +193,15 @@ def _git_lookup(cache, environ, cwd, lookup, error):
     settings = {"outside": cache.fence, "fence_program": True, "descriptors": False}
     if replacement is None:
         return cache, None, lambda effective: lookup(settings), cache.error(error)
-    program = _CUSTODY.get().program
+    policy = _CUSTODY.get()
+    program = policy.program
+    root = policy.worktree_root
     if program is not None:
-        if pathlookup.fenced_program(program, cache.fence, descriptors=False) is None:
+        hook = mailbox_program_root.get()
+        if ((hook and root is None)
+                or (callable(hook) and hook(program, root) is not True)
+                or (root is not None and pathlookup.fenced_program(program, root, descriptors=False) is None)
+                or pathlookup.fenced_program(program, cache.fence, descriptors=False) is None):
             raise error("invalid custody program", code="invalid_custody", process_started=False)
         return {}, None, lambda _: program, cache.error(error)
     return {}, None, lambda effective: lookup(

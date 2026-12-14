@@ -450,8 +450,9 @@ def test_real_runner_refusal_closes_scratch_and_descriptors(tmp_path):
     scratch = Path(os.environ.get("TMPDIR", "/tmp"))
     before_dirs = {path.name for path in scratch.glob(prefix + "*")} if scratch.is_dir() else set()
     before = descriptors()
-    with refusal("host_unavailable"):
-        host_ports.HostPorts().git(worktree, "rev-parse", "HEAD")
+    with bound_ordinary_root(str(tmp_path)):
+        with refusal("host_unavailable"):
+            host_ports.HostPorts().git(worktree, "rev-parse", "HEAD")
     assert_closed(before)
     if scratch.is_dir():
         assert {path.name for path in scratch.glob(prefix + "*")} == before_dirs
@@ -972,19 +973,20 @@ def test_real_git_ports_observe_revision_ancestor_witness_and_readiness(tmp_path
     head = subprocess.run([program, "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True).stdout
     tree = subprocess.run([program, "-C", str(repo), "rev-parse", "HEAD^{tree}"], check=True, capture_output=True).stdout
     branch = subprocess.run([program, "-C", str(repo), "branch", "--show-current"], check=True, capture_output=True).stdout
-    port = host_ports.HostPorts()
-    assert port.git(repo, "rev-parse", "HEAD") == head.decode("ascii").strip()
-    assert port.git(repo, "rev-parse", "HEAD^{tree}") == tree.decode("ascii").strip()
-    assert port.git_is_ancestor(repo, head.decode("ascii").strip(), "HEAD") is True
-    record = port.source_witness(repo, None)
-    assert record["source_revision"] == head.decode("ascii").strip()
-    assert record["source_tree"] == tree.decode("ascii").strip()
-    assert record["dirty_entries"] == 0
-    readiness = {"worktree": str(repo), "branch": branch.decode("ascii").strip(),
-                 "base_revision": head.decode("ascii").strip()}
-    assert port.observe_readiness(readiness) is True
-    assert port.git(repo, "branch", "--show-current") == readiness["branch"]
-    assert port.git(repo, "merge-base", "--is-ancestor", readiness["base_revision"], "HEAD") == ""
+    with bound_ordinary_root(str(tmp_path)):
+        port = host_ports.HostPorts()
+        assert port.git(repo, "rev-parse", "HEAD") == head.decode("ascii").strip()
+        assert port.git(repo, "rev-parse", "HEAD^{tree}") == tree.decode("ascii").strip()
+        assert port.git_is_ancestor(repo, head.decode("ascii").strip(), "HEAD") is True
+        record = port.source_witness(repo, None)
+        assert record["source_revision"] == head.decode("ascii").strip()
+        assert record["source_tree"] == tree.decode("ascii").strip()
+        assert record["dirty_entries"] == 0
+        readiness = {"worktree": str(repo), "branch": branch.decode("ascii").strip(),
+                     "base_revision": head.decode("ascii").strip()}
+        assert port.observe_readiness(readiness) is True
+        assert port.git(repo, "branch", "--show-current") == readiness["branch"]
+        assert port.git(repo, "merge-base", "--is-ancestor", readiness["base_revision"], "HEAD") == ""
 
 
 def test_real_git_status_does_not_run_a_repository_clean_filter(tmp_path):
@@ -1011,7 +1013,8 @@ def test_real_git_status_does_not_run_a_repository_clean_filter(tmp_path):
     if probe.returncode != 0 or not marker.is_file():
         pytest.skip("this git does not run the clean filter from git status")
     marker.unlink()
-    text = host_ports.HostPorts().git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+    with bound_ordinary_root(str(tmp_path)):
+        text = host_ports.HostPorts().git(repo, "status", "--porcelain=v1", "--untracked-files=all")
     assert "a.txt" in text
     assert not marker.exists()
 
@@ -1026,7 +1029,616 @@ def test_real_git_unsafe_filter_name_refuses_status_before_spawn(tmp_path):
         [program, "-C", str(repo), "config", "filter.a=b.clean", "cat"],
         check=True, capture_output=True)
     before = descriptors()
-    with refusal("host_unavailable") as caught:
-        host_ports.HostPorts().git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+    with bound_ordinary_root(str(tmp_path)):
+        with refusal("host_unavailable") as caught:
+            host_ports.HostPorts().git(repo, "status", "--porcelain=v1", "--untracked-files=all")
     assert "filter" not in str(caught.value) and "cat" not in str(caught.value)
     assert_closed(before)
+
+
+def _layout(tmp_path):
+    manager = directory(tmp_path, "manager")
+    lane = directory(tmp_path, "lane")
+    child = directory(lane, "sub")
+    safe = directory(tmp_path, "safe")
+    (lane / ".git").mkdir()
+    for folder in (lane, manager, safe):
+        directory(folder, "bin")
+    return manager, lane, child, safe
+
+
+def _search_path(lane, manager, safe):
+    return os.pathsep.join(str(folder / "bin") for folder in (lane, manager, safe))
+
+
+def _names_directory(path, expected):
+    if os.path.normcase(str(path)) == os.path.normcase(str(expected)):
+        return True
+    try:
+        return os.path.samefile(path, expected)
+    except OSError:
+        return False
+
+
+def _mock_ports(monkeypatch, child):
+    from contextlib import nullcontext
+
+    paths = []
+
+    def custody_program(cwd, *, environ):
+        assert cwd.startswith("/proc/self/fd/") and os.path.samefile(cwd, child)
+        paths.append(environ["PATH"])
+        return "/usr/bin/git" if environ["PATH"] else None
+
+    def run(args, cwd, timeout=None):
+        command = tuple(args)
+        if command[-2:] == ("rev-parse", "HEAD"):
+            return SimpleNamespace(returncode=0, stdout=REVISION.encode("ascii") + b"\n")
+        if command[-2:] == ("rev-parse", "--show-toplevel"):
+            return SimpleNamespace(returncode=0, stdout=os.fsencode(child) + b"\n")
+        if command[-2:] == ("branch", "--show-current"):
+            return SimpleNamespace(returncode=0, stdout=b"lane\n")
+        if command[-1:] == (REVISION + "^{tree}",):
+            return SimpleNamespace(returncode=0, stdout=TREE.encode("ascii") + b"\n")
+        if "status" in command:
+            return SimpleNamespace(returncode=0, stdout=b"")
+        assert command[-4:-1] == ("merge-base", "--is-ancestor", REVISION)
+        assert command[-1] in {REVISION, "HEAD"}
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(host_ports.gitsafe, "custody_program", custody_program)
+    monkeypatch.setattr(host_ports.gitsafe, "custody", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(host_ports.gitsafe, "run", run)
+    monkeypatch.setattr(host_ports.gitsafe, "filter_overrides", lambda cwd: ())
+    return paths
+
+
+def _call_port(port, child):
+    if port == "git":
+        return host_ports.HostPorts(invocation_root=child.parent.parent / "manager").git(
+            child, "rev-parse", "HEAD")
+    if port == "ancestor":
+        return host_ports.HostPorts(invocation_root=child.parent.parent / "manager").git_is_ancestor(
+            child, REVISION, "HEAD")
+    if port == "witness":
+        return host_ports.HostPorts(invocation_root=child.parent.parent / "manager").source_witness(child, None)
+    return host_ports.HostPorts(invocation_root=child.parent.parent / "manager").observe_readiness(
+        {"worktree": str(child), "branch": "lane", "base_revision": REVISION})
+
+
+def _expect_verified(port, result, child):
+    if port == "git":
+        assert result == REVISION
+    elif port == "ancestor":
+        assert result is True
+    elif port == "witness":
+        assert result["source_revision"] == REVISION and result["source_tree"] == TREE
+        assert result["dirty_entries"] == 0 and "dirty_evidence" not in result
+    else:
+        assert result is True
+
+
+@pytest.mark.parametrize("port", ["git", "ancestor", "witness", "readiness"])
+@pytest.mark.parametrize("case", ["verified", "unavailable", "identity", "retry"])
+def test_enclosing_writer_root_binds_every_port(tmp_path, monkeypatch, isolated_git_markers, port, case):
+    """A missing outer marker must not narrow executable custody to the child."""
+    manager, lane, child, safe = _layout(tmp_path)
+    monkeypatch.setattr(host_ports, "os", SimpleNamespace(
+        **{**vars(os), "environ": {"PATH": _search_path(lane, manager, safe)}}))
+    paths = _mock_ports(monkeypatch, child)
+    discover = pathlookup.git_fence
+
+    def narrowed(start):
+        marker = lane / ".git"
+        if marker.exists():
+            marker.rmdir()
+        if case == "identity":
+            moved = tmp_path / "lane-moved"
+            if lane.exists() and not moved.exists():
+                lane.rename(moved)
+                lane.mkdir()
+        return discover(start)
+
+    monkeypatch.setattr(pathlookup, "git_fence", narrowed)
+    if case == "unavailable":
+        real_open = host_ports._open_directory
+
+        def opened(path):
+            if _names_directory(path, lane):
+                return None
+            return real_open(path)
+
+        monkeypatch.setattr(host_ports, "_open_directory", opened)
+    before = descriptors()
+    with bound_ordinary_root(str(manager)):
+        if case in {"unavailable", "identity"}:
+            with refusal("host_unavailable") as caught:
+                _call_port(port, child)
+            assert str(lane) not in str(caught.value) and str(child) not in str(caught.value)
+            assert paths == []
+        elif case == "retry":
+            real_open = host_ports._open_directory
+            state = {"fail": True}
+
+            def opened(path):
+                if state["fail"] and _names_directory(path, lane):
+                    return None
+                return real_open(path)
+
+            monkeypatch.setattr(host_ports, "_open_directory", opened)
+            with refusal("host_unavailable"):
+                _call_port(port, child)
+            state["fail"] = False
+            result = _call_port(port, child)
+            _expect_verified(port, result, child)
+            assert paths and all(str(lane / "bin") not in path and str(safe / "bin") in path for path in paths)
+        else:
+            result = _call_port(port, child)
+            _expect_verified(port, result, child)
+            safe_bin = str(safe / "bin")
+            assert paths and all(path == safe_bin for path in paths)
+            assert all(str(lane / "bin") not in path and str(manager / "bin") not in path for path in paths)
+    assert_closed(before)
+
+
+def test_enclosing_root_checks_stay_independent_across_threads(
+        tmp_path, monkeypatch, isolated_git_markers):
+    from threading import Barrier, Thread
+
+    left_root = directory(tmp_path, "left")
+    right_root = directory(tmp_path, "right")
+    layouts = []
+    for root in (left_root, right_root):
+        manager, lane, child, safe = _layout(root)
+        layouts.append((manager, lane, child, safe))
+    entries = []
+    for manager, lane, child, safe in layouts:
+        entries.extend(str(folder / "bin") for folder in (lane, manager, safe))
+    monkeypatch.setattr(host_ports, "os", SimpleNamespace(
+        **{**vars(os), "environ": {"PATH": os.pathsep.join(entries)}}))
+    recorded = []
+    from contextlib import nullcontext
+
+    def custody_program(cwd, *, environ):
+        # Resolve while the descriptor is held. The assertion runs after it is closed.
+        recorded.append((os.readlink(cwd), environ["PATH"]))
+        return "/usr/bin/git" if environ["PATH"] else None
+
+    monkeypatch.setattr(host_ports.gitsafe, "custody_program", custody_program)
+    monkeypatch.setattr(host_ports.gitsafe, "custody", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(host_ports.gitsafe, "run", lambda args, cwd, timeout=None: SimpleNamespace(
+        returncode=0, stdout=REVISION.encode("ascii") + b"\n"))
+    barrier = Barrier(2)
+    found = []
+
+    def worker(manager, lane, child):
+        marker = lane / ".git"
+        if marker.exists():
+            marker.rmdir()
+        with bound_ordinary_root(str(manager)):
+            barrier.wait(5)
+            found.append(host_ports.HostPorts(invocation_root=manager).git(child, "rev-parse", "HEAD"))
+
+    before = descriptors()
+    threads = [Thread(target=worker, args=(manager, lane, child)) for manager, lane, child, _safe in layouts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert found == [REVISION, REVISION]
+    assert len(recorded) == 2
+    for cwd, path in recorded:
+        owner = [(lane, manager, safe) for manager, lane, child, safe in layouts if os.path.samefile(cwd, child)]
+        assert len(owner) == 1
+        lane, manager, safe = owner[0]
+        assert str(lane / "bin") not in path and str(manager / "bin") not in path
+        assert str(safe / "bin") in path
+    assert_closed(before)
+
+
+def test_removed_outer_marker_does_not_run_the_parent_executable(tmp_path, isolated_git_markers):
+    if os.name != "posix":
+        pytest.skip("planted git programs are POSIX executables")
+    import subprocess
+    source = tmp_path / "marker.c"
+    source.write_text(
+        "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
+        "int main(void) {\n"
+        "    char exe[4096];\n"
+        "    ssize_t size = readlink(\"/proc/self/exe\", exe, sizeof exe - 1);\n"
+        "    if (size < 1) return 1;\n"
+        "    exe[size] = 0;\n"
+        "    char *slash = strrchr(exe, '/');\n"
+        "    if (!slash) return 1;\n"
+        "    *slash = 0;\n"
+        "    slash = strrchr(exe, '/');\n"
+        "    if (!slash) return 1;\n"
+        "    *slash = 0;\n"
+        "    char ran[4096];\n"
+        "    if (snprintf(ran, sizeof ran, \"%s/ran\", exe) >= (int)sizeof ran) return 1;\n"
+        "    FILE *handle = fopen(ran, \"w\");\n"
+        "    if (handle) { fputs(\"ran\\n\", handle); fclose(handle); }\n"
+        "    fputs(\"" + ("a" * 40) + "\\n\", stdout);\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8")
+    compiled = tmp_path / "marker"
+    if shutil.which("cc") is None:
+        pytest.skip("a C compiler is required for the fenced executable")
+    built = subprocess.run(["cc", "-o", str(compiled), str(source)], capture_output=True)
+    if built.returncode != 0 or not compiled.is_file():
+        pytest.skip("a C compiler is required for the fenced executable")
+    image = compiled.read_bytes()
+    manager, lane, child, safe = _layout(tmp_path)
+    for folder in (lane, manager, safe):
+        _plant_marker_git(folder / "bin" / "git", image)
+    marker = lane / ".git"
+    if marker.exists():
+        marker.rmdir()
+    saved_path = os.environ.get("PATH")
+    os.environ["PATH"] = _search_path(lane, manager, safe)
+    before = descriptors()
+    try:
+        with bound_ordinary_root(str(manager)):
+            found = host_ports.HostPorts(invocation_root=manager).git(child, "rev-parse", "HEAD")
+    finally:
+        if saved_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = saved_path
+    assert found == "a" * 40
+    assert (safe / "ran").is_file()
+    assert not (lane / "ran").exists()
+    assert not (manager / "ran").exists()
+    assert_closed(before)
+
+
+_PORTS = ("git", "git_is_ancestor", "source_witness", "observe_readiness")
+_MARKER_IMAGE = {}
+
+
+def _marker_image(tmp_path):
+    """ELF stand-in that records execution. A script never reaches exec under custody."""
+    if "image" in _MARKER_IMAGE:
+        return _MARKER_IMAGE["image"]
+    if os.name != "posix":
+        pytest.skip("planted git programs are POSIX executables")
+    import subprocess
+    source = tmp_path / "marker.c"
+    source.write_text(
+        "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
+        "static void record(void) {\n"
+        "    char exe[4096];\n"
+        "    ssize_t size = readlink(\"/proc/self/exe\", exe, sizeof exe - 1);\n"
+        "    if (size < 1) return;\n"
+        "    exe[size] = 0;\n"
+        "    char *slash = strrchr(exe, '/');\n"
+        "    if (!slash) return;\n"
+        "    *slash = 0;\n"
+        "    slash = strrchr(exe, '/');\n"
+        "    if (!slash) return;\n"
+        "    *slash = 0;\n"
+        "    char ran[4096];\n"
+        "    if (snprintf(ran, sizeof ran, \"%s/ran\", exe) >= (int)sizeof ran) return;\n"
+        "    FILE *handle = fopen(ran, \"w\");\n"
+        "    if (handle) { fputs(\"ran\\n\", handle); fclose(handle); }\n"
+        "}\n"
+        "static int tree_arg(const char *arg) {\n"
+        "    size_t length = strlen(arg);\n"
+        "    return length > 7 && strcmp(arg + length - 7, \"^{tree}\") == 0;\n"
+        "}\n"
+        "int main(int argc, char **argv) {\n"
+        "    const char *cmd = \"\", *arg = \"\";\n"
+        "    int i;\n"
+        "    record();\n"
+        "    for (i = 1; i < argc; i++) {\n"
+        "        if (strcmp(argv[i], \"rev-parse\") && strcmp(argv[i], \"branch\")\n"
+        "                && strcmp(argv[i], \"merge-base\") && strcmp(argv[i], \"status\")) continue;\n"
+        "        cmd = argv[i];\n"
+        "        if (i + 1 < argc) arg = argv[i + 1];\n"
+        "        if (!strcmp(cmd, \"rev-parse\")) {\n"
+        "            int j;\n"
+        "            for (j = i + 1; j < argc; j++) if (argv[j][0] != '-') { arg = argv[j]; break; }\n"
+        "        }\n"
+        "        break;\n"
+        "    }\n"
+        "    if (!strcmp(cmd, \"status\") || !strcmp(cmd, \"merge-base\")) return 0;\n"
+        "    if (!strcmp(cmd, \"branch\")) { fputs(\"lane\\n\", stdout); return 0; }\n"
+        "    if (!strcmp(cmd, \"rev-parse\") && !strcmp(arg, \"--show-toplevel\")) {\n"
+        "        char cwd[4096];\n"
+        "        if (!getcwd(cwd, sizeof cwd)) return 1;\n"
+        "        fputs(cwd, stdout); fputc('\\n', stdout); return 0;\n"
+        "    }\n"
+        "    if (!strcmp(cmd, \"rev-parse\") && tree_arg(arg))\n"
+        "        fputs(\"" + ("b" * 40) + "\\n\", stdout);\n"
+        "    else fputs(\"" + ("a" * 40) + "\\n\", stdout);\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8")
+    compiled = tmp_path / "marker"
+    if shutil.which("cc") is None:
+        pytest.skip("a C compiler is required for the fenced executable")
+    built = subprocess.run(["cc", "-o", str(compiled), str(source)], capture_output=True)
+    if built.returncode != 0 or not compiled.is_file():
+        pytest.skip("a C compiler is required for the fenced executable")
+    _MARKER_IMAGE["image"] = compiled.read_bytes()
+    return _MARKER_IMAGE["image"]
+
+
+def _invoke_port(port, worktree, invocation=None, revision=REVISION, branch="lane"):
+    host = host_ports.HostPorts(invocation_root=invocation)
+    if port == "git":
+        return host.git(worktree, "rev-parse", "HEAD")
+    if port == "git_is_ancestor":
+        return host.git_is_ancestor(worktree, revision, "HEAD")
+    if port == "source_witness":
+        return host.source_witness(worktree, None)
+    return host.observe_readiness(
+        {"worktree": str(worktree), "branch": branch, "base_revision": revision})
+
+
+def _expect_sound(port, result, head, tree):
+    if port == "git":
+        assert result == head
+    elif port == "git_is_ancestor":
+        assert result is True
+    elif port == "source_witness":
+        assert result["source_revision"] == head and result["source_tree"] == tree
+        assert result["dirty_entries"] == 0 and "dirty_evidence" not in result
+    else:
+        assert result is True
+
+
+def _sound_retry(tmp_path, port):
+    """Independent directory with a bound writer root and the normal port result."""
+    image = _marker_image(tmp_path)
+    root = directory(tmp_path, "sound-" + port)
+    repo = directory(root, "repo")
+    trusted = directory(tmp_path, "trusted-" + port)
+    _plant_marker_git(trusted / "bin" / "git", image)
+    saved = _use_path((trusted / "bin",))
+    try:
+        with bound_ordinary_root(str(root)):
+            result = _invoke_port(port, repo, root)
+    finally:
+        _restore_path(saved)
+    _expect_sound(port, result, REVISION, TREE)
+
+
+def _use_path(entries):
+    saved = os.environ.get("PATH")
+    os.environ["PATH"] = os.pathsep.join(str(entry) for entry in entries)
+    return saved
+
+
+def _restore_path(saved):
+    if saved is None:
+        os.environ.pop("PATH", None)
+    else:
+        os.environ["PATH"] = saved
+
+
+def _drop_marker(lane):
+    marker = lane / ".git"
+    if marker.is_dir() and not marker.is_symlink():
+        marker.rmdir()
+
+
+def _refuse_without_run(port, worktree, invocation, markers):
+    caught = None
+    try:
+        _invoke_port(port, worktree, invocation)
+    except MailboxRefusal as exc:
+        caught = exc
+    assert all(not marker.exists() for marker in markers)
+    assert caught is not None and str(caught) == "mailbox refused: host_unavailable"
+
+
+@pytest.mark.parametrize("port", _PORTS)
+def test_no_writer_root_refuses_before_lookup(tmp_path, isolated_git_markers, port):
+    """No invocation root and no ordinary root must not select a lane program."""
+    image = _marker_image(tmp_path)
+    _manager, lane, child, _safe = _layout(tmp_path)
+    _drop_marker(lane)
+    _plant_marker_git(lane / "bin" / "git", image)
+    saved = _use_path((lane / "bin",))
+    before = descriptors()
+    try:
+        with bound_ordinary_root(None):
+            _refuse_without_run(port, child, None, (lane / "ran",))
+    finally:
+        _restore_path(saved)
+    assert_closed(before)
+    _sound_retry(tmp_path, port)
+
+
+@pytest.mark.parametrize("port", _PORTS)
+def test_empty_gap_carries_a_proof_or_refuses(tmp_path, monkeypatch, isolated_git_markers, port):
+    """An immediate child of the writer has no intermediate directory. Fence that child."""
+    image = _marker_image(tmp_path)
+    manager = directory(tmp_path, "manager")
+    repo = directory(manager, "repo")
+    trusted = directory(tmp_path, "trusted")
+    _plant_marker_git(repo / "bin" / "git", image)
+    _plant_marker_git(trusted / "bin" / "git", image)
+    seen = []
+    real_custody = host_ports.gitsafe.custody
+
+    def custody(**kwargs):
+        seen.append(kwargs.get("worktree_root"))
+        return real_custody(**kwargs)
+
+    monkeypatch.setattr(host_ports.gitsafe, "custody", custody)
+    saved = _use_path((repo / "bin", trusted / "bin"))
+    before = descriptors()
+    try:
+        with bound_ordinary_root(str(manager)):
+            result = _invoke_port(port, repo, manager)
+    finally:
+        _restore_path(saved)
+    assert not (repo / "ran").exists()
+    _expect_sound(port, result, REVISION, TREE)
+    assert seen and all(root and os.path.samefile(root, repo) for root in seen)
+    assert_closed(before)
+    _sound_retry(tmp_path, port)
+
+
+@pytest.mark.parametrize("port", _PORTS)
+@pytest.mark.parametrize("target", ["writer-root", "below-writer"])
+def test_resolved_spelling_that_leaves_the_held_directory_refuses(
+        tmp_path, monkeypatch, isolated_git_markers, port, target):
+    """A link planted on the observed spelling must not choose the fence."""
+    image = _marker_image(tmp_path)
+    manager, lane, child, _safe = _layout(tmp_path)
+    _drop_marker(lane)
+    leaf = manager / "deep" / "leaf"
+    leaf.mkdir(parents=True)
+    _plant_marker_git(lane / "bin" / "git", image)
+    original = host_ports.real_key
+    state = {"arm": True}
+
+    def hooked(path):
+        spelling = os.path.normcase(os.path.abspath(os.fspath(path)))
+        if state["arm"] and spelling == os.path.normcase(str(child)):
+            state["arm"] = False
+            child.rename(lane / "sub-held")
+            symlink_or_skip(manager if target == "writer-root" else leaf, child)
+        return original(path)
+
+    monkeypatch.setattr(host_ports, "real_key", hooked)
+    saved = _use_path((lane / "bin",))
+    before = descriptors()
+    try:
+        with bound_ordinary_root(str(manager)):
+            _refuse_without_run(port, child, manager, (lane / "ran",))
+    finally:
+        _restore_path(saved)
+    assert_closed(before)
+    _sound_retry(tmp_path, port)
+
+
+def _replace_enclosing_directory(tmp_path, monkeypatch, port):
+    image = _marker_image(tmp_path)
+    manager, lane, child, _safe = _layout(tmp_path)
+    _drop_marker(lane)
+    moved = tmp_path / "moved"
+    _plant_marker_git(lane / "bin" / "git", image)
+    state = {"arm": True}
+    real_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        result = real_readlink(path, *args, **kwargs)
+        if (state["arm"] and isinstance(path, str) and path.startswith("/proc/self/fd/")
+                and os.path.normcase(result) == os.path.normcase(str(child))):
+            state["arm"] = False
+            lane.rename(moved)
+            lane.mkdir()
+            (lane / "sub").mkdir()
+        return result
+
+    monkeypatch.setattr(host_ports, "os", SimpleNamespace(**{**vars(os), "readlink": readlink}))
+    saved = _use_path((moved / "bin",))
+    before = descriptors()
+    try:
+        with bound_ordinary_root(str(manager)):
+            _refuse_without_run(port, child, manager, (moved / "ran", lane / "ran"))
+    finally:
+        _restore_path(saved)
+    assert_closed(before)
+    _sound_retry(tmp_path, port)
+
+
+@pytest.mark.parametrize("port", _PORTS)
+def test_enclosing_directory_replaced_before_the_proof_refuses(
+        tmp_path, monkeypatch, isolated_git_markers, port):
+    """Renaming the enclosing directory after the observation must not be proved."""
+    _replace_enclosing_directory(tmp_path, monkeypatch, port)
+
+
+def test_replaced_enclosing_directory_does_not_run_the_real_program(
+        tmp_path, monkeypatch, isolated_git_markers):
+    """The git port must not exec a program that moved with the proved directory."""
+    _replace_enclosing_directory(tmp_path, monkeypatch, "git")
+
+
+def _reparent_held_directory(lane, child, moved):
+    """Rename the enclosing directory and put the original held directory back under that name."""
+    lane.rename(moved)
+    lane.mkdir()
+    (moved / child.name).rename(lane / child.name)
+
+
+def _arm_reparent_at_readlink(monkeypatch, lane, child, moved):
+    state = {"arm": True}
+    real_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        result = real_readlink(path, *args, **kwargs)
+        if (state["arm"] and isinstance(path, str) and path.startswith("/proc/self/fd/")
+                and os.path.normcase(result) == os.path.normcase(str(child))):
+            state["arm"] = False
+            _reparent_held_directory(lane, child, moved)
+        return result
+
+    monkeypatch.setattr(host_ports, "os", SimpleNamespace(**{**vars(os), "readlink": readlink}))
+
+
+def _arm_reparent_at_launch(monkeypatch, lane, child, moved):
+    state = {"arm": True}
+    real = host_ports.gitsafe
+
+    def run(*args, **kwargs):
+        if state["arm"]:
+            state["arm"] = False
+            _reparent_held_directory(lane, child, moved)
+        return real.run(*args, **kwargs)
+
+    monkeypatch.setattr(host_ports, "gitsafe", SimpleNamespace(
+        run=run, custody=real.custody, custody_program=real.custody_program,
+        GitError=real.GitError, filter_overrides=real.filter_overrides))
+
+
+def _reparent_case(tmp_path, monkeypatch, port, when):
+    image = _marker_image(tmp_path)
+    manager, lane, child, _safe = _layout(tmp_path)
+    _drop_marker(lane)
+    _plant_marker_git(lane / "bin" / "git", image)
+    moved = tmp_path / "moved"
+    markers = [moved / "ran", lane / "ran"]
+    if when == "after":
+        trusted = tmp_path / "trusted"
+        _plant_marker_git(trusted / "bin" / "git", image)
+        markers.append(trusted / "ran")
+        _arm_reparent_at_launch(monkeypatch, lane, child, moved)
+        entries = (trusted / "bin", moved / "bin")
+    else:
+        _arm_reparent_at_readlink(monkeypatch, lane, child, moved)
+        entries = (moved / "bin",)
+    saved = _use_path(entries)
+    before = descriptors()
+    try:
+        with bound_ordinary_root(str(manager)):
+            _refuse_without_run(port, child, manager, markers)
+    finally:
+        _restore_path(saved)
+    assert_closed(before)
+    _sound_retry(tmp_path, port)
+
+
+@pytest.mark.parametrize("port", _PORTS)
+def test_reparented_held_worktree_refuses(tmp_path, monkeypatch, isolated_git_markers, port):
+    """Putting the original held directory under a new enclosing directory must not run a program."""
+    _reparent_case(tmp_path, monkeypatch, port, "before")
+
+
+@pytest.mark.parametrize("port", _PORTS)
+def test_reparent_after_the_proof_refuses(tmp_path, monkeypatch, isolated_git_markers, port):
+    """The same reparent after the proof must refuse before a program starts."""
+    _reparent_case(tmp_path, monkeypatch, port, "after")
+
+
+def test_reparented_held_worktree_does_not_run_the_real_program(
+        tmp_path, monkeypatch, isolated_git_markers):
+    """The git port must not exec a program left in the renamed enclosing directory."""
+    _reparent_case(tmp_path, monkeypatch, "git", "before")
