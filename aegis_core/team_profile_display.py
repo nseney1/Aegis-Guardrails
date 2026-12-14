@@ -110,6 +110,8 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, regi
             fields = registry_fields.get(id(item))
             action = (_display_action_parts(item["next_action_parts"], shown, identifier_pattern, max_string)
                       if capacity and "next_action" in item and "next_action_parts" in item else None)
+            override = capacity and (path[-1:] == ("override",) or path[:1] == ("effective_overrides",)
+                                     or path[-2:] == ("override", "provenance"))
             for key, child in item.items():
                 mode = fields.get(key) if fields else None
                 if mode is not None:
@@ -132,7 +134,7 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, regi
                     components = tuple(values[path[1]]["path"])
                     reference = components[-1:] in (("hosts",), ("host_pref",)) or components[-2:] in (("fallback", "review"), ("fallback", "doc"))
                     reference = reference or (capacity and components[-2:-1] == ("fallback",))
-                result[shown(key, identifier=True)] = walk(child, (*path, key), reference)
+                result[shown(key, identifier=True)] = walk(child, (*path, key), reference and not override)
             if action is not None:
                 result["next_action"] = action
             return result

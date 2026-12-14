@@ -1080,3 +1080,134 @@ def test_argon_valid_user_threshold_group_is_order_independent(fields):
     result = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"thresholds": {"route_pct": 85}}}}},
                              user={"model_settings": {"capacity": {"codex-cli": {"thresholds": dict(fields)}}}})
     assert result["profile"]["model_settings"]["capacity"]["primary"]["thresholds"] == dict(fields)
+
+
+def test_timed_override_capacity_rechecks_share_observations():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    preference = {"role": ROLE, "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}
+    doc["model_settings"]["route_policy"]["overrides"] = [preference]
+    config = profile.resolve(repo=doc)
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 30), "maple": OSError("unavailable")})
+    service = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(NOW, timezone.utc))
+    start = Barrier(2)
+
+    def read(view):
+        start.wait(timeout=5)
+        return view()
+
+    def status():
+        row = next(item for item in service.status() if item["host"] == "birch")
+        return next(item for item in row["decisions"] if item["kind"] == ROLE)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(read, view) for view in (lambda: service.check("birch", ROLE), status)]
+        direct, listed = (future.result(timeout=5) for future in futures)
+    assert direct == listed
+    assert (direct["decision"], direct["selected_host"], direct["headroom"]) == ("fallback:maple", "maple", None)
+    assert direct["override"] == {**preference, "host": "maple", "applied": True, "provenance": {
+        "layer": "repo", "path": ["model_settings", "route_policy", "overrides", "0", "tier"]}}
+    direct["override"]["provenance"]["path"].clear()
+    assert service.check("birch", ROLE) == listed
+    assert reader.calls.count(("maple", "subscription-window")) == 1
+
+    reader.snapshots["maple"] = usage("7d", 30)
+    retry = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(NOW + 9, timezone.utc))
+    fresh = retry.check("birch", ROLE)
+    assert fresh["override"] == listed["override"]
+    assert fresh["headroom"]["windows"]["7d"]["remaining_pct"] == 65
+
+    for boundary in (NOW - 1, NOW + 10):
+        ordinary = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(boundary, timezone.utc))
+        result = ordinary.check("birch", ROLE)
+        assert result["decision"] == "go" and "override" not in result
+        assert result["headroom"]["windows"]["5h"]["remaining_pct"] == 55
+
+
+@pytest.mark.parametrize("pinned", (False, True))
+def test_timed_override_does_not_relax_capacity_holds_or_pins(pinned):
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    settings = doc["model_settings"]
+    route = settings["route_policy"]
+    tier = "swift" if pinned else "spare"
+    if pinned:
+        settings["roles"][ROLE]["pinned_family"] = True
+        route["chains"][ROLE] = ["swift", "steady"]
+    route["overrides"] = [{"role": ROLE, "tier": tier, "starts_at": NOW, "expires_at": NOW + 10}]
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 95 if pinned else 30), "maple": usage("7d", 95)})
+    service = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader,
+                                 now=datetime.fromtimestamp(NOW, timezone.utc))
+    result = service.check("birch", ROLE)
+    assert result["selected_host"] == "birch"
+    if pinned:
+        assert result["decision"] == "hold" and "override" not in result
+        assert result["headroom"]["windows"]["5h"]["remaining_pct"] == 0
+        assert all(host != "maple" for host, _ in reader.calls)
+    else:
+        assert result["decision"] == "go" and result["override"]["applied"] is False
+
+
+@pytest.mark.parametrize("credits", (False, True), ids=("usage-unavailable", "positive-credits"))
+def test_timed_writer_override_reaches_earlier_admitted_host(credits):
+    from tests.unit.core.test_team_route_policy import NOW, document, usage
+
+    doc = document()
+    doc["policy"]["review"]["require_cross_family"] = False
+    settings = doc["model_settings"]
+    settings["roles"]["writer"]["hosts"] = ["birch", "maple"]
+    route = settings["route_policy"]
+    route["chains"]["writer"] = ["swift", "spare"]
+    route["overrides"] = [{"role": "writer", "tier": "swift", "starts_at": NOW, "expires_at": NOW + 10}]
+    if credits:
+        for host in ("birch", "maple"):
+            settings["capacity"][host] = {"usage_source": "credits"}
+        for tier in route["tiers"]:
+            del tier["window"]
+        readings = {"birch": {"credits_left": 7}, "maple": {"credits_left": 19}}
+        exhausted = {"credits_left": 0}
+    else:
+        readings = {"birch": usage("5h", 30), "maple": OSError("usage unavailable")}
+        exhausted = usage("5h", 100)
+    resolved = profile.resolve(repo=doc)
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    service = hosts.HostCapacity(resolved, adapter=hosts.FakeUsageAdapter(readings), now=now)
+
+    result = service.check("maple", "writer")
+    assert (result["decision"], result["selected_host"], result["exit_code"], result["override"]["applied"]) == (
+        "fallback:birch", "birch", 4, True)
+    later = next(row for row in service.status() if row["host"] == "maple")
+    assert next(item for item in later["decisions"] if item["kind"] == "writer") == result
+    with pytest.raises(profile.ProfileError, match="host is not bound to this job") as refusal:
+        service.check("cedar", "writer")
+    assert refusal.value.exit_code == 1
+
+    reader = hosts.FakeUsageAdapter({**readings, "birch": exhausted})
+    blocked = hosts.HostCapacity(resolved, adapter=reader, now=now).check("maple", "writer")
+    assert (blocked["decision"], blocked["selected_host"], blocked["exit_code"], blocked["override"]["applied"]) == (
+        "go", "maple", 0, False)
+
+    del settings["route_policy"]
+    ordinary = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader, now=now).check("maple", "writer")
+    assert (ordinary["decision"], ordinary["selected_host"], ordinary["exit_code"]) == ("go", "maple", 0)
+    assert "override" not in ordinary and "headroom" not in ordinary
+
+
+def test_timed_doc_override_stays_within_the_start_hosts_admitted_set():
+    from tests.unit.core.test_team_route_policy import NOW, document, usage
+
+    doc = document()
+    route = doc["model_settings"]["route_policy"]
+    route["chains"]["doc"] = ["swift"]
+    route["overrides"] = [{"role": "doc", "tier": "swift", "starts_at": NOW, "expires_at": NOW + 10}]
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 30), "maple": usage("7d", 30)})
+    service = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader,
+                                 now=datetime.fromtimestamp(NOW, timezone.utc))
+    result = service.check("maple", "doc")
+    assert (result["decision"], result["selected_host"], result["exit_code"], result["override"]["applied"]) == (
+        "go", "maple", 0, False)
+    assert reader.calls == [("maple", "subscription-window")]
