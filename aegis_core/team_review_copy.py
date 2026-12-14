@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
-from aegis_core import gitsafe, gitsafe_run, storage_confined
+from aegis_core import gitsafe, storage_confined, team_review_preflight
 from aegis_core.git_path_codec import path_text
 from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import redact_insight_text
@@ -772,7 +772,7 @@ def _prepare_impl(repository, base, candidate, out, expect_base_tree, expect_can
     _refuse_inside(preparation, repo, "record_required")
     with ExitStack() as source:
         try:
-            fd, preparation_id = gitsafe_run.validate_review_preparation(
+            fd, preparation_id = team_review_preflight.validate_review_preparation(
                 repo, preparation, source, walk=lambda inspect: _walk(repo, "not_repository", inspect=inspect),
                 read_open=_open_readonly)
         except gitsafe.GitError:
