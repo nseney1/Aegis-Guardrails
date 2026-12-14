@@ -453,6 +453,63 @@ def test_provider_association_and_handle_roundtrip(build, tmp_path, method):
     assert result["native_qualified"] is False and result["process"]["reaped"]
 
 
+def test_provider_reuses_outbound_wire_and_independently_checks_echo(build, tmp_path, monkeypatch):
+    program = """import json, sys
+raw = sys.stdin.buffer.read()
+frame = json.loads(raw)
+assert raw.endswith(b'\\n') and raw.count(b'\\n') == 1
+assert frame['request']['source'] == dict(integer=1, boolean=True, zero=-0.0)
+for key, value in json.loads(sys.argv[1]).items():
+    frame['request']['source'][key] = value
+frame['result'] = dict(association_sha256=frame['association_sha256'], provider_state='running',
+                       provider_handle=frame['provider_handle'], exit_code=None, evidence=[{}], quiescent=False)
+sys.stdout.write(json.dumps(frame, indent=1))
+"""
+    encoded = []
+
+    def observe_encoding(value, *args, **kwargs):
+        wire = json.dumps(value, *args, **kwargs)
+        if isinstance(value, dict) and value.get("schema") == "aegis.fixture-process-call/v1":
+            encoded.append((value["call_id"], wire.encode("ascii")))
+        return wire
+
+    monkeypatch.setattr(bridge, "json", SimpleNamespace(**{**vars(json), "dumps": observe_encoding}))
+
+    def submit(replacement):
+        source = {"integer": 1, "boolean": True, "zero": -0.0}
+        request = {"id": "work-one", "source": source}
+        spec = descriptor(tmp_path, program)
+        spec["argv"].append(json.dumps(replacement))
+        association = {"request_id": "work-one", "request_sha256": HASH, "source": dict(source),
+                       "provider": "fixture", "endpoint_id": "endpoint", "thread_id": "thread"}
+        return bridge.process_provider_call(spec, "submit", request, HASH, actor="operator", generation=1,
+                                            association=association, deadline=time.monotonic() + 4,
+                                            evidence_only=True)
+
+    # A mismatched echo must not affect a concurrent valid call or a retry.
+    cases = ({}, {"integer": 1.0}, {"boolean": 1}, {"zero": 0.0})
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        results = list(pool.map(submit, cases))
+    results.append(submit({}))
+    assert len({result["evidence_dir"] for result in results}) == len(results)
+    for result, replacement in zip(results, (*cases, {})):
+        folder = Path(result["evidence_dir"])
+        raw = (folder / "request.json").read_bytes()
+        frame = json.loads(raw)
+        echo = json.loads((folder / "stdout").read_bytes())
+        echo.pop("result")
+        echo_wire = json.dumps(echo, sort_keys=True, separators=(",", ":")).encode("ascii")
+        assert raw.endswith(b"\n") and raw.count(b"\n") == 1
+        assert result["process"]["reaped"] and json.loads((folder / "result.json").read_bytes()) == result
+        if replacement:
+            assert echo == frame and echo_wire != raw[:-1]
+            assert (result["transport"], result["reason"], result["result"]) == (
+                "uncertain", "process bridge response correlation mismatch", None)
+        else:
+            assert result["transport"] == "received" and echo_wire == raw[:-1]
+        assert [wire for call_id, wire in encoded if call_id == frame["call_id"]] == [raw[:-1], echo_wire]
+
+
 @pytest.mark.parametrize("mutation,reason", [
     ("v['provider_state']=[]", "invalid process provider observation"),
     ("v['extra']=True", "invalid process provider observation"),
