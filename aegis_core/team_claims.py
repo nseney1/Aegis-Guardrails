@@ -6,6 +6,7 @@ acknowledgement. Owner-UID rewriting of owner-managed records is out of scope.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -357,7 +358,7 @@ def _preflight(root, row, lane, caller, now, covering):
 
 
 def _receipt_file(state_root, token, *, create=False):
-    """Only a validated transaction ID can select a queue-owned receipt."""
+    """Only a validated transaction ID can select a private unclaim receipt."""
     if not valid_revision(token):
         raise ClaimRefusal("unclaim_event_unavailable")
     return storage.confined_file(state_root, ("unclaim-receipts", token + ".json"), create_parents=create)
@@ -377,14 +378,26 @@ def _receipt_matches(detail, intent):
             and detail.get("queue") is True and detail == _receipt_detail(intent))
 
 
-def _read_receipt(state_root, token, decode):
-    """Read only this ID, bounding the regular file before allocation/parsing."""
+def _read_receipt_image(handle, decode):
+    """Decode the same bounded bytes that would be restored on rollback."""
     try:
-        with _receipt_file(state_root, token) as handle:
-            raw = handle.read_bytes(MAX_RECEIPT_BYTES)
+        raw = handle.read_bytes(MAX_RECEIPT_BYTES)
         detail = decode(raw, "invalid_queue_state")
         if type(detail) is not dict:
             raise ClaimRefusal("unclaim_event_unavailable")
+        return raw, detail
+    except storage.ConfinedFileError as error:
+        if error.reason == "missing":
+            return None, None
+        raise ClaimRefusal("unclaim_event_unavailable") from None
+    except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+        raise ClaimRefusal("unclaim_event_unavailable") from None
+
+
+def _read_receipt(state_root, token, decode):
+    try:
+        with _receipt_file(state_root, token) as handle:
+            _, detail = _read_receipt_image(handle, decode)
         return detail
     except storage.ConfinedFileError as error:
         if error.reason == "missing":
@@ -448,20 +461,50 @@ def _completed_intent(row, detail):
     return intent
 
 
-def reconcile_completed(root, row, decode):
-    """Before replacing a revision, retire its completed receipt under the lock.
+def _restore_receipt(handle, raw, retired):
+    try:
+        handle.publish_bytes(raw, replace=False, mode=0o600)
+    except storage.ConfinedFileError as error:
+        if error.reason != "exists":
+            raise ClaimRefusal("queue_io_unavailable") from None
+        # A failed unlink can leave the original file in place. A completed
+        # retirement means a file now at this name was published separately.
+        if retired:
+            raise ClaimRefusal("unclaim_event_unavailable", blockers=[{
+                "refused": True, "reason": "unclaim_event_unavailable",
+                "next_action": "A private unclaim receipt already exists at the rollback destination. Ask the coordinator to reconcile the conflict before retrying the claim.",
+            }]) from None
 
-    The caller validates the resulting queue first. Even an absent receipt is
-    removed idempotently so a prior unlink/fsync failure cannot resurface an
-    unreachable file after the revision changes. No metrics log is consulted.
-    """
+
+@contextmanager
+def reconcile_completed(root, row, decode):
+    """Retire a completed receipt after validation and keep it through publication."""
     if row is None or row["state"] != "queued":
+        yield
         return
     state_root = WorkspaceLayout(Path(root)).state_dir
-    detail = _read_receipt(state_root, row["revision"], decode)
-    if detail is not None:
-        _completed_intent(row, detail)
-    _remove_receipt(state_root, row["revision"])
+    with ExitStack() as receipt:
+        try:
+            handle = receipt.enter_context(_receipt_file(state_root, row["revision"]))
+        except storage.ConfinedFileError as error:
+            if error.reason != "missing":
+                raise ClaimRefusal("unclaim_event_unavailable") from None
+            yield
+            return
+        raw, detail = _read_receipt_image(handle, decode)
+        if detail is not None:
+            _completed_intent(row, detail)
+        retired = False
+        try:
+            # Even when the leaf is absent, finish any interrupted unlink's
+            # parent flush before the queue loses its reference to this receipt.
+            handle.remove()
+            retired = True
+            yield
+        except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+            if raw is not None:
+                _restore_receipt(handle, raw, retired)
+            raise
 
 
 def _finished_unclaim(state_root, state, identifier, expect, lane, caller, reason, decode):

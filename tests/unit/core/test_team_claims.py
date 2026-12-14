@@ -3469,6 +3469,176 @@ def interrupt_final_publication(root, revision, monkeypatch):
     return token, target
 
 
+@pytest.mark.parametrize("present", [True, False], ids=["completed", "missing"])
+def test_claim_reads_preceding_receipt_once(make_store, monkeypatch, present):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    if not present:
+        target.unlink()
+    reads, removals = [], []
+
+    def observe_open(name, flags, *args, **kwargs):
+        if name == target.name:
+            reads.append(name)
+        return os.open(name, flags, *args, **kwargs)
+
+    def observe_unlink(name, **kwargs):
+        if name == target.name:
+            removals.append(name)
+        return os.unlink(name, **kwargs)
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{
+        **vars(os), "open": observe_open, "unlink": observe_unlink}))
+    claimed = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert claimed["exit_code"] == 0, claimed
+    assert claimed["item"]["state"] == "claimed" and claimed["item"]["lane"] == "alpha"
+    assert claimed["item"]["revision"] != token
+    assert reads == [target.name]
+    assert removals == ([target.name] if present else []) and not target.exists()
+    retry = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
+    assert retry["reason"] == "stale_revision"
+    assert reads == [target.name]
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["restore", "conflict"])
+def test_claim_publication_failure_after_receipt_retirement(make_store, monkeypatch, conflict):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    path = make_store / ".aegis/state/team-queue.json"
+    queue_before = json.dumps(json.loads(path.read_bytes()), indent=2).encode("utf-8") + b"\n"
+    receipt_before = json.dumps(json.loads(target.read_bytes()), indent=2).encode("utf-8") + b"\n"
+    path.write_bytes(queue_before)
+    target.write_bytes(receipt_before)
+    competing = b"competing receipt bytes"
+    write = queue.atomic_write_bytes
+
+    def fail_after_write(destination, data, **kwargs):
+        write(destination, data, **kwargs)
+        if destination == path and data != queue_before:
+            assert not target.exists(), "receipt retirement precedes queue publication"
+            if conflict:
+                with target.open("xb") as stream:
+                    stream.write(competing)
+            raise OSError("private diagnostic")
+
+    monkeypatch.setattr(queue, "atomic_write_bytes", fail_after_write)
+    result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    monkeypatch.setattr(queue, "atomic_write_bytes", write)
+    assert result["exit_code"] == 1
+    assert path.read_bytes() == queue_before
+    assert "private diagnostic" not in json.dumps(result)
+    if conflict:
+        assert result["reason"] == "unclaim_event_unavailable", result
+        assert "already exists" in result["blockers"][0]["next_action"]
+        assert target.read_bytes() == competing
+        target.write_bytes(receipt_before)
+    else:
+        assert result["reason"] == "queue_io_unavailable", result
+        assert target.read_bytes() == receipt_before
+        assert target.stat().st_mode & 0o777 == 0o600
+    retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
+    assert retried["exit_code"] == 0 and not target.exists(), retried
+
+
+def test_claim_restores_receipt_before_interrupted_queue_rollback(make_store, monkeypatch):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    receipt_before = target.read_bytes()
+    path = make_store / ".aegis/state/team-queue.json"
+    queue_before = path.read_bytes()
+    write = queue.atomic_write_bytes
+
+    def interrupt_rollback(destination, data, **kwargs):
+        assert destination == path
+        if data == queue_before:
+            raise KeyboardInterrupt("injected interruption during queue rollback")
+        assert not target.exists(), "receipt retirement precedes queue publication"
+        write(destination, data, **kwargs)
+        raise OSError("injected claim publication failure")
+
+    monkeypatch.setattr(queue, "atomic_write_bytes", interrupt_rollback)
+    with pytest.raises(KeyboardInterrupt, match="injected interruption during queue rollback"):
+        queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert target.is_file(), "receipt must be restored before queue rollback starts"
+    assert target.read_bytes() == receipt_before
+
+
+@pytest.mark.parametrize("invalid", ["oversized", "malformed"])
+def test_claim_rejects_invalid_receipt_before_unlink(make_store, monkeypatch, invalid):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    original = target.read_bytes()
+    damaged = b"x" * (team_claims.MAX_RECEIPT_BYTES + 1) if invalid == "oversized" else b"{malformed"
+    target.write_bytes(damaged)
+    path = make_store / ".aegis/state/team-queue.json"
+    before = path.read_bytes()
+    removals = []
+
+    def observe_unlink(name, **kwargs):
+        if name == target.name:
+            removals.append(name)
+        return os.unlink(name, **kwargs)
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{
+        **vars(os), "unlink": observe_unlink}))
+    result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert result["exit_code"] == 1 and result["reason"] == "unclaim_event_unavailable", result
+    assert not removals and target.read_bytes() == damaged and path.read_bytes() == before
+    target.write_bytes(original)
+    retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
+    assert retried["exit_code"] == 0 and removals == [target.name], retried
+
+
+def test_claim_restores_receipt_when_unlink_flush_fails_once(make_store, monkeypatch):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    before = target.read_bytes()
+    path = make_store / ".aegis/state/team-queue.json"
+    queue_before = path.read_bytes()
+    directory = target.parent.stat()
+    failed = []
+
+    def fail_once(fd):
+        info = os.fstat(fd)
+        if not failed and (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino):
+            assert not target.exists()
+            failed.append(True)
+            raise OSError("private diagnostic")
+        return os.fsync(fd)
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "fsync": fail_once}))
+    result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert result["exit_code"] == 1 and result["reason"] == "queue_io_unavailable", result
+    assert failed and target.read_bytes() == before and path.read_bytes() == queue_before
+    assert "private diagnostic" not in json.dumps(result)
+    retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
+    assert retried["exit_code"] == 0 and not target.exists(), retried
+
+
+def test_claim_reports_commit_when_receipt_descriptor_close_fails(make_store, monkeypatch):
+    revision, _ = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    directory = target.parent.stat()
+    path = make_store / ".aegis/state/team-queue.json"
+    closed = []
+
+    def fail_committed_close(fd):
+        info = os.fstat(fd)
+        os.close(fd)
+        if (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino):
+            if json.loads(path.read_bytes())["items"]["ONE"]["state"] == "claimed":
+                closed.append(True)
+                raise OSError("private diagnostic")
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "close": fail_committed_close}))
+    result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+    assert closed == [True] and result["exit_code"] == 0, result
+    assert result["warnings"][0]["reason"] == "queue_io_unavailable"
+    assert "private diagnostic" not in json.dumps(result) and not target.exists()
+    retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
+    assert retried["reason"] == "stale_revision", retried
+
+
 def test_repeated_final_interruptions_and_claims_leave_no_orphan_receipts(make_store, monkeypatch):
     revision, _ = held(make_store)
     for cycle in range(3):

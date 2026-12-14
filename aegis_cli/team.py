@@ -16,6 +16,7 @@ import json
 import sys
 import time
 from copy import copy
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -473,6 +474,7 @@ _HANDLERS: Dict[str, Callable[[argparse.Namespace, Path, int], Any]] = {
 def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
     """Configuration has its own envelope; lease payloads remain unchanged."""
     from aegis_core import team_profile
+    from aegis_core.team_profile_schema import landing_key_advice
 
     noun = args.team_action
     verb = getattr(args, "config_action", None) if noun == "config" else getattr(args, "hosts_action", None)
@@ -500,10 +502,10 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
         else:
             resolved = team_profile.load(root)
             if noun == "hosts":
-                code = _hosts_result(args, resolved, payload)
+                code = _hosts_result(args, resolved, payload, now)
             elif noun == "doctor":
                 found = team_profile.doctor(resolved, root=root)
-                _doctor_capacity(resolved, found)
+                _doctor_capacity(resolved, found, now)
                 payload.update(found)
                 if found["healthy"]:
                     payload.update(status="done", next_action="Review the resolved profile with aegis team config show --json.")
@@ -524,9 +526,13 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
             else:
                 payload.update(status="done", **resolved,
                                next_action="Run aegis team doctor --json before starting a run.")
+                if "route_policy" in resolved["profile"]["model_settings"]:
+                    payload["effective_overrides"] = _host_capacity(resolved, now).effective_overrides()
     except team_profile.ProfileError as exc:
         payload.update(status="refused", reason=str(exc), layer=exc.layer, file=exc.file,
                        next_action="Correct the indicated file or command-line layer, then retry. Run aegis team config presets --json for preset and host choices; repository policy changes need aegis approve before merge.")
+        if noun == "config" and verb == "show":
+            payload.update(landing_key_advice(str(exc), exc.path, team_profile.JSON_SCHEMA))
         code = exc.exit_code
     except (OSError, ValueError, RuntimeError):
         payload.update(status="refused", reason="profile operation unavailable", layer="filesystem",
@@ -544,11 +550,15 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
     return code
 
 
-def _doctor_capacity(resolved, found):
-    """Compose health and capacity views without a profile/service cycle."""
+def _host_capacity(resolved, now):
     from aegis_core.team_hosts import HostCapacity
 
-    capacity = {row["host"]: row for row in HostCapacity(resolved).status()}
+    return HostCapacity(resolved, now=datetime.fromtimestamp(now, timezone.utc))
+
+
+def _doctor_capacity(resolved, found, now):
+    """Compose health and capacity views without a profile/service cycle."""
+    capacity = {row["host"]: row for row in _host_capacity(resolved, now).status()}
     found["hosts"] = [{**host, **{key: value for key, value in capacity[host["name"]].items() if key != "host"}}
                       for host in found["hosts"]]
     found["write_scope"] = _capacity_write_scope(found["hosts"])
@@ -559,7 +569,7 @@ def _capacity_write_scope(rows):
                               for scope in decision.get("write_scope", [])))
 
 
-def _hosts_result(args, resolved, payload):
+def _hosts_result(args, resolved, payload, now):
     """Thin host view; all policy and advice live in the shared service."""
     from aegis_core import team_hosts, team_profile
 
@@ -570,7 +580,7 @@ def _hosts_result(args, resolved, payload):
             (verb != "check" and (host is not None or kind is not None))):
         raise team_profile.ProfileError("use hosts status|usage or hosts check HOST KIND", layer="flags",
                                         file="<command-line>", exit_code=2)
-    service = team_hosts.HostCapacity(resolved)
+    service = _host_capacity(resolved, now)
     payload.update(status="done", exit_codes=team_hosts.EXIT_CODES,
                    write_scope=resolved["write_scope"],
                    next_action="Run aegis team hosts status --json to choose a declared host and kind, then aegis team hosts check HOST KIND --json.")
@@ -917,6 +927,10 @@ class TeamCommand(AegisCommand):
                                description="Read capacity advice: status | usage | check HOST KIND. "
                                "KIND: writer, review, extra-review, doc, research, a declared role or lens. "
                                "check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. "
+                               "With route policy, check and status show live preferences with source and UTC epoch expiry, "
+                               "and headroom in percentage points to the role threshold or credits left. "
+                               "Unknown headroom is null. Config show lists live preferences without reading usage. "
+                               "A live preference can apply without usage evidence. Pins and measured holds still apply. "
                                "Real usage readers are adapter extension points; credentials are never read.")
         hosts.add_argument("hosts_action", nargs="?", metavar="VERB", help="status, check or usage")
         hosts.add_argument("host", nargs="?", metavar="HOST", help="Declared host alias (see status --json)")

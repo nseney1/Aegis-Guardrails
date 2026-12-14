@@ -126,6 +126,74 @@ def test_file_refusals_match_cli(workspace, capsys, layer, data, reason):
     assert code == 1 and result["isError"] is True
 
 
+@pytest.mark.parametrize("section,container,keys", [
+    pytest.param("root", "policy.landing", "target_branch, strategy, batch_max, signature_required_for, publish, "
+                 "registries, jobs, flake_rerun_count, requalify_repeats, speculative_wait_s, speculative_enabled, "
+                 "reliable_slot, required_legs", id="landing"),
+    pytest.param("publish", "policy.landing.publish", "remote, app", id="publish"),
+    pytest.param("registries", "policy.landing.registries.31", "path, encoding, key, separator", id="registry"),
+    pytest.param("jobs", "policy.landing.jobs.*", "marker_dir, slot, encoding", id="job"),
+])
+def test_landing_key_advice_matches_cli_and_mcp(workspace, capsys, section, container, keys):
+    require_descriptors()
+    root, _ = workspace
+    action = f"Use only {keys} in {container}. Correct the indicated file, then retry."
+    for key in ("PrivateSettingMarker", "PrivateSettingMarker\n\x1b[31m"):
+        landing = {}
+        row = {"path": "rows/table", "encoding": "line_table", "key": "name", "separator": "|"}
+        job = {"marker_dir": "marks/build", "slot": "fast", "encoding": "json_line"}
+        if section == "root":
+            record = landing
+        elif section == "publish":
+            record = landing["publish"] = {"remote": "origin"}
+        elif section == "registries":
+            record = dict(row)
+            landing["registries"] = [row] * 31 + [record]
+        else:
+            record = job
+            landing["jobs"] = {"PrivateJob.Name": record}
+        record[key] = "PrivateValueMarker\r\n\x1b[31m"
+        document = {"version": 1, "policy": {"landing": landing}}
+        target = write_profile(root, profile.REPO_PATH, document)
+        before = target.read_bytes()
+
+        code, expected = cli(root, capsys)
+        result, actual = call()
+        args = argparse.Namespace(team_action="config", config_action="show", workspace=str(root), json=False)
+        assert team.run_team(args) == 1
+        human = capsys.readouterr()
+        assert code == 1 and result["isError"] is True and actual == expected
+        assert (actual["status"], actual["reason"], actual["layer"], actual["file"]) == (
+            "refused", "profile_unavailable", "repo", str(target))
+        assert human.out == ""
+        for marker in ("PrivateSettingMarker", "PrivateValueMarker", "PrivateJob", "\x1b"):
+            assert marker not in human.err and marker not in result["content"][0]["text"]
+        assert target.read_bytes() == before
+        assert (actual.get("path"), actual["next_action"]) == (container, action)
+        assert human.err == f"refused: profile_unavailable\nnext_action: {action}\n"
+
+        del record[key]
+        write_profile(root, profile.REPO_PATH, document)
+        code, expected = cli(root, capsys)
+        result, actual = call()
+        assert code == 0 and result["isError"] is False and actual == expected
+
+
+def test_invalid_job_name_reports_the_jobs_map(workspace, capsys):
+    require_descriptors()
+    root, _ = workspace
+    write_profile(root, profile.REPO_PATH, {"version": 1, "policy": {"landing": {
+        "jobs": {"PrivateJob\nName": {"marker_dir": "PrivateValue"}}}}})
+    code, expected = cli(root, capsys)
+    result, actual = call()
+    assert code == 1 and result["isError"] is True and actual == expected
+    assert (actual["reason"], actual["path"]) == ("profile_unavailable", "policy.landing.jobs")
+    assert actual["next_action"].startswith("In policy.landing.jobs, use job names")
+    assert "marker_dir, slot, encoding" in actual["next_action"]
+    for marker in ("PrivateJob", "PrivateValue"):
+        assert marker not in result["content"][0]["text"]
+
+
 def test_unsupported_platform_refuses_like_cli(workspace, monkeypatch, capsys):
     root, _ = workspace
     monkeypatch.setattr(profile, "descriptor_supported", lambda: False)
