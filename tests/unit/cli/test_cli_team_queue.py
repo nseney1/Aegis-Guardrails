@@ -18,6 +18,7 @@ import aegis_core.gitsafe as compatibility_git
 from aegis_cli.cli import main
 from aegis_cli import team as cli_team
 from aegis_cli import msg as cli_msg
+from aegis_cli import team_queue as cli_queue
 from aegis_core import events, message_codec, model_select, storage, team, team_claims, team_profile, team_queue
 from aegis_core import team_writer_binding as binding
 from tests.helpers_writer_binding import prepare_passwd_home
@@ -138,11 +139,11 @@ CLI_BYTE_GOLDENS = {'team model/text/help': '532200670f8b5b09d6cb0987738defddab0
  'team doctor/json/missing': '209bbb280f78b966ae6b85182af89972b7c4edd42c42bfab9900c562ef062510',
  'team doctor/json/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team doctor/json/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
- 'team hosts/text/help': 'ea128a09849823afc6ef51c2c1d89bb8c8259c33c17ca747c3218827b82825d8',
+ 'team hosts/text/help': '1d2913a9b1948a527d1da022cab3a1c638eb16c3fda307e8884ea19c5a64c66c',
  'team hosts/text/missing': 'df79db9dc85f1132b0ac289735b2dd43d0a744a8be9cf1e6f1b71938d367a3f1',
  'team hosts/text/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team hosts/text/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
- 'team hosts/json/help': 'ea128a09849823afc6ef51c2c1d89bb8c8259c33c17ca747c3218827b82825d8',
+ 'team hosts/json/help': '1d2913a9b1948a527d1da022cab3a1c638eb16c3fda307e8884ea19c5a64c66c',
  'team hosts/json/missing': '33cc3012e3b7f19fad41919efdcfc3415fd09f9798f67222a3f35b397bf84be8',
  'team hosts/json/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team hosts/json/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
@@ -534,6 +535,55 @@ def test_queue_parser_actionable_safe_categories(capsys, arguments, category, na
         assert "token=x" not in json.dumps(payload)
     assert main(["team", "queue", verb, "--help"]) == 0
     assert "usage:" in capsys.readouterr().out
+
+
+def test_model_and_queue_parser_actions_share_refusal_type(capsys):
+    from aegis_cli.cli import _build_parser, _DefaultErrorPolicy
+    from aegis_cli.team import ModelArgumentError
+    from aegis_cli.team_queue import QueueArgumentError
+
+    model = ["team", "model", "--bindings", "bindings.json", "--policy", "policy.json",
+             "--history", "history.jsonl", "--task-kind", "T1", "--role-kind", "implementer",
+             "--subject", "writer"]
+    queue = ["team", "queue", "list"]
+    model_limit = model + ["--host-kind", "private-value" * 10]
+    queue_limit = queue + ["--capability", "private-value" * 5]
+    queue_invalid = queue + ["--view", "token=x\n"]
+
+    for argv in (model, model_limit):
+        assert main(argv) == 2
+        output = capsys.readouterr()
+        assert (output.out, output.err) == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+    for argv, category, name in ((queue_invalid, "invalid_value", "--view"),
+                                 (queue_limit, "limit_exceeded", "--capability")):
+        expected = {"category": category, "arguments": [name], "help_command": "aegis team queue list --help"}
+        code, payload = run(capsys, ".", *argv[2:])
+        assert code == 2 and payload["reason"] == "invalid_arguments"
+        assert payload["argument_error"] == expected
+        assert "private-value" not in json.dumps(payload) and "token=x" not in json.dumps(payload)
+    assert main(queue + ["--help"]) == 0
+    assert "--capability" in capsys.readouterr().out
+
+    from aegis_cli.base import ParserActionError
+
+    parser = _build_parser(error_policy=_DefaultErrorPolicy())
+    with pytest.raises(ParserActionError) as model_error:
+        parser.parse_args(model_limit)
+    assert type(model_error.value) is ModelArgumentError and model_error.value.args == ()
+    with pytest.raises(ParserActionError) as queue_error:
+        parser.parse_args(queue_limit)
+    assert type(queue_error.value) is QueueArgumentError and queue_error.value.args == ()
+    assert queue_error.value.details == {"category": "limit_exceeded", "arguments": ["--capability"],
+                                         "help_command": "aegis team queue list --help"}
+    assert capsys.readouterr() == ("", "")
+
+    assert issubclass(ParserActionError, ValueError)
+    assert not isinstance(ValueError(), ParserActionError)
+    with pytest.raises(SystemExit) as usage:
+        parser.parse_args(model)
+    assert usage.value.code == 2 and "--host-kind" in capsys.readouterr().err
+    assert parser.parse_args(model + ["--host-kind", "codex-cli"]).host_kinds == ["codex-cli"]
+    assert parser.parse_args(queue + ["--capability", "review"]).capabilities == ["review"]
 
 
 def test_queue_parser_without_invocation_policy_uses_fixed_help(capsys):
@@ -1084,6 +1134,9 @@ def test_cli_completed_filter_compact_and_retry(workspace, capsys):
     ([], "-draft"),
 ], ids=["no-capability", "quoted-branch", "full-capabilities", "option-like-branch"])
 def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, capabilities, branch):
+    original = workspace.with_name("original workspace's queue")
+    workspace.rename(original)
+    workspace = original
     value = {"id": "ONE", "title": "Work", "paths": ["src/**"],
              "capabilities": capabilities[:1], "brief_paths": ["src/a.py"]}
     monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
@@ -1107,11 +1160,25 @@ def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, c
     assert queue_file.read_bytes() == before
     team.release(workspace, "foreign", lease.oid, caller="owner")
     monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
-    retry = shlex.split(refused["next_action"])
-    assert retry[:3] == ["aegis", "team", "queue"]
-    code, claimed = run(capsys, workspace, *retry[3:])
+    command = ["aegis", "--workspace", str(workspace), "team", "queue", *arguments]
+    if len(shlex.join(command)) > team_queue.MAX_TEXT:
+        assert refused["next_action"] == (
+            "Return to the original workspace and repeat the claim after the covering leases clear."
+        )
+        retry = command
+    else:
+        assert refused["next_action"] == shlex.join(command)
+        retry = shlex.split(refused["next_action"])
+    elsewhere = workspace.with_name("elsewhere")
+    elsewhere.mkdir()
+    previous = Path.cwd()
+    os.chdir(elsewhere)
+    try:
+        code = main([*retry[1:], "--json"])
+    finally:
+        os.chdir(previous)
+    claimed = json.loads(capsys.readouterr().out)
     assert code == 0 and claimed["status"] == "done", claimed
-    assert refused["next_action"] == shlex.join(["aegis", "team", "queue", *arguments])
     assert claimed["item"]["branch"] == branch
     assert claimed["item"]["expires_at"] == 154
     assert claimed["warnings"][0]["reason"] == "event_not_recorded"
@@ -1128,7 +1195,7 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
     for lane, holder in holders:
         team.claim(workspace, lane, [f"src/{lane}/**"], owner=holder, now=100, ttl_s=20)
     arguments = ["claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer", "--branch", branch]
-    command = shlex.join(["aegis", "team", "queue", *arguments, "--ttl", "3600"])
+    command = shlex.join(["aegis", "--workspace", str(workspace), "team", "queue", *arguments, "--ttl", "3600"])
     advice = "Wait for the foreign repository lease to expire or be released."
     expected = [
         {"refused": True, "reason": "foreign_lease", "next_action": advice,
@@ -1139,17 +1206,37 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
     before = queue_file.read_bytes()
     seen = []
     redact = team_queue.redact_command_secrets
+    project = cli_queue.project_display_text
     reject_command = False
+    lock_state = SimpleNamespace(held=False)
+    queue_lock = team_queue.locked
 
-    def screen(value):
-        if value in (branch, "Different keeper", "holder", advice, command):
-            seen.append(value)
+    @contextmanager
+    def track_lock(*args, **kwargs):
+        with queue_lock(*args, **kwargs) as handle:
+            lock_state.held = True
+            try:
+                yield handle
+            finally:
+                lock_state.held = False
+
+    def screen(value, *, max_len):
+        seen.append(value)
+        if value == command:
+            assert not lock_state.held
         if reject_command and value == command:
             return "[redacted]"
+        return project(value, max_len=max_len)
+
+    def screen_blockers(value):
+        if value in (branch, "Different keeper", "holder", advice):
+            seen.append(value)
         return redact(value)
 
-    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
-    for action in (command, "Retry the claim with the current revision after the covering leases clear."):
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen_blockers)
+    monkeypatch.setattr(cli_queue, "project_display_text", screen)
+    monkeypatch.setattr(team_queue, "locked", track_lock)
+    for action in (command, "Return to the original workspace and repeat the claim after the covering leases clear."):
         code, result = run(capsys, workspace, *arguments)
         assert code == 1 and (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
         assert result["wait_until"] == 120 and result["next_action"] == action
@@ -1162,6 +1249,33 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
         }
         seen.clear()
         reject_command = True
+
+
+@pytest.mark.parametrize("context", [
+    "sensitive-workspace",
+    pytest.param("multiline-workspace", marks=pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain newline")),
+    "sensitive-branch",
+])
+def test_cli_wait_withholds_an_unsafe_retry(workspace, capsys, monkeypatch, context):
+    private = "hidden-retry-value"
+    branch = []
+    if context == "sensitive-branch":
+        branch = ["--branch", "study/token=" + private]
+    else:
+        prefix = "token=" if context == "sensitive-workspace" else "workspace\n"
+        original = workspace.with_name(prefix + private)
+        workspace.rename(original)
+        workspace = original
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    team.claim(workspace, "foreign", ["src/**"], owner="owner", now=100, ttl_s=10)
+    code, result = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"],
+                       "--lane", "writer", *branch)
+    assert (code, result["status"], result["reason"], result["wait_until"]) == (1, "wait", "lease_overlap_wait", 110)
+    assert result["next_action"] == "Return to the original workspace and repeat the claim after the covering leases clear."
+    assert private not in json.dumps(result)
 
 
 def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, monkeypatch):

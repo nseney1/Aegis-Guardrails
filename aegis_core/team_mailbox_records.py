@@ -29,6 +29,7 @@ from aegis_core.team_mailbox_primitives import (
     BusyError, MailboxRefusal, SLUG, fields, text, integer, require,
 )
 from aegis_core.team_mailbox_guidance import MAX_CHARS, NEXT_ACTIONS
+from aegis_core.team_mailbox_refusals import RecordRefusal
 
 __all__ = ["Records", "RecordRefusal", "RecordResult", "tool_specs"]
 tool_specs = guidance.tool_specs
@@ -57,25 +58,6 @@ class _RecordCodec:
     @staticmethod
     def Store(path):
         return codec_module.Store(path)
-
-
-class RecordRefusal(MailboxRefusal):
-    """Typed operational refusal retaining the codec's fixed wire envelope."""
-    advice_contract = "record_codec"
-    def __init__(self, error, tool):
-        self.record_error = guidance.error_result(error, tool=tool, max_chars=MAX_CHARS)
-        detail = self.record_error["error"]
-        self.reason, self.code, self.status = error.code, 1, "refused"
-        self.next_action = detail.get("next_action", {
-            "E_FORMAT": "Supply a valid canonical record and matching retry arguments.",
-            "E_HASH": "Restore the record bytes from trusted evidence.",
-            "E_AUTH": "Use the current binding and granted record references.",
-            "E_REF": "Use a validated existing message or record reference.",
-            "E_SELECTOR": "Select fields present in the record schema.",
-            "E_SPAN": "Select spans present in the validated record.",
-            "E_LIMIT": "Reduce the record, selection or retained history.",
-        }[error.code])
-        ValueError.__init__(self, "record refused: " + self.reason)
 
 
 class _PublicationStore:

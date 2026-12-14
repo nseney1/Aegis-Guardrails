@@ -314,6 +314,30 @@ def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, 
     return _advice(decision, role=kind, held=held, binding=chosen, usage=usage, provenance=evidence, **context)
 
 
+def _active_overrides(resolved, registry, now):
+    from aegis_core import team_route_policy
+
+    indexed = team_route_policy.indexed_registry(registry)
+    active = {}
+    for role, override in indexed["overrides"].items():
+        if not override["starts_at"] <= now < override["expires_at"]:
+            continue
+        job = team_profile.plan(resolved["profile"], role)
+        _, preferred = team_route_policy.tier_order(indexed, role, job["pinned"], now)
+        if preferred:
+            tier = indexed["tiers"][override["tier"]]
+            source = team_route_policy.provenance(
+                resolved, role, None, {"host": tier["host"], "tier": tier["name"]}, True)
+            active[role] = (tier.get("window"), {**override, "host": tier["host"],
+                                                "provenance": source["override"]})
+    return active
+
+
+def _check_action(host, kind):
+    prefix, separator, suffix = NEXT_ACTION_TEMPLATES["check"]
+    return [prefix, {"identifier": host}, separator, {"identifier": kind}, suffix]
+
+
 class HostCapacity:
     """One command's private per-host measurements at a fixed observation time."""
 
@@ -328,6 +352,14 @@ class HostCapacity:
             raise ValueError("capacity clock must be an aware datetime")
         observed_at = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
         self._observed_at = observed_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+        self._route_policy = self.settings.get("route_policy")
+        self._overrides = (_active_overrides(resolved, self._route_policy,
+                                            int(observed_at.replace(microsecond=0).timestamp()))
+                           if self._route_policy and self._route_policy.get("overrides") else {})
+
+    def effective_overrides(self):
+        """Show live preferences from the resolved profile without consulting adapters."""
+        return [deepcopy(override) for _, override in self._overrides.values()]
 
     def _current_windows(self, usage):
         return {name: window for name, window in usage["windows"].items()
@@ -390,16 +422,63 @@ class HostCapacity:
         reason = "usage reaches capacity threshold" if held else "usage below capacity threshold"
         return held, reason, "Wait for the window reset at " + usage["window"]["resets_at"] + "; rerun this check."
 
+    def _headroom(self, host, plan, *, window=None):
+        row, _ = self._observation(host)
+        usage = row["usage"]
+        if "credits_left" in usage:
+            return {"credits_left": usage["credits_left"]}
+        threshold = _threshold_key(plan["kind"], plan["voting"])
+        if "windows" in usage:
+            capacity = self.settings["capacity"].get(host, {})
+            windows = {
+                name: {"remaining_pct": max(0, team_profile.capacity_thresholds(capacity, window=name)[threshold]
+                                            - value["used_pct"]), "resets_at": value["resets_at"]}
+                for name, value in self._current_windows(usage).items() if window in (None, name)
+            }
+            return {"windows": windows} if windows else None
+        if window is None and "window" in usage and usage["window"]["resets_at"] > self._observed_at:
+            value = usage["window"]
+            return {"window": {"remaining_pct": max(0, row["thresholds"][threshold] - value["used_pct"]),
+                               "resets_at": value["resets_at"]}}
+        return None
+
+    def _override_decision(self, host, plan, override, window):
+        target = override["host"]
+        headroom = self._headroom(target, plan, window=window)
+        if headroom is None:
+            # Without tier evidence, retain any hold established by the ordinary host rule.
+            blocked, _, _ = self._rule(self._observation(target), plan["kind"], plan["voting"])
+        elif "credits_left" in headroom:
+            blocked = headroom["credits_left"] == 0
+        else:
+            blocked = headroom["windows"][window]["remaining_pct"] == 0
+        if blocked:
+            return None, None
+        reason = "active timed route override"
+        if headroom is None:
+            reason += "; headroom unknown"
+        if target == host:
+            return ("go", reason, "Confirm host availability before starting work.", target), headroom
+        return ("fallback:" + target, reason, _check_action(target, plan["kind"]), target), headroom
+
     def check(self, host, kind):
         if type(host) is not str or len(host) > 64 or host not in self.settings["hosts"]:
             raise team_profile.ProfileError("unknown host; use hosts status for declared aliases", exit_code=2,
                                            layer="flags", file="<command-line>")
         plan = team_profile.plan(self.profile, kind, start_host=host)
-        decision, reason, next_action, selected = self._decide(host, plan)
+        window, override = self._overrides.get(plan["kind"], (None, None))
+        choice, headroom = None, None
+        if override and not plan["pinned"] and override["host"] in plan["admitted"]:
+            choice, headroom = self._override_decision(host, plan, override, window)
+        decision, reason, next_action, selected = choice or self._decide(host, plan)
         row, _ = self._observation(host)
         result = {"host": host, "kind": plan["kind"], "decision": decision, "reason": reason,
                   "next_action": next_action, "selected_host": selected,
                   "exit_code": EXIT_CODES[decision.split(":", 1)[0]], "usage": deepcopy(row)}
+        if self._route_policy is not None:
+            result["headroom"] = headroom if choice else self._headroom(selected, plan)
+            if override is not None:
+                result["override"] = {**deepcopy(override), "applied": choice is not None}
         if type(next_action) is list:
             result["next_action_parts"] = next_action
             result["next_action"] = "".join(part if type(part) is str else part["identifier"] for part in next_action)
@@ -427,8 +506,7 @@ class HostCapacity:
                         prefix, suffix = NEXT_ACTION_TEMPLATES["start"]
                         next_action = [prefix, {"identifier": host}, suffix]
                     return "go", reason, next_action, host
-                prefix, separator, suffix = NEXT_ACTION_TEMPLATES["check"]
-                action = [prefix, {"identifier": target}, separator, {"identifier": plan["kind"]}, suffix]
+                action = _check_action(target, plan["kind"])
                 return "fallback:" + target, held_reason + "; fallback " + reason, action, target
             if not held_reason:
                 held_reason, held_action = reason, next_action

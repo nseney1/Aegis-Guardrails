@@ -6,18 +6,913 @@ assignment are observed without rewriting the queue or the lease refs.
 from __future__ import annotations
 
 import base64
+from hashlib import sha256
 import json
 import os
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from aegis_core import gitsafe, team, team_queue, team_status
 from aegis_core import team_lane
 from conftest import symlink_or_skip
+
+
+@pytest.fixture
+def writer_brief_case(make_repo, tmp_path):
+    root = make_repo()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "handoffs").mkdir()
+    for name in ("docs/guide.md", "checks/check_guide.py", "docs/source.md"):
+        filename = root / name
+        filename.parent.mkdir(exist_ok=True)
+        filename.write_text("sample\n", encoding="utf-8")
+
+    item = _item("WORK-1", "Revise the guide", ["docs/**"])
+    item.update(brief_paths=["docs/guide.md"], invariants=["Keep the example valid."],
+                scope_rulings=["Layout changes deferred to WORK-2."])
+    queued = team_queue.add(root, item, now=100)
+    claimed = _claim(root, "WORK-1", queued["item"]["revision"], "south")
+    assert not claimed["refused"], claimed
+    revision = claimed["item"]["revision"]
+
+    body = b"Invariant: Keep the examples valid.\n\n```sh\n$(example)\n```\n"
+    (evidence / "chosen.md").write_bytes(body)
+    previous = b"Round one text should stay in its original artifact.\n"
+    (evidence / "first.md").write_bytes(previous)
+    profile_dir = root / ".aegis" / "team"
+    profile_dir.mkdir()
+    (profile_dir / "profile.json").write_text(json.dumps({
+        "version": 1, "policy": {"gates": [{"name": "proof", "runner": "local",
+            "selector": "list", "tests": ["checks/check_guide.py"], "must_pass": True,
+            "reuse_identical_tree": True}]},
+    }), encoding="utf-8")
+
+    record = {
+        "item_id": "WORK-1", "lane": "south", "claim_revision": revision, "number": 2,
+        "writes": ["docs/guide.md"], "selectors": ["checks/check_guide.py::test_example"],
+        "citations": ["docs/source.md"], "disposition": {"status": "FIX", "detail": "Correct the sample."},
+        "body": {"base": "artifacts", "path": "chosen.md", "sha256": sha256(body).hexdigest()},
+        "prior": {"number": 1, "base": "artifacts", "path": "first.md", "sha256": sha256(previous).hexdigest()},
+        "handoff": "handoffs/second.md",
+    }
+
+    def authorize(**changes):
+        data = json.dumps({**record, **changes}).encode()
+        (evidence / "current.json").write_bytes(data)
+        return sha256(data).hexdigest()
+
+    def render(digest, *, round_number=2, artifact_root=evidence, round_path="current.json", claim_revision=revision):
+        return team_lane.brief(root, "south", claim_revision=claim_revision, writer_round=round_number,
+                               artifact_root=artifact_root, round_path=round_path, round_sha256=digest, now=101)
+
+    return root, evidence, body, previous, revision, record, authorize, render
+
+
+def _assert_brief_handoff_collision(result, evidence):
+    assert set(result) == REFUSAL_KEYS | {"artifact_base"}, result
+    assert result["refused"] and result["reason"] == "brief_artifact_unavailable", result
+    assert result["artifact_base"] == str(evidence), result
+
+
+@pytest.mark.parametrize("field", ["body", "prior", "round"])
+def test_brief_handoff_refuses_existing_artifact_entries(writer_brief_case, field):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    source = "current.json" if field == "round" else record[field]["path"]
+    _assert_brief_handoff_collision(render(authorize(handoff=source)), evidence)
+
+    for handoff in ("output.md", f"handoffs/{source}"):
+        digest = authorize(handoff=handoff)
+        original = evidence / source
+        target = evidence / handoff
+        before = original.read_bytes()
+        os.link(original, target)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            repeated = list(pool.map(render, (digest, digest), timeout=30))
+        assert original.read_bytes() == target.read_bytes() == before
+        for refused in repeated:
+            _assert_brief_handoff_collision(refused, evidence)
+
+        target.unlink()
+        accepted = render(digest)
+        assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+        assert not target.exists()
+        target.write_bytes(before)
+        assert render(digest) == accepted
+        target.unlink()
+
+
+def _artifact_bytes(evidence):
+    return {
+        "chosen.md": (evidence / "chosen.md").read_bytes(),
+        "first.md": (evidence / "first.md").read_bytes(),
+        "current.json": (evidence / "current.json").read_bytes(),
+    }
+
+
+@pytest.mark.parametrize("field", ["body", "prior", "round"])
+def test_brief_handoff_refuses_hard_link_in_another_directory(writer_brief_case, field):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    source = "current.json" if field == "round" else record[field]["path"]
+    handoff = "handoffs/output.md"
+    digest = authorize(handoff=handoff)
+    original = evidence / source
+    target = evidence / handoff
+    before = original.read_bytes()
+    saved = _artifact_bytes(evidence)
+    os.link(original, target)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        repeated = list(pool.map(render, (digest, digest), timeout=30))
+    assert original.read_bytes() == target.read_bytes() == before
+    assert _artifact_bytes(evidence) == saved
+    for refused in repeated:
+        _assert_brief_handoff_collision(refused, evidence)
+
+    target.unlink()
+    accepted = render(digest)
+    assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+    assert not target.exists()
+    target.write_bytes(before)
+    assert render(digest) == accepted
+    assert _artifact_bytes(evidence) == saved
+    target.unlink()
+
+
+def test_brief_handoff_accepts_distinct_same_leaf_in_another_directory(writer_brief_case):
+    _, evidence, body, previous, _, record, authorize, render = writer_brief_case
+    leaf = record["body"]["path"]
+    target = evidence / "handoffs" / leaf
+    distinct = b"distinct handoff that only shares the body leaf name\n"
+    target.write_bytes(distinct)
+    digest = authorize(handoff="handoffs/" + leaf)
+    saved = _artifact_bytes(evidence)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        repeated = list(pool.map(render, (digest, digest), timeout=30))
+    assert repeated[0] == repeated[1]
+    for accepted in repeated:
+        assert not accepted["refused"] and accepted["handoff"] == str(target), accepted
+    assert target.read_bytes() == distinct
+    assert (evidence / leaf).read_bytes() == body
+    assert (evidence / record["prior"]["path"]).read_bytes() == previous
+    assert _artifact_bytes(evidence) == saved
+
+
+@pytest.mark.parametrize("folds_case", [False, True], ids=["case-preserving", "case-folding"])
+def test_brief_handoff_observes_the_directory_case_behavior(writer_brief_case, folds_case):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    if (evidence / "CHOSEN.MD").exists() != folds_case:
+        pytest.skip("requires a case-folding directory" if folds_case else "requires a case-sensitive directory")
+
+    for source in (record["body"]["path"], record["prior"]["path"], "current.json"):
+        target = evidence / source.upper()
+        result = render(authorize(handoff=target.name))
+        if folds_case:
+            _assert_brief_handoff_collision(result, evidence)
+        else:
+            assert not result["refused"] and result["handoff"] == str(target), result
+            assert not target.exists()
+
+
+def test_writer_brief_binds_the_live_claim_and_authorized_round(writer_brief_case, tmp_path, monkeypatch):
+    root, evidence, body, previous, revision, record, authorize, render = writer_brief_case
+    digest = authorize()
+    before = _aegis_bytes(root), _refs(root)
+    first = render(digest)
+    assert not first["refused"], first
+    assert first["claim_revision"] == revision
+    assert first["writer_round"] == 2
+    assert first["writes"] == ["docs/guide.md"]
+    assert first["citations"] == ["docs/source.md"]
+    assert first["handoff"] == str(evidence / "handoffs" / "second.md")
+    assert first["selectors"] == ["checks/check_guide.py", "checks/check_guide.py::test_example"]
+    assert first["brief"].count("```aegis-requested-tests\n") == 1
+    assert first["brief"].count("Writes: docs/guide.md\n") == 1
+    assert "Layout changes deferred to WORK-2." in first["brief"]
+    assert "Correct the sample." in first["brief"]
+    assert body.decode() in first["brief"]
+    assert previous.decode() not in first["brief"]
+    assert str(evidence / "first.md") in first["brief"]
+    original_directory = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            repeated = list(pool.map(render, (digest, digest), timeout=30))
+    finally:
+        os.chdir(original_directory)
+    assert repeated == [first, first]
+    assert (_aegis_bytes(root), _refs(root)) == before
+    assert not (evidence / "handoffs" / "second.md").exists()
+
+    refusals = [
+        ({"disposition": {"status": "pending"}}, "pending_disposition"),
+        ({"disposition": {"status": "DISMISS", "detail": "First\u2028Second"}}, "invalid_writer_round"),
+        ({"number": 1}, "round_mismatch"),
+        ({"prior": {**record["prior"], "number": 2}}, "round_mismatch"),
+        ({"claim_revision": "0" * 64}, "round_mismatch"),
+        ({"item_id": "WORK-2"}, "claim_mismatch"),
+        ({"writes": []}, "brief_scope_mismatch"),
+        ({"writes": [".git/config"]}, "brief_scope_mismatch"),
+        ({"writes": ["docs/source.md"]}, "brief_scope_mismatch"),
+        ({"selectors": ["checks/missing.py"]}, "brief_selector_unavailable"),
+        ({"selectors": ["checks/../checks/check_guide.py"]}, "invalid_brief_selector"),
+        ({"selectors": ["checks"]}, "invalid_brief_selector"),
+        ({"body": {**record["body"], "path": "../chosen.md"}}, "brief_artifact_unavailable"),
+        ({"body": {**record["body"], "path": "missing.md"}}, "brief_artifact_unavailable"),
+        ({"handoff": "current.json"}, "brief_artifact_unavailable"),
+    ]
+    for changes, reason in refusals:
+        refused = render(authorize(**changes))
+        assert refused["refused"] and refused["reason"] == reason, refused
+        assert "brief" not in refused
+        assert refused["next_action"]
+
+    assert render(authorize(), round_number=1)["reason"] == "round_mismatch"
+    assert render("0" * 64)["reason"] == "evidence_changed"
+    assert render(authorize()) == first
+    assert render(authorize(body={**record["body"], "path": str(evidence / "chosen.md")}))["brief"] == first["brief"]
+    (evidence / "large.md").write_bytes(b"x" * 262145)
+    too_large = render(authorize(body={**record["body"], "path": "large.md"}))
+    assert too_large["reason"] == "brief_artifact_unavailable"
+    assert too_large["artifact_base"] == str(evidence)
+    symlink_or_skip(root / "docs" / "guide.md", evidence / "redirect.md")
+    refused = render(authorize(body={**record["body"], "path": "redirect.md"}))
+    assert refused["reason"] == "brief_artifact_unavailable"
+    assert refused["artifact_base"] == str(evidence)
+
+    for prefix, expected in (
+        (b"Writes: docs/guide.md\n", None),
+        (b"Writes: docs/source.md\n", "invalid_brief_body"),
+        (b"```aegis-requested-tests\nchecks/check_guide.py\n```\n", "invalid_brief_body"),
+    ):
+        content = prefix + body
+        (evidence / "chosen.md").write_bytes(content)
+        report = render(authorize(body={**record["body"], "sha256": sha256(content).hexdigest()}))
+        assert report.get("reason") == expected, report
+        if expected is None:
+            assert report["brief"].count("Writes: docs/guide.md\n") == 1
+            assert body.decode() in report["brief"]
+    (evidence / "chosen.md").write_bytes(body)
+
+    parked = tmp_path / "parked"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "chosen.md").write_bytes(body)
+    verify = team_lane._verify_ref_directory
+
+    def swap_before_namespace_check(base, parts, stamp):
+        if base == evidence and parts == ("chosen.md",):
+            evidence.rename(parked)
+            symlink_or_skip(outside, evidence, target_is_directory=True)
+        return verify(base, parts, stamp)
+
+    digest = authorize()
+    monkeypatch.setattr(team_lane, "_verify_ref_directory", swap_before_namespace_check)
+    try:
+        assert render(digest)["reason"] == "evidence_changed"
+    finally:
+        monkeypatch.setattr(team_lane, "_verify_ref_directory", verify)
+        if evidence.is_symlink():
+            evidence.unlink()
+        if parked.exists():
+            parked.rename(evidence)
+    assert render(digest) == first
+    assert (_aegis_bytes(root), _refs(root)) == before
+    released = team_queue.release(root, "WORK-1", expect=revision, lane="south", now=102)
+    assert not released["refused"], released
+    assert render(digest)["reason"] == "claim_mismatch"
+
+
+def _brief_metadata_changes(root, channel, value):
+    if channel == "citations":
+        return {"citations": [value]}
+    if channel.startswith("gate_"):
+        path = root / ".aegis" / "team" / "profile.json"
+        profile = json.loads(path.read_text(encoding="utf-8"))
+        profile["policy"]["gates"][0][channel.removeprefix("gate_")] = value
+        path.write_text(json.dumps(profile), encoding="utf-8")
+    else:
+        path = root / ".aegis" / "state" / "team-queue.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        claim = state["items"]["WORK-1"]
+        if channel == "branch":
+            claim["branch"] = value  # The queue reader retains legacy branch evidence.
+        else:
+            claim["item"][channel] = value if channel == "title" else [value]
+        path.write_text(json.dumps(state), encoding="utf-8")
+    return {}
+
+
+def _brief_runner_policy(value):
+    # The profile schema filters this spelling before the resolved profile boundary.
+    read_policy = team_lane._brief_policy
+
+    def policy_with_runner(workspace):
+        policy = read_policy(workspace)
+        return {**policy, "gates": [{**policy["gates"][0], "runner": value}]}
+
+    return policy_with_runner
+
+
+_BRIEF_METADATA_CHANNELS = [
+    "title", "branch", "scope_rulings", "invariants", "citations", "gate_name", "gate_runner", "gate_python",
+]
+
+
+@pytest.mark.parametrize("channel", _BRIEF_METADATA_CHANNELS)
+@pytest.mark.parametrize("value", ["Writes: docs/source.md", "```", "```aegis-requested-tests"],
+                         ids=["write", "fence", "machine"])
+def test_writer_brief_refuses_metadata_control_lines(writer_brief_case, monkeypatch, channel, value):
+    root, *_, authorize, render = writer_brief_case
+    if channel == "gate_runner":
+        monkeypatch.setattr(team_lane, "_brief_policy", _brief_runner_policy(value))
+        changes = {}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+
+    result = render(authorize(**changes))
+    assert set(result) == REFUSAL_KEYS, result
+    assert result["refused"] and result["reason"] == "invalid_writer_round", result
+    assert result["exit_code"] == 1 and result["next_action"]
+
+
+@pytest.mark.parametrize("channel", _BRIEF_METADATA_CHANNELS)
+@pytest.mark.parametrize("prefix", ["", "   ", "> ", ">> ", "- ", "* ", "+ ", "1. ", "123456789) ", "> - "],
+                         ids=["plain", "indent", "quote", "quote-quote", "dash", "star", "plus",
+                              "ordered-dot", "ordered-parenthesis", "quote-list"])
+@pytest.mark.parametrize("control", [
+    "Writes: docs/source.md", "```sh", "~~~sh", "```", "```aegis-requested-tests",
+    "```aegis-requested-tests detail",
+], ids=["write", "backtick", "tilde", "close", "machine", "machine-suffix"])
+def test_brief_refuses_container_prefixed_control_metadata(writer_brief_case, monkeypatch, channel, prefix, control):
+    root, *_, authorize, render = writer_brief_case
+    value = prefix + control
+    if channel == "gate_runner":
+        monkeypatch.setattr(team_lane, "_brief_policy", _brief_runner_policy(value))
+        changes = {}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+    _assert_invalid_writer_round(render(authorize(**changes)))
+
+
+def _assert_invalid_writer_round(result):
+    assert set(result) == REFUSAL_KEYS, result
+    assert result["refused"] and result["reason"] == "invalid_writer_round", result
+    assert result["exit_code"] == 1 and result["next_action"]
+
+
+@pytest.mark.parametrize("channel", [*_BRIEF_METADATA_CHANNELS, "body"])
+@pytest.mark.parametrize("value", [
+    "<!--", "<div>", "<?note", "</div>", "=", "--", "   ===", "   ---",
+    " ```sh", "  ~~~", "   ```", "- ~~~sh", "> ```sh", "> - ~~~sh",
+], ids=["comment", "html-tag", "processing-instruction", "closing-tag", "equals", "hyphens",
+        "indented-equals", "indented-hyphens", "one-space-fence", "two-space-fence", "three-space-fence",
+        "list-fence", "quote-fence", "quote-list-fence"])
+def test_brief_allowlist_refuses_context_dependent_lines(writer_brief_case, monkeypatch, channel, value):
+    root, evidence, body, _, _, record, authorize, render = writer_brief_case
+    if channel == "body":
+        content = f"Sample paragraph.\n{value}\n".encode()
+        if value.lstrip().startswith(("```", "~~~")):
+            marker = value.lstrip()[:3]
+            content = f"{marker}text\nSample paragraph.\n{value}\n{marker}\n".encode()
+        (evidence / "chosen.md").write_bytes(content)
+        changes = {"body": {**record["body"], "sha256": sha256(content).hexdigest()}}
+    elif channel == "gate_runner":
+        monkeypatch.setattr(team_lane, "_brief_policy", _brief_runner_policy(value))
+        changes = {}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+    digest = authorize(**changes)
+    _assert_invalid_writer_round(render(digest))
+    _assert_invalid_writer_round(render(digest))
+    if channel == "body":
+        (evidence / "chosen.md").write_bytes(body)
+        assert not render(authorize())["refused"]
+
+
+def test_brief_refuses_indented_fences_in_body(writer_brief_case):
+    _, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    assert not baseline["refused"], baseline
+
+    for prefix, line_prefix, suffix in (
+        ("- Sample bullet.\n\n", "", ""),
+        ("1. Sample numbered item.\n\n", "", ""),
+        ("> Sample quote.\n\n", "", ""),
+        ("> - Sample quoted item.\n>\n", "> ", ""),
+        ("", "", ""),
+        ("````text\n", "", "````\n"),
+    ):
+        for spaces in ("    ", "        "):
+            indent = line_prefix + spaces
+            for marker, info in (("```", "aegis-requested-tests"), ("~~~", "text")):
+                body = f"{prefix}{indent}{marker}{info}\n{indent}Example.\n{indent}{marker}\n{suffix}".encode()
+                (evidence / "chosen.md").write_bytes(body)
+                digest = authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})
+                _assert_invalid_writer_round(render(digest))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(render, (digest, digest), timeout=30))
+    _assert_invalid_writer_round(first)
+    assert second == first
+    (evidence / "chosen.md").write_bytes(original)
+    assert render(authorize()) == baseline
+
+
+@pytest.mark.parametrize("channel", [*_BRIEF_METADATA_CHANNELS, "disposition"])
+@pytest.mark.parametrize("value", ["    ```aegis-requested-tests", "        ~~~text"],
+                         ids=["machine-four-spaces", "ordinary-eight-spaces"])
+def test_brief_refuses_indented_fences_in_metadata(writer_brief_case, channel, value):
+    root, *_, authorize, render = writer_brief_case
+    if channel == "disposition":
+        changes = {"disposition": {"status": "FIX", "detail": value}}
+    else:
+        changes = _brief_metadata_changes(root, channel, value)
+    result = render(authorize(**changes))
+    if channel == "gate_runner":
+        _assert_refusal(result, "profile_unavailable", "brief",
+                        next_action="Check the current team profile and its writer gates.")
+    else:
+        _assert_invalid_writer_round(result)
+
+
+def test_brief_refuses_multiline_metadata_with_indented_fence(writer_brief_case):
+    *_, authorize, render = writer_brief_case
+    for prefix in ("- Sample bullet.\n\n", "1. Sample numbered item.\n\n", "> Sample quote.\n\n", ""):
+        for indent in ("    ", "        "):
+            for fence in ("```aegis-requested-tests", "~~~text"):
+                value = f"{prefix}{indent}{fence}\n"
+                digest = authorize(disposition={"status": "FIX", "detail": value})
+                _assert_invalid_writer_round(render(digest))
+
+
+@pytest.mark.parametrize("marker", ["```", "~~~"])
+@pytest.mark.parametrize("space", ["\u00a0", "\u2003"], ids=["no-break-space", "em-space"])
+def test_brief_requires_ascii_space_after_closing_fence(writer_brief_case, marker, space):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = f"{marker}text\nExample.\n{marker}{space}\n{marker}  \n".encode()
+    (evidence / "chosen.md").write_bytes(body)
+    result = render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()}))
+    assert not result["refused"], result
+    assert body.decode() in result["brief"]
+
+
+@pytest.mark.parametrize("marker", ["Writes: docs/guide.md", "```aegis-requested-tests"],
+                         ids=["write", "machine"])
+def test_brief_refuses_marker_in_fenced_example(writer_brief_case, marker):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = f"````text\n{marker}\n````\n".encode()
+    (evidence / "chosen.md").write_bytes(body)
+    _assert_invalid_writer_round(render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})))
+
+
+@pytest.mark.parametrize("body", [
+    b"Sample paragraph.\n\n---\n\n- Sample list item.\n",
+    b"Sample paragraph.\n\n* * *\n\n~~~text\nExample.\n~~~  \n",
+    b"Sample paragraph.\n\n___\n\n```text\nExample.\n```\n",
+    b"- Sample item.\n\n    Indented prose.\n        ``Inline code``\n",
+], ids=["hyphen-break", "star-break", "underscore-break", "indented-text"])
+def test_brief_allowlist_preserves_benign_lines(writer_brief_case, body):
+    _, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    (evidence / "chosen.md").write_bytes(body)
+    digest = sha256(body).hexdigest()
+    result = render(authorize(body={**record["body"], "sha256": digest}))
+    expected = baseline["brief"].replace(original.decode(), body.decode()).replace(sha256(original).hexdigest(), digest)
+    assert result["brief"].encode() == expected.encode()
+
+
+def test_brief_preserves_benign_metadata_shapes(writer_brief_case):
+    root, *_, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    value = "        ``Inline code``"
+    changes = _brief_metadata_changes(root, "title", value)
+    result = render(authorize(**changes))
+    expected = baseline["brief"].replace("\nRevise the guide\n", f"\n{value}\n")
+    assert result["brief"] == expected
+
+    result = render(authorize(disposition={"status": "FIX", "detail": "```text"}))
+    assert result["brief"] == expected.replace("Disposition: FIX Correct the sample.\n", "Disposition: FIX ```text\n")
+
+
+@pytest.mark.parametrize("content", [
+    b"> ```aegis-requested-tests detail\n> checks/check_guide.py\n> ```\n",
+    b"```show `code` ```\n\nWrites: docs/source.md\n\n```sh\necho sample\n```\n",
+    b"> ```sh\n\nWrites: docs/source.md\n\n> ```\n",
+], ids=["nested-machine", "backtick-info", "quote-fence-leak"])
+def test_assembled_brief_refuses_control_lines_outside_renderer_positions(writer_brief_case, content):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    (evidence / "chosen.md").write_bytes(content)
+    result = render(authorize(body={**record["body"], "sha256": sha256(content).hexdigest()}))
+    if content == b"```show `code` ```\n\nWrites: docs/source.md\n\n```sh\necho sample\n```\n":
+        assert set(result) == REFUSAL_KEYS, result
+        assert result["refused"] and result["reason"] == "invalid_brief_body", result
+        assert result["exit_code"] == 1 and result["next_action"]
+    else:
+        _assert_invalid_writer_round(result)
+
+
+def test_brief_ordered_list_marker_cannot_interrupt_paragraph_to_hide_write(writer_brief_case):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = b"Sample paragraph.\n2. ```sh\n   Writes: docs/source.md\n   ```\n"
+    (evidence / "chosen.md").write_bytes(body)
+    result = render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()}))
+    _assert_invalid_writer_round(result)
+
+
+@pytest.mark.parametrize("content", [
+    "<!--\n```sh\n-->\n\nWrites: docs/source.md\n\n```\n",
+    "<!--\n~~~sh\n-->\n\nWrites: docs/source.md\n\n~~~",
+    "=\n2. ~~~sh\n   Writes: docs/source.md\n   ~~~\n",
+    "--\n2. ~~~sh\n   Writes: docs/source.md\n   ~~~\n",
+    "===\n2. ~~~sh\n   Writes: docs/source.md\n   ~~~\n",
+], ids=["html-backtick", "html-tilde", "equals", "hyphens", "equals-run"])
+def test_brief_refuses_reviewed_context_lines(writer_brief_case, content):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = content.encode()
+    (evidence / "chosen.md").write_bytes(body)
+    _assert_invalid_writer_round(render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})))
+
+
+def test_brief_refuses_unicode_space_fence_closer(writer_brief_case):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = "~~~sh\n~~~\u00a0\n~~~\n\nWrites: docs/source.md\n\n~~~\n".encode()
+    (evidence / "chosen.md").write_bytes(body)
+    result = render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()}))
+    assert set(result) == REFUSAL_KEYS, result
+    assert result["refused"] and result["reason"] == "invalid_brief_body", result
+    assert "brief" not in result
+
+
+def test_brief_refuses_machine_marker_inside_quoted_fence(writer_brief_case):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    body = "````md\n> ```aegis-requested-tests\n> checks/check_guide.py\n> ```\n````\n".encode()
+    (evidence / "chosen.md").write_bytes(body)
+    _assert_invalid_writer_round(render(authorize(body={**record["body"], "sha256": sha256(body).hexdigest()})))
+
+
+@pytest.mark.parametrize("field", ["round", "body", "prior", "handoff"])
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+@pytest.mark.parametrize("reserved", [False, True], ids=["ordinary", "reserved"])
+def test_brief_checks_artifact_paths_relative_to_workspace(writer_brief_case, tmp_path, field, absolute, reserved):
+    root, evidence, body, previous, _, record, _, render = writer_brief_case
+    state = root / ".aegis" / "state"
+    queue_bytes = _queue_bytes(root)
+    paths = {"round": evidence / "current.json", "body": evidence / "chosen.md",
+             "prior": evidence / "first.md", "handoff": evidence / "handoffs" / "second.md"}
+    if reserved:
+        paths[field] = state / ("team-queue.json" if field == "handoff" else paths[field].name)
+
+    def spelling(path):
+        return str(path if absolute else path.relative_to(tmp_path))
+
+    updated = {**record, "handoff": spelling(paths["handoff"])}
+    for name, content in (("body", body), ("prior", previous)):
+        paths[name].write_bytes(content)
+        updated[name] = {**record[name], "path": spelling(paths[name])}
+    raw = json.dumps(updated).encode("utf-8")
+    paths["round"].write_bytes(raw)
+    result = render(sha256(raw).hexdigest(), artifact_root=tmp_path, round_path=spelling(paths["round"]))
+    if reserved:
+        _assert_invalid_writer_round(result)
+    else:
+        assert not result["refused"], result
+        assert result["handoff"] == str(paths["handoff"])
+    assert _queue_bytes(root) == queue_bytes
+
+
+@pytest.mark.parametrize("field", ["artifact_root", "round", "body", "prior", "handoff"])
+@pytest.mark.parametrize("reserved", [False, True], ids=["ordinary", "reserved"])
+def test_brief_refuses_non_root_path_anchors(writer_brief_case, field, reserved):
+    root, evidence, body, previous, _, record, authorize, render = writer_brief_case
+    location = root / ".aegis" / "state" if reserved else evidence
+    options, changes = {}, {}
+    if field == "artifact_root":
+        options[field] = "/" + str(location)
+    elif field == "round":
+        options["round_path"] = "/" + str(location / "current.json")
+    elif field == "handoff":
+        changes[field] = "/" + str(location / record[field])
+    else:
+        changes[field] = {**record[field], "path": "/" + str(location / record[field]["path"])}
+    digest = authorize(**changes)
+    if reserved:
+        (location / "current.json").write_bytes((evidence / "current.json").read_bytes())
+        (location / "chosen.md").write_bytes(body)
+        (location / "first.md").write_bytes(previous)
+        (location / "handoffs").mkdir()
+    _assert_invalid_writer_round(render(digest, **options))
+    ordinary = authorize()
+    first = render(ordinary)
+    assert not first["refused"], first
+    assert render(ordinary) == first
+
+
+def test_brief_refuses_double_slash_root_over_queue(writer_brief_case):
+    root, _, _, _, _, record, authorize, render = writer_brief_case
+    parent = root.parent
+    digest = authorize(handoff=f"{root.name}/.aegis/state/team-queue.json")
+    _assert_invalid_writer_round(render(digest, artifact_root="/" + str(parent)))
+    ordinary = authorize()
+    assert not render(ordinary)["refused"]
+
+
+def test_brief_refuses_artifact_root_below_reserved_directory(writer_brief_case, tmp_path):
+    _, evidence, _, _, _, _, authorize, render = writer_brief_case
+    digest = authorize()
+    reserved = tmp_path / ".git" / "evidence"
+    reserved.parent.mkdir()
+    evidence.rename(reserved)
+    _assert_invalid_writer_round(render(digest, artifact_root=reserved))
+    reserved.rename(evidence)
+    assert not render(digest)["refused"]
+
+
+def test_brief_refuses_missing_handoff_parent_in_workspace_state(writer_brief_case, tmp_path):
+    root, evidence, _, _, _, record, _, render = writer_brief_case
+    raw = json.dumps({**record,
+                      "body": {**record["body"], "path": str(evidence / "chosen.md")},
+                      "prior": {**record["prior"], "path": str(evidence / "first.md")},
+                      "handoff": str(root / ".aegis" / "state" / "absent" / "result.md")}).encode()
+    (evidence / "current.json").write_bytes(raw)
+    _assert_invalid_writer_round(render(sha256(raw).hexdigest(), artifact_root=tmp_path,
+                                        round_path=str(evidence / "current.json")))
+
+
+def test_brief_refuses_unsupported_claim_branch_and_accepts_reclaim(writer_brief_case):
+    root, _, _, _, revision, _, authorize, render = writer_brief_case
+    _brief_metadata_changes(root, "branch", "refs/heads/refs/tags/legacy")
+    view = next(item for item in team_queue.list(root, now=101)["items"] if item["id"] == "WORK-1")
+    assert view["branch_supported"] is False
+    _assert_invalid_writer_round(render(authorize()))
+
+    released = team_queue.release(root, "WORK-1", expect=revision, lane="south", now=101)
+    assert not released["refused"], released
+    claimed = _claim(root, "WORK-1", released["item"]["revision"], "south", now=101)
+    assert not claimed["refused"], claimed
+    current = claimed["item"]["revision"]
+    result = render(authorize(claim_revision=current), claim_revision=current)
+    assert not result["refused"], result
+    assert "\nBranch: work-south\n" in result["brief"]
+
+
+@pytest.mark.parametrize("has_selectors", [True, False], ids=["with-selectors", "without-selectors"])
+def test_writer_brief_benign_output_bytes(writer_brief_case, has_selectors):
+    root, evidence, body, previous, revision, _, authorize, render = writer_brief_case
+    path = root / ".aegis" / "team" / "profile.json"
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    gate = profile["policy"]["gates"][0]
+    gate["python"] = "3.12"
+    changes = {}
+    if not has_selectors:
+        gate["selector"] = "whole"
+        gate.pop("tests")
+        changes["selectors"] = []
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    body = body.replace(b"$(example)\n", b"$(example)\nSample code line.\n")
+    (evidence / "chosen.md").write_bytes(body)
+    body_digest = sha256(body).hexdigest()
+    changes["body"] = {"base": "artifacts", "path": "chosen.md", "sha256": body_digest}
+
+    result = render(authorize(**changes))
+    assert not result["refused"], result
+    expected = (
+        "# WORK-1 writer brief, round 2\n\nRevise the guide\n\n"
+        f"Lane: south\nBranch: work-south\nClaim revision: {revision}\nWrites: docs/guide.md\n\n"
+        "## Scope rulings\n- Layout changes deferred to WORK-2.\n\n"
+        "## Invariants\n- Keep the example valid.\n\n"
+        "## Citations\n- docs/source.md\n\nDisposition: FIX Correct the sample.\n"
+        f"Prior round 1: {evidence / 'first.md'} ({sha256(previous).hexdigest()})\n"
+        f"Body: {evidence / 'chosen.md'} ({body_digest})\n\n{body.decode()}\n\n"
+        f"## Gates\n- proof (local, {gate['selector']}, Python 3.12, must pass: True)\n\n"
+        f"Handoff: {evidence / 'handoffs' / 'second.md'}\n"
+    )
+    if has_selectors:
+        expected += "\n```aegis-requested-tests\nchecks/check_guide.py\nchecks/check_guide.py::test_example\n```\n"
+    assert result["brief"].encode("utf-8") == expected.encode("utf-8")
+
+
+_CONTAINER_MARKERS = {"quote": "> ", "bullet": "- ", "numbered": "1. ", "mixed": "> - "}
+_CONTAINER_SUFFIXES = {"prose": "plain prose", "fence": "```", "write": "Writes: docs/source.md"}
+_CONTAINER_COUNTS = (200, 2000)
+_BRIEF_LINE_LIMIT = 4096
+_ROUND5_BENIGN_BODIES = (
+    b"Sample paragraph.\n\n---\n\n- Sample list item.\n",
+    b"Sample paragraph.\n\n* * *\n\n~~~text\nExample.\n~~~  \n",
+    b"Sample paragraph.\n\n___\n\n```text\nExample.\n```\n",
+)
+
+
+def _container_line(kind, count, suffix):
+    return _CONTAINER_MARKERS[kind] * count + _CONTAINER_SUFFIXES[suffix]
+
+
+def _container_reason(surface, line, suffix):
+    if len(line) > _BRIEF_LINE_LIMIT:
+        if surface == "metadata":
+            return "invalid_writer_round"
+        return "invalid_brief_body"
+    if suffix == "prose":
+        return None
+    return "invalid_writer_round"
+
+
+def _assert_pinned_body(render, authorize, record, original, baseline, body):
+    digest = sha256(body).hexdigest()
+    result = render(authorize(body={**record["body"], "sha256": digest}))
+    expected = baseline["brief"].replace(original.decode(), body.decode()).replace(
+        sha256(original).hexdigest(), digest)
+    assert result["brief"].encode() == expected.encode(), result
+
+
+@pytest.mark.parametrize("surface", ["body", "metadata", "assembled"])
+def test_brief_container_lines_finish_within_bound(writer_brief_case, monkeypatch, surface):
+    """Marker prefixes are scanned once. Each line stays inside a fixed bound."""
+    _, evidence, body, _, _, record, authorize, render = writer_brief_case
+    elapsed = 0.0
+    for kind in _CONTAINER_MARKERS:
+        for count in _CONTAINER_COUNTS:
+            for suffix in _CONTAINER_SUFFIXES:
+                line = _container_line(kind, count, suffix)
+                reason = _container_reason(surface, line, suffix)
+                if surface == "metadata":
+                    monkeypatch.setattr(team_lane, "_brief_policy", _brief_runner_policy(line))
+                    changes = {}
+                else:
+                    content = (line + "\n").encode()
+                    (evidence / "chosen.md").write_bytes(content)
+                    changes = {"body": {**record["body"], "sha256": sha256(content).hexdigest()}}
+                started = time.perf_counter()
+                result = render(authorize(**changes))
+                delta = time.perf_counter() - started
+                elapsed += delta
+                assert delta < 2, (surface, kind, count, suffix, delta)
+                label = (surface, kind, count, suffix, result.get("reason"))
+                if reason is None:
+                    assert not result["refused"], label
+                    if surface == "metadata":
+                        assert "plain prose" in result["brief"]
+                    else:
+                        assert line in result["brief"]
+                else:
+                    assert result["refused"] and result["reason"] == reason, label
+                    assert "brief" not in result
+    assert elapsed < 10, (surface, elapsed)
+    (evidence / "chosen.md").write_bytes(body)
+
+
+def _parent_artifact_spelling():
+    spelling = "../chosen.md"
+    assert ".." in Path(spelling).parts
+    return spelling
+
+
+def _noncanonical_absolute(path):
+    text = str(path)
+    prefix, slash, tail = text[1:].partition("/")
+    assert slash and tail
+    spelling = "/" + prefix + "//" + tail
+    assert str(Path(spelling)) != spelling
+    assert not spelling.startswith("//")
+    assert ".." not in Path(spelling).parts
+    return spelling
+
+
+def _overflow_relative(base):
+    limit = _BRIEF_LINE_LIMIT
+    need = limit - len(str(base))
+    part = "p" * 200
+    pieces = []
+    while len(pieces) < 120:
+        extra = "/".join([*pieces, part])
+        if len(extra) > need:
+            break
+        pieces.append(part)
+    value = "/".join(pieces)
+    short = need - len(value) - (1 if value else 0)
+    if short > 0:
+        tail = "q" * short
+        value = tail if not value else value + "/" + tail
+    joined = str(base.joinpath(*value.split("/")))
+    assert len(value) <= limit and len(joined) > limit, (len(value), len(joined))
+    assert all(0 < len(part) <= 255 and part not in (".", "..") for part in value.split("/"))
+    return value
+
+
+def _artifact_spelling(evidence, shape):
+    if shape == "parent":
+        return _parent_artifact_spelling()
+    if shape == "noncanonical":
+        return _noncanonical_absolute(evidence / "chosen.md")
+    return _overflow_relative(evidence)
+
+
+def _apply_artifact_spelling(record, field, spelling):
+    if field == "round":
+        return {}, {"round_path": spelling}
+    if field == "handoff":
+        return {"handoff": spelling}, {}
+    if field == "body":
+        return {"body": {**record["body"], "path": spelling}}, {}
+    return {"prior": {**record["prior"], "path": spelling}}, {}
+
+
+@pytest.mark.parametrize("field", ["round", "body", "prior", "handoff"])
+@pytest.mark.parametrize("shape", ["parent", "noncanonical", "joined"])
+def test_brief_path_refusal_keeps_artifact_base(writer_brief_case, field, shape):
+    _, evidence, _, _, _, record, authorize, render = writer_brief_case
+    spelling = _artifact_spelling(evidence, shape)
+    changes, options = _apply_artifact_spelling(record, field, spelling)
+    result = render(authorize(**changes), **options)
+    assert result["refused"] and result["reason"] == "brief_artifact_unavailable", (field, shape, result)
+    assert result["artifact_base"] == str(evidence), (field, shape, result)
+    assert set(result) == REFUSAL_KEYS | {"artifact_base"}
+    assert "brief" not in result
+
+
+def _thematic_body(marker, spaces, *, separated):
+    line = " " * spaces + marker * 3
+    if separated:
+        return f"Sample paragraph.\n\n{line}\n\nNext paragraph.\n".encode(), line
+    return f"Sample paragraph.\n{line}\n".encode(), line
+
+
+def test_brief_accepts_spaced_thematic_breaks_and_backtick_spans(writer_brief_case):
+    root, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    bodies = [_thematic_body(marker, spaces, separated=True)[0]
+              for marker in "-*_" for spaces in range(4)]
+    bodies.append(b"Sample paragraph.\n\n```a`b```\n\nNext paragraph.\n")
+    bodies.extend(_ROUND5_BENIGN_BODIES)
+    for body in bodies:
+        (evidence / "chosen.md").write_bytes(body)
+        _assert_pinned_body(render, authorize, record, original, baseline, body)
+    (evidence / "chosen.md").write_bytes(original)
+    span = "```a`b```"
+    assert baseline["brief"].count("Revise the guide") == 1
+    _brief_metadata_changes(root, "title", span)
+    titled = render(authorize())
+    assert titled["brief"].encode() == baseline["brief"].replace("Revise the guide", span).encode()
+
+
+def test_brief_thematic_break_neighbours(writer_brief_case):
+    """Four leading spaces stay text. A hyphen run under a paragraph stays refused."""
+    _, evidence, original, _, _, record, authorize, render = writer_brief_case
+    baseline = render(authorize())
+    for marker in "-*_":
+        for spaces in range(4):
+            body, _line = _thematic_body(marker, spaces, separated=False)
+            refused = marker == "-" or spaces == 0
+            (evidence / "chosen.md").write_bytes(body)
+            if refused:
+                digest = sha256(body).hexdigest()
+                result = render(authorize(body={**record["body"], "sha256": digest}))
+                _assert_invalid_writer_round(result)
+            else:
+                _assert_pinned_body(render, authorize, record, original, baseline, body)
+        for separated in (True, False):
+            body = f"Sample paragraph.\n{' ' * 4}{marker * 3}\n".encode()
+            if separated:
+                body = f"Sample paragraph.\n\n{' ' * 4}{marker * 3}\n\nNext paragraph.\n".encode()
+            (evidence / "chosen.md").write_bytes(body)
+            _assert_pinned_body(render, authorize, record, original, baseline, body)
+
+
+@pytest.mark.parametrize("kind", ["relative", "double-slash", "single-root"])
+def test_brief_artifact_root_anchor_order(writer_brief_case, kind):
+    _, evidence, _, _, _, _, authorize, render = writer_brief_case
+    digest = authorize()
+    if kind == "relative":
+        result = render(digest, artifact_root="evidence")
+        _assert_invalid_writer_round(result)
+    elif kind == "double-slash":
+        result = render(digest, artifact_root="//x")
+        _assert_invalid_writer_round(result)
+    else:
+        result = render(digest, artifact_root=evidence)
+        assert not result["refused"], result
+        assert "Writes: docs/guide.md\n" in result["brief"]
+
+
+@pytest.mark.parametrize("artifact_root", ["", "../evidence", None], ids=["empty", "dotdot", "type"])
+def test_brief_malformed_artifact_root_stays_invalid_arguments(writer_brief_case, artifact_root):
+    _, _, _, _, _, _, authorize, render = writer_brief_case
+    result = render(authorize(), artifact_root=artifact_root)
+    assert result["reason"] == "invalid_arguments", result
+    assert set(result) == REFUSAL_KEYS
+    assert "artifact_base" not in result
+
+
+def test_writer_brief_refuses_unsupported_platform_without_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(team_lane, "descriptor_supported", lambda: False)
+    result = team_lane.brief(tmp_path, "south", claim_revision="1" * 64, writer_round=1,
+                            artifact_root=tmp_path, round_path="absent.json", round_sha256="2" * 64, now=101)
+    _assert_refusal(result, "unsupported_platform", "brief")
 
 
 NEXT = {
@@ -144,12 +1039,12 @@ def _index(report):
     return {row["lane"]: row for row in report["lanes"]}
 
 
-def _assert_refusal(report, reason, verb):
+def _assert_refusal(report, reason, verb, *, next_action=None):
     assert set(report) == REFUSAL_KEYS
     assert report["refused"] is True
     assert report["status"] == "refused"
     assert report["reason"] == reason
-    assert report["next_action"] == NEXT[reason]
+    assert report["next_action"] == (NEXT[reason] if next_action is None else next_action)
     assert report["exit_code"] == (2 if reason == "invalid_arguments" else 1)
     assert report["schema"] == "aegis.team.lane." + verb + "/v1"
     assert report["source"] == "aegis team lane " + verb
@@ -1075,12 +1970,105 @@ def test_relaxed_lane_scan_checks_only_fixed_markers():
     # The relaxed search can restart anywhere in an approved label. It only
     # needs the fixed marker: the shared tail alternatives permit empty tails.
     markers = team_lane._PARTIAL_CREDENTIAL.pattern.split("|")
-    assert 0 < len(markers) <= 40
+    assert 0 < len(markers) <= 49
     assert all(0 < len(marker) <= 12 and all(c.isalnum() or c in "_-" for c in marker)
                for marker in markers)
     label = "x" * (4096 - len("ghp_")) + "ghp_"
     assert team_lane.display_field(label) == "[REDACTED]"
     assert team_lane.display_field("x" * 4096) == "x" * 77 + "..."
+
+
+def test_reviewed_credential_forms_across_lane_fields_and_sources(make_repo):
+    prefixes = (
+        "xoxc-", "xoxd-", "xoxe-", "xapp-", "ABIA", "whsec_", "gldt-", "glrt-",
+        "glsoat-", "gloas-", "shpat_", "shpca_", "shppa_", "shpss_", "dop_v1_",
+        "doo_v1_", "dor_v1_", "SG.", "hvs.", "hvb.", "hvr.",
+    )
+    contexts = (
+        "DPoP", "OAuth2", "GNAP", "HOBA", "AWS4-HMAC-SHA256", "SCRAM-SHA-1",
+        "SCRAM-SHA-256", "SCRAM-SHA-512", "NTLM", "Passphrase", "API Key",
+        "Access-Key", "Private Key", "Client Key", "SharedKey", "Signing_Key",
+        "Session-Key", "Master Key", "SharedKeyLite",
+    )
+    ordinary = ("tokenizer", "author", "xauth2", "update-python39-xml-bridge",
+                "dpop2", "oauth22", "session-keyring", "hvs-notes")
+    cases = [(f"build-{prefix}aa", f"build-{prefix}aa", True) for prefix in prefixes]
+    cases.extend((f"build-{context} aa", "build-" + context.lower().replace(" ", "-") + "-aa", True)
+                 for context in contexts)
+    cases.extend((label, label, False) for label in ordinary)
+
+    root = make_repo()
+    claimed = _claim(root, "WORK-1", _add(root), "north")
+    assert claimed["refused"] is False, claimed
+    lease = team.claim(root, "north", ["src/**"], owner="keeper", branch="work-north", ttl_s=30, now=100)
+    lease_template = json.loads(gitsafe.read_object(root, lease.oid, team.MAX_LEASE_BYTES))
+    queue_path = root / ".aegis" / "state" / "team-queue.json"
+    queue = json.loads(queue_path.read_bytes())
+    assignment = queue["items"]["WORK-1"]
+
+    def claim_row(lane, item_id, title):
+        item = {**assignment["item"], "id": item_id, "title": title}
+        queue["items"][item_id] = {**assignment, "lane": lane, "item": item}
+
+    def lease_ref(lane, owner, branch):
+        blob = {**lease_template, "lane": lane, "owner": owner, "branch": branch}
+        oid = gitsafe.write_blob(root, json.dumps(blob).encode("ascii"))
+        gitsafe.update_ref(root, team.lane_ref(lane), oid, None)
+
+    policy = {"north": ["docs/**"]}
+    expected_fields = {}
+    expected_sources = {}
+    withheld = set()
+    for index, (label, key, private) in enumerate(cases):
+        lane = f"case-{index}"
+        policy[lane] = ["docs/**"]
+        claim_row(lane, key, label)
+        lease_ref(lane, label, key)
+        expected_fields[lane] = ((None, "[REDACTED]", "[REDACTED]", "[REDACTED]")
+                                 if private else (key, label, label, key))
+
+        configured, claimed, observed = (f"{source}-{key}" for source in ("configured", "claimed", "observed"))
+        if not team.valid_lane(configured):
+            # Uppercase provider prefixes fit item IDs and labels. The lane grammar refuses them.
+            continue
+        policy[configured] = ["docs/**"]
+        claim_row(claimed, f"CLAIM-{index}", "Review notes")
+        lease_ref(observed, "keeper", "work-north")
+        if private:
+            withheld.update((configured, claimed, observed))
+        else:
+            expected_sources[configured] = (True, "absent", "absent")
+            expected_sources[claimed] = (False, "live", "absent")
+            expected_sources[observed] = (False, "absent", "live")
+
+    (root / ".aegis" / "team.json").write_text(json.dumps({"v": 1, "lanes": policy}), encoding="utf-8")
+    queue_path.write_text(json.dumps(queue), encoding="utf-8")
+    before = _aegis_bytes(root), _refs(root)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_list = pool.submit(team_lane.list_lanes, root, now=105)
+        pending_status = pool.submit(team_lane.status, root, "north", now=105)
+        listed = pending_list.result(timeout=30)
+        status = pending_status.result(timeout=30)
+    assert listed["refused"] is False, listed
+    assert status["refused"] is False, status
+    rows = _index(listed)
+    assert status["lane"] == rows["north"]
+    for lane, expected in expected_fields.items():
+        row = rows[lane]
+        assert (row["item_id"], row["title"], row["lease_owner"], row["lease_branch"]) == expected
+        assert (row["item_state"], row["lease_state"]) == ("live", "live")
+        assert team_lane.status(root, lane, now=105)["lane"] == row
+    for lane, expected in expected_sources.items():
+        row = rows[lane]
+        assert (row["configured"], row["item_state"], row["lease_state"]) == expected
+    assert set(rows) == {"north", *expected_fields, *expected_sources}
+    assert listed["withheld_lane_count"] == len(withheld)
+    for lane in sorted(withheld):
+        refused = team_lane.status(root, lane, now=105)
+        _assert_refusal(refused, "invalid_arguments", "status")
+        assert lane not in json.dumps(refused)
+    assert team_lane.list_lanes(root, now=105) == listed
+    assert (_aegis_bytes(root), _refs(root)) == before
 
 
 def test_lane_display_boundary_withholds_one_key_across_sources(make_repo):
@@ -1266,62 +2254,138 @@ def test_loose_ref_scan_bounds_skipped_entries_before_blob_reads(make_repo, monk
     assert (_aegis_bytes(root), _refs(root), lock.read_bytes()) == before
 
 
+_STATUS_REFTABLE = "Use aegis team lane status <lane> to inspect a known lane."
+_INSPECT_REF_STORAGE = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
+
+
+def _observe_lease_reads(monkeypatch, events):
+    read_object = team_lane._read_lease_object
+
+    def read(path, oid, limit):
+        events.append(oid)
+        return read_object(path, oid, limit)
+
+    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+
+
 def test_lane_list_requires_files_ref_storage_before_blob_reads(make_repo, monkeypatch):
     root = make_repo()
     lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
-    bounded_git = team_lane._bounded_git
-    read_object = team_lane._read_lease_object
-    reads = []
-    censuses = []
+    events = []
+    fail_check = 0
     outcome = None
 
-    def observe_git(path, arguments, limit, **options):
-        if censuses and arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
-            if outcome == "unreadable":
-                config = root / ".git" / "config"
-                saved = config.with_name("config.saved")
-                config.rename(saved)
-                config.mkdir()
-                try:
-                    return bounded_git(path, arguments, limit, **options)
-                finally:
-                    config.rmdir()
-                    saved.rename(config)
-            if isinstance(outcome, gitsafe.GitError):
-                raise outcome
-            if outcome is not None:
+    def observe_git(arguments, path):
+        if arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
+            events.append("backend")
+            if events.count("backend") == fail_check:
+                if isinstance(outcome, gitsafe.GitError):
+                    raise outcome
                 return outcome
-        result = bounded_git(path, arguments, limit, **options)
-        if arguments[0] == "for-each-ref":
-            censuses.append(True)
-        return result
+        elif arguments[0] == "for-each-ref":
+            events.append("refs")
+        return gitsafe.run_checked(arguments, path)
 
-    def read(path, oid, limit):
-        reads.append(oid)
-        return read_object(path, oid, limit)
-
-    monkeypatch.setattr(team_lane, "_bounded_git", observe_git)
-    monkeypatch.setattr(team_lane, "_read_lease_object", read)
+    monkeypatch.setattr(team_lane, "gitsafe", SimpleNamespace(
+        custody=gitsafe.custody, run_checked=observe_git, run=gitsafe.run, GitError=gitsafe.GitError))
+    _observe_lease_reads(monkeypatch, events)
     before = _aegis_bytes(root), _refs(root)
-    for outcome in (b"reftable\0", b"", b"files\nreftable\0",
-                    gitsafe.GitError("private diagnostic", code="git_output_limit"),
-                    gitsafe.GitError("private diagnostic", code="git_timeout")):
-        censuses.clear()
-        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
-        assert censuses == [True]
-        assert reads == []
+    cases = (
+        (subprocess.CompletedProcess([], 0, b"reftable\0", b""), _STATUS_REFTABLE),
+        (subprocess.CompletedProcess([], 0, b"files\0", b"private diagnostic"), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"reftable\0", b"private diagnostic"), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"", b""), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"files\nreftable\0", b""), _INSPECT_REF_STORAGE),
+        (subprocess.CompletedProcess([], 0, b"files\0reftable\0", b""), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_failed", returncode=128), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_output_limit"), _INSPECT_REF_STORAGE),
+        (gitsafe.GitError("private diagnostic", code="git_timeout"), _INSPECT_REF_STORAGE),
+    )
+    for fail_check, expected_events in ((1, ["backend"]), (2, ["backend", "refs", "backend"])):
+        for outcome, next_action in cases:
+            events.clear()
+            report = team_lane.list_lanes(root, now=105)
+            _assert_refusal(report, "queue_io_unavailable", "list", next_action=next_action)
+            assert "private diagnostic" not in json.dumps(report)
+            assert events == expected_events
+            events.clear()
+            exact = team_lane.status(root, "east", now=105)["lane"]
+            assert exact["lease_state"] == "live"
+            assert events == ["refs", lease.oid]
+            assert (_aegis_bytes(root), _refs(root)) == before
+
+    fail_check = 0
+    events.clear()
+    listed = _index(team_lane.list_lanes(root, now=105))["east"]
+    assert listed == exact
+    assert events == ["backend", "refs", "backend", lease.oid]
     assert (_aegis_bytes(root), _refs(root)) == before
 
-    outcome = "unreadable"
-    censuses.clear()
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
-    assert reads == []
-    outcome = None
-    listed = _index(team_lane.list_lanes(root, now=105))["east"]
-    exact = team_lane.status(root, "east", now=105)["lane"]
-    assert listed == exact
-    assert exact["lease_state"] == "live"
-    assert reads == [lease.oid, lease.oid]
+
+@pytest.mark.parametrize("declaration,reftable_value", [
+    pytest.param(b"reftable\n\trefStorage = files", False, id="reftable-files"),
+    pytest.param(b"files\n\trefStorage = reftable", True, id="files-reftable"),
+    pytest.param(b"files\0reftable", False, id="files-nul"),
+    pytest.param(b"reftable\0files", True, id="reftable-nul"),
+])
+@pytest.mark.parametrize("format_version", [0, 1])
+@pytest.mark.parametrize("placement", ["entry", "first-check", "second-check"])
+def test_lane_census_observes_real_ref_storage_config(
+        make_repo, monkeypatch, declaration, reftable_value, format_version, placement):
+    root = make_repo()
+    lease = team.claim(root, "east", ["notes/**"], owner="keeper", now=100)
+    control = team_lane.list_lanes(root, now=105)
+    assert _index(control)["east"]["lease_oid"] == lease.oid
+    assert team_lane.status(root, "east", now=105)["lane"] == _index(control)["east"]
+    before = _aegis_bytes(root), _refs(root)
+
+    config = root / ".git" / "config"
+    original = config.read_bytes()
+    version_field = b"repositoryformatversion = 0"
+    assert version_field in original
+    versioned = original.replace(version_field, b"repositoryformatversion = %d" % format_version, 1)
+    edited = versioned + b"\n[extensions]\n\trefStorage = " + declaration + b"\n"
+    config.write_bytes(edited)
+    # Git 2.43 ignores this extension in format 0 and rejects it in format 1.
+    # Ask Git whether it recognizes the fixture so newer Git can take its real path.
+    recognized = gitsafe.run(["rev-parse", "--show-toplevel"], root).returncode == 0
+    if placement != "entry":
+        config.write_bytes(original)
+
+    bounded_git = team_lane._bounded_git
+    events = []
+
+    def observe_git(path, arguments, limit, **options):
+        if arguments[0] == "config" and arguments[-1] == "extensions.refStorage":
+            check = "second-check" if "backend" in events else "first-check"
+            if placement == check:
+                config.write_bytes(edited)
+            events.append("backend")
+        elif arguments[0] == "for-each-ref":
+            events.append("refs")
+        return bounded_git(path, arguments, limit, **options)
+
+    monkeypatch.setattr(team_lane, "_bounded_git", observe_git)
+    _observe_lease_reads(monkeypatch, events)
+    report = team_lane.list_lanes(root, now=105)
+    if not recognized and placement == "entry":
+        _assert_refusal(report, "workspace_mismatch", "list")
+        assert events == []
+    elif not recognized or reftable_value:
+        next_action = _STATUS_REFTABLE if recognized else _INSPECT_REF_STORAGE
+        _assert_refusal(report, "queue_io_unavailable", "list", next_action=next_action)
+        expected = ["backend", "refs", "backend"] if placement == "second-check" else ["backend"]
+        assert events == expected
+    else:
+        assert report == control
+        assert events == ["backend", "refs", "backend", lease.oid]
+    assert config.read_bytes() == edited
+
+    config.write_bytes(original)
+    monkeypatch.setattr(team_lane, "_bounded_git", bounded_git)
+    events.clear()
+    assert team_lane.list_lanes(root, now=105) == control
+    assert events == [lease.oid]
     assert (_aegis_bytes(root), _refs(root)) == before
 
 
@@ -1337,7 +2401,8 @@ def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
 
     monkeypatch.setattr(team_lane, "_read_lease_object", read)
     before = _aegis_bytes(root), _refs(root)
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                    next_action=_STATUS_REFTABLE)
     assert reads == []
     assert team_lane.status(root, "east", now=105)["lane"]["lease_oid"] == lease.oid
     assert reads == [lease.oid]
@@ -1348,13 +2413,15 @@ def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
         ref = team.lane_ref(lane)
         command = ["git", "-C", str(root), "symbolic-ref"]
         subprocess.run([*command, ref, target], check=True, timeout=20)
-        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+        _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                        next_action=_STATUS_REFTABLE)
         _assert_refusal(team_lane.status(root, lane, now=105), "queue_io_unavailable", "status")
         assert reads == []
         assert subprocess.check_output([*command, "--no-recurse", ref], timeout=20).strip() == target.encode()
         subprocess.run([*command, "--delete", ref], check=True, timeout=20)
 
-    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list")
+    _assert_refusal(team_lane.list_lanes(root, now=105), "queue_io_unavailable", "list",
+                    next_action=_STATUS_REFTABLE)
     assert reads == []
     assert team_lane.status(root, "north", now=105)["lane"]["lease_state"] == "absent"
     _assert_refusal(team_lane.status(root, "unconfigured", now=105), "lane_absent", "status")

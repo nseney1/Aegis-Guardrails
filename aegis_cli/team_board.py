@@ -41,7 +41,10 @@ def configure_parser(sub, common, parent):
     factory = sub._parser_class
     sub._parser_class = mail_cli.parser_factory(parent)
     try:
-        parser = sub.add_parser("board", parents=[common], help="Configure and inspect the team board", allow_abbrev=False)
+        parser = sub.add_parser(
+            "board", parents=[common], help="Configure and inspect the team board", allow_abbrev=False,
+            description="Pipe a JSON request into aegis team board add-channel --board /absolute/board --request -",
+        )
     finally:
         sub._parser_class = factory
     parser.team_path = "board"
@@ -54,7 +57,8 @@ def configure_parser(sub, common, parent):
         child = verbs.add_parser(verb, parents=[common], help=help_text, allow_abbrev=False)
         child.add_argument("--board", default=argparse.SUPPRESS, help="Absolute board folder; required once before or after the verb")
         if verb in ("add-channel", "grant", "revoke", "tombstone"):
-            child.add_argument("--request", required=True, help="Absolute strict JSON request with no symlink components")
+            child.add_argument("--request", required=True,
+                               help="Absolute strict JSON request with no symlink components, or - for bounded stdin")
         if verb in ("digest", "read"):
             child.add_argument("--channel", required=True, help="Configured channel name")
         if verb == "digest":

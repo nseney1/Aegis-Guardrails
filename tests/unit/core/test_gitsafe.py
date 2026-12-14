@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from io import BytesIO, TextIOWrapper
+import json
 import os
 from pathlib import Path
 import re
@@ -16,7 +19,8 @@ import pytest
 
 import aegis_core.workspace.hooks as workspace_hooks
 from aegis_core import gitsafe, gitsafe_bound, gitsafe_run, gitops_fds
-from tests.helpers_team_git import strict_program, strict_program_guard
+from tests.helpers_reviewed_sources import git_environment, run_isolated_test
+from tests.helpers_team_git import owned_git, strict_program, strict_program_guard
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -120,12 +124,9 @@ def test_runner_environment_type_seam_preserves_results_and_refusals(
         if entry == "capture" and strict:
             expected = ("git_custody_refused", "Strict lane Git command refused.",
                         "Use the lane Git APIs or the CAS fast-forward writer.")
-        elif mode == "strict":
+        else:
             expected = ("ambient_git_environment", "Ambient Git environment refused: GIT_DIR.",
                         "Unset GIT_DIR in the environment, then retry.")
-        else:
-            expected = ("ambient_git_environment", "Ambient Git environment refused.",
-                        "Unset Git program and repository selectors, then retry.")
         assert (caught.value.code, str(caught.value), caught.value.next_action) == expected
         assert caught.value.process_started is False
         del source["GIT_DIR"]
@@ -204,7 +205,7 @@ def test_policy_environment_golden_before_and_after_extraction(tmp_path, case, e
         "key": ("Ambient environment variable name exceeds its limit.", "Shorten every environment variable name to at most 256 characters, then retry."),
         "value": ("Ambient environment value exceeds its limit.", "Reduce every environment value to at most 65,536 characters, then retry."),
         "redirect": ("Ambient Git environment refused: GIT_DIR.", "Unset GIT_DIR in the environment, then retry."),
-        "ambient_git_environment": ("Ambient Git environment refused.", "Unset Git program and repository selectors, then retry."),
+        "program": ("Ambient Git environment refused: GIT_SSH.", "Unset GIT_SSH in the environment, then retry."),
     }
     if case in ("ordinary", "strict"):
         result = gitsafe_run.request_environment(source, **options)
@@ -219,6 +220,144 @@ def test_policy_environment_golden_before_and_after_extraction(tmp_path, case, e
     error = caught.value
     assert (error.code, str(error), error.next_action, error.process_started) == (
         expected, *refusals.get(case, refusals.get(expected, (None, None))), False)
+
+
+def test_effect_ambient_diagnostics_name_selectors_and_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    options = dict(profile="strict/effect", root=tmp_path)
+    clean = {"LANG": "C"}
+    baseline = gitsafe_run.request_environment(clean, **options)
+    bound = dict(options, repository={"dirs": (str(tmp_path),)})
+    token = "ghp_" + "a" * 24
+    trace = "GIT_TRACE_\x1b[31m" + token
+    singles = [
+        ("GIT_SSH_COMMAND", "GIT_SSH_COMMAND"),
+        ("GIT_DIR", "GIT_DIR"),
+        ("GIT_TRACE", "GIT_TRACE"),
+        (trace, "GIT_TRACE* (GIT_TRACE_[REDACTED_VCS_TOKEN])"),
+        ("GIT_CONFIG_COUNT", "GIT_CONFIG_COUNT"),
+        ("LD_PRELOAD", "LD_PRELOAD"),
+        ("DYLD_INSERT_LIBRARIES", "DYLD_INSERT_LIBRARIES"),
+        ("BASH_FUNC_fixture%%", "BASH_FUNC_fixture%%"),
+        ("git_ssh", "git_ssh"),
+    ]
+    long_name = "DYLD_" + "x" * 256
+    overlong_name = "GIT_CONFIG_" + "x" * 65536
+
+    def observe(keys, inherited):
+        values = {key: "never-display-value-%d" % index for index, key in enumerate(keys)}
+        if inherited:
+            # Simulate inherited provenance that fails revalidation. The live
+            # constructor will not issue provenance containing these selectors.
+            source = gitsafe_run.Environment({**baseline, **values},
+                {**baseline._proof, "source": {**baseline.source, **values}})
+            request_options = options
+        else:
+            source = {**clean, **values}
+            request_options = bound
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_run.request_environment(source, **request_options)
+        error = caught.value
+        fields = str(error), error.next_action
+        assert all(value not in field for value in values.values() for field in fields)
+        assert all(token not in field and "\x1b" not in field for field in fields)
+        assert error.process_started is False and error.effect_process_started is False
+        retry = gitsafe_run.request_environment(baseline if inherited else clean, **request_options)
+        assert retry["LANG"] == "C"
+        return error.code, *fields
+
+    def expected(label):
+        return ("ambient_git_environment", "Ambient Git environment refused: " + label + ".",
+                "Unset " + label + " in the environment, then retry.")
+
+    mixed = list(reversed(singles))
+    cases = [
+        (inherited, [key], expected(label))
+        for inherited in (False, True) for key, label in singles
+    ] + [
+        (inherited, [key for key, _ in mixed], expected(", ".join(label for _, label in sorted(mixed))))
+        for inherited in (False, True)
+    ] + [
+        (False, [long_name], expected("DYLD_" + "x" * 248 + "...")),
+        (False, [overlong_name], expected("<overlong GIT_CONFIG_* name>")),
+        (True, [long_name], (
+            "effect_environment_limit", "Git operation effect environment exceeds supported limits.",
+            "Reduce the supplied environment to bounded string entries; no effect process started.")),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(observe, keys, inherited) for inherited, keys, _ in cases]
+        observed = [future.result(timeout=5) for future in futures]
+    assert observed == [result for _, _, result in cases]
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["fresh", "inherited"])
+@pytest.mark.parametrize("case", ["intervening", "capacity"])
+def test_effect_ambient_diagnostics_select_names_independent_of_order(tmp_path, inherited, case):
+    options = dict(profile="strict/effect", root=tmp_path, allowed=gitsafe_run.AMBIENT_ENV)
+    if inherited:
+        baseline = gitsafe_run.request_environment({}, **options)
+    else:
+        options["repository"] = {"dirs": (str(tmp_path),)}
+
+    def observe(keys):
+        source = dict.fromkeys(keys, "never-display-selector-value")
+        if inherited:
+            # Revalidate synthetic provenance without issuing an unsafe environment.
+            source = gitsafe_run.Environment(source, {**baseline._proof, "source": source})
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_run.request_environment(source, **options)
+        error = caught.value
+        assert error.process_started is False and error.effect_process_started is False
+        fields = str(error), error.next_action
+        assert all("never-display-selector-value" not in field for field in fields)
+        return error.code, *fields
+
+    def check_orders(keys, expected):
+        forward = observe(keys)
+        reverse = observe(reversed(keys))
+        assert forward == reverse == expected
+
+    if case == "intervening":
+        keys = ["GIT_DIR", *("UNRELATED_%d" % index for index in range(511)), "GIT_SSH"]
+        label = "GIT_DIR, GIT_SSH"
+    else:
+        keys = ["GIT_CONFIG_KEY_%03d" % index for index in range(520)]
+        # The diagnostic retains exactly the first 512 selector names in sorted order.
+        label = ", ".join(keys[:512]) + ("" if inherited else " (+8 more)")
+    named = ("ambient_git_environment", "Ambient Git environment refused: " + label + ".",
+             "Unset " + label + " in the environment, then retry.")
+
+    if inherited:
+        # An inherited source is bounded before effect-layer revalidation.
+        check_orders(keys, ("effect_environment_limit", "Git operation effect environment exceeds supported limits.",
+                            "Reduce the supplied environment to bounded string entries; no effect process started."))
+        keys = keys[:511] + keys[-1:] if case == "intervening" else keys[:512]
+    check_orders(keys, named)
+
+
+def test_effect_ambient_diagnostics_preserve_refusals_during_inspection(tmp_path):
+    from aegis_core import gitsafe_policy
+
+    class ChangingEnvironment(dict):
+        def items(self):
+            yield from super().items()
+            raise RuntimeError("never-display-inspection-details")
+
+    options = dict(profile="strict/effect", root=tmp_path, repository={"dirs": (str(tmp_path),)},
+                   environ_type=ChangingEnvironment)
+    for source, code, message, action in (
+        (ChangingEnvironment(), "effect_environment_limit",
+         "Git operation effect environment exceeds supported limits.",
+         "Reduce the supplied environment to bounded string entries; no effect process started."),
+        (ChangingEnvironment(GIT_SSH="never-display-value"), "ambient_git_environment",
+         "Ambient Git environment refused: GIT_SSH.", "Unset GIT_SSH in the environment, then retry."),
+    ):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe_policy.request_environment(source, **options)
+        error = caught.value
+        assert (error.code, str(error), error.next_action, error.process_started) == (code, message, action, False)
+    assert gitsafe_policy.request_environment({"LANG": "C"}, **options)["LANG"] == "C"
 
 
 @pytest.mark.parametrize("operation", ["headers", "object", "objects"])
@@ -391,36 +530,111 @@ int main(int argc, char **argv) {
     path.chmod(0o700)
 
 
-def _git(repo: Path, *args: str) -> str:
-    # The same config gitsafe reads (system config included), so a commit made here
-    # stores what a user's git would store: Git for Windows' system core.autocrlf=true
-    # turns the CRLF that write_text writes there into LF blobs.
-    return subprocess.run(
-        ["git", "-c", "user.email=t@example.com", "-c", "user.name=T", *args],
-        cwd=str(repo), check=True, capture_output=True, text=True,
-    ).stdout
+def _git(repo: Path, *args: str, env=None) -> str:
+    output = owned_git(repo, "-c", "user.email=t@example.com", "-c", "user.name=T", *args, env=env)
+    with TextIOWrapper(BytesIO(output)) as stream:
+        return stream.read()
 
 
-def _repo(path: Path) -> Path:
+def _repo(path: Path, *, env=None) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-q", "-b", "main")
+    _git(path, "init", "-q", "-b", "main", env=env)
+    if env is None:
+        _git(path, "config", "--local", "core.autocrlf", "true" if os.name == "nt" else "false")
     return path
 
 
-def _commit(repo: Path, message: str = "c") -> None:
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", message)
+def _commit(repo: Path, message: str = "c", *, env=None) -> None:
+    _git(repo, "add", "-A", env=env)
+    _git(repo, "commit", "-q", "-m", message, env=env)
 
 
-@pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    root = _repo(tmp_path / "repo")
+def build_gitsafe_repo(path: Path) -> Path:
+    root = _repo(path)
+    # Keep normalization in the checkout so setup and ordinary Git reads agree.
+    info = root / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_bytes(b"*.py text\n")
     (root / "a.py").write_text("a = 1\n", encoding="utf-8")
     (root / "b.py").write_text("b = 1\n", encoding="utf-8")
     (root / "gone.py").write_text("gone = 1\n", encoding="utf-8")
     (root / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
     _commit(root, "init")
     return root
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    return build_gitsafe_repo(tmp_path / "repo")
+
+
+def fixture_git_environment(home):
+    env = git_environment()
+    env.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1", GIT_TEMPLATE_DIR="")
+    return env
+
+
+def use_fixture_git_environment(monkeypatch, env):
+    for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GIT_ATTR_NOSYSTEM",
+                 "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"):
+        monkeypatch.setenv(name, env[name])
+    if "GIT_CONFIG_NOSYSTEM" in env:
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
+    else:
+        monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+
+
+def check_fixture_git_environment(tmp_path, program):
+    """Run the fixture with clean, configured, and redirected launcher inputs."""
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    launcher = tmp_path / "launcher"
+    hooks = launcher / "template" / "hooks"
+    hooks.mkdir(parents=True)
+    hook = hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    if os.name == "posix":
+        hook.chmod(0o755)
+    config = launcher / ".gitconfig"
+    config.write_bytes(b"[core]\n\thooksPath = launcher-hooks\n[user]\n\tname = Launcher\n")
+    clean = fixture_git_environment(tmp_path / "home")
+    configured = dict(fixture_git_environment(launcher), GIT_CONFIG_GLOBAL=str(config),
+                      GIT_TEMPLATE_DIR=str(hooks.parent))
+    elsewhere = launcher / "elsewhere"
+    elsewhere.mkdir()
+    redirected = launcher / "redirected.git"
+    hostile = dict(configured, GIT_DIR=str(redirected), GIT_WORK_TREE=str(elsewhere))
+    import_path = [*sys.path, str(ROOT / "tests")]
+
+    def run(name, environment):
+        return run_isolated_test(program, tmp_path / name, config, env=environment, import_path=import_path)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        clean_run = pool.submit(run, "clean", clean)
+        configured_run = pool.submit(run, "configured", configured)
+        hostile_run = pool.submit(run, "hostile", hostile)
+        baseline, configured_result, actual = clean_run.result(), configured_run.result(), hostile_run.result()
+    assert baseline.returncode == 0, "fixture failed in a clean child"
+    assert actual.returncode == 0, "fixture failed with inherited Git selectors"
+    assert configured_result.returncode == 0, "fixture failed with inherited Git configuration"
+    assert json.loads(actual.stdout) == json.loads(configured_result.stdout) == json.loads(baseline.stdout)
+    assert not redirected.exists() and not list(elsewhere.iterdir())
+
+
+def test_gitsafe_fixture_git_ignores_launcher_environment(tmp_path):
+    check_fixture_git_environment(tmp_path, """
+from pathlib import Path
+from tests.unit.core.test_gitsafe import _git, build_gitsafe_repo
+
+repo = build_gitsafe_repo(Path(sys.argv[2]))
+assert not (repo / '.git/hooks/pre-commit').exists()
+tree = _git(repo, 'rev-parse', 'HEAD^{tree}')
+assert _git(repo, 'rev-parse', 'HEAD^{tree}') == tree
+print(json.dumps([tree, _git(repo, 'symbolic-ref', 'HEAD'),
+                  _git(repo, 'config', '--get-all', 'user.name'),
+                  _git(repo, 'status', '--porcelain')]))
+""")
 
 
 # ── Hardening ────────────────────────────────────────────────────────────────
@@ -562,7 +776,7 @@ def fsmonitor_repo(repo: Path, tmp_path: Path):
     marker = tmp_path / "FSMONITOR_RAN"
     _plant_fsmonitor(repo, marker)
     # Positive control: plain porcelain runs the hook, so the setup is effective.
-    subprocess.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True)
+    owned_git(repo, "status", "--porcelain")
     if not marker.exists():
         pytest.skip("this git does not run core.fsmonitor hooks from git status")
     marker.unlink()
@@ -635,16 +849,18 @@ def _make_racily_clean(repo: Path) -> None:
     os.utime(index, (oldest, oldest))
 
 
-def _porcelain_runs_the_filter_or_skip(repo: Path, marker: Path) -> None:
+def _porcelain_runs_the_filter_or_skip(repo: Path, marker: Path, monkeypatch) -> None:
     # Positive control without rewriting the index (that would clear what is under test).
-    subprocess.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True,
-                   env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    env = fixture_git_environment(marker.parent / "filter-home")
+    use_fixture_git_environment(monkeypatch, env)
+    owned_git(repo, "status", "--porcelain", env=env)
     if not marker.exists():
         pytest.skip("this git does not run the clean filter from git status")
     marker.unlink()
 
 
-def test_no_changed_files_call_runs_a_clean_filter_from_the_repository_config(repo: Path, tmp_path: Path):
+def test_no_changed_files_call_runs_a_clean_filter_from_the_repository_config(
+        repo: Path, tmp_path: Path, monkeypatch):
     marker = tmp_path / "FILTER_RAN"
     _select_filter(repo)
     _plant_clean_filter(repo, marker)
@@ -652,7 +868,7 @@ def test_no_changed_files_call_runs_a_clean_filter_from_the_repository_config(re
     os.utime(repo / "b.py", (past, past))                     # stat-dirty, same bytes
     (repo / "gone.py").write_text("gone = 2\n", encoding="utf-8")  # a real change
     _make_racily_clean(repo)                                  # a.py: racily clean
-    _porcelain_runs_the_filter_or_skip(repo, marker)
+    _porcelain_runs_the_filter_or_skip(repo, marker, monkeypatch)
 
     assert gitsafe.changed_files(repo, "working") == ["gone.py"]
     assert gitsafe.changed_files(repo, "working", untracked=True) == ["gone.py"]
@@ -671,7 +887,8 @@ def test_a_filter_driver_name_that_cannot_be_switched_off_leaves_changes_unknown
     assert not marker.exists()
 
 
-def test_no_changed_files_call_runs_a_clean_filter_from_a_submodule_config(repo: Path, tmp_path: Path):
+def test_no_changed_files_call_runs_a_clean_filter_from_a_submodule_config(
+        repo: Path, tmp_path: Path, monkeypatch):
     marker = tmp_path / "FILTER_RAN"
     sub_origin = _repo(tmp_path / "sub-origin")
     (sub_origin / "a.py").write_text("s = 1\n", encoding="utf-8")
@@ -685,7 +902,7 @@ def test_no_changed_files_call_runs_a_clean_filter_from_a_submodule_config(repo:
     _plant_clean_filter(sub, marker)
     _make_racily_clean(sub)
     (sub / "gone.py").write_text("s = 2\n", encoding="utf-8")  # the submodule's work tree is dirty
-    _porcelain_runs_the_filter_or_skip(sub, marker)
+    _porcelain_runs_the_filter_or_skip(sub, marker, monkeypatch)
 
     assert gitsafe.changed_files(repo, "working") == []  # a dirty submodule is not a changed file
     assert not marker.exists(), "a gitsafe call ran a clean filter from a submodule's config"
@@ -713,6 +930,16 @@ def test_working_mode_is_head_against_worktree_and_index(repo: Path):
     assert gitsafe.changed_files(repo, "staged") == ["staged.py"]
 
 
+def test_gitsafe_fixture_normalizes_crlf_without_system_config(repo, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    path = repo / "b.py"
+    path.write_bytes(b"b = 1\r\n")
+    past = time.time() + 5
+    os.utime(path, (past, past))
+    assert gitsafe.read_blob(repo, "HEAD", "b.py") == b"b = 1\n"
+    assert gitsafe.changed_files(repo, "working") == []
+
+
 # Line endings: git's own normalization decides what changed, on every OS. The system
 # and global config files are this test's own, for its git and gitsafe alike, so the
 # runner's config cannot decide the outcome (git 2.32+ reads GIT_CONFIG_SYSTEM/GLOBAL).
@@ -722,31 +949,76 @@ _AUTOCRLF = "[core]\n\tautocrlf = true\n"  # what Git for Windows' system config
 
 @pytest.fixture
 def git_config(tmp_path: Path, monkeypatch):
-    def configure(system: str = "", global_: str = "") -> None:
-        system_file, global_file = tmp_path / "gitconfig-system", tmp_path / "gitconfig-global"
-        system_file.write_text(system, encoding="utf-8")
-        global_file.write_text(global_, encoding="utf-8")
-        monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
-        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system_file))
-        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_file))
-        probe = subprocess.run(["git", "config", "--system", "--get", "core.autocrlf"],
-                               capture_output=True, text=True, cwd=str(tmp_path))
-        if ("autocrlf" in system) != (probe.stdout.strip() == "true"):
-            pytest.skip("this git does not read GIT_CONFIG_SYSTEM")
+    def configure(system: str = "", global_: str = ""):
+        version = gitsafe.git_version(tmp_path)
+        if version is None or version < (2, 32):
+            pytest.skip("Git does not support GIT_CONFIG_SYSTEM and GIT_CONFIG_GLOBAL")
+        home = tmp_path / "config-home"
+        home.mkdir()
+        system_file, global_file = home / "gitconfig-system", home / "gitconfig-global"
+        system_file.write_text(system + "\n[aegisFixture]\n\tprobe = temporary-system\n", encoding="utf-8")
+        global_file.write_text(global_ + "\n[aegisFixture]\n\tprobe = temporary-global\n", encoding="utf-8")
+        env = fixture_git_environment(home)
+        del env["GIT_CONFIG_NOSYSTEM"]
+        env.update(GIT_CONFIG_SYSTEM=str(system_file), GIT_CONFIG_GLOBAL=str(global_file))
+        for scope, key in (("system", "GIT_CONFIG_SYSTEM"), ("global", "GIT_CONFIG_GLOBAL")):
+            probe = subprocess.run(["git", "config", "--" + scope, "--get", "aegisFixture.probe"],
+                                   capture_output=True, text=True, cwd=str(tmp_path), env=env)
+            if (probe.returncode, probe.stdout.strip()) != (0, "temporary-" + scope):
+                pytest.skip(f"Git did not honour {key}")
+        use_fixture_git_environment(monkeypatch, env)
+        return env
     return configure
+
+
+def test_gitsafe_global_config_write_stays_in_fixture_home(tmp_path, monkeypatch, git_config):
+    launcher_home = tmp_path / "launcher-home"
+    launcher_xdg = tmp_path / "launcher-xdg"
+    user_config = launcher_home / ".gitconfig"
+    xdg_config = launcher_xdg / "git" / "config"
+    for config in (user_config, xdg_config):
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b"[filter \"a=b\"]\n\tclean = launcher\n")
+    monkeypatch.setenv("HOME", str(launcher_home))
+    monkeypatch.setenv("USERPROFILE", str(launcher_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(launcher_xdg))
+
+    env = git_config(global_='[filter "a=b"]\n\tclean = fixture\n')
+    home = Path(env["HOME"])
+    assert home.parent == tmp_path and home != launcher_home
+    assert Path(env["XDG_CONFIG_HOME"]).parent == home
+    assert Path(env["GIT_CONFIG_GLOBAL"]).parent == home
+    assert _git(tmp_path, "config", "--global", "--get", "filter.a=b.clean", env=env) == "fixture\n"
+    _git(tmp_path, "config", "--global", "--remove-section", "filter.a=b", env=env)
+    assert b"[filter" not in Path(env["GIT_CONFIG_GLOBAL"]).read_bytes()
+    for config in (user_config, xdg_config):
+        assert config.read_bytes() == b"[filter \"a=b\"]\n\tclean = launcher\n"
+
+
+@pytest.fixture
+def launcher_attributes(tmp_path, monkeypatch):
+    xdg = tmp_path / "launcher-xdg"
+    attributes = xdg / "git" / "attributes"
+    attributes.parent.mkdir(parents=True)
+    attributes.write_bytes(b"*.py -text\nstaged_only.py working-tree-encoding=UTF-16\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+
+def test_gitsafe_crlf_fixture_ignores_launcher_attributes(tmp_path, git_config, launcher_attributes):
+    test_a_crlf_work_tree_of_normalized_blobs_is_unchanged(tmp_path, git_config)
 
 
 def test_a_crlf_work_tree_of_normalized_blobs_is_unchanged(tmp_path: Path, git_config):
     """A clone on Windows: LF blobs, CRLF files, every index entry racily clean."""
-    git_config(system=_AUTOCRLF)
-    origin = _repo(tmp_path / "origin")
+    env = git_config(system=_AUTOCRLF)
+    origin = _repo(tmp_path / "origin", env=env)
     (origin / "a.py").write_bytes(b"a = 1\r\n")
-    _commit(origin, "crlf in, lf stored")
+    _commit(origin, "crlf in, lf stored", env=env)
     assert gitsafe.read_blob(origin, "HEAD", "a.py") == b"a = 1\n"
     clone = tmp_path / "clone"
-    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(tmp_path, "clone", "-q", str(origin), str(clone), env=env)
     assert (clone / "a.py").read_bytes() == b"a = 1\r\n"
-    assert _git(clone, "status", "--porcelain") == ""
+    assert _git(clone, "status", "--porcelain", env=env) == ""
 
     assert gitsafe.changed_files(clone, "working") == []
     assert gitsafe.changed_files(origin, "working") == []
@@ -763,17 +1035,17 @@ def test_a_crlf_work_tree_of_normalized_blobs_is_unchanged(tmp_path: Path, git_c
 def test_a_file_rewritten_with_crlf_is_a_change_only_where_git_says_so(
     tmp_path: Path, git_config, system: str, attributes, git_lists_it: bool,
 ):
-    git_config(system=system)
-    repo = _repo(tmp_path / "repo")
+    env = git_config(system=system)
+    repo = _repo(tmp_path / "repo", env=env)
     if attributes:
         (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
     (repo / "a.py").write_bytes(b"a = 1\n")
-    _commit(repo, "lf")
+    _commit(repo, "lf", env=env)
     (repo / "a.py").write_bytes(b"a = 1\r\n")  # an editor or a checkout rewrote the line endings
     past = time.time() + 5
     os.utime(repo / "a.py", (past, past))
     expected = ["a.py"] if git_lists_it else []
-    assert _git(repo, "diff", "--name-only", "HEAD").split() == expected  # the oracle: git itself
+    assert _git(repo, "diff", "--name-only", "HEAD", env=env).split() == expected  # the oracle: git itself
 
     assert gitsafe.changed_files(repo, "working") == expected
 
@@ -783,10 +1055,10 @@ def test_a_file_rewritten_with_crlf_is_a_change_only_where_git_says_so(
     pytest.param('"quoted\\back\tslash\nnewline\r.py', marks=pytest.mark.skipif(os.name == "nt", reason="not a Windows file name")),
 ])
 def test_any_file_name_gets_git_line_ending_normalization(tmp_path: Path, git_config, name: str):
-    git_config(system=_AUTOCRLF)
-    repo = _repo(tmp_path / "repo")
+    env = git_config(system=_AUTOCRLF)
+    repo = _repo(tmp_path / "repo", env=env)
     (repo / name).write_bytes(b"x = 1\n")
-    _commit(repo, "lf")
+    _commit(repo, "lf", env=env)
     (repo / name).write_bytes(b"x = 1\r\n")
 
     assert gitsafe.changed_files(repo, "working") == []
@@ -807,16 +1079,16 @@ def test_only_filter_drivers_outside_the_repository_config_clean_content(
 ):
     if os.name == "nt":
         pytest.skip("the filter is a POSIX sed command")
-    git_config(global_=_STRIP_TRAILING_SPACES if defined_in == "global" else "")
-    repo = _repo(tmp_path / "repo")
+    env = git_config(global_=_STRIP_TRAILING_SPACES if defined_in == "global" else "")
+    repo = _repo(tmp_path / "repo", env=env)
     if defined_in == "repo":
         (repo / ".git" / "config").write_text(
             (repo / ".git" / "config").read_text(encoding="utf-8") + _STRIP_TRAILING_SPACES, encoding="utf-8")
     (repo / ".gitattributes").write_text("*.py filter=strip\n", encoding="utf-8")
     (repo / "a.py").write_bytes(b"a = 1\n")
-    _commit(repo, "clean")
+    _commit(repo, "clean", env=env)
     (repo / "a.py").write_bytes(b"a = 1   \n")
-    assert _git(repo, "diff", "--name-only", "HEAD").split() == []  # git cleans it either way
+    assert _git(repo, "diff", "--name-only", "HEAD", env=env).split() == []  # git cleans it either way
 
     assert gitsafe.changed_files(repo, "working") == listed
 
@@ -830,14 +1102,14 @@ def _switched_off(driver: str) -> list:
 
 
 def test_filter_overrides_name_the_repository_drivers_or_with_scope_all_every_driver(tmp_path: Path, git_config):
-    git_config(global_=_STRIP_TRAILING_SPACES + "[filter \"a=b\"]\n\tclean = cat\n")
-    repo = _repo(tmp_path / "repo")
-    _git(repo, "config", "filter.mine.clean", "cat")
+    env = git_config(global_=_STRIP_TRAILING_SPACES + "[filter \"a=b\"]\n\tclean = cat\n")
+    repo = _repo(tmp_path / "repo", env=env)
+    _git(repo, "config", "filter.mine.clean", "cat", env=env)
     assert gitsafe.TRUSTED_SCOPES == frozenset({"system", "global", "command"})
 
     assert gitsafe.filter_overrides(repo) == tuple(_switched_off("mine"))  # the user's a=b is not named
     assert gitsafe.filter_overrides(repo, scope="all") is None  # a=b cannot be switched off
-    _git(tmp_path, "config", "--global", "--remove-section", "filter.a=b")
+    _git(tmp_path, "config", "--global", "--remove-section", "filter.a=b", env=env)
     assert gitsafe.filter_overrides(repo, scope="all") == (*_switched_off("strip"), *_switched_off("mine"))
 
 
@@ -4277,6 +4549,29 @@ def test_bound_git_metadata_closes_copy_on_short_write(bound_metadata_layout, mo
     assert closed.value.errno == errno.EBADF
 
 
+def fixture_linked_hooks_path(linked, monkeypatch):
+    env = fixture_git_environment(linked.parent / "hooks-home")
+    with monkeypatch.context() as scoped:
+        use_fixture_git_environment(scoped, env)
+        via_git = gitsafe.git_path(linked, "hooks")
+        resolved = workspace_hooks.resolve_git_hooks_dir(linked)
+        assert via_git is not None and resolved is not None
+        assert _clean_real_path(via_git) == _clean_real_path(resolved)
+        return resolved
+
+
+def test_gitsafe_linked_hooks_control_ignores_launcher_global_config(tmp_path, monkeypatch):
+    _, linked, _, common = _linked_hook_worktree(tmp_path)
+    launcher = tmp_path / "launcher"
+    launcher.mkdir()
+    config = launcher / ".gitconfig"
+    config.write_bytes(b"[core]\n\thooksPath = launcher-hooks\n")
+    monkeypatch.setenv("HOME", str(launcher))
+    monkeypatch.setenv("USERPROFILE", str(launcher))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    assert fixture_linked_hooks_path(linked, monkeypatch) == common / "hooks"
+
+
 @pytest.mark.parametrize("scenario", [
     "checkout-rename-after-realpath",
     "checkout-symlink-after-realpath",
@@ -4296,15 +4591,10 @@ def test_hook_witnesses_target_identity_before_selecting_read_and_open(
     outer = hook_record_backend
     _main_repo, linked, admin, common = _linked_hook_worktree(outer)
     expected_hooks = common / "hooks"
-    if shutil.which("git") is not None:
-        try:
-            if subprocess.run(["git", "--version"], capture_output=True, timeout=5).returncode == 0:
-                resolved_via_git = workspace_hooks.resolve_git_hooks_dir(linked)
-                assert resolved_via_git is not None
-                if subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=str(linked), capture_output=True, timeout=5).returncode != 0:
-                    assert _clean_real_path(resolved_via_git) == _clean_real_path(expected_hooks)
-        except OSError:
-            pass
+    if gitsafe.git_version(linked) is not None:
+        resolved_via_git = fixture_linked_hooks_path(linked, monkeypatch)
+        assert resolved_via_git is not None
+        assert _clean_real_path(resolved_via_git) == _clean_real_path(expected_hooks)
     real_pl = gitsafe.pathlookup
     monkeypatch.setattr(gitsafe, "pathlookup", SimpleNamespace(**{**vars(real_pl), "which": lambda *a, **kw: None}))
     gitsafe._reset_for_tests()
@@ -5843,8 +6133,9 @@ def test_a_hook_index_is_still_read_outside_scrubbed(repo, fake_home, tmp_path, 
     index = tmp_path / "hook-index"
     shutil.copy2(str(repo / ".git" / "index"), str(index))
     (repo / "staged_only.py").write_bytes(b"x = 1\n")
-    subprocess.run(["git", "add", "staged_only.py"], cwd=str(repo), check=True, capture_output=True,
-                   env=dict(os.environ, GIT_INDEX_FILE=str(index)))
+    env = fixture_git_environment(fake_home)
+    owned_git(repo, "add", "staged_only.py", env=dict(env, GIT_INDEX_FILE=str(index)))
+    use_fixture_git_environment(monkeypatch, env)
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     seen = []
     real = gitsafe.subprocess.run
@@ -5853,11 +6144,17 @@ def test_a_hook_index_is_still_read_outside_scrubbed(repo, fake_home, tmp_path, 
         seen.append(kwargs["env"].get("GIT_INDEX_FILE"))
         return real(argv, **kwargs)
 
-    monkeypatch.setattr(gitsafe.subprocess, "run", spy)
+    from types import SimpleNamespace
+    monkeypatch.setattr(gitsafe, "subprocess", SimpleNamespace(**{**vars(gitsafe.subprocess), "run": spy}))
     assert gitsafe.changed_files(repo, "staged") == ["staged_only.py"]
     assert str(index) in seen
     monkeypatch.delenv("GIT_INDEX_FILE")
     assert gitsafe.changed_files(repo, "staged") == []
+
+
+def test_gitsafe_hook_index_fixture_ignores_launcher_attributes(
+        repo, fake_home, tmp_path, monkeypatch, launcher_attributes):
+    test_a_hook_index_is_still_read_outside_scrubbed(repo, fake_home, tmp_path, monkeypatch)
 
 
 def test_the_scrub_ends_with_its_block_even_on_an_exception_and_nests(fake_home, tmp_path, monkeypatch):
@@ -5927,8 +6224,7 @@ def test_read_blob_still_reads_a_blob_and_answers_none_for_a_missing_path(repo: 
 @pytest.mark.parametrize("kind, revision", [("blob", "HEAD:a.py"), ("commit", "HEAD")])
 def test_declared_object_kind_batches_with_size_and_hash_checks(repo, kind, revision):
     oid = _git(repo, "rev-parse", revision).strip()
-    expected = subprocess.run(["git", "cat-file", kind, oid], cwd=repo,
-                              capture_output=True, check=True).stdout
+    expected = owned_git(repo, "cat-file", kind, oid)
     assert gitsafe.blob_sizes(repo, [oid], kind=kind) == {oid: len(expected)}
     assert gitsafe.read_blobs(repo, [oid, oid], kind=kind) == {oid: expected}
 
@@ -5980,8 +6276,7 @@ def test_commit_iterator_refuses_bad_preflight_before_content(repo, monkeypatch,
 @pytest.mark.parametrize("malformation", ["wrong-kind", "wrong-oid", "wrong-size", "hash", "delimiter", "trailing", "short"])
 def test_declared_commit_reader_refuses_corrupt_frames(repo, monkeypatch, malformation):
     oid = _git(repo, "rev-parse", "HEAD").strip()
-    data = subprocess.run(["git", "cat-file", "commit", oid], cwd=repo,
-                          capture_output=True, check=True).stdout
+    data = owned_git(repo, "cat-file", "commit", oid)
     header = f"{oid} commit {len(data)}\n".encode("ascii")
     frame = header + data + b"\n"
     if malformation == "wrong-kind":
@@ -6043,14 +6338,15 @@ def test_commit_iterator_refuses_invalid_budget_before_git(repo, monkeypatch, bu
 def test_commit_iterator_verifies_sha256_objects_when_git_supports_them(tmp_path, monkeypatch):
     repo = tmp_path / "sha256"
     repo.mkdir()
-    initialized = subprocess.run(["git", "init", "-q", "--object-format=sha256"], cwd=repo, capture_output=True)
+    initialized = subprocess.run(["git", "init", "-q", "--object-format=sha256", "--template="],
+                                 cwd=repo, capture_output=True, env=fixture_git_environment(tmp_path / "sha256-home"))
     if b"unknown option" in initialized.stderr or b"unknown hash algorithm" in initialized.stderr:
         pytest.skip("git does not support SHA-256 repositories")
     assert initialized.returncode == 0, initialized.stderr
     _git(repo, "commit", "--allow-empty", "-qm", "SHA-256 commit")
     oid = _git(repo, "rev-parse", "HEAD").strip()
     assert len(oid) == 64
-    expected = subprocess.run(["git", "cat-file", "commit", oid], cwd=repo, capture_output=True, check=True).stdout
+    expected = owned_git(repo, "cat-file", "commit", oid)
     assert list(gitsafe.iter_objects(repo, [oid], kind="commit")) == [(oid, expected)]
     forged = f"{oid} commit {len(expected)}\n".encode("ascii") + b"X" + expected[1:] + b"\n"
     _answering(monkeypatch, forged)
@@ -6852,7 +7148,7 @@ def test_effect_inputs_are_bounded_before_lookup_or_spawn(repo, tmp_path, effect
     assert caught.value.process_started is False and caught.value.next_action
 
 
-_IMPORT_PROBE = '\nimport importlib, json, os, subprocess, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nmodule, operation, root = sys.argv[2], sys.argv[3], Path(sys.argv[4])\nloaded = importlib.import_module(module)\nassert "aegis_core.gitops_fds" not in sys.modules, "effect module imported eagerly"\nif operation == "effect_success":\n    from aegis_core import gitops_fds\n    with (root / "effect.lock").open("w+b") as held:\n        gitops_fds.receipt_fds(held.fileno(), error=gitops_fds.AegisError)\n        effect = {"effect_fds": (held.fileno(),), "worktree_root": root}\n        if module.endswith(("gitsafe", "gitsafe_run")):\n            subprocess.run([sys.argv[5], "init", "-q", str(root)], check=True, capture_output=True)\n        if module.endswith("gitsafe"):\n            assert loaded.run(["version"], root, **effect).returncode == 0\n        elif module.endswith("gitsafe_run"):\n            from aegis_core import gitsafe, gitops_fds\n            with gitsafe.custody(scratch=root, worktree_root=root):\n                assert loaded.capture([gitsafe.git_executable(), "version"], cwd=root,\n                    env=dict(os.environ), stdin=None, timeout=5, error=gitsafe.GitError, **effect).returncode == 0\n        elif module.endswith("ghcli"):\n            stub = root / "gh"\n            from tests.unit.core.test_gitsafe import _native_program\n            _native_program(stub, "#!" + sys.executable + "\\nprint(\'{}\')\\n", compiler=sys.argv[6])\n            stub.chmod(0o700)\n            (root / "checkout").mkdir()\n            subprocess.run([sys.argv[5], "init", "-q", str(root / "checkout")], check=True, capture_output=True)\n            os.chdir(root / "checkout")\n            effect["worktree_root"] = root / "checkout"\n            assert loaded.default_gh_runner(["api", "user"], env={"PATH": str(root), "TMPDIR": str(root), "GH_TOKEN": "fixture-public-token"}, **effect).returncode == 0\n        else:\n            if not loaded.descriptor_supported():\n                print(json.dumps({"unsupported": True}))\n                sys.exit(0)\n            common = root / "common"\n            common.mkdir()\n            with loaded.GitOpsJournal(common).record_intent(op="push", lane="lane-1", request_id="request-1",\n                    actor="session-1", expected_old="a" * 40, expected_new="b" * 40) as receipt:\n                assert len(receipt.inheritable_fds()) == 1\n    print(json.dumps({"loaded": "aegis_core.gitops_fds" in sys.modules}))\n    sys.exit(0)\nif module in ("aegis_core.gitsafe", "aegis_core.gitsafe_run"):\n    from aegis_core import gitsafe, gitsafe_run\n    if operation != "import":\n        effect = {"effect_fds": (-1,)} if operation == "effect" else {}\n        try:\n            if module.endswith("gitsafe_run"):\n                with gitsafe.custody(scratch=root, worktree_root=root):\n                    gitsafe_run.capture([gitsafe.git_executable(), "version"], cwd=root,\n                        env=dict(os.environ), stdin=None, timeout=5, error=gitsafe.GitError, **effect, worktree_root=root)\n            else:\n                assert gitsafe.run(["version"], root, **effect, worktree_root=root).returncode == 0\n        except gitsafe.GitError as error:\n            assert operation == "effect" and error.code in ("invalid_effect_descriptor", "unsupported_effect_platform")\nelif module.endswith("ghcli"):\n    if operation != "import":\n        effect = {"effect_fds": (-1,)} if operation == "effect" else {}\n        try:\n            loaded.default_gh_runner(["api", "user"], **effect)\n        except Exception as error:\n            assert operation == "effect" and error.code in ("invalid_effect_descriptor", "unsupported_effect_platform")\nelse:\n    if operation != "import":\n        if loaded.descriptor_supported():\n            common = root / "common"\n            common.mkdir()\n            with loaded.GitOpsJournal(common).record_intent(op="push", lane="lane-1", request_id="request-1",\n                    actor="session-1", expected_old="a" * 40, expected_new="b" * 40) as receipt:\n                if operation == "effect":\n                    receipt.inheritable_fds()\n        else:\n            receipt = loaded.IntentReceipt({}, False)\n            if operation == "effect":\n                try:\n                    receipt.inheritable_fds()\n                except loaded.GitOpsError:\n                    pass\nprint(json.dumps({"loaded": "aegis_core.gitops_fds" in sys.modules}))\n'
+_IMPORT_PROBE = '\nimport importlib, json, os, subprocess, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nfrom tests.helpers_reviewed_sources import git_environment\nmodule, operation, root = sys.argv[2], sys.argv[3], Path(sys.argv[4])\nloaded = importlib.import_module(module)\nassert "aegis_core.gitops_fds" not in sys.modules, "effect module imported eagerly"\nif operation == "effect_success":\n    git_home = root / "git-home"\n    fixture_env = dict(git_environment(), HOME=str(git_home), USERPROFILE=str(git_home),\n                       XDG_CONFIG_HOME=str(git_home / ".config"), GIT_ATTR_NOSYSTEM="1")\n    from aegis_core import gitops_fds\n    with (root / "effect.lock").open("w+b") as held:\n        gitops_fds.receipt_fds(held.fileno(), error=gitops_fds.AegisError)\n        effect = {"effect_fds": (held.fileno(),), "worktree_root": root}\n        if module.endswith(("gitsafe", "gitsafe_run")):\n            subprocess.run([sys.argv[5], "init", "-q", "--template=", str(root)], check=True, capture_output=True, env=fixture_env)\n        if module.endswith("gitsafe"):\n            assert loaded.run(["version"], root, **effect).returncode == 0\n        elif module.endswith("gitsafe_run"):\n            from aegis_core import gitsafe, gitops_fds\n            with gitsafe.custody(scratch=root, worktree_root=root):\n                assert loaded.capture([gitsafe.git_executable(), "version"], cwd=root,\n                    env=dict(os.environ), stdin=None, timeout=5, error=gitsafe.GitError, **effect).returncode == 0\n        elif module.endswith("ghcli"):\n            stub = root / "gh"\n            from tests.unit.core.test_gitsafe import _native_program\n            _native_program(stub, "#!" + sys.executable + "\\nprint(\'{}\')\\n", compiler=sys.argv[6])\n            stub.chmod(0o700)\n            (root / "checkout").mkdir()\n            subprocess.run([sys.argv[5], "init", "-q", "--template=", str(root / "checkout")], check=True, capture_output=True, env=fixture_env)\n            os.chdir(root / "checkout")\n            effect["worktree_root"] = root / "checkout"\n            assert loaded.default_gh_runner(["api", "user"], env={"PATH": str(root), "TMPDIR": str(root), "GH_TOKEN": "fixture-public-token"}, **effect).returncode == 0\n        else:\n            if not loaded.descriptor_supported():\n                print(json.dumps({"unsupported": True}))\n                sys.exit(0)\n            common = root / "common"\n            common.mkdir()\n            with loaded.GitOpsJournal(common).record_intent(op="push", lane="lane-1", request_id="request-1",\n                    actor="session-1", expected_old="a" * 40, expected_new="b" * 40) as receipt:\n                assert len(receipt.inheritable_fds()) == 1\n    print(json.dumps({"loaded": "aegis_core.gitops_fds" in sys.modules}))\n    sys.exit(0)\nif module in ("aegis_core.gitsafe", "aegis_core.gitsafe_run"):\n    from aegis_core import gitsafe, gitsafe_run\n    if operation != "import":\n        effect = {"effect_fds": (-1,)} if operation == "effect" else {}\n        try:\n            if module.endswith("gitsafe_run"):\n                with gitsafe.custody(scratch=root, worktree_root=root):\n                    gitsafe_run.capture([gitsafe.git_executable(), "version"], cwd=root,\n                        env=dict(os.environ), stdin=None, timeout=5, error=gitsafe.GitError, **effect, worktree_root=root)\n            else:\n                assert gitsafe.run(["version"], root, **effect, worktree_root=root).returncode == 0\n        except gitsafe.GitError as error:\n            assert operation == "effect" and error.code in ("invalid_effect_descriptor", "unsupported_effect_platform")\nelif module.endswith("ghcli"):\n    if operation != "import":\n        effect = {"effect_fds": (-1,)} if operation == "effect" else {}\n        try:\n            loaded.default_gh_runner(["api", "user"], **effect)\n        except Exception as error:\n            assert operation == "effect" and error.code in ("invalid_effect_descriptor", "unsupported_effect_platform")\nelse:\n    if operation != "import":\n        if loaded.descriptor_supported():\n            common = root / "common"\n            common.mkdir()\n            with loaded.GitOpsJournal(common).record_intent(op="push", lane="lane-1", request_id="request-1",\n                    actor="session-1", expected_old="a" * 40, expected_new="b" * 40) as receipt:\n                if operation == "effect":\n                    receipt.inheritable_fds()\n        else:\n            receipt = loaded.IntentReceipt({}, False)\n            if operation == "effect":\n                try:\n                    receipt.inheritable_fds()\n                except loaded.GitOpsError:\n                    pass\nprint(json.dumps({"loaded": "aegis_core.gitops_fds" in sys.modules}))\n'
 
 
 @pytest.mark.parametrize("module", ["aegis_core.gitsafe", "aegis_core.gitsafe_run", "aegis_core.ghcli", "aegis_core.team_gitops"])
@@ -7181,7 +7477,7 @@ def test_effect_real_gc_auto_disables_detach_and_threshold(repo, tmp_path, effec
                 break
     assert len(payloads) == 3
     for data in payloads:
-        subprocess.run([gitsafe.git_executable(), "hash-object", "-w", "--stdin"], cwd=repo, input=data, check=True, capture_output=True)
+        owned_git(repo, "hash-object", "-w", "--stdin", data=data)
     _git(repo, "config", "gc.auto", "1")
     _git(repo, "config", "gc.autoDetach", "true")
     before = set((repo / ".git" / "objects" / "pack").glob("*.pack"))
@@ -7190,7 +7486,8 @@ def test_effect_real_gc_auto_disables_detach_and_threshold(repo, tmp_path, effec
     assert set((repo / ".git" / "objects" / "pack").glob("*.pack")) == before
     assert not (repo / ".git" / "gc.pid").exists()
     control = subprocess.run([gitsafe.git_executable(), "-c", "core.hooksPath=" + os.devnull,
-        "-c", "gc.autoDetach=false", "gc", "--auto"], cwd=repo, capture_output=True, timeout=10)
+        "-c", "gc.autoDetach=false", "gc", "--auto"], cwd=repo, capture_output=True, timeout=10,
+        env=fixture_git_environment(repo.parent / "gc-home"))
     assert control.returncode == 0 and b"Auto packing" in control.stdout + control.stderr
     for key, expected in (("gc.auto", b"0\n"), ("gc.autoDetach", b"false\n"), ("maintenance.auto", b"false\n")):
         assert gitsafe.run(["config", "--get", key], repo, effect_fds=(effect_lock,), worktree_root=repo).stdout == expected
@@ -8721,7 +9018,8 @@ def test_effect_transports_disable_all_submodule_recursion(tmp_path, effect_lock
     if operation == "push":
         old = _git(origin, "rev-parse", "refs/heads/main")
         control = subprocess.run([gitsafe.git_executable(), "-c", "protocol.allow=always", "push",
-            "--recurse-submodules=on-demand", "origin", "main"], cwd=consumer, capture_output=True, timeout=15)
+            "--recurse-submodules=on-demand", "origin", "main"], cwd=consumer, capture_output=True, timeout=15,
+            env=fixture_git_environment(tmp_path / "transport-home"))
         assert control.returncode != 0 and marker.exists()
         assert _git(origin, "rev-parse", "refs/heads/main") == old
         marker.unlink()
@@ -8742,7 +9040,8 @@ def test_effect_transports_disable_all_submodule_recursion(tmp_path, effect_lock
     # The push control ran first so tracking-ref updates cannot mask recursion.
     if operation == "fetch":
         control = subprocess.run([gitsafe.git_executable(), "-c", "protocol.allow=always", "fetch",
-            "--recurse-submodules=yes", "origin", "main"], cwd=consumer, capture_output=True, timeout=15)
+            "--recurse-submodules=yes", "origin", "main"], cwd=consumer, capture_output=True, timeout=15,
+            env=fixture_git_environment(tmp_path / "transport-home"))
         assert control.returncode != 0 and marker.exists()
 
 
@@ -9168,17 +9467,15 @@ def test_effect_capture_preserves_issued_bindings(repo, tmp_path, effect_lock, b
     shared_oid = None
     if binding == "shared":
         donor = _repo(tmp_path / "donor")
-        shared_oid = subprocess.run([gitsafe.git_executable(), "hash-object", "-w", "--stdin"], cwd=donor,
-            input=b"shared capture sentinel\n", check=True, capture_output=True).stdout.strip()
-        data = subprocess.run([gitsafe.git_executable(), "pack-objects", "--stdout"], cwd=donor,
-            input=shared_oid + b"\n", check=True, capture_output=True).stdout
+        shared_oid = owned_git(donor, "hash-object", "-w", "--stdin", data=b"shared capture sentinel\n").strip()
+        data = owned_git(donor, "pack-objects", "--stdout", data=shared_oid + b"\n")
     with gitsafe.custody(scratch=scratch, strict_lane=True, worktree_root=repo):
         result = gitsafe_run.capture(argv, cwd=repo, env=envelope, stdin=data, timeout=10,
             error=gitsafe.GitError, effect_fds=(effect_lock,), worktree_root=repo,
             _grant=(argv, str(repo), data) if binding == "shared" else None)
     assert result.returncode == 0
     if binding == "real-index":
-        assert result.stdout == subprocess.run([gitsafe.git_executable(), *args], cwd=repo, check=True, capture_output=True).stdout
+        assert result.stdout == owned_git(repo, *args)
     elif binding == "identity":
         commit = lane.run(["cat-file", "commit", result.stdout.decode().strip()]).stdout.decode()
         assert "author Capture Owner <capture@example.invalid> 1700000000 +0000" in commit
@@ -9606,14 +9903,14 @@ _STRICT_CENSUS_SOURCES = {
 
 _STRICT_SITE_PROOFS = {
     ('test_gitsafe', 'test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup'): ('141afd0b0e5474a14e57b2f2c6a00a7a3f5381ef876c15f86b69b871c2f863bd', 'The program probe is forced false; custody_program must refuse unsupported_effect_platform before spawn on every platform.'),
-    ('test_gitsafe', 'test_effect_descriptor_refused_before_any_spawn'): ('f440d542ccf05a986720fb51cdadb1b5a38a54c0c776d783a4c8c4f2fa72e07b', 'Invalid receipt descriptors refuse in pass_through before executable lookup.'),
-    ('test_gitsafe', 'test_effect_unsupported_platform_is_a_pre_spawn_refusal'): ('4480e3b2ef2f7c06b1c60a74288dd00df9da0584dae64c5a8a765ec7437174ba', 'The effect-platform probe is forced false; pass_through refuses before lookup.'),
-    ('test_gitsafe', 'test_effect_write_roots_refuse_before_expansion'): ('f8042b05a19e1caa57c0370d7e57ff2c964a11d522499873180c6f8ad4bada44', 'Invalid or oversized root containers refuse before executable lookup.'),
-    ('test_gitsafe', 'test_envelope_kind_cannot_cross_a_public_boundary'): ('dfba2f124365cffe5c6e988b6f86c1109e5f6d2c68c4f33778ef606bbb5d5373', 'Every source kind differs from the target boundary; constructor validation refuses before lookup.'),
+    ('test_gitsafe', 'test_effect_descriptor_refused_before_any_spawn'): ('3ba4a1239a5d6bc0afda856923c3a932de3bbf8d833399e3ed76220f811b658e', 'Invalid receipt descriptors refuse in pass_through before executable lookup.'),
+    ('test_gitsafe', 'test_effect_unsupported_platform_is_a_pre_spawn_refusal'): ('7f8cda6196f2aff455585bc804290ba6e3616e4ecb68607ed32ea7ff90f80f37', 'The effect-platform probe is forced false; pass_through refuses before lookup.'),
+    ('test_gitsafe', 'test_effect_write_roots_refuse_before_expansion'): ('c799e6d83cd32925b692b48c4e680cc122859a4bd37c82d014060609a8edae6d', 'Invalid or oversized root containers refuse before executable lookup.'),
+    ('test_gitsafe', 'test_envelope_kind_cannot_cross_a_public_boundary'): ('c6b441cbe1a7923f8f2963bd4da3f99d2ea2e0f5efa91e1cef4cd6e30f7f0d23', 'Every source kind differs from the target boundary; constructor validation refuses before lookup.'),
     ('test_gitsafe', 'test_strict_executable_platform_probe_has_its_own_refusal'): ('c26c24a220cd30cb3b4c46b1965c9727842f2183fa2d6d84107dc9161da964cb', 'The program capability probe is forced false and its documented refusal is asserted.'),
-    ('test_gitsafe', 'test_strict_capture_own_bindings_do_not_admit_injected_locations'): ('cf58eb60d2e79fd91503ae2c6a4dc7b76f17c4e1fce762d0e949f06d0f687232', 'Only capture issues a clean lane; it calls the shared guard. All other entries inject a forbidden selector before issuance.'),
-    ('test_gitsafe', 'test_selector_inputs_refuse_before_git_spawn'): ('f9ea34d0d1728251da300947a5857d412d390fae06aabd82ec2615a34ee8b691', 'Clean baseline and preissued variants call the shared guard; other variants supply forbidden selectors before lookup.'),
-    ('test_gitsafe', 'test_per_call_selectors_refuse_before_effect_spawn'): ('91b3f072baf6dcaf111c58c71e13e6b59f953f671a966e73a4024352c484ec89', 'Lane and reused-source variants guard clean setup; raw, custody and strict calls reject the per-call selector before lookup.'),
+    ('test_gitsafe', 'test_strict_capture_own_bindings_do_not_admit_injected_locations'): ('78a676899c909bb533795951b9057f16512b4480580a7e7a4a02ed026280326b', 'Only capture issues a clean lane; it calls the shared guard. All other entries inject a forbidden selector before issuance.'),
+    ('test_gitsafe', 'test_selector_inputs_refuse_before_git_spawn'): ('c1b935b06767c6b7b902cc55f5cfdde362c42ef514bc44cd3822bacba9e1054b', 'Clean baseline and preissued variants call the shared guard; other variants supply forbidden selectors before lookup.'),
+    ('test_gitsafe', 'test_per_call_selectors_refuse_before_effect_spawn'): ('b74b29712ca84f4fcb7b15dc0edb895568c4db1a95bef7125751a1aca2213d7a', 'Lane and reused-source variants guard clean setup; raw, custody and strict calls reject the per-call selector before lookup.'),
     ('test_team_git', 'test_ambient_environment_disappearing_during_snapshot_has_a_public_refusal'): ('153ae9da3fbf92ca0a2817d999b8d7c5646dcf41f8d74e1cdb24ee518b364e5d', 'Input snapshot raises before lookup; successful recovery uses the shared optional guard.'),
     ('test_team_git', 'test_ambient_key_diagnostics_canonicalize_and_redact_before_display'): ('5acdfc974780a818fc6a19f5bbfe86fbe4eb13479f80aced9fd03804cae87800', 'Forbidden ambient Git selector refuses before lookup.'),
     ('test_team_git', 'test_ambient_lowercase_key_refuses_with_its_real_spelling'): ('3d4c462a8dc08273121ce4e084b3abc7ea23c57faa7e8916e07e2f05ccb2fe4f', 'Forbidden lowercase selector refuses before lookup; helper guard is deliberately bypassed.'),
@@ -9623,7 +9920,7 @@ _STRICT_SITE_PROOFS = {
     ('test_team_git', 'test_relative_cwd_public_routes_share_the_git_error_hierarchy'): ('94b2cfc21ce24401758b5f55cc874b79a6f8a935d4370a76d3a4d110beac713b', 'Capture guards its valid executable setup; every other route supplies a relative root and refuses before lookup.'),
     ('test_team_git', 'test_runner_ambient_redirect_before_entry_refuses_and_retries'): ('f6d22cbb652d556adfaee52f04a1215b43dd13f29595bd396879cd2cd3e240b1', 'Forbidden environment inputs refuse before lookup; only successful recovery is guarded.'),
     ('test_team_git', 'test_store_entry_environment_bounds_have_public_refusal_and_retry'): ('1383f0c2e836cf9413f249a9919be2876f073813b22ffaac18c5abcede4a136b', 'Oversized inputs refuse before lookup; only bounded successful recovery is guarded.'),
-    ('test_gitsafe', 'test_effect_capture_spawn_golden_and_exactly_one_extra_fd'): ('6199733cdfe02e771bf3632262acffb7d1f3dd51598b1ae2de221f71fc7fa23d', 'Only the ordinary capture variant avoids strict lookup; every other variant calls the shared guard first.'),
+    ('test_gitsafe', 'test_effect_capture_spawn_golden_and_exactly_one_extra_fd'): ('c0605386669ed256cd445537eb25d34ae3e5c585e5034a927677d40cab6d577c', 'Only the ordinary capture variant avoids strict lookup; every other variant calls the shared guard first.'),
 }
 
 

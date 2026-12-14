@@ -137,7 +137,7 @@ def assert_mail_board_usage(captured):
     assert len(captured.out.splitlines()) == 1
     assert json.loads(captured.out) == {
         "status": "refused", "reason": "invalid_arguments", "exit_code": 2,
-        "next_action": "Use aegis team mail or board --help and supply the required options.",
+        "next_action": "Use aegis team --help and supply the required options.",
     }
 
 

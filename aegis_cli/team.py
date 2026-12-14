@@ -16,6 +16,7 @@ import json
 import sys
 import time
 from copy import copy
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -26,7 +27,7 @@ from aegis_cli import team_isolation as isolation_cli
 from aegis_cli import team_qualify as qualify_cli
 from aegis_cli import team_lease_output as lease_output
 from aegis_cli import team_mail as mail_cli, team_board as board_cli
-from aegis_cli.base import AegisCommand, CommandCategory
+from aegis_cli.base import AegisCommand, CommandCategory, ParserActionError
 from aegis_core import gitsafe, team
 from aegis_core.primitives import utc_stamp
 from aegis_core.redaction import redact_command_secrets
@@ -159,7 +160,7 @@ def model_result(arguments, root=None):
         return {"error": "model_io_unavailable"}
 
 
-class ModelArgumentError(ValueError):
+class ModelArgumentError(ParserActionError):
     """Parser signal without the parser's input-reflecting diagnostic."""
 
 
@@ -287,7 +288,7 @@ def _emit(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2))
 
 
-def _view(root: Path, now: int, oid: Optional[str]) -> Optional[Dict[str, Any]]:
+def _view(root: Path, now: Optional[int], oid: Optional[str]) -> Optional[Dict[str, Any]]:
     """The list view (current overlaps included) of the lease blob ``oid``, or None when
     no lane holds it now (released, replaced since, or unreadable)."""
     if oid is not None:
@@ -352,7 +353,7 @@ def _renew(args: argparse.Namespace, root: Path, now: int) -> lease_output.Pendi
 
 
 def _transfer(args: argparse.Namespace, root: Path, now: int) -> int:
-    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role, now=now)
+    change = team.transfer(root, args.lane, args.expect, owner=args.owner, role=args.role)
     return _changed(args, root, now, change)
 
 
@@ -500,10 +501,10 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
         else:
             resolved = team_profile.load(root)
             if noun == "hosts":
-                code = _hosts_result(args, resolved, payload)
+                code = _hosts_result(args, resolved, payload, now)
             elif noun == "doctor":
                 found = team_profile.doctor(resolved, root=root)
-                _doctor_capacity(resolved, found)
+                _doctor_capacity(resolved, found, now)
                 payload.update(found)
                 if found["healthy"]:
                     payload.update(status="done", next_action="Review the resolved profile with aegis team config show --json.")
@@ -524,6 +525,8 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
             else:
                 payload.update(status="done", **resolved,
                                next_action="Run aegis team doctor --json before starting a run.")
+                if "route_policy" in resolved["profile"]["model_settings"]:
+                    payload["effective_overrides"] = _host_capacity(resolved, now).effective_overrides()
     except team_profile.ProfileError as exc:
         payload.update(status="refused", reason=str(exc), layer=exc.layer, file=exc.file,
                        next_action="Correct the indicated file or command-line layer, then retry. Run aegis team config presets --json for preset and host choices; repository policy changes need aegis approve before merge.")
@@ -544,11 +547,15 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
     return code
 
 
-def _doctor_capacity(resolved, found):
-    """Compose health and capacity views without a profile/service cycle."""
+def _host_capacity(resolved, now):
     from aegis_core.team_hosts import HostCapacity
 
-    capacity = {row["host"]: row for row in HostCapacity(resolved).status()}
+    return HostCapacity(resolved, now=datetime.fromtimestamp(now, timezone.utc))
+
+
+def _doctor_capacity(resolved, found, now):
+    """Compose health and capacity views without a profile/service cycle."""
+    capacity = {row["host"]: row for row in _host_capacity(resolved, now).status()}
     found["hosts"] = [{**host, **{key: value for key, value in capacity[host["name"]].items() if key != "host"}}
                       for host in found["hosts"]]
     found["write_scope"] = _capacity_write_scope(found["hosts"])
@@ -559,7 +566,7 @@ def _capacity_write_scope(rows):
                               for scope in decision.get("write_scope", [])))
 
 
-def _hosts_result(args, resolved, payload):
+def _hosts_result(args, resolved, payload, now):
     """Thin host view; all policy and advice live in the shared service."""
     from aegis_core import team_hosts, team_profile
 
@@ -570,7 +577,7 @@ def _hosts_result(args, resolved, payload):
             (verb != "check" and (host is not None or kind is not None))):
         raise team_profile.ProfileError("use hosts status|usage or hosts check HOST KIND", layer="flags",
                                         file="<command-line>", exit_code=2)
-    service = team_hosts.HostCapacity(resolved)
+    service = _host_capacity(resolved, now)
     payload.update(status="done", exit_codes=team_hosts.EXIT_CODES,
                    write_scope=resolved["write_scope"],
                    next_action="Run aegis team hosts status --json to choose a declared host and kind, then aegis team hosts check HOST KIND --json.")
@@ -616,14 +623,19 @@ def _refused(args: argparse.Namespace, root: Path, now: int, exc: team.LeaseRefu
         message = fixed or "refused"
     canonical = sanitize_display(message, max_len=None)
     text = sanitize_display(redact_command_secrets(canonical), max_len=None)
+    expired_transfer = args.team_action == "transfer" and exc.reason == "expired"
+    view_now = None if expired_transfer else now
     try:
-        lease = None if exc.reason == "legacy_paths" else _view(root, now, exc.current)
+        lease = None if exc.reason == "legacy_paths" else _view(root, view_now, exc.current)
     except (gitsafe.GitError, team.TeamUsageError, OSError, ValueError):
-        if args.team_action != "claim":
+        if args.team_action in ("renew", "gc"):
             raise
         lease = None
     if lease and any(char.isspace() for path in lease["paths"] for char in path):
         lease = None
+    if expired_transfer and lease is not None:
+        # Preserve the core's refusal if the clock moved backward after it.
+        lease["expired"] = True
     if args.json:
         payload = _team_payload(args.team_action, root, now, refs=team.LANES_REF, lane=exc.lane)
         payload.update(status="refused", reason=exc.reason, message=text,
@@ -912,6 +924,10 @@ class TeamCommand(AegisCommand):
                                description="Read capacity advice: status | usage | check HOST KIND. "
                                "KIND: writer, review, extra-review, doc, research, a declared role or lens. "
                                "check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. "
+                               "With route policy, check and status show live preferences with source and UTC epoch expiry, "
+                               "and headroom in percentage points to the role threshold or credits left. "
+                               "Unknown headroom is null. Config show lists live preferences without reading usage. "
+                               "A live preference can apply without usage evidence. Pins and measured holds still apply. "
                                "Real usage readers are adapter extension points; credentials are never read.")
         hosts.add_argument("hosts_action", nargs="?", metavar="VERB", help="status, check or usage")
         hosts.add_argument("host", nargs="?", metavar="HOST", help="Declared host alias (see status --json)")

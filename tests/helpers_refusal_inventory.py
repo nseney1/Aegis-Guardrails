@@ -52,6 +52,7 @@ Obfuscated namespace mutation remains outside the honest-source threat model.
 """
 import ast
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -3352,18 +3353,30 @@ class _CallableAliases:
         _CallableModel.unsupported(node)
 
 
-def _callable_sources(adapter, codec):
-    sources = {key: (_REPO / path).read_text(encoding="utf-8")
-               for key, (path, _module) in _CallableModel.MODULES.items()}
-    if adapter is not None:
-        if isinstance(adapter, dict):
-            sources.update((_CallableModel.module(name) or name, text) for name, text in adapter.items())
+def _normalize_source_keys(sources):
+    return {_CallableModel.module(name) or name: text for name, text in sources.items()}
+
+
+def _adapter_sources(sources):
+    if sources is None:
+        return {}
+    if isinstance(sources, Mapping):
+        return _normalize_source_keys(sources)
+    names = ("records", "guidance")
+    return {names[index] if index < len(names) else "source_" + str(index): text
+            for index, text in enumerate(sources)}
+
+
+def _callable_sources(bundle, keys):
+    bundle = _normalize_source_keys(bundle)
+    sources = {}
+    for key in keys:
+        if key in bundle:
+            sources[key] = bundle[key]
         else:
-            sources.update((name, source) for name, source in
-                           (("records" if index == 0 else "guidance" if index == 1 else "source_" + str(index), source)
-                            for index, source in enumerate(adapter)))
-    if codec is not None:
-        sources.update(codec)
+            path, _module = _CallableModel.MODULES[key]
+            sources[key] = (_REPO / path).read_text(encoding="utf-8")
+    sources.update(bundle)
     return sources
 
 
@@ -3381,11 +3394,11 @@ def codec_refusal_pairs(local_functions, local_edges, roots, sources=None, trace
                     "store": "aegis_core.message_codec_store", "views": "aegis_core.message_codec_views"}
     if model is not None:
         sources = model.sources
-    if model is not None:
         module_names = {key: module for key, (_path, module) in _CallableModel.MODULES.items()}
-    if sources is None:
-        sources = {name: (_REPO / "aegis_core" / (module.rsplit(".", 1)[-1] + ".py")).read_text(encoding="utf-8")
-                   for name, module in module_names.items()}
+    elif sources is None:
+        sources = _callable_sources({}, module_names)
+    else:
+        sources = _normalize_source_keys(sources)
     functions, imports, constants, patterns, external_names, modules = {}, {}, {}, {}, {}, {}
     for namespace, source in sources.items():
         tree = model.trees[namespace] if model is not None else ast.parse(source)
@@ -4347,15 +4360,17 @@ def reachable_refusal_pairs(*, sources=None, codec_sources=None, codec_trace=Non
     messages() calls and the binding check through _checked. A handler that
     replaces an empty E_LIMIT keeps the replacement detail only. On the real
     tree each concrete row and explicit pin requires an exact table entry.
+    Supplied text, including empty text, takes precedence over repository files.
     """
-    # Enforce only the production tree. Codec probes and a _REPO stand-in still
-    # read adapter text, and their planted details are not production emissions.
+    # Enforce only the production tree. Supplied text and a _REPO stand-in
+    # may contain planted details that are not production emissions.
     real_tree = sources is None and codec_sources is None and _REPO == _PRODUCTION_REPO
     started = monotonic()
-    if sources is None:
-        sources = [(_REPO / "tools" / (name + ".py")).read_text(encoding="utf-8")
-                   for name in ("hierarchy_mailbox_records", "hierarchy_mailbox_records_guidance")]
-    model = _CallableModel(_callable_sources(sources, codec_sources))
+    adapters = _adapter_sources(sources)
+    bundle = dict(adapters)
+    if codec_sources is not None:
+        bundle.update(_normalize_source_keys(dict(codec_sources)))
+    model = _CallableModel(_callable_sources(bundle, _CallableModel.MODULES))
     if model.widened:
         result = _widened_refusal_inventory(model, callback_trace, analysis_stats)
         if analysis_stats is not None:
@@ -4368,11 +4383,7 @@ def reachable_refusal_pairs(*, sources=None, codec_sources=None, codec_trace=Non
         if analysis_stats is not None:
             analysis_stats["runtime_seconds"] = monotonic() - started
         return _finish_inventory(result, real_tree)
-    names = ("hierarchy_mailbox_records", "hierarchy_mailbox_records_guidance")
-    named_sources = (sources.items() if isinstance(sources, dict) else
-                     ((names[index] if index < len(names) else "source_" + str(index), source)
-                      for index, source in enumerate(sources)))
-    modules = {name: model.trees[_CallableModel.module(name) or name] for name, source in named_sources}
+    modules = {key: model.trees[key] for key in dict.fromkeys((*adapters, "records", "guidance"))}
     tree = ast.Module(body=[node for module in modules.values() for node in module.body], type_ignores=[])
     parents = {}
     for node in ast.walk(tree):

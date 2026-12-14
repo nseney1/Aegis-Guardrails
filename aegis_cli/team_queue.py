@@ -4,21 +4,25 @@ from __future__ import annotations
 import argparse
 from functools import partial
 import json
+from shlex import quote
 
+from aegis_cli.base import ParserActionError
 from aegis_core import team
+from aegis_core.guidance_projection import project_display_text
 
 EXIT_OK = 0
 EXIT_USAGE = 2
 _ARGUMENT_NAMES = frozenset(("ITEM", "--item", "--expect", "--lane", "--branch",
                              "--capability", "--ttl", "--reason", "--workspace", "--view"))
 _VERBS = ("add", "list", "claim", "release", "unclaim", "done", "audit", "compact")
+_RETURN_TO_WORKSPACE = "Return to the original workspace and repeat the claim after the covering leases clear."
 
 
 def _emit(payload):
     print(json.dumps(payload, indent=2))
 
 
-class QueueArgumentError(ValueError):
+class QueueArgumentError(ParserActionError):
     """Parser signal that never retains untrusted diagnostic text."""
 
     def __init__(self, category=None, names=(), verb=None):
@@ -106,6 +110,33 @@ class QueueErrorPolicy:
         return self.fallback.workspace_error(args, error)
 
 
+def _retry_text_unchanged(value):
+    return value.isprintable() and project_display_text(value, max_len=None) == value
+
+
+def _claim_retry_action(root, args, limit):
+    """Show the exact validated invocation only if every field and the command fit safely."""
+    fields = [("aegis --workspace ", str(root)), (" team queue claim ", args.item_id),
+              (" --expect ", args.expect), (" --lane ", args.lane)]
+    fields.extend((" --capability ", value) for value in args.capabilities or ())
+    if args.branch is not None:
+        flag = "--branch=" if args.branch.startswith("-") else "--branch "
+        fields.append((" " + flag, args.branch))
+    fields.append((" --ttl ", str(args.ttl)))
+    parts = []
+    for prefix, value in fields:
+        limit -= len(prefix)
+        if len(value) > limit or not _retry_text_unchanged(value):
+            return _RETURN_TO_WORKSPACE
+        quoted = quote(value)
+        limit -= len(quoted)
+        if limit < 0:
+            return _RETURN_TO_WORKSPACE
+        parts.extend((prefix, quoted))
+    command = "".join(parts)
+    return command if _retry_text_unchanged(command) else _RETURN_TO_WORKSPACE
+
+
 def run_queue(args):
     """Thin adapter: core owns item parsing, scheduling, storage and refusals."""
     from aegis_core import team_queue
@@ -125,6 +156,8 @@ def run_queue(args):
     elif verb == "claim":
         result = team_queue.claim(root, args.item_id, expect=args.expect, lane=args.lane,
                                   capabilities=args.capabilities or [], ttl_s=args.ttl, branch=args.branch)
+        if result.get("reason") == "lease_overlap_wait":
+            result["next_action"] = _claim_retry_action(root, args, team_queue.MAX_TEXT)
     elif verb in ("release", "done"):
         result = getattr(team_queue, verb)(root, args.item_id, expect=args.expect, lane=args.lane)
     elif verb == "unclaim":
