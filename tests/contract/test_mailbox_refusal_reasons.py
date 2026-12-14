@@ -205,7 +205,7 @@ OTHER_REVIEWED_HANDLERS = {
     ),
     REFUSALS: ("_refusal_values",),
     "aegis_core/team_native_bridge.py": (
-        "ProcessBridge._call", "ProcessBridge._existing_evidence", "_anchor", "_boundary", "_directory_check",
+        "ProcessBridge._execute", "ProcessBridge._existing_evidence", "_anchor", "_boundary", "_directory_check",
         "_evidence_child",
     ),
     "aegis_core/team_native_rollout.py": ("_boundary.call", "_embedded_json", "rollout_records"),
