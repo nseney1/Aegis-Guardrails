@@ -1,5 +1,5 @@
 """Public MC-1 contracts: hostile inputs first, then lossless views and storage."""
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import copy
 import hashlib
 import json
@@ -6691,6 +6691,50 @@ def test_stored_view_revalidates_option_values_before_lookup(tmp_path, key, bad,
         with _counting(_LOOKUP, _STORE_READ, _STORE_VERIFIED) as calls:
             assert_error(code, lambda: codec.read_stored_view(store, rid, prepared), message)
         assert not any(calls.values())
+
+
+def test_stored_view_uses_options_snapshotted_before_lookup(tmp_path):
+    with closing(make_store(tmp_path)) as store:
+        value, rid = stored_log(store, with_child=True)
+        options = {"selectors": ["rows.0"], "spans": [0], "expand": ["child"]}
+        expected = codec.read_view(value, store=store, **options)
+        prepared = codec.preflight_read(**options)
+        prepared.planned.clear()
+        prepared.planned[("fields", "absent")] = "absent"
+        entered, resume = threading.Event(), threading.Event()
+
+        def pause_at_lookup(frame, event, _arg):
+            if event == "call" and frame.f_code is _STORE_READ and frame.f_locals["reference"] == rid:
+                entered.set()
+                assert resume.wait(5), "read was not released"
+
+        def render():
+            previous = sys.getprofile()
+            sys.setprofile(pause_at_lookup)
+            try:
+                return codec.read_stored_view(store, rid, prepared)
+            finally:
+                sys.setprofile(previous)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(render)
+            try:
+                assert entered.wait(5), "stored view did not reach lookup"
+                prepared.options["selectors"][:] = ["body"]
+                prepared.options["spans"].clear()
+                prepared.options["expand"].clear()
+            finally:
+                resume.set()
+            assert result.result(timeout=5) == expected
+
+        prepared.options["selectors"].append("body")
+        forged = tuple.__new__(type(prepared), ())
+        with _counting(_LOOKUP) as seen:
+            assert_error("E_SELECTOR", lambda: codec.read_stored_view(store, rid, prepared))
+            assert_error("E_SELECTOR", lambda: codec.read_stored_view(store, rid, forged), "unknown option")
+        assert seen[_LOOKUP] == []
+        prepared.options["selectors"].pop()
+        assert codec.read_stored_view(store, rid, prepared) == codec.read_view(value, selectors=["body"])
 
 
 def test_preflight_outline_only_tolerates_missing_option_and_requires_true():
