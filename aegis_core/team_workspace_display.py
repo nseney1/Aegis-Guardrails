@@ -11,6 +11,7 @@ import re
 import json
 from statistics import median
 
+from aegis_core.redaction_patterns import CREDENTIAL_RULES, CredentialFamily, display_credential_pattern
 from aegis_core.team_mailbox_primitives import MailboxRefusal, MAX_RECORDS, bounded_tree, strings, parse_time
 
 
@@ -32,58 +33,36 @@ MAX_DISPLAY = 256
 _DISPLAY_ALLOWLIST = re.compile(r"[A-Za-z0-9/._:*?\[\]{},!-]*", re.ASCII)
 _DISPLAY_HASH_CHUNK = 4096
 
-# Local stdlib-only copy of aegis_core.redaction's credential grammar.
-# The public-refusal corpus pins parity; keep token bounds and case sensitivity.
-_NB = r"(?<![A-Za-z0-9])"
-_PEM_HEAD = r"-----BEGIN (?P<pem_label>(?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?)-----"
-_PEM_TAIL = r"-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----"
-_KEYS = ("(?:password|passwd|pwd|secret|token|api_?key|access_?key|private_?key|client_?secret|credential|"
-         "authorization|auth(?![A-Za-z]))")
-_SCHEMES = "(?:basic|digest|token|negotiate)"
-# Built by concatenation, never as an rf-string: f-string formatting turns a {4,} quantifier
-# into the tuple "(4,)". Token quantifiers are bounded; PEM consumes once to its END or EOF.
-_SECRET_REDACTIONS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
-    (re.compile(pattern), hook, text) for pattern, hook, text in (
-        # Only the BEGIN label's own END closes a key; otherwise the suffix stays untrusted. EOF matches,
-        # so repeated BEGIN markers cannot retry scans over the same unterminated body.
-        (_PEM_HEAD + r"[\s\S]*?(?:-----END (?P=pem_label)-----|\Z)", "[REDACTED_PEM]", "[REDACTED_PEM]"),
-        # The scheme is optional because Tier A blocks a bare "://user:<password>@host" too.
-        ("(?i)((?:" + _NB + "[a-z][a-z0-9+.-]{0,31})?://[^\\s:/@]{1,128}:)[^\\s@/]{1,512}@", r"\1[REDACTED]@",
-         r"\1[REDACTED]@"),
-        (_NB + r"eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{4,1024}\.[A-Za-z0-9_-]{4,512}", "[REDACTED_JWT]",
-         "[REDACTED_JWT]"),
-        (_NB + "AKIA[0-9A-Z]{16}", "AKIA_REDACTED", "[REDACTED_AWS]"),
-        (_NB + "ASIA[0-9A-Z]{16}", "ASIA_REDACTED", "[REDACTED_AWS]"),
-        (_NB + "(?:AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}", "[REDACTED_AWS]", "[REDACTED_AWS]"),
-        (_NB + "ghp_[A-Za-z0-9]{20,255}", "ghp_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "gh[ousr]_[A-Za-z0-9]{20,255}", "gh_token_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "github_pat_[A-Za-z0-9_]{20,255}", "github_pat_REDACTED", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "glpat-[A-Za-z0-9_-]{16,255}", "[REDACTED_VCS_TOKEN]", "[REDACTED_VCS_TOKEN]"),
-        (_NB + "(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,99}", "[REDACTED_API_KEY]", "[REDACTED_API_KEY]"),
-        (_NB + "sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,255}", "sk-REDACTED", "[REDACTED_API_KEY]"),
-        (_NB + "AIza[A-Za-z0-9_-]{25,255}", "AIzaSy_REDACTED", "[REDACTED_TOKEN]"),
-        (_NB + "(?:xox[abprs]-[A-Za-z0-9-]{10,255}|npm_[A-Za-z0-9]{20,255}|pypi-[A-Za-z0-9_-]{20,255})",
-         "[REDACTED_TOKEN]", "[REDACTED_TOKEN]"),
-        ("(?i)" + _NB + r"Bearer\s{1,8}[A-Za-z0-9._~+/=-]{16,1024}", "Bearer REDACTED", "Bearer [REDACTED]"),
-        # key=value and key: value; an Authorization scheme word is kept and its credential goes.
-        ("(?i)(" + _NB + "[A-Za-z0-9_]{0,32}" + _KEYS + "[A-Za-z0-9_]{0,32}[\"']?\\s{0,8}(?:=|:)\\s{0,8}[\"']?"
-         "(?:" + _SCHEMES + "\\s{1,8})?)(?!" + _SCHEMES + "\\b)([^\\s\"',;]{4,512})", r"\1REDACTED", r"\1[REDACTED]"),
-        # "the password is hunter2": the narrow keys only, so "the auth is broken" stays.
-        ("(?i)(" + _NB + "(?:password|passwd|pwd|secret|token|api key|private key)\\s{1,8}is\\s{1,8}[\"']?)"
-         "([^\\s\"',;]{6,512})", r"\1REDACTED", r"\1[REDACTED]"),
-    ))
+
+def _build_credential_dispatch(rules, groups):
+    routes = {}
+    for group, families in groups.items():
+        for family in families:
+            if family in routes:
+                raise ValueError("duplicate_credential_handler")
+            routes[family] = group
+    if routes.keys() != set(CredentialFamily):
+        raise ValueError("unhandled_credential_family")
+
+    detectors = {group: [] for group in groups}
+    for family, pattern, _, _ in rules:
+        detectors[routes[family]].append(display_credential_pattern(pattern))
+    return {group: tuple(patterns) for group, patterns in detectors.items()}
+
+
+_DISPLAY_CREDENTIALS = _build_credential_dispatch(CREDENTIAL_RULES, {
+    "token": (CredentialFamily.TOKEN,),
+    "assignment": (CredentialFamily.ASSIGNMENT,),
+    "url": (CredentialFamily.URL_USERINFO,),
+    "space": (CredentialFamily.PEM, CredentialFamily.BEARER, CredentialFamily.PROSE),
+})
+# Bare authentication schemes are screened only in display.
 _AUTH_SCHEME = re.compile(
     r"(?i)(Bearer|Basic|Digest|Token|Negotiate)(\s{1,8})[A-Za-z0-9._~+/=-]{4,512}")
-# Keep the addendum's adjacency-safe forms as detectors, never substitutions.
-# A search already tries every starting offset, so the optional key prefix can
-# always be empty. Removing it preserves match/no-match without retrying the key
-# alternation at each of up to 33 prefix lengths for every clean-path character.
-_DISPLAY_CREDENTIALS = tuple(re.compile(pattern.pattern.replace(_NB + "[A-Za-z0-9_]{0,32}", "").replace(_NB, ""))
-                             for pattern, _, _ in _SECRET_REDACTIONS) + (_AUTH_SCHEME,)
-_TOKEN_CREDENTIALS = _DISPLAY_CREDENTIALS[2:14]
-_ASSIGNMENT_CREDENTIAL = _DISPLAY_CREDENTIALS[15]
-_URL_CREDENTIAL = _DISPLAY_CREDENTIALS[1]
-_SPACE_CREDENTIALS = tuple(_DISPLAY_CREDENTIALS[index] for index in (0, 14, 16, 17))
+_TOKEN_CREDENTIALS = _DISPLAY_CREDENTIALS["token"]
+_ASSIGNMENT_CREDENTIALS = _DISPLAY_CREDENTIALS["assignment"]
+_URL_CREDENTIALS = _DISPLAY_CREDENTIALS["url"]
+_SPACE_CREDENTIALS = (*_DISPLAY_CREDENTIALS["space"], _AUTH_SCHEME)
 _WHITESPACE = re.compile(r"\s")
 
 
@@ -97,9 +76,9 @@ def _credential_match(value):
     """
     if any(pattern.search(value) for pattern in _TOKEN_CREDENTIALS):
         return True
-    if (":" in value or "=" in value) and _ASSIGNMENT_CREDENTIAL.search(value):
+    if (":" in value or "=" in value) and any(pattern.search(value) for pattern in _ASSIGNMENT_CREDENTIALS):
         return True
-    if "@" in value and _URL_CREDENTIAL.search(value):
+    if "@" in value and any(pattern.search(value) for pattern in _URL_CREDENTIALS):
         return True
     return bool(_WHITESPACE.search(value) and any(pattern.search(value) for pattern in _SPACE_CREDENTIALS))
 

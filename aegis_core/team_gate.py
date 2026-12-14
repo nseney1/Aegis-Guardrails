@@ -23,7 +23,7 @@ __all__ = [
     "MAX_REVIEWS", "MAX_SHARDS", "MAX_STRING", "NEXT_ACTIONS", "RECEIPT_SCHEMAS",
     "REFUSALS", "RESULT_SCHEMA", "decide_reuse", "decide_reuse_files", "descriptor_supported",
     "evidence_digest", "format_gate_label", "junit_counts", "load_receipt", "parse_json", "validate_command",
-    "validate_gate_config",
+    "validate_gate_config", "validate_review_policy", "withdrawal_review",
 ]
 
 GATE_SCHEMA = "aegis.team.gate.reuse/v1"
@@ -778,17 +778,22 @@ def _attempt_order(entries, code):
         _require(left[0] == right[0] or left[1] <= right[1], code)
     return attempts
 
-def _parse_review_policy(policy: object):
+def validate_review_policy(policy, *, writer_families=(), security_family=None):
+    """Validate the review policy and its independently resolved family constraints."""
+    _require(type(writer_families) in (list, tuple) and len(writer_families) <= MAX_ITEMS, "invalid_review")
+    writers = tuple(_single_line(value, "invalid_review", max_len=64) for value in writer_families)
+    pin = None if security_family is None else _single_line(security_family, "invalid_review", max_len=64)
     if policy is None:
-        return None, _BUILTIN_VOTING_ROLES
+        return None, _BUILTIN_VOTING_ROLES, False, writers, pin
     _check_value_bounds(policy, default_code="invalid_review")
-    _require(type(policy) is dict, "invalid_review")
-    _require(policy.keys() <= {"require_cross_family", "cap", "mode", "extra_lens_blocks_on", "lenses"}, "invalid_review")
-    _require(type(policy.get("require_cross_family", False)) is bool, "invalid_review")
-    cap = policy.get("cap")
-    _require(cap is None or (type(cap) is int and 1 <= cap <= 1000000), "invalid_review")
-    _require(policy.get("mode", "full") in ("full", "delta"), "invalid_review")
-    _require(policy.get("extra_lens_blocks_on", "confirmed") == "confirmed", "invalid_review")
+    _require(type(policy) is dict and policy.keys() <= {"require_cross_family", "cap", "mode", "extra_lens_blocks_on",
+             "lenses", "vote_deadline_s", "recurrence_threshold"}, "invalid_review")
+    cross_family = policy.get("require_cross_family", False)
+    _require(type(cross_family) is bool and policy.get("mode", "full") in ("full", "delta")
+             and policy.get("extra_lens_blocks_on", "confirmed") == "confirmed", "invalid_review")
+    for key, limit in (("cap", 1000000), ("vote_deadline_s", 86400), ("recurrence_threshold", 100)):
+        value = policy.get(key, 1)
+        _require((key == "cap" and value is None) or (type(value) is int and 1 <= value <= limit), "invalid_review")
     lens_names, required_voting = set(), set(_BUILTIN_VOTING_ROLES)
     lenses = policy.get("lenses", ())
     _require(type(lenses) in (list, tuple) and len(lenses) <= MAX_REVIEWS, "invalid_review")
@@ -802,7 +807,7 @@ def _parse_review_policy(policy: object):
         lens_names.add(name)
         if item["voting"]:
             required_voting.add(name)
-    return lens_names, required_voting
+    return lens_names, required_voting, cross_family, writers, pin
 
 def _review_groups(reviews, evidence, lenses, required):
     code = "invalid_review"
@@ -844,11 +849,10 @@ def _review_verdict(row, data, voting):
     _require(type(state) is str and state in _STATES, "invalid_review")
     return verdict if state == "completed" and row.get("verified") is True else "unavailable"
 
-def _evaluate_reviews(reviews, evidence, policy, tree):
-    lenses, required, cross_family, author, security_pin = policy
+def _evaluate_reviews(reviews, evidence, policy, tree, *, withdrawal=False):
+    lenses, required, cross_family, writers, security_pin = policy
     unavailable, accepted, blocked = [], set(), False
-    groups = _review_groups(reviews, evidence, lenses, required)
-    for (review_tree, role), votes in sorted(groups.items()):
+    for (review_tree, role), votes in sorted(_review_groups(reviews, evidence, lenses, required).items()):
         records = votes.values()
         ordinals = _attempt_order([(attempt, finish) for attempt, finish, _family, _vote in records], "invalid_review")
         if review_tree != tree:
@@ -857,20 +861,26 @@ def _evaluate_reviews(reviews, evidence, policy, tree):
         current = [(row[2], row[3]) for order, row in zip(ordinals, records) if order == latest]
         if role in required:
             pin = security_pin if role == "reviewer.security" else None
-            blocked |= any(verdict in ("reject", "confirmed") for _, verdict in current)
+            blocked |= any(verdict == "reject" or (not withdrawal and verdict == "confirmed") for _, verdict in current)
             if all(verdict == "accept" and (family == pin if pin is not None else
-                   not cross_family or (author is not None and family != author)) for family, verdict in current):
+                   not cross_family or (writers and family not in writers)) for family, verdict in current):
                 accepted.add(role)
         else:
             # Only a strictly later decisive verdict can clear a confirmed block.
             decisive = [(order, row[3] == "confirmed") for order, row in zip(ordinals, records)
                         if row[3] in ("confirmed", "accept", "reject")]
-            blocked |= bool(decisive) and max(decisive)[1]
+            blocked |= not withdrawal and bool(decisive) and max(decisive)[1]
             if any(verdict in ("unavailable", "skipped") for _, verdict in current):
                 unavailable.append(_label(role, "invalid_review", 64))
-    if blocked or (any(item is not None for item in (lenses, reviews, evidence, security_pin)) and required - accepted):
+    if blocked or ((withdrawal or any(x is not None for x in (lenses, reviews, evidence, security_pin))) and required - accepted):
         return ("review_blocked" if blocked else "review_unavailable"), []
     return "ok", unavailable
+
+def withdrawal_review(tree, policy, reviews, evidence, *, writer_families=(), security_family=None):
+    """Read only current, verified requests for changes from voting reviews."""
+    _require(type(tree) is str and _OID.fullmatch(tree) is not None, "invalid_review")
+    rules = validate_review_policy(policy, writer_families=writer_families, security_family=security_family)
+    return _evaluate_reviews(reviews, evidence, rules, tree, withdrawal=True)[0]
 
 def _choose_receipt(current, root):
     evaluated = [_outcome(record, root) for record in current]
@@ -913,13 +923,11 @@ def _request(items, tree, command, gate, required_shards, review_policy, author_
         _require(type(tree) is str and _OID.fullmatch(tree) is not None, "invalid_tree")
         command = validate_command(command)
         gate = _effective_gate(_parse_gate_spec(gate), required_shards, "invalid_shards")
-        lenses, required = _parse_review_policy(review_policy)
-        cross_family = review_policy is not None and review_policy.get("require_cross_family", False)
-        author, pin = (None if family is None else _single_line(family, "invalid_review", max_len=64)
-                       for family in (author_family, security_family))
+        writers = () if author_family is None else (author_family,)
+        policy = validate_review_policy(review_policy, writer_families=writers, security_family=security_family)
     except GateRefusal as error:
         raise GateRefusal(error.code, usage=True) from None
-    return tree, command, gate, (lenses, required, cross_family, author, pin)
+    return tree, command, gate, policy
 
 def _recovery_action(states, action):
     guard = "Verify owner attempt state before launching any gate run." if states is None else ""

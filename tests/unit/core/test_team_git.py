@@ -4899,6 +4899,45 @@ def test_public_refusal_golden_bytes(repo, entry, code, case):
     assert shared_bytes(repo) == before
 
 
+def test_read_blob_native_tree_paths_refuse_and_retry(repo):
+    context = new_store(repo)
+    leaf = b"a" * 4094
+    path = "r/" + leaf.decode("ascii")
+    content = b"boundary blob"
+    blob = git(repo, "hash-object", "-w", "--stdin", data=content).strip()
+    subtree = git(repo, "mktree", "-z", data=b"100644 blob " + blob + b"\t" + leaf + b"\0").strip()
+    tree = git(repo, "mktree", "-z", data=b"040000 tree " + subtree + b"\tr\0").decode().strip()
+
+    malformed = ("", "/r", "r/", "r//file", "r/./file", "r/../file", "r/.git/file",
+                 "r/nul\0byte", "r/\ud800", path + "b")
+    if sys.getfilesystemencoding() == "utf-8":
+        malformed += ("r/" + "é" * 2047 + "b",)
+
+    before = shared_bytes(repo)
+    with context as store:
+        def refuse(value, code):
+            with pytest.raises(tg.GitRefusal) as caught:
+                store.read_blob(tree, value)
+            assert (caught.value.code, str(caught.value), caught.value.next_action) == (
+                code, "Lane Git operation refused: " + code, None)
+
+        barrier = Barrier(2)
+
+        def refuse_paths():
+            barrier.wait(timeout=5)
+            for value in malformed:
+                refuse(value, "unsafe_path")
+            refuse("r/missing", "path_missing")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            rejected = pool.submit(refuse_paths)
+            barrier.wait(timeout=5)
+            assert store.read_blob(tree, path) == content
+            rejected.result(timeout=15)
+        assert store.read_blob(tree, path) == content
+    assert shared_bytes(repo) == before
+
+
 @pytest.mark.parametrize("attack", ["bom-rewrite", "rewrite", "directory-swap", "ancestor-transient"])
 def test_snapshot_attribute_context_matches_captured_bytes_or_refuses(repo, tmp_path, monkeypatch, attack):
     context = make_store(repo)

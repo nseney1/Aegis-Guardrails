@@ -2655,6 +2655,15 @@ def test_round_1c_registry_path_platform_grammar(value):
     _assert_landing_path_case("registry", value, os.name != "nt")
 
 
+def test_landing_registry_refuses_malformed_paths_and_retries_at_byte_limit():
+    boundary = "r/" + "a" * 4094
+    _assert_landing_path_case("registry", boundary, True)
+    for value in ("r//file", "r/./file", "r/.git/file", "r/nul\0byte", "r/\ud800",
+                  "r/name..part", "r/a\nb", "C:rows", "r/" + "é" * 2047 + "b"):
+        _assert_landing_path_case("registry", value, False)
+    _assert_landing_path_case("registry", boundary, True)
+
+
 def test_round_1c_required_legs_follow_the_profile_bound():
     from aegis_core.team_qualify import qualification_ref
 
