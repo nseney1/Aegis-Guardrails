@@ -18,6 +18,7 @@ from conftest import symlink_or_skip
 from aegis_core import team_board as core
 from aegis_core import team_mailbox_store as storage
 from aegis_core.team_mailbox_primitives import BusyError, LockReleaseWarning, MailboxRefusal, RoleTables
+from aegis_core.team_mailbox_refusals import MailboxReasonError, render_mailbox_refusal
 from aegis_core.workspace.layout import UserLayout
 from tools import hierarchy_board as legacy
 
@@ -1567,6 +1568,70 @@ def test_ambiguous_legacy_cursor_refuses_under_exclusion_until_owner_repair(tmp_
         board.move_position(*first, sent["seq"])
         assert board.position(*first) == sent["seq"]
         assert board.position(*second) == 0
+
+
+@pytest.mark.parametrize("reason", ["unsafe_path", "exists"])
+def test_cursor_migration_repair_advice(tmp_path, reason):
+    advice = {
+        "unsafe_path": (
+            "Ambiguous legacy cursor. The owner must identify the pair from trusted evidence before moving it."
+        ),
+        "exists": (
+            "Two cursor files exist for one pair. The owner must reconcile their progress and keep one canonical file."
+        ),
+    }
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board, storage.Store(root) as peer:
+        if reason == "unsafe_path":
+            endpoint, channel = "a/lane/x---y", "z"
+            board.configure("channel", {**CHANNEL, "channel": channel, "orchestrator": endpoint})
+        else:
+            endpoint, channel = "a/lane/one", "alpha"
+        pair = endpoint, channel
+        sent = board.publish(endpoint, post(channel=channel))
+        target = board.position_path(*pair)
+        if reason == "exists":
+            board.move_position(*pair, sent["seq"])
+        source = seed_legacy_cursor(root, pair, sent["seq"] if reason == "unsafe_path" else 0)
+        before = snapshot(root)
+
+        WaitClock().inject(board)
+        with peer.lock(root), refused("busy"):
+            board.position(*pair)
+        assert snapshot(root) == before
+
+        args = {"channel": channel}
+        for read in (
+            lambda: board.position(*pair),
+            lambda: board.read_channel(endpoint, args, legacy.cli_line),
+            lambda: board.call(endpoint, "board_read_channel", args, legacy.cli_line),
+        ):
+            with refused(reason) as caught:
+                read()
+            error = caught.value
+            assert render_mailbox_refusal(error) == {
+                "status": "refused", "reason": reason, "code": 1, "next_action": advice[reason],
+            }
+            other_action = advice["exists" if reason == "unsafe_path" else "unsafe_path"]
+            for action in (source.name, other_action):
+                error.next_action = action
+                with pytest.raises(MailboxReasonError,
+                                   match="^mailbox refusal advice does not match reason: " + reason + "$"):
+                    render_mailbox_refusal(error)
+
+        with pytest.raises(ValueError) as caught:
+            legacy.Board(root).position(*pair)
+        assert str(caught.value) == advice[reason]
+        assert snapshot(root) == before
+
+        if reason == "unsafe_path":
+            source.rename(target)
+        else:
+            source.unlink()
+        assert board.position(*pair) == sent["seq"]
+        page, moved = board.call(endpoint, "board_read_channel", args, legacy.cli_line)
+        assert page["posts"] == []
+        assert moved is None
 
 
 @pytest.mark.parametrize("damage,reason", [

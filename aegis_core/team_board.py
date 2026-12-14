@@ -26,6 +26,7 @@ from aegis_core.team_mailbox_primitives import (
     SHA256, GIT_ID, SLUG, bounded_tree, encoded, fields, integer, matching,
     parse_time, require, safe_path, strict_json, text, validation,
 )
+from aegis_core.team_mailbox_refusals import cursor_repair_refusal
 from aegis_core.team_mailbox_store import Store
 
 __all__ = ["Board", "initialize", "MailboxRefusal", "BusyError", "digest_text"]
@@ -621,8 +622,10 @@ class Board:
             has_current = _cursor_file_present(parent, path.name)
             if legacy is not None and _cursor_file_present(parent, legacy.name):
                 require("\\" not in legacy.name, reason="unsafe_path")
-                require(self._unambiguous_legacy_position(legacy), reason="unsafe_path")
-                require(not has_current, reason="exists")
+                if not self._unambiguous_legacy_position(legacy):
+                    raise cursor_repair_refusal("unsafe_path")
+                if has_current:
+                    raise cursor_repair_refusal("exists")
                 seq = self._read_position(state, channel, legacy, parent)
             else:
                 legacy = None
