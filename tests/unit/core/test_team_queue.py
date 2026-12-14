@@ -1389,6 +1389,113 @@ def claim(root, revision, identifier="ONE", lane="alpha", now=101, ttl_s=10, bra
                        capabilities=["core"], ttl_s=ttl_s, now=now, branch=branch)
 
 
+def route_decision(attempt="queue-17"):
+    return {"attempt": attempt, "session": "writer-17", "role": "writer", "decision": "stopped",
+            "reservation": None, "stop": {"type": "provider-policy", "disposition": "await-owner"},
+            "proposal": None, "configured_weight": "unknown", "measurement": "unknown", "execution": "unknown"}
+
+
+def test_queue_route_publication_keeps_first_typed_stop(make_store, monkeypatch):
+    root = make_store
+    revision = claim(root, add(root))["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    first = route_decision()
+    publish = queue.atomic_write_bytes
+    writes = []
+
+    def record(*args, **kwargs):
+        writes.append(args[0])
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "atomic_write_bytes", record)
+    lookup = dict(expect=revision, attempt=first["attempt"])
+    assert queue.route(root, "ONE", **lookup, now=102)["route"] is None
+    assert queue.route(root, "ONE", **lookup, now=102, decision=first)["route"] == first
+    committed = state.read_bytes()
+    assert queue.route(root, "ONE", **lookup, now=103, decision=first)["route"] == first
+    conflict = {**first, "decision": "hold", "stop": None, "reservation": "reserved"}
+    refused = queue.route(root, "ONE", **lookup, now=104, decision=conflict)
+    assert refused["reason"] == "route_decision_conflict"
+    assert queue.route(root, "ONE", **lookup, now=112)["route"] == first
+    assert queue.route(root, "ONE", **lookup, now=112, decision=first)["route"] == first
+    assert state.read_bytes() == committed
+    assert writes == [state]
+    assert queue.list(root, now=105)["items"][0]["revision"] == revision
+
+
+def test_queue_route_concurrent_publications_have_one_winner(make_store):
+    root = make_store
+    revision = claim(root, add(root))["item"]["revision"]
+    first = route_decision()
+    other = {**first, "session": "writer-42"}
+    start = threading.Barrier(2)
+
+    def publish(decision):
+        start.wait(timeout=5)
+        return queue.route(root, "ONE", expect=revision, attempt=first["attempt"], now=102, decision=decision)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(publish, decision) for decision in (first, other)]
+        outcomes = [future.result(timeout=10) for future in futures]
+    [winner] = [result["route"] for result in outcomes if not result["refused"]]
+    assert winner in (first, other)
+    assert [result["reason"] for result in outcomes if result["refused"]] == ["route_decision_conflict"]
+    assert queue.route(root, "ONE", expect=revision, attempt=first["attempt"], now=103)["route"] == winner
+
+
+def test_queue_route_failed_publication_can_retry_and_reclaims_retire_routes(make_store, monkeypatch):
+    from aegis_core import team_hosts, team_profile
+    from tests.unit.core.test_team_hosts import queued_route_fixture
+
+    root = make_store
+    revision = claim(root, add(root))["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    original = state.read_bytes()
+    first = route_decision()
+    lookup = dict(expect=revision, attempt=first["attempt"])
+    publish = queue.atomic_write_bytes
+
+    def fail(*args, **kwargs):
+        raise OSError("private destination")
+
+    monkeypatch.setattr(queue, "atomic_write_bytes", fail)
+    result = queue.route(root, "ONE", **lookup, now=102, decision=first)
+    monkeypatch.setattr(queue, "atomic_write_bytes", publish)
+    assert result["reason"] == "queue_io_unavailable"
+    assert "private destination" not in json.dumps(result)
+    assert state.read_bytes() == original
+    assert queue.route(root, "ONE", **lookup, now=103, decision=first)["route"] == first
+    doc, capacity, attempt, now = queued_route_fixture()
+    second = team_hosts.queued_route(team_profile.resolve(repo=doc), "writer", capacity, attempt,
+                                     session="writer-17", now=now + 10)
+    assert second["configured_weight"] == 0.25
+    assert second["measurement"]["windows"]["5h"]["used_pct"] == 20.5
+    assert second["execution"] == "unknown"
+    assert queue.route(root, "ONE", expect=revision, attempt=second["attempt"], now=103, decision=second)["route"] == second
+    assert queue.route(root, "ONE", expect=revision, attempt=second["attempt"], now=104)["route"] == second
+    assert queue.route(root, "ONE", **lookup, now=104)["route"] == first
+    current = claim(root, revision, now=112)["item"]["revision"]
+    assert queue.route(root, "ONE", **lookup, now=113)["reason"] == "stale_revision"
+    assert queue.route(root, "ONE", expect=current, attempt=first["attempt"], now=113)["route"] is None
+    assert b"provider-policy" not in state.read_bytes()
+    assert queue.route(root, "ONE", expect=current, attempt=first["attempt"], now=113, decision=first)["route"] == first
+    unclaimed = queue.unclaim(root, "ONE", expect=current, lane="alpha", writer_stopped=True, now=114)
+    assert not unclaimed["refused"], unclaimed
+    assert b"provider-policy" not in state.read_bytes()
+
+
+def test_queue_route_refuses_bad_inputs_and_unsupported_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
+    revision = "1" * 64
+    first = route_decision()
+    assert queue.route(tmp_path, "ONE", expect=revision, attempt=first["attempt"], now=102,
+                       decision={**first, "session": "writer\n17"})["reason"] == "invalid_arguments"
+    assert queue.route(tmp_path, "ONE", expect=revision, attempt="another", now=102,
+                       decision=first)["reason"] == "invalid_arguments"
+    assert queue.route(tmp_path, "ONE", expect=revision, attempt=first["attempt"], now=102,
+                       decision=first)["reason"] == "unsupported_platform"
+
+
 def test_claim_item_preconditions_precede_unreadable_branch(make_store):
     from aegis_core import events
 
