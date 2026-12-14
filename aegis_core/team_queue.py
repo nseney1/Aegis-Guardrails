@@ -597,10 +597,8 @@ def _compact(root, state, caller):
 
 
 def _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip):
-    """Check through publication. Keep the preceding revision's receipt on rollback."""
-    receipt = (AEGIS_DIRNAME, "state", "unclaim-receipts", previous["revision"] + ".json")
+    """Verify the inputs through publication and restore the queue on refusal."""
     leases = {(team.lane_ref(lease.lane), lease.oid) for lease in found.leases}
-    saved_receipt = None
     write_started = False
 
     def verify(expected):
@@ -611,30 +609,27 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
             _require(set(gitsafe.list_refs(root, team.LANES_REF)) == leases, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["leases"])
         _require(team.branch_tip(root, branch) == tip, "claim_inputs_changed", next_action=CLAIM_DRIFT_ACTIONS["branch"])
 
-    def before_publish():
-        nonlocal saved_receipt, write_started
-        verify(original)
-        if previous["state"] == "queued":
-            try:
-                saved_receipt = _read(root, receipt, team_claims.MAX_RECEIPT_BYTES)
-            except QueueRefusal:
-                raise QueueRefusal("unclaim_event_unavailable") from None
-            team_claims.reconcile_completed(root, previous, _json)
-        verify(original)
-        write_started = True
-
     try:
-        published = _publish(root, state, before_publish=before_publish)
-        verify(published)
+        with ExitStack() as receipt:
+            def before_publish():
+                nonlocal write_started
+                verify(original)
+                receipt.enter_context(team_claims.reconcile_completed(root, previous, _json))
+                verify(original)
+                write_started = True
+
+            published = _publish(root, state, before_publish=before_publish)
+            verify(published)
+            try:
+                receipt.close()
+            except storage.ConfinedFileError:
+                return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
-        try:
-            if saved_receipt is not None and _read(root, receipt, team_claims.MAX_RECEIPT_BYTES) is None:
-                with storage.confined_file(root, receipt) as handle:
-                    handle.publish_bytes(saved_receipt, replace=False, mode=0o600)
-        finally:
-            if write_started:
-                _publish(root, state, raw=original)
+        # Unwinding the receipt context restores its bytes before this write.
+        if write_started:
+            _publish(root, state, raw=original)
         raise
+    return None
 
 
 def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, *, identifier=None, expect=None, capabilities=None, **arguments):
@@ -649,10 +644,11 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
         tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons,
                                    lane=arguments["lane"], capabilities=capabilities, branch=arguments["branch"])
     row = _change(state, verb, moment, row, **arguments)
+    warnings = []
     if verb == "claim":
-        _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
-    elif previous is not None and previous["state"] == "queued":
-        _publish(root, state, before_publish=lambda: team_claims.reconcile_completed(root, previous, _json))
+        warning = _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
+        if warning is not None:
+            warnings.append(warning)
     else:
         _publish(root, state)
     holder = row["lane"] or (previous["lane"] if previous else None)
@@ -671,7 +667,9 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
     result = {"item": _view(row, moment, blockers)}
     # Reuse the existing kind; queue/action distinguish these from lane receipts.
     if events.try_append(root, "lease_claimed", "queue_" + verb, _shown(detail)) is not None:
-        result["warnings"] = [_block("event_not_recorded", _EVENT_WARNING)]
+        warnings.append(_block("event_not_recorded", _EVENT_WARNING))
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 
