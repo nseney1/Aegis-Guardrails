@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from threading import Barrier
+from types import MappingProxyType
 
 import pytest
 
@@ -945,6 +946,72 @@ def closed_inventory(request):
         return sources, codec_sources, expected
     analyze.layer = request.param
     return analyze
+
+
+@pytest.mark.parametrize("closed_inventory", ["adapter"], indirect=True)
+@pytest.mark.parametrize("bundle_form", ["dict", "codec-alias", "read-only"])
+def test_source_bundle_reads_only_missing_keys(closed_inventory, tmp_path, monkeypatch, bundle_form):
+    sources, codec_sources, _expected = closed_inventory("inventory_probe()")
+    paths = {key: path for key, (path, _module) in helpers_refusal_inventory._CallableModel.MODULES.items()}
+    for key, source in {**sources, **codec_sources}.items():
+        path = tmp_path / paths[key]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    reads = []
+    allow_reads = False
+
+    class SourcePath:
+        def __init__(self, path):
+            self.path = path
+
+        def __truediv__(self, relative):
+            return SourcePath(self.path / relative)
+
+        def read_text(self, *, encoding):
+            reads.append(self.path.relative_to(tmp_path).as_posix())
+            assert allow_reads, f"unexpected fallback read: {reads[-1]}"
+            return self.path.read_text(encoding=encoding)
+
+    monkeypatch.setattr(helpers_refusal_inventory, "_REPO", SourcePath(tmp_path))
+    # Keep the existing module-name alias and exercise explicitly empty sources.
+    full_sources = {**sources, "hierarchy_mailbox_records": sources["records"]}
+    del full_sources["records"]
+    full_codec = dict(codec_sources)
+    if bundle_form == "codec-alias":
+        full_codec["aegis_core.message_codec"] = full_codec.pop("codec")
+        full_codec["message_codec_views"] = full_codec.pop("views")
+    if bundle_form == "read-only":
+        full_sources = MappingProxyType(full_sources)
+        full_codec = MappingProxyType(full_codec)
+    expected = _reachable_refusal_pairs(sources=full_sources, codec_sources=full_codec)
+    assert not reads, f"{len(reads)} unexpected fallback reads: {reads}"
+    assert ("E_AUTH", "alias_probe") in expected[0]["mailbox_digest"]
+
+    allow_reads = True
+    partial_sources = {key: text for key, text in sources.items() if key != "records"}
+    partial_codec = {key: text for key, text in codec_sources.items() if key != "views"}
+    assert _reachable_refusal_pairs(sources=partial_sources, codec_sources=partial_codec) == expected
+    assert reads == [paths["records"], paths["views"]]
+
+    reads.clear()
+    assert _reachable_refusal_pairs(sources={}, codec_sources={}) == expected
+    assert reads == list(paths.values())
+
+    reads.clear()
+    missing = tmp_path / paths["views"]
+    missing.unlink()
+    with pytest.raises(FileNotFoundError) as failure:
+        _reachable_refusal_pairs(sources=partial_sources, codec_sources=partial_codec)
+    assert failure.value.filename == str(missing)
+    assert reads == [paths["records"], paths["views"]]
+
+    reads.clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        full = pool.submit(_reachable_refusal_pairs, sources=full_sources, codec_sources=full_codec)
+        retry = pool.submit(_reachable_refusal_pairs, sources=partial_sources, codec_sources=codec_sources)
+        assert full.result(timeout=30) == retry.result(timeout=30) == expected
+    assert reads == [paths["records"]]
 
 
 _CLOSED_CASES = [

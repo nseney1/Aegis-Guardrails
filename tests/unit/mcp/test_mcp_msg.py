@@ -756,6 +756,34 @@ def test_mcp_covered_outline_still_checks_the_value(store):
     assert text == codec.read_view(store.read(rid), selectors=["body"], outline=True, store=store)
 
 
+@pytest.mark.parametrize("fields,expand,code", [
+    (["rows.0"], ["absent"], "E_SELECTOR"),
+    (["body"], ["absent"], "E_REF"),
+    (["body"], [], "E_SPAN"),
+], ids=["schema", "ref-name", "span-index"])
+def test_mcp_stored_selection_checks_the_record_after_lookup(fields, expand, code, store, capsys):
+    value = GOLDENS[0]["record"]
+    rid = store.write(value)
+    missing = "0" * 64
+    parse_selector = codec._selector.__code__
+    with _counting(parse_selector, _LOOKUP) as seen:
+        refuse("read", "E_REF", ref=missing, fields=fields, expand=expand, spans=[0])
+        error = refuse("read", code, ref=rid, fields=fields, expand=expand, spans=[0])
+    assert seen[_LOOKUP] == [missing, rid]
+    assert len(seen[parse_selector]) == 4  # Each request preflights and rechecks once.
+    with pytest.raises(codec.CodecError) as caught:
+        codec.read_view(value, selectors=fields, expand=expand, spans=[0])
+    assert caught.value.code == code
+    flags = ["--expand", expand[0]] if expand else []
+    assert main(["msg", "read", rid, "--fields", fields[0], "--spans", "0", *flags]) == 2
+    output = capsys.readouterr()
+    assert not output.err and json.loads(output.out) == error
+
+    assert main(["msg", "read", rid, "--fields", "body"]) == 0
+    text, failed = call("read", ref=rid, fields=["body"])
+    assert not failed and text == capsys.readouterr().out == codec.read_view(value, selectors=["body"])
+
+
 @pytest.mark.parametrize("width", [16, 64])
 @pytest.mark.parametrize("options", [
     {"outline": True}, {}, {"outline": True, "fields": ["body"]},

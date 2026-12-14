@@ -1,6 +1,12 @@
 """Native JS/TS extraction and policy outcomes, without Node or repository execution."""
+import json
+import re
+from pathlib import Path
+
 import pytest
 
+from aegis_cli.cli import main
+from aegis_core import gitsafe
 from aegis_core.ast.driver_errors import ASTDriverError
 from aegis_core.ast.policy import evaluate_forbid_ast_structured
 from aegis_core.ast.schema import DefinitionNode, NormalizedAST
@@ -947,6 +953,31 @@ def test_a_tsx_element_whose_text_starts_like_a_signature_fails_closed(source, c
 @pytest.mark.parametrize('compact', [True, False])
 def test_jsx_that_cannot_be_a_generic_signature_is_still_read(source, compact):
     assert _call_targets(source, 'fixture.tsx', compact)[-1:] == ['eval']
+
+
+def test_documented_tsx_repair_preserves_show_and_checks_the_unstaged_file(tmp_path, capsys):
+    from aegis_core.ast.drivers.js.extractor import Extractor
+
+    docs = Path(__file__).resolve().parents[3] / 'docs' / 'languages.md'
+    syntax_limits = docs.read_text(encoding='utf-8').split('## Syntax and security limits\n', 1)[1]
+    syntax_limits = syntax_limits.split('\n## ', 1)[0]
+    original, repaired = re.findall(r'^```tsx\n(.*?)^```$', syntax_limits, re.MULTILINE | re.DOTALL)
+    path = 'src/Label.tsx'
+
+    for compact in (True, False):
+        assert _lex_reason(original, path, compact) == 'unsupported_lexical_context:tsx_generic_or_jsx'
+        (call,) = Extractor(repaired, path, compact=compact).run().call_sites
+        assert (call.target, call.line, call.args['#0']) == ('show', 2, 'label')
+
+    assert f'`aegis check {path}`' in syntax_limits
+    assert gitsafe.run(['init', '-q'], tmp_path).returncode == 0
+    label = tmp_path / path
+    label.parent.mkdir()
+    label.write_text(repaired, encoding='utf-8')
+    assert gitsafe.changed_files(tmp_path, 'staged') == []
+
+    assert main(['check', '--workspace', str(tmp_path), '--format', 'json', path]) == 0
+    assert json.loads(capsys.readouterr().out)['files'] == [path]
 
 
 # `case` and `default` labels exist only directly inside a switch body.

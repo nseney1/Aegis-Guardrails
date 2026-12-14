@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_core import team_mailbox_store as storage
 from aegis_core import team_native_bridge as bridge
 from tests.unit.core.test_team_mailbox import owner_plane
 
@@ -187,6 +188,174 @@ def test_provider_inspection_closed_schema(build, tmp_path):
     assert result["native_qualified"] is False
 
 
+def test_provider_inspection_reply_budget(build, tmp_path, monkeypatch):
+    program = """import json, sys
+from pathlib import Path
+
+frame = json.load(sys.stdin)
+Path('started-' + frame['call_id']).touch()
+result = dict(qualified=True, mode='fixture', source=frame['request']['source'],
+              gates=dict.fromkeys(('source', 'capability', 'lease', 'capacity', 'observer', 'job'), 0),
+              reason='')
+raw = json.dumps(dict(frame, result=result), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+sys.stdout.buffer.write(raw + ''.join(sys.argv[1:]).encode('ascii'))
+"""
+
+    def inspect(label, padding=""):
+        spec = descriptor(tmp_path, program)
+        if padding:
+            spec["argv"].append(padding)
+        return bridge.process_provider_call(spec, "inspect", {"id": "work-one", "source": {"label": label}},
+                                            HASH, actor="operator", generation=1,
+                                            deadline=time.monotonic() + 4, evidence_only=True)
+
+    def evidence(result):
+        assert result["process"]["reaped"] is True
+        folder = Path(result["evidence_dir"])
+        assert json.loads((folder / "result.json").read_bytes()) == result
+        frame = json.loads((folder / "request.json").read_bytes())
+        assert (tmp_path / ("started-" + frame["call_id"])).is_file()
+        return folder, (folder / "stdout").read_bytes()
+
+    baseline = inspect("")
+    assert baseline["transport"] == "received"
+    _, smallest = evidence(baseline)
+    limit = len(smallest) + 600
+    observed_paths = set(tmp_path.rglob("*"))
+    constructed = []
+
+    class ObservedBridge(bridge.ProcessBridge):
+        MAX_OUTPUT = limit
+
+        def __init__(self, *args, **kwargs):
+            constructed.append(True)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "ProcessBridge", ObservedBridge)
+
+    def refused():
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+            inspect("x" * 301)
+        assert caught.value.reason == "too_large"
+        assert caught.value.next_action == "Reduce the input to the documented process-port limits."
+
+    refused()
+    assert constructed == []
+    assert set(tmp_path.rglob("*")) == observed_paths
+
+    exact = inspect("x" * 300)
+    assert exact["transport"] == "received"
+    exact_folder, raw = evidence(exact)
+    assert len(raw) == limit
+
+    # The compact UTF-8 response fits, although escaping the same reply would overflow.
+    label = "é雪🌩" * 31 + "\"\n\\"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rejected = pool.submit(refused)
+        accepted = pool.submit(inspect, label)
+        rejected.result(timeout=6)
+        compact = accepted.result(timeout=6)
+    assert compact["transport"] == "received"
+    compact_folder, raw = evidence(compact)
+    assert len(raw) < limit < len(json.dumps(json.loads(raw), separators=(",", ":")).encode("ascii"))
+    assert json.loads(raw)["result"]["source"] == {"label": label}
+
+    oversized = inspect("x" * 300, padding=" ")
+    assert oversized["transport"] == "uncertain"
+    assert oversized["reason"] == "process bridge output limit exceeded"
+    assert oversized["result"] is None and "reconcile possible effects" in oversized["next_action"]
+    oversized_folder, raw = evidence(oversized)
+    assert len(raw) == limit
+    assert exact_folder != compact_folder != oversized_folder
+    assert set((tmp_path / "evidence").iterdir()) == {
+        Path(baseline["evidence_dir"]), exact_folder, compact_folder, oversized_folder}
+    assert len(constructed) == 3
+    assert len(list(tmp_path.glob("started-*"))) == 4
+
+
+@pytest.mark.parametrize("value, echo_token, source_token", [
+    (10 ** 18, "1000000000000000000", "1e18"),
+    (-1234567, "-1234567", "-1234567"),
+    (101.0, "101.0", "101"),
+    (-0.0, "-0.0", "0"),
+    (1.25, "1.25", "1.25"),
+    (1.25e100, "125e98", "125e98"),
+    (1e-5, "1e-5", "1e-5"),
+], ids=["int", "negative-int", "integral-float", "negative-zero", "fractional-float",
+        "large-exponent", "small-exponent"])
+@pytest.mark.parametrize("extra_byte", [0, 1], ids=["exact", "one-over"])
+def test_provider_inspection_numeric_reply_budget(build, tmp_path, value, echo_token, source_token, extra_byte):
+    program = """import json, sys
+from pathlib import Path
+
+frame = json.load(sys.stdin)
+Path('started').touch()
+source = frame['request']['source']
+result = dict(qualified=True, mode='fixture', source=dict(source, n='source-token'),
+              gates=dict.fromkeys(('source', 'capability', 'lease', 'capacity', 'observer', 'job'), 0),
+              reason='')
+source['n'] = 'echo-token'
+wire = json.dumps(dict(frame, result=result), separators=(',', ':'))
+wire = wire.replace('"echo-token"', sys.argv[1]).replace('"source-token"', sys.argv[2])
+sys.stdout.buffer.write(wire.encode('ascii'))
+"""
+    # Escaped quotes leave room in the decoded-tree budget for canonical numeric
+    # spellings that take more bytes than the literal tokens on stdout.
+    pad = '"' * 16
+    actor = "operator"
+    sample = {
+        "schema": "aegis.fixture-process-call/v1", "call_id": "0" * 32, "method": "inspect",
+        "request": {"id": "work-one", "source": {"n": "echo-token", "pad": pad}},
+        "request_sha256": HASH, "actor": actor, "generation": 1, "association": None,
+        "association_sha256": None, "provider_handle": None, "reason": None,
+        "result": {"qualified": True, "mode": "fixture", "source": {"n": "source-token", "pad": pad},
+                   "gates": dict.fromkeys(("source", "capability", "lease", "capacity", "observer", "job"), 0),
+                   "reason": ""},
+    }
+    wire = json.dumps(sample, separators=(",", ":"))
+    shortest = len(wire.replace('"echo-token"', echo_token).replace('"source-token"', source_token))
+    limit = bridge.ProcessBridge.MAX_OUTPUT
+    copies, spare = divmod(limit + extra_byte - shortest, 2)
+    request = {"id": "work-one", "source": {"n": value, "pad": pad + "x" * copies}}
+    spec = descriptor(tmp_path, program)
+    spec["argv"].extend((echo_token, source_token))
+
+    def inspect():
+        return bridge.process_provider_call(spec, "inspect", request, HASH, actor=actor + "x" * spare,
+                                            generation=1, deadline=time.monotonic() + 5, evidence_only=True)
+
+    if extra_byte:
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+            inspect()
+        assert caught.value.reason == "too_large"
+        assert list(tmp_path.iterdir()) == []
+    else:
+        result = inspect()
+        assert result["transport"] == "received" and result["process"]["reaped"]
+        assert (tmp_path / "started").is_file()
+        stdout = Path(result["evidence_dir"]) / "stdout"
+        assert stdout.stat().st_size == limit
+
+
+@pytest.mark.parametrize("value, padding", [
+    (1234567, 524022),
+    (101.0, 524025),
+    (1.25, 524024),
+    (1000000000000000001, 524015),
+    (1234567890123456.0, 524015),
+    (0.12345678901234568, 524015),
+], ids=["seven-digit-int", "integral-float", "fractional-float", "inexact-int-to-float",
+        "wide-integral-float", "wide-fractional-float"])
+def test_provider_inspection_numeric_review_inputs(build, tmp_path, value, padding):
+    spec = descriptor(tmp_path, "from pathlib import Path; Path('started').touch()")
+    request = {"id": "work-one", "source": {"n": value, "pad": "x" * padding}}
+    with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: too_large$") as caught:
+        bridge.process_provider_call(spec, "inspect", request, HASH, actor="operator", generation=1,
+                                     deadline=time.monotonic() + 4, evidence_only=True)
+    assert caught.value.reason == "too_large"
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_launch_failure_never_echoes_exception(build, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("private-untrusted-input")
@@ -284,6 +453,63 @@ def test_provider_association_and_handle_roundtrip(build, tmp_path, method):
     assert result["native_qualified"] is False and result["process"]["reaped"]
 
 
+def test_provider_reuses_outbound_wire_and_independently_checks_echo(build, tmp_path, monkeypatch):
+    program = """import json, sys
+raw = sys.stdin.buffer.read()
+frame = json.loads(raw)
+assert raw.endswith(b'\\n') and raw.count(b'\\n') == 1
+assert frame['request']['source'] == dict(integer=1, boolean=True, zero=-0.0)
+for key, value in json.loads(sys.argv[1]).items():
+    frame['request']['source'][key] = value
+frame['result'] = dict(association_sha256=frame['association_sha256'], provider_state='running',
+                       provider_handle=frame['provider_handle'], exit_code=None, evidence=[{}], quiescent=False)
+sys.stdout.write(json.dumps(frame, indent=1))
+"""
+    encoded = []
+
+    def observe_encoding(value, *args, **kwargs):
+        wire = json.dumps(value, *args, **kwargs)
+        if isinstance(value, dict) and value.get("schema") == "aegis.fixture-process-call/v1":
+            encoded.append((value["call_id"], wire.encode("ascii")))
+        return wire
+
+    monkeypatch.setattr(bridge, "json", SimpleNamespace(**{**vars(json), "dumps": observe_encoding}))
+
+    def submit(replacement):
+        source = {"integer": 1, "boolean": True, "zero": -0.0}
+        request = {"id": "work-one", "source": source}
+        spec = descriptor(tmp_path, program)
+        spec["argv"].append(json.dumps(replacement))
+        association = {"request_id": "work-one", "request_sha256": HASH, "source": dict(source),
+                       "provider": "fixture", "endpoint_id": "endpoint", "thread_id": "thread"}
+        return bridge.process_provider_call(spec, "submit", request, HASH, actor="operator", generation=1,
+                                            association=association, deadline=time.monotonic() + 4,
+                                            evidence_only=True)
+
+    # A mismatched echo must not affect a concurrent valid call or a retry.
+    cases = ({}, {"integer": 1.0}, {"boolean": 1}, {"zero": 0.0})
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        results = list(pool.map(submit, cases))
+    results.append(submit({}))
+    assert len({result["evidence_dir"] for result in results}) == len(results)
+    for result, replacement in zip(results, (*cases, {})):
+        folder = Path(result["evidence_dir"])
+        raw = (folder / "request.json").read_bytes()
+        frame = json.loads(raw)
+        echo = json.loads((folder / "stdout").read_bytes())
+        echo.pop("result")
+        echo_wire = json.dumps(echo, sort_keys=True, separators=(",", ":")).encode("ascii")
+        assert raw.endswith(b"\n") and raw.count(b"\n") == 1
+        assert result["process"]["reaped"] and json.loads((folder / "result.json").read_bytes()) == result
+        if replacement:
+            assert echo == frame and echo_wire != raw[:-1]
+            assert (result["transport"], result["reason"], result["result"]) == (
+                "uncertain", "process bridge response correlation mismatch", None)
+        else:
+            assert result["transport"] == "received" and echo_wire == raw[:-1]
+        assert [wire for call_id, wire in encoded if call_id == frame["call_id"]] == [raw[:-1], echo_wire]
+
+
 @pytest.mark.parametrize("mutation,reason", [
     ("v['provider_state']=[]", "invalid process provider observation"),
     ("v['extra']=True", "invalid process provider observation"),
@@ -361,6 +587,156 @@ def test_ancestor_swap_during_launch_uses_held_cwd_and_evidence(build, tmp_path,
             root.unlink()
         if saved.exists():
             saved.rename(root)
+
+
+@pytest.mark.parametrize("phase", ["before-name-check", "before-creation", "after-creation", "during-write"])
+@pytest.mark.parametrize("component", ["prefix", "parent", "higher"])
+@pytest.mark.parametrize("location", ["inside", "outside"])
+@pytest.mark.parametrize("replacement", ["directory", "symlink", "absent"])
+def test_evidence_path_is_withheld_after_namespace_change(build, tmp_path, monkeypatch, phase,
+                                                        component, location, replacement):
+    cwd = tmp_path / "working"
+    cwd.mkdir(mode=0o700)
+    base = cwd if location == "inside" else tmp_path
+    evidence = base / "higher" / "parent" / "prefix"
+    evidence.mkdir(parents=True, mode=0o700)
+    selected = {"prefix": evidence, "parent": evidence.parent, "higher": evidence.parent.parent}[component]
+    saved = selected.with_name("saved")
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=cwd, evidence_dir=evidence,
+                                   timeout_seconds=2, stop_grace=0.01, evidence_only=True)
+    receipt_fd = []
+
+    def swap():
+        selected.rename(saved)
+        if replacement == "directory":
+            selected.mkdir(mode=0o700)
+        if replacement == "symlink":
+            symlink_or_skip(saved, selected, target_is_directory=True)
+
+    def open_directory(name, flags, *args, **kwargs):
+        fd = os.open(name, flags, *args, **kwargs)
+        if phase == "before-name-check" and name == evidence.name and not saved.exists():
+            try:
+                swap()
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+
+    def mkdir(name, mode, *, dir_fd):
+        if phase == "before-creation" and not saved.exists():
+            swap()
+        os.mkdir(name, mode, dir_fd=dir_fd)
+
+    def open_result(name, flags, mode, *, dir_fd):
+        fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        if name == "result.json":
+            receipt_fd.append(fd)
+            if phase == "after-creation" and not saved.exists():
+                try:
+                    swap()
+                except BaseException:
+                    os.close(fd)
+                    raise
+        return fd
+
+    def write_result(fd, raw):
+        written = os.write(fd, raw)
+        if phase == "during-write" and receipt_fd and fd == receipt_fd[0] and not saved.exists():
+            swap()
+        return written
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory}))
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "mkdir": mkdir, "open": open_result,
+                                                       "write": write_result}))
+    result = adapter.observe("work-one", HASH)
+    monkeypatch.setattr(storage, "os", os)
+    monkeypatch.setattr(bridge, "os", os)
+    assert saved.is_dir()
+    if replacement == "directory":
+        assert list(selected.iterdir()) == []
+    retained = saved / evidence.relative_to(selected)
+    receipts = list(retained.glob("*/result.json"))
+    if phase == "before-name-check" and location == "outside":
+        assert (result["state"], result["reason"], result["process"], result["evidence_dir"]) == (
+            "hold", "process bridge evidence unavailable", None, None)
+        assert receipts == []
+    else:
+        assert result["state"] == "eligible" and result["process"]["reaped"]
+        assert result["evidence_dir"] is None
+        assert result["evidence_path_status"] == "moved"
+        assert result["next_action"] == "Locate the retained evidence before retrying."
+        assert len(receipts) == 1 and json.loads(receipts[0].read_bytes()) == result
+
+    if replacement == "directory":
+        selected.rmdir()
+    if replacement == "symlink":
+        selected.unlink()
+    saved.rename(selected)
+    retry = adapter.observe("work-one", HASH)
+    assert retry["state"] == "eligible" and "evidence_path_status" not in retry
+    assert json.loads((Path(retry["evidence_dir"]) / "result.json").read_bytes()) == retry
+
+
+@pytest.mark.parametrize("call_form", ["direct", "provider"])
+@pytest.mark.parametrize("problem", ["moved", "unverified", "receipt-io", "during-write"])
+def test_evidence_path_verification_preserves_outcome_and_retry(build, tmp_path, monkeypatch, call_form, problem):
+    cwd, evidence, call = checked_setup(tmp_path, call_form)
+    saved = evidence.with_name("saved")
+    publishing = Event()
+    receipt_fd = []
+
+    def open_result(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            publishing.set()
+            if problem in {"moved", "receipt-io"}:
+                evidence.rename(saved)
+            if problem == "receipt-io":
+                raise OSError(errno.ENOSPC, "private receipt detail")
+        fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        if name == "result.json":
+            receipt_fd.append(fd)
+        return fd
+
+    def write_result(fd, raw):
+        written = os.write(fd, raw)
+        if problem == "during-write" and receipt_fd and fd == receipt_fd[0] and not saved.exists():
+            evidence.rename(saved)
+        return written
+
+    def open_directory(name, *args, **kwargs):
+        if publishing.is_set() and name == evidence.name and problem == "unverified":
+            raise OSError(errno.EIO, "private verification detail")
+        return os.open(name, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_result, "write": write_result}))
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory}))
+    result = call()
+    monkeypatch.setattr(bridge, "os", os)
+    monkeypatch.setattr(storage, "os", os)
+    assert publishing.is_set() and (cwd / "ran").is_file()
+    assert result["process"]["reaped"] and result["evidence_dir"] is None
+    assert result["next_action"] == "Locate the retained evidence before retrying."
+    assert result["evidence_path_status"] == ("unverified" if problem == "unverified" else "moved")
+    assert "private " not in json.dumps(result)
+    failed = problem == "receipt-io"
+    if call_form == "provider":
+        assert result["transport"] == ("uncertain" if failed else "received")
+        assert result["reason"] == ("process bridge evidence unavailable" if failed else "")
+    else:
+        assert (result["state"], result["effect"]) == (("unknown", "possible") if failed else ("completed", "confirmed"))
+    receipts = list((saved if saved.exists() else evidence).glob("*/result.json"))
+    if failed:
+        assert receipts == []
+    else:
+        assert len(receipts) == 1 and json.loads(receipts[0].read_bytes()) == result
+    if saved.exists():
+        saved.rename(evidence)
+    retry = call()
+    assert "evidence_path_status" not in retry
+    assert json.loads((Path(retry["evidence_dir"]) / "result.json").read_bytes()) == retry
 
 
 def test_result_wire_limit_is_checked_before_result_file_creation(build):
@@ -446,12 +822,12 @@ def test_working_directory_custody_refusal_keeps_its_public_outcome(build, tmp_p
 
     class ChangedCustody(bridge.Store):
         @classmethod
-        def from_parent(cls, parent):
+        def from_parent(cls, parent, **options):
             if parent == cwd:
                 checks.append(parent)
                 if len(checks) == (2 if stage == "provider-constructor" else 3):
                     cwd.chmod(0o770)
-            return super().from_parent(parent)
+            return super().from_parent(parent, **options)
 
     if stage == "direct":
         cwd.chmod(0o770)
@@ -490,7 +866,7 @@ def test_missing_platform_capability_keeps_platform_repair(build, tmp_path, monk
 
     class UnsupportedStore(bridge.Store):
         @classmethod
-        def from_parent(cls, parent):
+        def from_parent(cls, parent, **options):
             raise bridge.MailboxRefusal("unsupported_platform")
 
     if stage in {"dev-fd", "dev-fd-inaccessible"}:
@@ -526,10 +902,10 @@ def test_evidence_directory_io_keeps_validation_code(build, tmp_path, monkeypatc
 
     class UnavailableEvidence(bridge.Store):
         @classmethod
-        def from_parent(cls, parent):
+        def from_parent(cls, parent, **options):
             if parent == evidence:
                 raise bridge.MailboxRefusal("io")
-            return super().from_parent(parent)
+            return super().from_parent(parent, **options)
 
     monkeypatch.setattr(bridge, "Store", UnavailableEvidence)
     with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$") as caught:
@@ -614,7 +990,7 @@ def exercise_prelaunch_advice(tmp_path, monkeypatch, call_form, failed_check, ad
 
     class CheckedStore(bridge.Store):
         @classmethod
-        def from_parent(cls, path):
+        def from_parent(cls, path, **options):
             if validation and path == evidence:
                 if failed_check == "swap-at-evidence-validation":
                     cwd.rename(saved)
@@ -628,7 +1004,7 @@ def exercise_prelaunch_advice(tmp_path, monkeypatch, call_form, failed_check, ad
                         cwd.chmod(0o770)
                     if path == evidence and failed_check == "evidence-before-binding":
                         raise bridge.MailboxRefusal("io")
-            return super().from_parent(path)
+            return super().from_parent(path, **options)
 
         def directory(self, path, *args, **kwargs):
             if path == evidence and failed_check == "evidence-after-binding":
@@ -810,12 +1186,12 @@ def test_refusal_codes_match_round_two_matrix(build, tmp_path, monkeypatch, boun
 
         class UnsupportedStore(bridge.Store):
             @classmethod
-            def from_parent(cls, parent):
+            def from_parent(cls, parent, **options):
                 if parent == tmp_path:
                     opens.append(parent)
                     if len(opens) == {"provider-constructor-validation": 2, "provider-binding": 3}.get(boundary, 1):
                         raise bridge.MailboxRefusal("unsupported_platform")
-                return super().from_parent(parent)
+                return super().from_parent(parent, **options)
 
         monkeypatch.setattr(bridge, "Store", UnsupportedStore)
     if raises:
@@ -1346,6 +1722,261 @@ def test_nested_evidence_creation_uses_no_owner_storage(build, tmp_path, owner_p
     assert Path(result["evidence_dir"]).parent == adapter.evidence_dir
     assert all(path.stat().st_mode & 0o777 == 0o700 for path in
                (tmp_path / "runs", tmp_path / "runs" / "job", adapter.evidence_dir))
+
+
+def test_evidence_prefix_uses_one_absolute_walk_per_binding(build, tmp_path, monkeypatch):
+    working = tmp_path / "working"
+    working.mkdir(mode=0o700)
+    opens = []
+    binding_opens = []
+
+    def track_open(name, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            opens.append((name, kwargs.get("dir_fd") is None))
+        return os.open(name, flags, *args, **kwargs)
+
+    def open_evidence(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            binding_opens[:] = opens
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": track_open}))
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence}))
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    counts = {}
+    for base in (working, tmp_path):
+        for missing in (1, 3, 0):
+            prefix = base / f"prefix-{missing}"
+            prefix.mkdir(mode=0o700)
+            evidence = prefix.joinpath(*("nested", "job", "evidence")[:missing])
+            opens.clear()
+            adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=working,
+                                           evidence_dir=evidence, evidence_only=True)
+            validation = (sum(absolute for _, absolute in opens), opens.count((prefix.name, False)))
+            opens.clear()
+            result = adapter.observe("work-one", HASH)
+            assert result["state"] == "eligible"
+            assert Path(result["evidence_dir"]).parent == evidence
+            binding = (sum(absolute for _, absolute in binding_opens), binding_opens.count((prefix.name, False)))
+            counts[base.name, missing] = validation, binding
+
+    assert counts == {
+        (base.name, depth): ((3, 1), (2, 1) if base == working else (3, 1))
+        for base in (working, tmp_path) for depth in (1, 3, 0)
+    }
+
+
+@pytest.mark.parametrize("change", ["directory", "symlink", "removed", "deadline", "deadline-eio", "stop-eio",
+                                    "removed-eio"])
+def test_outside_evidence_prefix_is_revalidated_before_creation(build, tmp_path, monkeypatch, change):
+    working, outside, saved = (tmp_path / name for name in ("working", "outside", "saved"))
+    working.mkdir(mode=0o700)
+    prefix = outside / "prefix"
+    outside.mkdir(mode=0o700)
+    prefix.mkdir(mode=0o700)
+    evidence = prefix / "missing" / "evidence"
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=working,
+                                   evidence_dir=evidence, evidence_only=True)
+    changed = Event()
+    publishing = Event()
+    reopening = []
+    deadline = change in {"deadline", "deadline-eio"}
+    stop = change == "stop-eio"
+
+    def open_during_change(name, *args, **kwargs):
+        if changed.is_set() and not publishing.is_set() and kwargs.get("dir_fd") is None:
+            reopening.append(name)
+            if change.endswith("-eio"):
+                raise OSError(errno.EIO, "test reopen failure")
+        try:
+            return os.open(name, *args, **kwargs)
+        except FileNotFoundError:
+            if name == "missing" and not changed.is_set():
+                if deadline or stop or change in {"removed", "removed-eio"}:
+                    prefix.rmdir()
+                else:
+                    outside.rename(saved)
+                    if change == "symlink":
+                        symlink_or_skip(saved, outside, target_is_directory=True)
+                    else:
+                        outside.mkdir(mode=0o700)
+                changed.set()
+            raise
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_during_change}))
+
+    def open_evidence(name, flags, mode, *, dir_fd):
+        if name == "result.json":
+            publishing.set()
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(**{**vars(os), "open": open_evidence}))
+    call = adapter
+    if deadline:
+        monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: 2.0 if changed.is_set() else 0.0))
+        call = adapter.with_control(deadline=1.0, stop_event=None)
+    if stop:
+        call = adapter.with_control(deadline=None, stop_event=changed)
+    result = call.observe("work-one", HASH)
+    assert changed.is_set()
+    monkeypatch.setattr(storage, "os", os)
+    if deadline:
+        monkeypatch.setattr(bridge, "time", time)
+
+    if change == "removed":
+        assert result["state"] == "eligible" and Path(result["evidence_dir"]).parent == evidence
+    else:
+        reason = "process bridge evidence unavailable"
+        if deadline:
+            reason = "process bridge deadline reached"
+        elif stop:
+            reason = "process bridge stop requested"
+        assert (result["state"], result["reason"], result["process"], result["evidence_dir"]) == (
+            "hold", reason, None, None)
+        assert not evidence.exists()
+        if saved.exists():
+            assert list((saved / "prefix").iterdir()) == []
+        if outside.is_symlink():
+            outside.unlink()
+            outside.mkdir(mode=0o700)
+        assert adapter.observe("work-one", HASH)["state"] == "eligible"
+    if deadline or stop:
+        assert reopening == []
+    elif change in {"removed", "removed-eio"}:
+        assert reopening == [evidence.anchor]
+
+
+@pytest.mark.parametrize("location", ["inside", "outside"])
+@pytest.mark.parametrize("depth", [3, 20])
+@pytest.mark.parametrize("phase", ["validation", "binding"])
+def test_evidence_prefix_descriptor_peak(build, tmp_path, monkeypatch, location, depth, phase):
+    cwd = tmp_path / "working"
+    cwd.mkdir(mode=0o700)
+    base = cwd if location == "inside" else tmp_path
+    evidence = base.joinpath(*(f"component-{i}" for i in range(depth)))
+    evidence.mkdir(parents=True, mode=0o700)
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    live = set()
+    measurement = SimpleNamespace(peak=0)
+    opens = []
+
+    def track(operation, *args, **kwargs):
+        if len(live) == 8:
+            raise OSError(errno.EMFILE, "test descriptor budget")
+        fd = operation(*args, **kwargs)
+        live.add(fd)
+        measurement.peak = max(measurement.peak, len(live))
+        return fd
+
+    def open_directory(name, *args, **kwargs):
+        opens.append((name, kwargs.get("dir_fd") is None))
+        return track(os.open, name, *args, **kwargs)
+
+    def duplicate(fd):
+        return track(os.dup, fd)
+
+    def close(fd):
+        os.close(fd)
+        live.remove(fd)
+
+    def construct():
+        return bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=cwd,
+                                    evidence_dir=evidence, evidence_only=True)
+
+    adapter = construct() if phase == "binding" else None
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_directory,
+                                                       "dup": duplicate, "close": close}))
+    try:
+        if phase == "validation":
+            construct()
+        else:
+            result = adapter.observe("work-one", HASH)
+            assert (result["state"], result.get("reason")) == ("eligible", None)
+            assert Path(result["evidence_dir"]).parent == evidence
+        assert measurement.peak <= (3 if phase == "validation" else 7)
+    finally:
+        roots = sum(absolute for _, absolute in opens)
+        print(f"{phase} {location} depth {depth}: peak {measurement.peak}, opens {len(opens)}, "
+              f"absolute roots {roots}, selected prefix {opens.count((evidence.name, False))}")
+        assert not live
+
+
+def test_evidence_descriptor_exhaustion_keeps_boundary_reasons(build, tmp_path, monkeypatch):
+    evidence = tmp_path / "exhaustion-boundary"
+    evidence.mkdir(mode=0o700)
+
+    def exhausted(name, *args, **kwargs):
+        if name == evidence.name:
+            raise OSError(errno.EMFILE, "test descriptor budget")
+        return os.open(name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": exhausted}))
+    with pytest.raises(bridge.MailboxRefusal, match="^mailbox refused: io$"):
+        storage.Store.from_parent(evidence)
+    with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$"):
+        build(evidence_dir=evidence)
+
+
+@pytest.mark.parametrize("stage", ["direct", "provider-validation", "provider-construction"])
+@pytest.mark.parametrize("when", ["before-name", "after-name"])
+def test_validation_recovers_detached_evidence_prefix(build, tmp_path, monkeypatch, stage, when):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir(mode=0o700)
+    evidence = prefix / "undiscovered"
+    original = prefix.stat()
+    missing = []
+    pending, detached = Event(), Event()
+    target = 2 if stage == "provider-construction" else 1
+
+    def remove():
+        prefix.rmdir()
+        detached.set()
+
+    def open_missing(name, *args, **kwargs):
+        try:
+            return os.open(name, *args, **kwargs)
+        except FileNotFoundError:
+            if name == evidence.name:
+                missing.append(name)
+                if len(missing) == target:
+                    if when == "before-name":
+                        remove()
+                    else:
+                        pending.set()
+            raise
+
+    def fstat(fd):
+        info = os.fstat(fd)
+        if pending.is_set() and not detached.is_set() and os.path.samestat(info, original):
+            remove()
+            return os.fstat(fd)
+        return info
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "fstat": fstat}))
+    if stage == "direct":
+        build(evidence_dir=evidence)
+        assert not prefix.exists()
+    else:
+        program = ("import json,sys;r=json.load(sys.stdin);"
+                   "v={'qualified':True,'mode':'fixture','source':r['request']['source'],"
+                   "'gates':dict.fromkeys(('source','capability','lease','capacity','observer','job'),True),"
+                   "'reason':'fixture'};print(json.dumps(dict(r,result=v)))")
+        spec = descriptor(tmp_path, program)
+        spec["evidence_dir"] = evidence.as_posix()
+        if stage == "provider-validation":
+            assert bridge.validate_process_provider(spec) == spec
+            assert not prefix.exists()
+        else:
+            result = bridge.process_provider_call(
+                spec, "inspect", {"id": "work-one", "source": {}}, HASH,
+                actor="operator", generation=1, deadline=time.monotonic() + 4, evidence_only=True)
+            assert (result["transport"], result["reason"]) == ("received", "")
+            assert Path(result["evidence_dir"]).parent == evidence
+    assert detached.is_set()
 
 
 def test_child_refusal_keeps_diagnostic_separate_from_fixed_reason(build):

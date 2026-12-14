@@ -18,6 +18,7 @@ import aegis_core.gitsafe as compatibility_git
 from aegis_cli.cli import main
 from aegis_cli import team as cli_team
 from aegis_cli import msg as cli_msg
+from aegis_cli import team_queue as cli_queue
 from aegis_core import events, message_codec, model_select, storage, team, team_claims, team_profile, team_queue
 from aegis_core import team_writer_binding as binding
 from tests.helpers_writer_binding import prepare_passwd_home
@@ -138,11 +139,11 @@ CLI_BYTE_GOLDENS = {'team model/text/help': '532200670f8b5b09d6cb0987738defddab0
  'team doctor/json/missing': '209bbb280f78b966ae6b85182af89972b7c4edd42c42bfab9900c562ef062510',
  'team doctor/json/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team doctor/json/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
- 'team hosts/text/help': 'ea128a09849823afc6ef51c2c1d89bb8c8259c33c17ca747c3218827b82825d8',
+ 'team hosts/text/help': '1d2913a9b1948a527d1da022cab3a1c638eb16c3fda307e8884ea19c5a64c66c',
  'team hosts/text/missing': 'df79db9dc85f1132b0ac289735b2dd43d0a744a8be9cf1e6f1b71938d367a3f1',
  'team hosts/text/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team hosts/text/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
- 'team hosts/json/help': 'ea128a09849823afc6ef51c2c1d89bb8c8259c33c17ca747c3218827b82825d8',
+ 'team hosts/json/help': '1d2913a9b1948a527d1da022cab3a1c638eb16c3fda307e8884ea19c5a64c66c',
  'team hosts/json/missing': '33cc3012e3b7f19fad41919efdcfc3415fd09f9798f67222a3f35b397bf84be8',
  'team hosts/json/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team hosts/json/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
@@ -536,6 +537,55 @@ def test_queue_parser_actionable_safe_categories(capsys, arguments, category, na
     assert "usage:" in capsys.readouterr().out
 
 
+def test_model_and_queue_parser_actions_share_refusal_type(capsys):
+    from aegis_cli.cli import _build_parser, _DefaultErrorPolicy
+    from aegis_cli.team import ModelArgumentError
+    from aegis_cli.team_queue import QueueArgumentError
+
+    model = ["team", "model", "--bindings", "bindings.json", "--policy", "policy.json",
+             "--history", "history.jsonl", "--task-kind", "T1", "--role-kind", "implementer",
+             "--subject", "writer"]
+    queue = ["team", "queue", "list"]
+    model_limit = model + ["--host-kind", "private-value" * 10]
+    queue_limit = queue + ["--capability", "private-value" * 5]
+    queue_invalid = queue + ["--view", "token=x\n"]
+
+    for argv in (model, model_limit):
+        assert main(argv) == 2
+        output = capsys.readouterr()
+        assert (output.out, output.err) == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+    for argv, category, name in ((queue_invalid, "invalid_value", "--view"),
+                                 (queue_limit, "limit_exceeded", "--capability")):
+        expected = {"category": category, "arguments": [name], "help_command": "aegis team queue list --help"}
+        code, payload = run(capsys, ".", *argv[2:])
+        assert code == 2 and payload["reason"] == "invalid_arguments"
+        assert payload["argument_error"] == expected
+        assert "private-value" not in json.dumps(payload) and "token=x" not in json.dumps(payload)
+    assert main(queue + ["--help"]) == 0
+    assert "--capability" in capsys.readouterr().out
+
+    from aegis_cli.base import ParserActionError
+
+    parser = _build_parser(error_policy=_DefaultErrorPolicy())
+    with pytest.raises(ParserActionError) as model_error:
+        parser.parse_args(model_limit)
+    assert type(model_error.value) is ModelArgumentError and model_error.value.args == ()
+    with pytest.raises(ParserActionError) as queue_error:
+        parser.parse_args(queue_limit)
+    assert type(queue_error.value) is QueueArgumentError and queue_error.value.args == ()
+    assert queue_error.value.details == {"category": "limit_exceeded", "arguments": ["--capability"],
+                                         "help_command": "aegis team queue list --help"}
+    assert capsys.readouterr() == ("", "")
+
+    assert issubclass(ParserActionError, ValueError)
+    assert not isinstance(ValueError(), ParserActionError)
+    with pytest.raises(SystemExit) as usage:
+        parser.parse_args(model)
+    assert usage.value.code == 2 and "--host-kind" in capsys.readouterr().err
+    assert parser.parse_args(model + ["--host-kind", "codex-cli"]).host_kinds == ["codex-cli"]
+    assert parser.parse_args(queue + ["--capability", "review"]).capabilities == ["review"]
+
+
 def test_queue_parser_without_invocation_policy_uses_fixed_help(capsys):
     from aegis_cli.cli import _build_parser
 
@@ -652,6 +702,87 @@ def test_cli_unclaim_releases_lane_lease_and_preserves_refusal_envelope(workspac
     assert released["item"]["state"] == "queued" and released["released_lease_ids"] == [lease.oid]
     assert team.read_leases(workspace).get("writer") is None
     assert run(capsys, workspace, "unclaim", "ONE", "--expect", revision, "--lane", "writer", "--writer-stopped")[0] == 1
+
+
+def test_cli_unclaim_reports_metrics_failure_once(workspace, capsys, monkeypatch):
+    value = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
+    assert code == 0
+    revision = added["item"]["revision"]
+    warning = {"refused": True, "reason": "event_not_recorded",
+               "next_action": "Ask the coordinator to check the events log; list before retrying this completed mutation."}
+    failures = (("return", {"queue_unclaim"}), ("raise", {"queue_unclaim"}),
+                ("raise", {"released"}), ("return", {"released", "queue_unclaim"}), ("ok", set()))
+    for mode, failed_metrics in failures:
+        code, claimed = run(capsys, workspace, "claim", "ONE", "--expect", revision, "--lane", "writer")
+        assert code == 0
+        lease = team.claim(workspace, "writer", ["src/**"])
+        attempts = []
+
+        def append(root, kind, result, detail):
+            attempts.append(result)
+            if result not in failed_metrics:
+                return events.try_append(root, kind, result, detail)
+            if mode == "raise":
+                raise OSError("token=private-value")
+            return OSError("token=private-value")
+
+        args = ("unclaim", "ONE", "--expect", claimed["item"]["revision"], "--lane", "writer", "--writer-stopped")
+        monkeypatch.setattr(team_claims, "events", SimpleNamespace(try_append=append))
+        code, completed = run(capsys, workspace, *args)
+        assert code == 0 and completed["item"]["state"] == "queued", completed
+        assert completed["released_lease_ids"] == [lease.oid]
+        assert completed.get("warnings") == (None if mode == "ok" else [warning])
+        assert "private-value" not in json.dumps(completed)
+        code, repeated = run(capsys, workspace, *args)
+        assert code == 1 and repeated["reason"] == "stale_revision"
+        assert "warnings" not in repeated and attempts == ["released", "queue_unclaim"]
+        monkeypatch.setattr(team_claims, "events", events)
+        revision = completed["item"]["revision"]
+
+
+@pytest.mark.parametrize(("metric", "phase"), [("queue_unclaim", "cleanup"), ("released", "unlock")])
+def test_cli_unclaim_refusal_keeps_observed_metrics_failure(workspace, capsys, monkeypatch, metric, phase):
+    value = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
+    assert code == 0
+    code, claimed = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
+    assert code == 0
+    team.claim(workspace, "writer", ["src/**"])
+    attempts = []
+    workspace_lock = team_queue.locked
+
+    def append(root, kind, result, detail):
+        attempts.append(result)
+        if result == metric:
+            raise OSError("token=private-value\nmetrics failed")
+        return events.try_append(root, kind, result, detail)
+
+    def unlink(name, **kwargs):
+        if name.endswith(".json"):
+            raise OSError("token=private-value\ncleanup failed")
+        return os.unlink(name, **kwargs)
+
+    @contextmanager
+    def unlock_then_fail(root, **kwargs):
+        with workspace_lock(root, **kwargs):
+            yield
+        raise OSError("token=private-value\nunlock failed")
+
+    monkeypatch.setattr(team_claims, "events", SimpleNamespace(try_append=append))
+    if phase == "cleanup":
+        monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+    else:
+        monkeypatch.setattr(team_queue, "locked", unlock_then_fail)
+
+    code, result = run(capsys, workspace, "unclaim", "ONE", "--expect", claimed["item"]["revision"],
+                       "--lane", "writer", "--writer-stopped")
+    assert attempts == ["released", "queue_unclaim"]
+    assert code == result["exit_code"] == 1 and result["refused"] and result["status"] == "refused", result
+    assert result["reason"] == "queue_io_unavailable" and "private-value" not in json.dumps(result), result
+    assert result.get("warnings") == [{
+        "refused": True, "reason": "event_not_recorded",
+        "next_action": "Ask the coordinator to check the events log; list before retrying this completed mutation."}]
 
 
 def test_cli_unclaim_live_binding_defeats_stop_acknowledgement(workspace, capsys, monkeypatch):
@@ -996,17 +1127,231 @@ def test_cli_completed_filter_compact_and_retry(workspace, capsys):
     assert run(capsys, workspace, "compact")[1]["removed_count"] == 0
 
 
-def test_cli_brief_and_foreign_lease_preflight(workspace, capsys):
+@pytest.mark.parametrize("capabilities,branch", [
+    ([], "study/draft"),
+    (["core", "review"], "study/draft';v2"),
+    ([f"cap-{index:03d}-" + "x" * 56 for index in range(128)], None),
+    ([], "-draft"),
+], ids=["no-capability", "quoted-branch", "full-capabilities", "option-like-branch"])
+def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, capabilities, branch):
+    original = workspace.with_name("original workspace's queue")
+    workspace.rename(original)
+    workspace = original
     value = {"id": "ONE", "title": "Work", "paths": ["src/**"],
-             "capabilities": [], "brief_paths": ["src/a.py"]}
+             "capabilities": capabilities[:1], "brief_paths": ["src/a.py"]}
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
     code, added = run(capsys, workspace, "add", "--item", json.dumps(value))
     assert code == 0
-    lease = team.claim(workspace, "foreign", ["src/**"], owner="owner")
-    code, refused = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
-    assert code == 1 and refused["reason"] == "blocked"
-    assert refused["blockers"][0]["reason"] == "foreign_lease"
+    lease = team.claim(workspace, "foreign", ["src/**"], owner="owner", now=100)
+    revision = added["item"]["revision"]
+    arguments = ["claim", "ONE", "--expect", revision, "--lane", "writer"]
+    for capability in capabilities:
+        arguments.extend(["--capability", capability])
+    if branch is not None:
+        arguments.extend(["--branch=" + branch] if branch.startswith("-") else ["--branch", branch])
+    arguments.extend(["--ttl", "53"])
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    code, refused = run(capsys, workspace, *arguments)
+    assert code == 1 and (refused["status"], refused["reason"]) == ("wait", "lease_overlap_wait")
+    assert refused["wait_until"] == lease.lease.expires_at
+    blocker, = refused["blockers"]
+    assert (blocker["reason"], blocker["lane"], blocker["holder"]) == ("foreign_lease", lease.lane, "owner")
+    assert queue_file.read_bytes() == before
     team.release(workspace, "foreign", lease.oid, caller="owner")
-    assert run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")[0] == 0
+    monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
+    command = ["aegis", "--workspace", str(workspace), "team", "queue", *arguments]
+    if len(shlex.join(command)) > team_queue.MAX_TEXT:
+        assert refused["next_action"] == (
+            "Return to the original workspace and repeat the claim after the covering leases clear."
+        )
+        retry = command
+    else:
+        assert refused["next_action"] == shlex.join(command)
+        retry = shlex.split(refused["next_action"])
+    elsewhere = workspace.with_name("elsewhere")
+    elsewhere.mkdir()
+    previous = Path.cwd()
+    os.chdir(elsewhere)
+    try:
+        code = main([*retry[1:], "--json"])
+    finally:
+        os.chdir(previous)
+    claimed = json.loads(capsys.readouterr().out)
+    assert code == 0 and claimed["status"] == "done", claimed
+    assert claimed["item"]["branch"] == branch
+    assert claimed["item"]["expires_at"] == 154
+    assert claimed["warnings"][0]["reason"] == "event_not_recorded"
+    assert run(capsys, workspace, *arguments)[1]["reason"] == "stale_revision"
+
+
+def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys, monkeypatch):
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    branch = "study/shared"
+    holders = (("alpha", branch), ("beta", branch), ("gamma", "Different keeper"))
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    for lane, holder in holders:
+        team.claim(workspace, lane, [f"src/{lane}/**"], owner=holder, now=100, ttl_s=20)
+    arguments = ["claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer", "--branch", branch]
+    command = shlex.join(["aegis", "--workspace", str(workspace), "team", "queue", *arguments, "--ttl", "3600"])
+    advice = "Wait for the foreign repository lease to expire or be released."
+    expected = [
+        {"refused": True, "reason": "foreign_lease", "next_action": advice,
+         "lane": lane, "holder": holder, "expires_at": 120, "readable": True}
+        for lane, holder in holders
+    ]
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    seen = []
+    redact = team_queue.redact_command_secrets
+    project = cli_queue.project_display_text
+    reject_command = False
+    lock_state = SimpleNamespace(held=False)
+    queue_lock = team_queue.locked
+
+    @contextmanager
+    def track_lock(*args, **kwargs):
+        with queue_lock(*args, **kwargs) as handle:
+            lock_state.held = True
+            try:
+                yield handle
+            finally:
+                lock_state.held = False
+
+    def screen(value, *, max_len):
+        seen.append(value)
+        if value == command:
+            assert not lock_state.held
+        if reject_command and value == command:
+            return "[redacted]"
+        return project(value, max_len=max_len)
+
+    def screen_blockers(value):
+        if value in (branch, "Different keeper", "holder", advice):
+            seen.append(value)
+        return redact(value)
+
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen_blockers)
+    monkeypatch.setattr(cli_queue, "project_display_text", screen)
+    monkeypatch.setattr(team_queue, "locked", track_lock)
+    for action in (command, "Return to the original workspace and repeat the claim after the covering leases clear."):
+        code, result = run(capsys, workspace, *arguments)
+        assert code == 1 and (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
+        assert result["wait_until"] == 120 and result["next_action"] == action
+        assert json.dumps(result["blockers"]) == json.dumps(expected)
+        assert queue_file.read_bytes() == before
+        # The branch is screened separately for command construction and blocker display.
+        assert seen.count(branch) == 2
+        assert {value: seen.count(value) for value in ("Different keeper", "holder", advice, command)} == {
+            "Different keeper": 1, "holder": 1, advice: 1, command: 1,
+        }
+        seen.clear()
+        reject_command = True
+
+
+@pytest.mark.parametrize("context", [
+    "sensitive-workspace",
+    pytest.param("multiline-workspace", marks=pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain newline")),
+    "sensitive-branch",
+])
+def test_cli_wait_withholds_an_unsafe_retry(workspace, capsys, monkeypatch, context):
+    private = "hidden-retry-value"
+    branch = []
+    if context == "sensitive-branch":
+        branch = ["--branch", "study/token=" + private]
+    else:
+        prefix = "token=" if context == "sensitive-workspace" else "workspace\n"
+        original = workspace.with_name(prefix + private)
+        workspace.rename(original)
+        workspace = original
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    team.claim(workspace, "foreign", ["src/**"], owner="owner", now=100, ttl_s=10)
+    code, result = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"],
+                       "--lane", "writer", *branch)
+    assert (code, result["status"], result["reason"], result["wait_until"]) == (1, "wait", "lease_overlap_wait", 110)
+    assert result["next_action"] == "Return to the original workspace and repeat the claim after the covering leases clear."
+    assert private not in json.dumps(result)
+
+
+def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, monkeypatch):
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    queue_file = workspace / ".aegis/state/team-queue.json"
+    changed = queue_file.read_bytes() + b" "
+    advice = "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+    seen = []
+    redact = team_queue.redact_command_secrets
+
+    def load_with_drift(root):
+        profile = team_profile.load(root)
+        queue_file.write_bytes(changed)
+        return profile
+
+    def screen(value):
+        if value == advice:
+            seen.append(value)
+        return redact(value)
+
+    monkeypatch.setattr(team_queue, "team_profile", SimpleNamespace(
+        load=load_with_drift, ProfileError=team_profile.ProfileError))
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
+    code, result = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer")
+    assert code == 1 and result["reason"] == "claim_inputs_changed"
+    assert result["next_action"] == advice
+    assert seen == [advice]
+    assert queue_file.read_bytes() == changed
+
+
+def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
+    root = workspace
+    scope = "tiles/ridge.txt"
+    branch = "art/rework"
+    requesting, competing = "painter", "sculptor"
+    (root / ".aegis/team.json").write_text(json.dumps({
+        "v": 1, "lanes": {requesting: [scope], competing: [scope]},
+    }), encoding="utf-8")
+    profile = root / ".aegis/team/profile.json"
+    profile.parent.mkdir()
+    profile.write_text(json.dumps({"version": 1, "run_config": {"limits": {"writers_max": 3}}}), encoding="utf-8")
+    tracked = root / scope
+    tracked.parent.mkdir()
+    tracked.write_text("reference\n", encoding="utf-8")
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/art/base"], cwd=root, check=True, timeout=10)
+    subprocess.run(["git", "add", "--", scope], cwd=root, check=True, timeout=10)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "Seed art"], cwd=root, check=True, timeout=10)
+    checkout = root.with_name("rework-checkout")
+    subprocess.run(["git", "worktree", "add", "-qb", branch, str(checkout)],
+                   cwd=root, check=True, timeout=10)
+    dirty = checkout / scope
+    dirty.write_text("edit in progress\n", encoding="utf-8")
+    snapshots = tracked.read_bytes(), dirty.read_bytes()
+
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 110))
+    lease = team.claim(root, competing, [scope], branch=branch, owner="Clay keeper", now=100, ttl_s=10)
+    code, added = run(capsys, root, "add", "--item", json.dumps({
+        "id": "RIDGE", "title": "Repair ridge", "paths": [scope], "capabilities": [],
+    }))
+    assert code == 0
+    arguments = ("claim", "RIDGE", "--expect", added["item"]["revision"], "--lane", requesting)
+    queue_file = root / ".aegis/state/team-queue.json"
+    before = queue_file.read_bytes()
+    code, refused = run(capsys, root, *arguments)
+    assert code == 1 and (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
+    assert "wait_until" not in refused
+    blocker, = refused["blockers"]
+    assert (blocker["lane"], blocker["holder"], blocker["expires_at"]) == (competing, "Clay keeper", 110)
+    assert queue_file.read_bytes() == before
+    assert (tracked.read_bytes(), dirty.read_bytes()) == snapshots
+    assert team.read_leases(root).get(competing).oid == lease.oid
+    team.release(root, competing, lease.oid, caller="Clay keeper")
+    assert run(capsys, root, *arguments)[0] == 0
 
 
 @pytest.mark.parametrize("branch", [None, "lane/writer", "refs/heads/lane/writer"])
@@ -1226,10 +1571,26 @@ def test_legacy_refusal_changes_only_by_optional_hint(workspace, capsys, monkeyp
 # Operational compatibility rows are captured from review_base e983c16226dd
 # under the original
 # module names. Digests cover [exit, complete stdout, complete stderr]; full raw
-# captures and source identities accompany the handoff.
+# captures and source identities accompany the handoff. The added unclaim
+# writer refusals pin the envelope at 3cf4eb05.
 OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
  'cli-queue/unclaim/writer_live/json': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
  'core-queue/unclaim/writer_live/dict': '34e3221632188bc94d258fdd8ceedd40ebe5d67e0c7d91f3eaed4709ec81a20e',
+ 'cli-queue/unclaim/identity_unavailable/text': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'cli-queue/unclaim/identity_unavailable/json': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'core-queue/unclaim/identity_unavailable/dict': '474f6902cc37dde45b68eec5997666f3dbf54f3114325ccdafca3e6dc74c88e8',
+ 'cli-queue/unclaim/binding_scope_mismatch/text': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'cli-queue/unclaim/binding_scope_mismatch/json': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'core-queue/unclaim/binding_scope_mismatch/dict': '17c6d18e49eeffe5f696e5b1d5630447f0f261a25b2776a5f5a2f4562d4e3b4a',
+ 'cli-queue/unclaim/bindings_unavailable/text': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'cli-queue/unclaim/bindings_unavailable/json': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'core-queue/unclaim/bindings_unavailable/dict': '615810f0f8daf7d6751d7f3180d4564ec510e503ed149500a925d483f40af547',
+ 'cli-queue/unclaim/writer_absent/text': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'cli-queue/unclaim/writer_absent/json': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'core-queue/unclaim/writer_absent/dict': '847bf05697647d0f074e66ead585d2526865b795e1f7a637ec03145071144d36',
+ 'cli-queue/unclaim/writer_replaced/text': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
+ 'cli-queue/unclaim/writer_replaced/json': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
+ 'core-queue/unclaim/writer_replaced/dict': '6590b37a60c54693d5185f7833365c01096bb5a084633f605ca7500730f1dcef',
  'cli-queue/add/valid/text': 'fe60c6c01c8f5adeaa653e6bf7a8fc21258ce0c4da7c1faeec909b181a56e5ff',
  'cli-queue/add/valid/json': 'fe60c6c01c8f5adeaa653e6bf7a8fc21258ce0c4da7c1faeec909b181a56e5ff',
  'cli-queue/add/oversized/text': 'ba8f7e0d3282be2939562f05a367cd1be9b9fa507d02c11e6b5d507055e4e85f',
@@ -1312,6 +1673,10 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'cli-queue/claim/capacity_full/json': 'f2624cccec766f0096839c390a31f9caf1aa6a6c64bc458c1131f01241a94d58',
  'cli-queue/claim/item_done/text': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
  'cli-queue/claim/item_done/json': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
+ 'cli-queue/claim/claim_inputs_changed/text': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'cli-queue/claim/claim_inputs_changed/json': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'cli-queue/claim/registry_conflict/text': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
+ 'cli-queue/claim/registry_conflict/json': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
  'cli-queue/claim/malformed_identifier/text': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'cli-queue/claim/malformed_identifier/json': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'cli-queue/claim/malformed_revision/text': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
@@ -1505,6 +1870,8 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'core-queue/claim/profile_unavailable/dict': 'f3be0382a02825f69514c9f0bd12fa9a1659e4d79f7c43ac8a5115dbf0f47f1a',
  'core-queue/claim/capacity_full/dict': 'f2624cccec766f0096839c390a31f9caf1aa6a6c64bc458c1131f01241a94d58',
  'core-queue/claim/item_done/dict': 'c483155ed60f67b9d2bcbea8305aa61712672f8814deb3868536c8292e8c9812',
+ 'core-queue/claim/claim_inputs_changed/dict': '14df3c6ff2daad1aa1695fe180efd7b5d4063356c1a95b5f5cdce49ec698252b',
+ 'core-queue/claim/registry_conflict/dict': '7f30525b51888279a77d4c11860a9388e438606008a7b40035d51ff24489e668',
  'core-queue/claim/malformed_identifier/dict': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'core-queue/claim/malformed_revision/dict': 'f0ce39215e2d0a7bea16ea2c3b435ed98752a3252eee696e5b176bca2876ccd7',
  'core-queue/release/valid/dict': 'a332c486d97e886e7c2318c7ab19583d42db77078c82ff2fee81c55a773b7a0b',
@@ -1849,15 +2216,22 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'mixed/msg/oversized/json': 'ba8f7e0d3282be2939562f05a367cd1be9b9fa507d02c11e6b5d507055e4e85f',
  'mixed/msg/workspace/json': '4b305060eb0acb7ee5f98f87d2e7470f05191f720c2fe51ef1c1fa0e41deb31e'}
 QUEUE_VERBS = ("add", "list", "claim", "release", "unclaim", "done", "audit", "compact")
+BOUND_WRITER_REFUSALS = (
+    "writer_live", "identity_unavailable", "binding_scope_mismatch",
+    "bindings_unavailable", "writer_absent", "writer_replaced",
+)
 QUEUE_REFUSALS = {
     "add": ("invalid_item", "credential_like_text", "brief_outside_scope", "item_exists", "queue_live_limit"),
     "claim": ("item_missing", "stale_revision", "already_claimed", "lane_busy",
-              "capability_mismatch", "blocked", "profile_unavailable", "capacity_full", "item_done"),
+              "capability_mismatch", "blocked", "profile_unavailable", "capacity_full", "item_done",
+              "claim_inputs_changed", "registry_conflict"),
     "release": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "item_done"),
     "done": ("item_missing", "stale_revision", "not_claimed", "lane_required", "lane_mismatch", "lease_expired", "item_done"),
-    "unclaim": ("item_missing", "stale_revision", "not_claimed", "lane_mismatch", "writer_not_stopped", "writer_live", "invalid_item",
-                "credential_like_text", "unclaim_lease_refused", "unclaim_event_unavailable",
-                "unclaim_recovery_required", "item_done"),
+    "unclaim": (
+        "item_missing", "stale_revision", "not_claimed", "lane_mismatch", "writer_not_stopped",
+        *BOUND_WRITER_REFUSALS, "invalid_item", "credential_like_text", "unclaim_lease_refused",
+        "unclaim_event_unavailable", "unclaim_recovery_required", "item_done",
+    ),
     "compact": ("queue_history_limit",),
 }
 LEASE_VERBS = ("claim", "renew", "transfer", "release", "gc", "list", "status", "metrics")
@@ -1901,6 +2275,8 @@ def _operation_rows():
                 cases += ("malformed_identifier", "malformed_revision")
             elif verb == "list":
                 cases += ("malformed_capability",)
+            if surface == "cli" and verb == "unclaim":
+                cases += ("no_bound_liveness_source",)
             for case in dict.fromkeys(cases):
                 for mode in (("text", "json") if surface == "cli" else ("dict",)):
                     rows.append((surface + "-queue", verb, case, mode))
@@ -1945,6 +2321,10 @@ def test_operation_matrix_covers_refusal_siblings():
             for case in ("item_done", "malformed_identifier", "malformed_revision"):
                 required.update((family, verb, case, mode) for mode in modes)
         required.update((family, "list", "malformed_capability", mode) for mode in modes)
+        for case in ("claim_inputs_changed", "registry_conflict"):
+            required.update((family, "claim", case, mode) for mode in modes)
+        for case in ("writer_not_stopped",) + BOUND_WRITER_REFUSALS:
+            required.update((family, "unclaim", case, mode) for mode in modes)
     for case in ("invalid_log_path", "unsafe_decision_path", "unsafe_decision_directory", "anchored_io_unavailable"):
         required.add(("model", "model", case, "json"))
         required.add(("core-model", "read_decisions", case, "exception"))
@@ -2050,6 +2430,12 @@ def _compat_queue_refusal(root, verb, case, value, row, arguments):
         target = root / ".aegis/team/profile.json"
         target.parent.mkdir(exist_ok=True)
         target.write_text('{"version":1,"run_config":{"limits":{"writers_max":0}}}', encoding="utf-8")
+    elif case == "registry_conflict":
+        target = root.joinpath(*team_profile.REPO_PATH)
+        target.parent.mkdir(exist_ok=True)
+        target.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [
+            {"path": "src/private-registry.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+        ]}}}), encoding="utf-8")
     elif case == "not_claimed":
         state["items"]["ONE"].update(state="queued", lane=None, expires_at=None)
     elif case in ("lane_required", "lane_mismatch"):
@@ -2058,8 +2444,9 @@ def _compat_queue_refusal(root, verb, case, value, row, arguments):
         state["items"]["ONE"]["expires_at"] = 99
     elif case == "writer_not_stopped":
         arguments["writer_stopped"] = False
-    elif case == "writer_live":
+    elif case in (*BOUND_WRITER_REFUSALS, "no_bound_liveness_source"):
         team.claim(root, "writer", ["src/**"], now=100, owner="owner", branch="lane/writer")
+        arguments["writer_stopped"] = case == "writer_live"
     elif case == "unclaim_lease_refused":
         team.claim(root, "foreign", ["src/**"], now=100, owner="foreign", branch="lane/writer")
     elif case == "unclaim_event_unavailable":
@@ -2333,13 +2720,27 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
             expected_reason = case
         if case == "unsupported_platform":
             monkeypatch.setattr(team_queue, "descriptor_supported", lambda: False)
-        elif case == "writer_live":
-            monkeypatch.setattr(binding, "judge", lambda home, found, summary:
-                                {"state": "unknown", "reason": "writer_bound", "leases": summary})
+        elif case in BOUND_WRITER_REFUSALS:
+            reason = "writer_bound" if case == "writer_live" else case
+            state = "dead" if case in ("writer_absent", "writer_replaced") else "unknown"
+            kind = "storage_unsafe" if case == "bindings_unavailable" else "ready"
+            monkeypatch.setattr(binding, "observe", lambda home, found, summary:
+                                {"binding": kind, "verdict": {
+                                    "state": state, "reason": reason, "leases": summary}})
         elif case == "queue_lock_timeout":
             def refuse_lock(*args, **options):
                 raise storage.LockTimeoutError("boundary unavailable")
             monkeypatch.setattr(team_queue, "locked", refuse_lock)
+        elif case == "claim_inputs_changed":
+            queue_path = root / ".aegis/state/team-queue.json"
+
+            def load_with_queue_change(path):
+                snapshot = team_profile.load(path)
+                queue_path.write_bytes(queue_path.read_bytes() + b" ")
+                return snapshot
+
+            monkeypatch.setattr(team_queue, "team_profile", SimpleNamespace(
+                load=load_with_queue_change, ProfileError=team_profile.ProfileError))
         if case == "invalid_arguments":
             if family == "core-queue":
                 arguments["now"] = -1
@@ -2392,6 +2793,16 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
             argv += ["--unknown=private-value"]
         elif case == "workspace":
             root = root.parent / "missing"
+    if case == "no_bound_liveness_source":
+        observations = []
+        real_observe = binding.observe
+
+        def capture_observation(home, found, summary):
+            observed = real_observe(home, found, summary)
+            observations.append(observed)
+            return observed
+
+        monkeypatch.setattr(binding, "observe", capture_observation)
     capsys.readouterr()
     if family == "core-model":
         history = root / argv[argv.index("--history") + 1]
@@ -2419,6 +2830,14 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         stdout, stderr = captured.out, captured.err
     if expected_reason:
         assert json.loads(stdout)["reason"] == expected_reason, (family, verb, case, stdout, stderr)
+        if case in ("claim_inputs_changed", "registry_conflict"):
+            assert code == 1 and stderr == ""
+            expected_advice = (
+                "Queue bytes changed. List the queue and reload the item and its current revision before retrying."
+                if case == "claim_inputs_changed"
+                else "Exclude shared registry files from the write scope and submit reviewed rows separately."
+            )
+            assert json.loads(stdout)["next_action"] == expected_advice
         if expected_reason in ("unclaim_event_unavailable", "unclaim_recovery_required"):
             remedy = json.loads(stdout)["next_action"]
             assert ".aegis/state/unclaim-receipts" in remedy
@@ -2438,7 +2857,12 @@ def test_public_operation_byte_goldens(_operation_workspace, capsys, monkeypatch
         assert code == 0, (family, verb, stdout, stderr)
     else:
         assert code != 0, (family, verb, case, stdout, stderr)
-    key = "/".join((family, verb, case, mode))
+    golden_case = case
+    if case == "no_bound_liveness_source":
+        observed = observations[-1] if observations else None
+        assert observed is not None and observed["binding"] == "no_binding_config", observed
+        golden_case = "writer_not_stopped"
+    key = "/".join((family, verb, golden_case, mode))
     _compat_observation(key, [code, stdout, stderr], workspace)
 
 

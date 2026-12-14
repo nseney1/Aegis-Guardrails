@@ -18,6 +18,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 - Breaking: aegis_cli.hooks.management.SOMA_HOOK_FORMAT was removed with retired workspace support.
 - Breaking: aegis_cli.init.SOMA_HOOK_FORMAT was removed with retired workspace support.
 - Breaking: aegis_core.verification.checkpoint_checks.LEGACY_SOMA_DIRNAME was removed with retired workspace support.
+- Breaking: aegis_cli.cli.LEGACY_SOMA_DIRNAME was removed with retired workspace support.
 - Breaking: aegis_core.workspace.layout.LEGACY_PREDECESSOR_LEDGER was removed with retired workspace support.
 - Breaking: aegis_core.workspace.layout.LEGACY_RULE_DIRS was removed with retired workspace support.
 - Breaking: aegis_core.taxonomy.LEGACY_TYPE_NAMES was removed with retired workspace support.

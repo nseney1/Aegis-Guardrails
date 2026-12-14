@@ -3,8 +3,9 @@
 The store is same-uid audit evidence, not authenticated or tamper-resistant authority.
 Every event has a sequence and canonical SHA256 chain. Replay rejects every malformed
 or torn row without repairing history. Bounds are 16 MiB per audit and 1 MiB per row.
-The bounded lock serializes readers and transactions across processes; file and
-containing-directory fsyncs complete before a transaction acknowledges its append.
+The bounded lock serializes transactions and locking readers across processes.
+Read-only snapshots verify the bytes present at the start of the read. File and
+directory fsyncs complete before a transaction acknowledges its append.
 POSIX creation, lock and audit opens are anchored to directory descriptors. Windows
 rejects existing path escapes; concurrent same-user ancestor swaps are unsupported.
 """
@@ -15,7 +16,8 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aegis_core import storage
@@ -30,6 +32,8 @@ __all__ = ["MAX_AUDIT_BYTES", "MAX_ROW_BYTES", "ManagerStore", "in_git_worktree"
 MAX_AUDIT_BYTES = 16 * 1024 * 1024
 MAX_ROW_BYTES = 1024 * 1024
 _RESERVED = frozenset({"seq", "prev", "hash"})
+_EVENT_TIMES = {"decision": "served_at", "outcome": "reported_at"}
+_TIME_FIELDS = frozenset(_EVENT_TIMES.values())
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 
@@ -107,6 +111,24 @@ def _sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _event_time_field(row):
+    kind = row.get("kind")
+    return _EVENT_TIMES.get(kind) if type(kind) is str else None
+
+
+def _check_event_time(row):
+    present = _TIME_FIELDS.intersection(row)
+    if not present:
+        return  # Pre-timestamp audit history remains valid.
+    field = _event_time_field(row)
+    if present != {field}:
+        raise ValueError("invalid event time field")
+    value = row[field]
+    if type(value) is not str or len(value) != 32 or not value.endswith("+00:00") \
+            or datetime.fromisoformat(value).isoformat(timespec="microseconds") != value:
+        raise ValueError("invalid event time")
 
 
 class ManagerStore:
@@ -254,22 +276,25 @@ class ManagerStore:
     def _read(self, anchor):
         try:
             with self._audit(os.O_RDONLY, anchor) as fd:
-                if os.fstat(fd).st_size > MAX_AUDIT_BYTES:
+                size = os.fstat(fd).st_size
+                if size > MAX_AUDIT_BYTES:
                     raise ManagerError("audit_limit")
-                raw = read_capped(fd, MAX_AUDIT_BYTES)
+                # read_capped permits one overflow byte. Stop at the captured
+                # size so a later append cannot extend this snapshot.
+                raw = read_capped(fd, size - 1) if size else b""
         except FileNotFoundError:
             return []
-        if len(raw) > MAX_AUDIT_BYTES:
-            raise ManagerError("audit_limit")
-        if raw and not raw.endswith(b"\n"):
+        if len(raw) != size or (raw and not raw.endswith(b"\n")):
             raise ManagerError("audit_corrupt")
         rows = []
         previous = "0" * 64
-        for line in raw.split(b"\n")[:-1]:
-            if len(line) + 1 > MAX_ROW_BYTES:
+        start = 0
+        while start < size:
+            end = raw.find(b"\n", start, start + MAX_ROW_BYTES)
+            if end == -1:
                 raise ManagerError("audit_limit")
             try:
-                row = strict_loads(line)
+                row = strict_loads(raw[start:end])
                 if not isinstance(row, dict) or not _RESERVED <= set(row) \
                         or type(row["seq"]) is not int or row["seq"] != len(rows) + 1 \
                         or row["prev"] != previous or not isinstance(row["hash"], str) \
@@ -278,32 +303,47 @@ class ManagerStore:
                 body = {key: value for key, value in row.items() if key != "hash"}
                 if hashlib.sha256(canonical(body)).hexdigest() != row["hash"]:
                     raise ValueError("invalid chain")
+                _check_event_time(row)
             except (ValueError, UnicodeError, RecursionError) as exc:
                 raise ManagerError("audit_corrupt") from exc
             rows.append(row)
             previous = row["hash"]
+            start = end + 1
         return rows
 
-    def read(self):
-        with self._anchor() as anchor:
-            if anchor is None:
-                return []
-            directory, _ = anchor
-            try:
-                if directory is None:
-                    (self.root / "audit.jsonl").stat()
-                else:
-                    os.stat("audit.jsonl", dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                return []
-            with self._lock_at(anchor):
-                return self._read(anchor)
+    def read(self, *, lock=True):
+        """Read a verified audit snapshot. Read-only observers can bypass the lock."""
+        try:
+            with self._anchor() as anchor:
+                if anchor is None:
+                    return []
+                directory, chain = anchor
+                if lock:
+                    try:
+                        if directory is None:
+                            (self.root / "audit.jsonl").stat()
+                        else:
+                            os.stat("audit.jsonl", dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return []
+                with self._lock_at(anchor) if lock else nullcontext():
+                    rows = self._read(anchor)
+                if not lock and directory is not None:
+                    self._anchor_check(chain)
+                return rows
+        except OSError as exc:
+            if lock:
+                raise
+            raise ManagerError("unsafe_store") from exc
 
     def _event(self, payload, rows):
-        if type(payload) is not dict or _RESERVED & set(payload):
+        if type(payload) is not dict or _RESERVED.intersection(payload) or _TIME_FIELDS.intersection(payload):
             raise ManagerError("invalid_event")
         row = {**payload, "seq": len(rows) + 1, "prev": rows[-1]["hash"] if rows else "0" * 64}
         try:
+            field = _event_time_field(row)
+            if field is not None:
+                row[field] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             row["hash"] = hashlib.sha256(canonical(row)).hexdigest()
             raw = canonical(row) + b"\n"
         except (ValueError, UnicodeError, RecursionError) as exc:

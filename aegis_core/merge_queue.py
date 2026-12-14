@@ -464,8 +464,11 @@ class MergeQueue:
             checkpoint = model.validate_state(
                 _storage_call(self._storage.load, self.target), self.target,
                 self.required_legs, self.entry_legs, self.capacity)
-        except QueueRefused:
-            self._begin()
+        except QueueRefused as refusal:
+            # A freshly authenticated cycle already blocks every issued check.
+            # Leave that checkpoint and its journal intact for reconciliation.
+            if not refusal.restore_cycle:
+                self._begin()
             self._faulted = True
             raise
         if checkpoint.generation != state.generation or checkpoint.reconciliation_required:

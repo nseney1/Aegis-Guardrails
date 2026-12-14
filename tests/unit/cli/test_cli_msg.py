@@ -1417,6 +1417,19 @@ def test_stored_selection_still_encodes_after_verification(store, workspace, cap
     assert output.out == codec.read_view(store.read(rid), selectors=["body"], outline=True, store=store)
 
 
+def test_cli_stored_selection_uses_the_boundary_plan(store, workspace, capsys):
+    value = GOLDENS[0]["record"]
+    rid = store.write(value)
+    parse_selector = codec._selector.__code__
+    with _counting(parse_selector, _LOOKUP) as seen:
+        status = invoke(store, "read", rid[:16], "--fields", "body,meta.from", "--format", "md")
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    assert output.out == codec.read_view(value, selectors=["body", "meta.from"], format="md")
+    assert len(seen[parse_selector]) == 4  # CLI preflight and store-boundary recheck.
+    assert seen[_LOOKUP] == [rid[:16]]
+
+
 @pytest.mark.parametrize("width", [16, 64])
 @pytest.mark.parametrize("action,flags,options", [
     ("verify", [], {}),

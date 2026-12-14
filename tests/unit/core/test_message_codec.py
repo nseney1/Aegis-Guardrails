@@ -1,5 +1,5 @@
 """Public MC-1 contracts: hostile inputs first, then lossless views and storage."""
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import copy
 import hashlib
 import json
@@ -6693,6 +6693,50 @@ def test_stored_view_revalidates_option_values_before_lookup(tmp_path, key, bad,
         assert not any(calls.values())
 
 
+def test_stored_view_uses_options_snapshotted_before_lookup(tmp_path):
+    with closing(make_store(tmp_path)) as store:
+        value, rid = stored_log(store, with_child=True)
+        options = {"selectors": ["rows.0"], "spans": [0], "expand": ["child"]}
+        expected = codec.read_view(value, store=store, **options)
+        prepared = codec.preflight_read(**options)
+        prepared.planned.clear()
+        prepared.planned[("fields", "absent")] = "absent"
+        entered, resume = threading.Event(), threading.Event()
+
+        def pause_at_lookup(frame, event, _arg):
+            if event == "call" and frame.f_code is _STORE_READ and frame.f_locals["reference"] == rid:
+                entered.set()
+                assert resume.wait(5), "read was not released"
+
+        def render():
+            previous = sys.getprofile()
+            sys.setprofile(pause_at_lookup)
+            try:
+                return codec.read_stored_view(store, rid, prepared)
+            finally:
+                sys.setprofile(previous)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(render)
+            try:
+                assert entered.wait(5), "stored view did not reach lookup"
+                prepared.options["selectors"][:] = ["body"]
+                prepared.options["spans"].clear()
+                prepared.options["expand"].clear()
+            finally:
+                resume.set()
+            assert result.result(timeout=5) == expected
+
+        prepared.options["selectors"].append("body")
+        forged = tuple.__new__(type(prepared), ())
+        with _counting(_LOOKUP) as seen:
+            assert_error("E_SELECTOR", lambda: codec.read_stored_view(store, rid, prepared))
+            assert_error("E_SELECTOR", lambda: codec.read_stored_view(store, rid, forged), "unknown option")
+        assert seen[_LOOKUP] == []
+        prepared.options["selectors"].pop()
+        assert codec.read_stored_view(store, rid, prepared) == codec.read_view(value, selectors=["body"])
+
+
 def test_preflight_outline_only_tolerates_missing_option_and_requires_true():
     prepared = codec.preflight_read(outline=True)
     assert prepared.outline_only is True
@@ -6817,38 +6861,62 @@ def test_verified_read_sharded_ambiguity_is_one_scope_and_full_id_still_reads(tm
         store.close()
 
 
-def test_verified_read_concurrent_callers_release_the_directory_scope(tmp_path):
-    store = make_store(tmp_path)
-    try:
+def test_verified_read_concurrent_callers_release_the_directory_scope(tmp_path, monkeypatch):
+    with closing(make_store(tmp_path)) as store:
         value = record(body="concurrent")
         rid = store.write(value)
-        errors, barrier = [], threading.Barrier(8)
+        damaged = record(body="record to restore")
+        damaged_id = store.write(damaged)
+        assert damaged_id[:2] != rid[:2]
+        damaged_path = _seed_record_path(tmp_path, damaged_id)
+        damaged_path.write_bytes(raw(record(body=MARKER)))
+
+        ledger = _DescriptorLedger()
+        tracked_open = ledger.wrap_open(os.open, os.close)
+        damaged_shards = []
+
+        def opened(name, flags, *args, **kwargs):
+            fd = tracked_open(name, flags, *args, **kwargs)
+            if (name == damaged_id[:2] and flags & os.O_DIRECTORY
+                    and kwargs.get("dir_fd") == store.fd):
+                damaged_shards.append(ledger.facade_row(fd))
+            return fd
+
+        barrier = threading.Barrier(8)
+        expected = (rid, len(raw(value)), value)
 
         def worker(index):
-            try:
-                barrier.wait(5)
-                if index == 0:
-                    store.verified(MARKER)
-                else:
-                    reference = rid[:16] if index % 2 == 0 else rid
-                    bound = store.verified(reference)
-                    assert (bound.rid, bound.length, bound.value) == (rid, len(raw(value)), value)
-            except codec.CodecError as error:
-                if not (index == 0 and error.code == "E_REF" and MARKER not in str(error)):
-                    errors.append(error)
-            except Exception as error:
-                errors.append(error)
+            barrier.wait(5)
+            if index == 0:
+                assert_error("E_HASH", lambda: store.verified(damaged_id))
+            else:
+                reference = rid[:16] if index % 2 == 0 else rid
+                bound = store.verified(reference)
+                assert (bound.rid, bound.length, bound.value) == expected
 
-        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(10)
-            assert not thread.is_alive()
-        assert errors == []
+        # A direct fixture setattr stays provable. Restore the module before close.
+        _drain_store_finalizers()
+        monkeypatch.setattr(codec_store, "os", _store_os(
+            os, open=opened, close=ledger.wrap_close(os.close)))
+        try:
+            try:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    tasks = [pool.submit(worker, index) for index in range(8)]
+                    for task in tasks:
+                        task.result(timeout=10)
+                assert len(damaged_shards) == 1
+                _assert_descriptors_closed(ledger.rows, ledger.bad)
+            finally:
+                for row in ledger.rows:
+                    ledger.release_if_live(row, os.close)
+        finally:
+            monkeypatch.setattr(codec_store, "os", os)
+
         assert store.verified(rid).value == value
-    finally:
-        store.close()
+        original = raw(damaged)
+        damaged_path.write_bytes(original)
+        retry = store.verified(damaged_id[:16])
+        assert (retry.rid, retry.length, retry.value) == (damaged_id, len(original), damaged)
 
 
 def test_verified_read_constructor_is_not_a_trust_bypass():

@@ -17,7 +17,8 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_core import team_board as core
 from aegis_core import team_mailbox_store as storage
-from aegis_core.team_mailbox_primitives import BusyError, MailboxRefusal, RoleTables
+from aegis_core.team_mailbox_primitives import BusyError, LockReleaseWarning, MailboxRefusal, RoleTables
+from aegis_core.team_mailbox_refusals import MailboxReasonError, render_mailbox_refusal
 from aegis_core.workspace.layout import UserLayout
 from tools import hierarchy_board as legacy
 
@@ -382,6 +383,96 @@ def test_stale_staging_unlink_failure_is_typed(tmp_path):
     assert pending.is_file()
 
 
+@pytest.mark.parametrize("scenario,reason,scans", [
+    ("clean", None, 2),
+    ("orphan", None, 3),
+    ("at-cap", "too_large", 2),
+    ("above-cap", "too_large", 2),
+    ("above-cap-orphan", "too_large", 2),
+    ("after-cleanup", "too_large", 3),
+    ("malformed", "invalid_record", 2),
+    ("malformed-at-cap", "too_large", 2),
+    ("non-ascii-event", "invalid_record", 2),
+    ("symlink", "unsafe_path", 2),
+    ("staging-symlink", "unsafe_path", 2),
+    ("unlink-fails", "io", 2),
+])
+def test_append_capacity_uses_locked_staging_scan(tmp_path, monkeypatch, scenario, reason, scans):
+    root = make_store(tmp_path)
+    events = root / "events"
+    event_dir = events.stat()
+    pending = events / (".pending-" + "ab" * 16)
+    late_name = {"malformed": ".pending-" + "A" * 32, "malformed-at-cap": ".pending-" + "A" * 32,
+                 "non-ascii-event": "０００００００５.json", "staging-symlink": ".pending-" + "cd" * 16}
+    late = events / late_name.get(scenario, "00000005.json")
+    spare = events / "00000006.json"
+    if scenario in ("orphan", "above-cap-orphan", "after-cleanup", "unlink-fails"):
+        pending.write_bytes(b"interrupted publication")
+    before = snapshot(root)
+    target = tmp_path / "untouched"
+    target.write_bytes(b"outside events")
+    limit = 5 if scenario in ("malformed", "non-ascii-event") else 4
+    monkeypatch.setattr(core, "MAX_RECORDS", limit)
+    monkeypatch.setattr(storage, "MAX_RECORDS", limit)
+    visits = []
+
+    def scan(parent):
+        if type(parent) is int and os.path.samestat(os.fstat(parent), event_dir):
+            visits.append(parent)
+            assert (root / ".write.lock").is_file()
+            assert not (root / "content" / "post-00000004.json").exists()
+            if len(visits) == 2 and scenario not in ("clean", "orphan", "after-cleanup", "unlink-fails"):
+                if scenario in ("above-cap", "symlink", "staging-symlink"):
+                    symlink_or_skip(target, late)
+                else:
+                    late.write_bytes(b"late entry")
+                if scenario == "above-cap":
+                    spare.write_bytes(b"excess entry")
+            if len(visits) == 3 and scenario == "after-cleanup":
+                assert not pending.exists()
+                late.write_bytes(b"after cleanup")
+        return os.scandir(parent)
+
+    def unlink(name, *args, **kwargs):
+        if scenario == "unlink-fails" and name == pending.name:
+            raise PermissionError(errno.EACCES, "refuse staging cleanup")
+        return os.unlink(name, *args, **kwargs)
+
+    with core.Board(root, **OPTIONS) as board:
+        boundary = SimpleNamespace(**{**vars(os), "scandir": scan, "unlink": unlink})
+        monkeypatch.setattr(core, "os", boundary)
+        monkeypatch.setattr(storage, "os", boundary)
+        try:
+            if reason is None:
+                assert board.publish("a/lane/one", post())["seq"] == 4
+            else:
+                with refused(reason):
+                    board.publish("a/lane/one", post())
+            assert len(visits) == scans
+        finally:
+            monkeypatch.setattr(core, "os", os)
+            monkeypatch.setattr(storage, "os", os)
+
+        assert target.read_bytes() == b"outside events"
+        if reason is not None:
+            if scenario in ("above-cap", "symlink", "staging-symlink"):
+                assert late.is_symlink()
+            late.unlink(missing_ok=True)
+            spare.unlink(missing_ok=True)
+            if scenario == "after-cleanup":
+                del before[pending.relative_to(root).as_posix()]
+            assert snapshot(root) == before
+            assert board.publish("a/lane/one", post())["seq"] == 4
+        assert not pending.exists()
+        monkeypatch.setattr(core, "MAX_RECORDS", 4)
+        monkeypatch.setattr(storage, "MAX_RECORDS", 4)
+        full = snapshot(root)
+        assert board.publish("a/lane/one", post())["replayed"] is True
+        with refused("too_large"):
+            board.publish("a/lane/one", post("overflow"))
+        assert snapshot(root) == full
+
+
 def test_disposition_cursor_tombstone_and_authority(tmp_path):
     root = make_store(tmp_path)
     with core.Board(root, **OPTIONS) as board:
@@ -443,6 +534,8 @@ def test_unsupported_platform_is_typed_and_has_no_effect(tmp_path, monkeypatch, 
         core.initialize(root, **OPTIONS)
     with refused("unsupported_platform"):
         core.Board(root, **OPTIONS)
+    with refused("unsupported_platform"):
+        storage.initialize_store(root, b"{}\n", [])
     assert not (tmp_path / "board").exists()
 
 
@@ -1067,43 +1160,40 @@ def test_oversized_body_refuses_before_secret_scans(tmp_path, monkeypatch):
         assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("endpoint,channel", [
-    ("a/lane/x--y", "z"), ("a/lane/x", "y--z"),
-    ("a" * 80 + "/lane/" + "b" * 80, "c" * 80),
-])
-@pytest.mark.parametrize("operation", ["position", "move_position", "read_channel", "call"])
-def test_ambiguous_or_long_cursor_pair_refuses_before_storage(tmp_path, monkeypatch, endpoint, channel, operation):
+def test_cursor_pairs_have_distinct_bounded_names_and_progress(tmp_path):
     root = make_store(tmp_path)
-    reads = []
+    pairs = [("a/lane/x--y", "z"), ("a/lane/x", "y--z"),
+             ("a" * 80 + "/lane/" + "b" * 80, "c" * 80)]
     with core.Board(root, **OPTIONS) as board:
-        read = storage.Store.read
-        directory = storage.Store.directory
+        paths = [board.position_path(*pair) for pair in pairs]
+        assert len(set(paths)) == len(pairs)
+        assert all(path.parent == root / "positions" and len(path.name.encode("ascii")) <= 255 for path in paths)
+        for endpoint, channel in pairs:
+            board.configure("channel", {**CHANNEL, "channel": channel, "orchestrator": endpoint})
+            assert board.position(endpoint, channel) == 0
+            sent = board.publish(endpoint, post(channel=channel))
+            page, moved = board.call(endpoint, "board_read_channel", {"channel": channel}, legacy.cli_line)
+            assert [row["post_id"] for row in page["posts"]] == [sent["post_id"]]
+            board.move_position(endpoint, *moved)
+            assert board.position(endpoint, channel) == sent["seq"]
 
-        def observe_read(store, *args, **kwargs):
-            reads.append("read")
-            return read(store, *args, **kwargs)
 
-        def observe_directory(store, *args, **kwargs):
-            reads.append("directory")
-            return directory(store, *args, **kwargs)
-
-        monkeypatch.setattr(storage.Store, "read", observe_read)
-        monkeypatch.setattr(storage.Store, "directory", observe_directory)
+@pytest.mark.parametrize("operation", ["publish", "configure"])
+def test_board_write_validates_cursor_pair_and_allows_retry(tmp_path, operation):
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board:
         before = snapshot(root)
-        with refused("unsafe_path"):
-            if operation == "position":
-                board.position(endpoint, channel)
-            elif operation == "move_position":
-                board.move_position(endpoint, channel, 0)
-            elif operation == "read_channel":
-                board.read_channel(endpoint, {"channel": channel}, legacy.cli_line)
-            else:
-                board.call(endpoint, "board_read_channel", {"channel": channel}, legacy.cli_line)
-        assert reads == []
-        assert snapshot(root) == before
-        monkeypatch.setattr(storage.Store, "read", read)
-        monkeypatch.setattr(storage.Store, "directory", directory)
-        assert board.position("a/lane/one", "alpha") == 0
+        for channel in ([], "../alpha", "a" * 81):
+            with refused("invalid_record"):
+                if operation == "publish":
+                    board.publish("a/lane/one", post(channel=channel))
+                else:
+                    board.configure("channel", {**CHANNEL, "channel": channel})
+            assert snapshot(root) == before
+        if operation == "publish":
+            assert board.publish("a/lane/one", post())["replayed"] is False
+        else:
+            assert board.configure("channel", {**CHANNEL, "channel": "beta"})["channel"] == "beta"
 
 
 @pytest.mark.parametrize("lock_name", [".write.lock", "team-mailbox-evidence.lock"])
@@ -1299,11 +1389,96 @@ def test_concurrent_initialization_refuses_then_retries(tmp_path, monkeypatch, s
         assert board.verify()["events"] == 1
 
 
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_parent_matrix(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    parent = tmp_path / "selected"
+    root = parent / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane"), ("alpha", "root")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    for _ in range(2):
+        with refused("missing"):
+            initialize()
+        assert not parent.exists()
+
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    symlink_or_skip(target, parent, target_is_directory=True)
+    for _ in range(2):
+        with refused("unsafe_path"):
+            initialize()
+        assert list(target.iterdir()) == []
+
+    parent.unlink()
+    parent.mkdir(mode=0o700)
+    original = parent.stat()
+    saved = tmp_path / "saved-parent"
+
+    def replace_parent(fd):
+        info = os.fstat(fd)
+        if os.path.samestat(info, original) and not saved.exists():
+            parent.rename(saved)
+            parent.mkdir(mode=0o700)
+        return info
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fstat": replace_parent}))
+    with refused("unsafe_path"):
+        initialize()
+    monkeypatch.setattr(storage, "os", os)
+    assert list(parent.iterdir()) == list(saved.iterdir()) == []
+
+    initialize()
+    before = snapshot(root)
+    assert before
+    with refused("exists"):
+        initialize()
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("surface", ["mailbox", "board"])
+def test_store_initialization_does_not_adopt_concurrent_root(tmp_path, monkeypatch, surface):
+    make_store(tmp_path)
+    root = tmp_path / "candidate"
+
+    def initialize():
+        if surface == "mailbox":
+            storage.initialize_store(root, b"{}\n", [("alpha", "lane")])
+        else:
+            core.initialize(root, **OPTIONS)
+
+    def mkdir(name, *args, **kwargs):
+        if name == root.name and not root.exists():
+            os.mkdir(name, *args, **kwargs)
+            (root / "winner").write_bytes(b"preserved")
+        return os.mkdir(name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "mkdir": mkdir}))
+    for _ in range(2):
+        with refused("exists"):
+            initialize()
+        assert sorted(p.name for p in root.iterdir()) == ["winner"]
+        assert snapshot(root) == {"winner": b"preserved"}
+
+    with storage.Store.from_parent(tmp_path) as store, refused("exists"):
+        with store.directory(root, create=True, exclusive=True):
+            pytest.fail("exclusive root claim entered an existing directory")
+
+
 @pytest.mark.parametrize("operation", ["read", "acknowledge", "position"])
-def test_cursor_operations_replay_history_once(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("cursor", ["absent", "canonical", "legacy"])
+def test_cursor_operations_replay_history_once(tmp_path, monkeypatch, operation, cursor):
     root = make_store(tmp_path)
     with core.Board(root, **OPTIONS) as board:
         sent = board.publish("a/lane/one", post())
+        if cursor == "canonical":
+            board.move_position("a/lane/one", "alpha", sent["seq"])
+        elif cursor == "legacy":
+            seed_legacy_cursor(root, ("a/lane/one", "alpha"), sent["seq"])
         count = []
         read = storage.Store.read
 
@@ -1322,28 +1497,578 @@ def test_cursor_operations_replay_history_once(tmp_path, monkeypatch, operation)
         assert count == sorted(path.name for path in (root / "events").iterdir())
 
 
-def test_cursor_format_still_interoperates_with_legacy(tmp_path):
+class LegacyCursorFile:
+    """Plant the old wire format independently of the current tool writer."""
+
+    def __init__(self, root):
+        self.positions = root / "positions"
+
+    def position_path(self, endpoint, channel):
+        return self.positions / (endpoint.replace("/", "%2F") + "--" + channel + ".json")
+
+    def move_position(self, endpoint, channel, seq):
+        path = self.position_path(endpoint, channel)
+        path.write_bytes(legacy.encoded({"seq": seq, "at": "2026-11-16T12:00:00Z"}))
+        return path
+
+
+def test_cursor_format_migrates_legacy(tmp_path):
     root = make_store(tmp_path)
     with core.Board(root, **OPTIONS) as board:
         sent = board.publish("a/lane/one", post())
-        board.move_position("a/lane/one", "alpha", sent["seq"])
-        old = legacy.Board(root)
-        assert board.position_path("a/lane/one", "alpha") == old.position_path("a/lane/one", "alpha")
-        assert old.position("a/lane/one", "alpha") == sent["seq"]
+        old = LegacyCursorFile(root)
+        old.move_position("a/lane/one", "alpha", sent["seq"])
+        source = old.position_path("a/lane/one", "alpha")
+        raw = source.read_bytes()
+        target = board.position_path("a/lane/one", "alpha")
         second = board.publish("a/lane/one", post("second"))
-        old.move_position("a/lane/one", "alpha", second["seq"])
+        page, moved = board.read_channel("a/lane/one", {"channel": "alpha"}, legacy.cli_line)
+        assert [row["seq"] for row in page["posts"]] == [second["seq"]]
+        assert moved == ("alpha", second["seq"])
+        assert not source.exists()
+        assert target.read_bytes() == raw
+        assert board.position("a/lane/one", "alpha") == sent["seq"]
+        board.move_position("a/lane/one", *moved)
         assert board.position("a/lane/one", "alpha") == second["seq"]
 
 
-def test_cursor_ambiguity_precedes_a_contended_writer_lock(tmp_path):
+def test_ambiguous_legacy_cursor_refuses_under_exclusion_until_owner_repair(tmp_path):
     root = make_store(tmp_path)
+    first = ("a/lane/x---y", "z")
+    second = ("a/lane/x-", "y--z")
+    old = LegacyCursorFile(root)
+    source = old.position_path(*first)
+    assert source == old.position_path(*second)
     with core.Board(root, **OPTIONS) as board, storage.Store(root) as peer:
+        endpoint, channel = first
+        board.configure("channel", {**CHANNEL, "channel": channel, "orchestrator": endpoint})
+        sent = board.publish(endpoint, post(channel=channel))
+        old.move_position(*first, sent["seq"])
+        WaitClock().inject(board)
         with peer.lock(root):
             before = snapshot(root)
-            with refused("unsafe_path"):
-                board.move_position("a/lane/x--y", "z", 0)
+            with refused("busy"):
+                board.position(*first)
             assert snapshot(root) == before
-        assert board.position("a/lane/one", "alpha") == 0
+        before = snapshot(root)
+        with refused("unsafe_path"):
+            board.position(*first)
+        assert snapshot(root) == before
+
+        endpoint, channel = second
+        board.configure("channel", {**CHANNEL, "channel": channel, "orchestrator": endpoint})
+        before = snapshot(root)
+        with refused("unsafe_path"):
+            board.call(endpoint, "board_read_channel", {"channel": channel}, legacy.cli_line)
+        with refused("unsafe_path"):
+            board.move_position(*second, 0)
+        assert snapshot(root) == before
+
+        source.rename(tmp_path / "owner-repair")
+        board.move_position(*first, sent["seq"])
+        assert board.position(*first) == sent["seq"]
+        assert board.position(*second) == 0
+
+
+@pytest.mark.parametrize("reason", ["unsafe_path", "exists"])
+def test_cursor_migration_repair_advice(tmp_path, reason):
+    advice = {
+        "unsafe_path": (
+            "Ambiguous legacy cursor. The owner must identify the pair from trusted evidence before moving it."
+        ),
+        "exists": (
+            "Two cursor files exist for one pair. The owner must reconcile their progress and keep one canonical file."
+        ),
+    }
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board, storage.Store(root) as peer:
+        if reason == "unsafe_path":
+            endpoint, channel = "a/lane/x---y", "z"
+            board.configure("channel", {**CHANNEL, "channel": channel, "orchestrator": endpoint})
+        else:
+            endpoint, channel = "a/lane/one", "alpha"
+        pair = endpoint, channel
+        sent = board.publish(endpoint, post(channel=channel))
+        target = board.position_path(*pair)
+        if reason == "exists":
+            board.move_position(*pair, sent["seq"])
+        source = seed_legacy_cursor(root, pair, sent["seq"] if reason == "unsafe_path" else 0)
+        before = snapshot(root)
+
+        WaitClock().inject(board)
+        with peer.lock(root), refused("busy"):
+            board.position(*pair)
+        assert snapshot(root) == before
+
+        args = {"channel": channel}
+        for read in (
+            lambda: board.position(*pair),
+            lambda: board.read_channel(endpoint, args, legacy.cli_line),
+            lambda: board.call(endpoint, "board_read_channel", args, legacy.cli_line),
+        ):
+            with refused(reason) as caught:
+                read()
+            error = caught.value
+            assert render_mailbox_refusal(error) == {
+                "status": "refused", "reason": reason, "code": 1, "next_action": advice[reason],
+            }
+            other_action = advice["exists" if reason == "unsafe_path" else "unsafe_path"]
+            for action in (source.name, other_action):
+                error.next_action = action
+                with pytest.raises(MailboxReasonError,
+                                   match="^mailbox refusal advice does not match reason: " + reason + "$"):
+                    render_mailbox_refusal(error)
+
+        with pytest.raises(ValueError) as caught:
+            legacy.Board(root).position(*pair)
+        assert str(caught.value) == advice[reason]
+        assert snapshot(root) == before
+
+        if reason == "unsafe_path":
+            source.rename(target)
+        else:
+            source.unlink()
+        assert board.position(*pair) == sent["seq"]
+        page, moved = board.call(endpoint, "board_read_channel", args, legacy.cli_line)
+        assert page["posts"] == []
+        assert moved is None
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("bad_record", "invalid_record"), ("large_record", "too_large"), ("symlink", "unsafe_path"),
+    ("both_names", "exists"), ("rename", "io"), ("advance", "io"), ("invalid_page", "invalid_record"),
+])
+def test_cursor_migration_refusal_leaves_storage_untouched_and_retries(tmp_path, monkeypatch, damage, reason):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    old = LegacyCursorFile(root)
+    with core.Board(root, **OPTIONS) as board:
+        sent = board.publish(pair[0], post())
+        newer = board.publish(pair[0], post("two"))
+        old.move_position(*pair, sent["seq"])
+        source, target = old.position_path(*pair), board.position_path(*pair)
+        raw = source.read_bytes()
+        if damage == "bad_record":
+            source.write_bytes(b'{"seq":true,"at":"2026-11-16T12:00:00Z"}')
+        elif damage == "large_record":
+            source.write_bytes(b" " * (core.MAX_BYTES + 1))
+        elif damage == "symlink":
+            outside = tmp_path / "untouched"
+            source.rename(outside)
+            symlink_or_skip(outside, source)
+        elif damage == "both_names":
+            target.write_bytes(raw)
+
+        def replace(name, target_name, **kwargs):
+            if damage == "rename" or (damage == "advance" and name.startswith(".pending-")):
+                raise OSError("private injected cursor replacement error")
+            return os.replace(name, target_name, **kwargs)
+
+        before = snapshot(root)
+        proxy = SimpleNamespace(**{**vars(os), "replace": replace})
+        monkeypatch.setattr(core, "os", proxy)
+        try:
+            with refused(reason):
+                if damage == "advance":
+                    board.move_position(*pair, newer["seq"])
+                elif damage == "invalid_page":
+                    board.read_channel(pair[0], {"channel": pair[1], "limit": 0}, legacy.cli_line)
+                else:
+                    board.position(*pair)
+        finally:
+            monkeypatch.setattr(core, "os", os)
+        assert snapshot(root) == before
+        if damage == "symlink":
+            assert source.is_symlink()
+            assert outside.read_bytes() == raw
+        source.unlink()
+        target.unlink(missing_ok=True)
+        source.write_bytes(raw)
+        board.move_position(*pair, newer["seq"])
+        assert not source.exists()
+        assert board.position(*pair) == newer["seq"]
+
+
+def test_concurrent_first_cursor_access_migrates_once(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    old = LegacyCursorFile(root)
+    source = old.position_path(*pair)
+    replacing, waiting, resume = Event(), Event(), Event()
+    replacements = []
+
+    def replace(name, target, **kwargs):
+        replacements.append(name)
+        replacing.set()
+        assert resume.wait(5)
+        return os.replace(name, target, **kwargs)
+
+    def wait(_seconds):
+        waiting.set()
+        assert resume.wait(5)
+
+    with core.Board(root, **OPTIONS) as board, core.Board(root, **OPTIONS, sleep=wait) as peer:
+        sent = board.publish(pair[0], post())
+        old.move_position(*pair, sent["seq"])
+        proxy = SimpleNamespace(**{**vars(os), "replace": replace})
+        monkeypatch.setattr(core, "os", proxy)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(board.position, *pair)
+            try:
+                assert replacing.wait(5)
+                two = pool.submit(peer.position, *pair)
+                assert waiting.wait(5)
+            finally:
+                resume.set()
+            assert one.result(timeout=5) == two.result(timeout=5) == sent["seq"]
+        assert replacements == [source.name]
+        assert not source.exists()
+
+
+def test_cursor_migration_uses_held_positions_descriptor(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    pair = ("a--b/orchestrator", "alpha--beta")
+    old = LegacyCursorFile(root)
+    source = old.position_path(*pair)
+    detached = tmp_path / "detached"
+    with core.Board(root, **OPTIONS) as board:
+        board.configure("channel", {**CHANNEL, "channel": pair[1], "orchestrator": pair[0]})
+        sent = board.publish(pair[0], post(channel=pair[1]))
+        old.move_position(*pair, sent["seq"])
+        raw = source.read_bytes()
+        target = board.position_path(*pair)
+
+        def replace(name, target_name, **kwargs):
+            source.parent.rename(detached)
+            source.parent.mkdir(mode=0o700)
+            source.write_bytes(b"replacement directory")
+            return os.replace(name, target_name, **kwargs)
+
+        proxy = SimpleNamespace(**{**vars(os), "replace": replace})
+        monkeypatch.setattr(core, "os", proxy)
+        assert board.position(*pair) == sent["seq"]
+        assert source.read_bytes() == b"replacement directory"
+        assert not target.exists()
+        assert (detached / target.name).read_bytes() == raw
+        assert not (detached / source.name).exists()
+
+
+def seed_legacy_cursor(root, pair, seq):
+    return LegacyCursorFile(root).move_position(*pair, seq)
+
+
+@pytest.mark.parametrize("route", ["position", "read_channel", "call"])
+def test_cursor_reader_waits_for_in_progress_event(tmp_path, monkeypatch, route):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    linked, release, resumed, published = Event(), Event(), Event(), Event()
+    waited = Event()
+
+    def wait_for_publish():
+        waited.set()
+        resumed.set()
+        assert published.wait(5)
+
+    with core.Board(root, **OPTIONS) as writer, core.Board(root, **OPTIONS) as reader:
+        first = writer.publish(pair[0], post("first"))
+        source = seed_legacy_cursor(root, pair, first["seq"])
+        event = root / "events" / ("%08d.json" % (first["seq"] + 1))
+        WaitClock(wait_for_publish).inject(reader)
+
+        def pause_before_unlink(name, *, dir_fd):
+            if name.startswith(".pending-") and event.exists() and event.stat().st_nlink == 2:
+                linked.set()
+                assert release.wait(5)
+            return os.unlink(name, dir_fd=dir_fd)
+
+        def read():
+            try:
+                if route == "position":
+                    return reader.position(*pair)
+                arguments = {"channel": pair[1]}
+                if route == "read_channel":
+                    return reader.read_channel(pair[0], arguments, legacy.cli_line)
+                return reader.call(pair[0], "board_read_channel", arguments, legacy.cli_line)
+            finally:
+                resumed.set()
+
+        proxy = SimpleNamespace(**{**vars(os), "unlink": pause_before_unlink})
+        monkeypatch.setattr(storage, "os", proxy)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            publish = pool.submit(writer.publish, pair[0], post("second"))
+            publish.add_done_callback(lambda _: published.set())
+            try:
+                assert linked.wait(5)
+                response = pool.submit(read)
+                assert resumed.wait(5)
+            finally:
+                release.set()
+            second = publish.result(timeout=5)
+            result = response.result(timeout=5)
+
+        assert waited.is_set()
+        assert not source.exists()
+        if route == "position":
+            assert result == first["seq"]
+        else:
+            page, moved = result
+            assert [row["post_id"] for row in page["posts"]] == [second["post_id"]]
+            assert moved == (pair[1], second["seq"])
+
+
+@pytest.mark.parametrize("route", ["position", "read_channel", "call"])
+def test_cursor_reader_waits_for_in_progress_publication(tmp_path, monkeypatch, route):
+    root = make_store(tmp_path)
+    endpoint, channel = "a/lane/one", "alpha"
+    linked, release, probed, published = Event(), Event(), Event(), Event()
+    waited = Event()
+
+    def wait_for_publish():
+        waited.set()
+        probed.set()
+        assert published.wait(2)
+
+    with core.Board(root, **OPTIONS) as writer, core.Board(root, **OPTIONS) as reader:
+        first = writer.publish(endpoint, post("first"))
+        second = writer.publish(endpoint, post("second"))
+        path = reader.position_path(endpoint, channel)
+        stage = path.with_name(".pending-" + hashlib.sha256(path.name.encode("ascii")).hexdigest())
+        WaitClock(wait_for_publish).inject(reader)
+
+        def pause_before_unlink(name, *, dir_fd):
+            if name.startswith(".pending-") and len(name) == 41:
+                assert stage.stat().st_nlink == 2
+                linked.set()
+                assert release.wait(2)
+            return os.unlink(name, dir_fd=dir_fd)
+
+        def read():
+            try:
+                if route == "position":
+                    return reader.position(endpoint, channel)
+                if route == "read_channel":
+                    return reader.read_channel(endpoint, {"channel": channel}, legacy.cli_line)
+                return reader.call(endpoint, "board_read_channel", {"channel": channel}, legacy.cli_line)
+            finally:
+                probed.set()
+
+        proxy = SimpleNamespace(**{**vars(os), "unlink": pause_before_unlink})
+        monkeypatch.setattr(storage, "os", proxy)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            advance = pool.submit(writer.move_position, endpoint, channel, first["seq"])
+            advance.add_done_callback(lambda _: published.set())
+            try:
+                assert linked.wait(2)
+                response = pool.submit(read)
+                assert probed.wait(2)
+            finally:
+                release.set()
+            advance.result(timeout=2)
+            result = response.result(timeout=2)
+
+        assert waited.is_set()
+        if route == "position":
+            assert result == first["seq"]
+        else:
+            page, moved = result
+            assert [row["post_id"] for row in page["posts"]] == [second["post_id"]]
+            assert moved == (channel, second["seq"])
+        assert reader.position(endpoint, channel) == first["seq"]
+        assert not stage.exists()
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "symlink", "directory"])
+def test_cursor_reader_waits_before_refusing_unsafe_stage(tmp_path, kind):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    target = tmp_path / "target"
+    target.write_bytes(b"keep")
+    with core.Board(root, **OPTIONS) as reader:
+        path = reader.position_path(*pair)
+        stage = path.with_name(".pending-" + hashlib.sha256(path.name.encode("ascii")).hexdigest())
+        if kind == "symlink":
+            symlink_or_skip(target, stage)
+        elif kind == "directory":
+            stage.mkdir(mode=0o700)
+        else:
+            os.link(target, stage)
+        lock = root / ".write.lock"
+        lock.touch()
+        timer = WaitClock(lock.unlink)
+        timer.inject(reader)
+
+        with refused("unsafe_path"):
+            reader.position(*pair)
+        assert timer.elapsed > 0
+        assert stage.exists() and target.read_bytes() == b"keep"
+        assert not path.exists()
+        if kind == "directory":
+            stage.rmdir()
+        else:
+            stage.unlink()
+        assert reader.position(*pair) == 0
+
+
+@pytest.mark.parametrize("change", ["advance", "revoke", "tombstone"])
+def test_waiting_cursor_reader_uses_new_history_and_access(tmp_path, change):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    with core.Board(root, **OPTIONS) as reader, core.Board(root, **OPTIONS) as writer:
+        first = writer.publish(pair[0], post("first"))
+        second = writer.publish(pair[0], post("second"))
+        source = seed_legacy_cursor(root, pair, first["seq"])
+        lock = root / ".write.lock"
+        lock.touch()
+        advanced = []
+
+        def commit_while_waiting():
+            lock.unlink()
+            if change == "advance":
+                newer = writer.publish(pair[0], post("newer"))
+                writer.move_position(*pair, newer["seq"])
+                advanced.append(newer["seq"])
+            elif change == "revoke":
+                writer.configure("revoke", {"channel": pair[1], "endpoint": pair[0], "source": "owner"})
+            else:
+                writer.tombstone({"post_id": second["post_id"], "reason": "remove", "source": "owner"})
+
+        WaitClock(commit_while_waiting).inject(reader)
+        if change == "advance":
+            assert reader.position(*pair) == advanced[0]
+        elif change == "revoke":
+            with refused("invalid_record"):
+                reader.read_channel(pair[0], {"channel": pair[1]}, legacy.cli_line)
+            assert source.is_file()
+        else:
+            page, moved = reader.read_channel(pair[0], {"channel": pair[1]}, legacy.cli_line)
+            assert [(row["post_id"], row["tombstoned"]) for row in page["posts"]] == [(second["post_id"], True)]
+            assert moved == (pair[1], second["seq"])
+
+
+@pytest.mark.parametrize("role", ["ops.team", "lane--lead"])
+def test_injected_roles_replay_and_migrate_under_their_endpoint_grammar(tmp_path, role):
+    root = make_store(tmp_path)
+    roles = RoleTables(writes=ROLES.writes, endpoint_roles=(*ROLES.endpoint_roles, role))
+    options = {**OPTIONS, "roles": roles}
+    pair = ("a/" + role, "role-channel")
+    with core.Board(root, **options) as board:
+        board.configure("channel", {**CHANNEL, "channel": pair[1], "orchestrator": pair[0]})
+        sent = board.publish(pair[0], post(channel=pair[1]))
+        source = seed_legacy_cursor(root, pair, sent["seq"])
+    with core.Board(root, **options) as board:
+        assert board.verify()["posts"] == 1
+        assert board.position(*pair) == sent["seq"]
+        assert not source.exists()
+        assert len(board.position_path(*pair).name.encode("utf-8")) <= 255
+
+
+def test_backslash_role_does_not_drop_legacy_position(tmp_path):
+    root = make_store(tmp_path)
+    role = r"lane\x"
+    roles = RoleTables(writes=ROLES.writes, endpoint_roles=(*ROLES.endpoint_roles, role))
+    options = {**OPTIONS, "roles": roles}
+    pair = ("a/" + role, "role-channel")
+    with core.Board(root, **options) as board:
+        board.configure("channel", {**CHANNEL, "channel": pair[1], "orchestrator": pair[0]})
+        sent = board.publish(pair[0], post(channel=pair[1]))
+        source = seed_legacy_cursor(root, pair, sent["seq"])
+        raw = source.read_bytes()
+        with refused("unsafe_path"):
+            board.position(*pair)
+        with refused("unsafe_path"):
+            board.move_position(*pair, sent["seq"])
+        assert source.read_bytes() == raw
+        assert not board.position_path(*pair).exists()
+        source.rename(tmp_path / "owner-repair")
+        board.move_position(*pair, sent["seq"])
+        assert board.position(*pair) == sent["seq"]
+
+
+@pytest.mark.parametrize("lock_name", [".write.lock", "team-mailbox-evidence.lock"])
+@pytest.mark.parametrize("operation", ["position", "read_channel", "call", "refused"])
+def test_cursor_read_reports_its_retained_lock_without_leaking_to_retry(
+        tmp_path, monkeypatch, owner_plane, caplog, lock_name, operation):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    with core.Board(root, **OPTIONS) as board:
+        first = board.publish(pair[0], post("first"))
+        source = seed_legacy_cursor(root, pair, first["seq"])
+
+        def unlink(name, *args, **kwargs):
+            if name == lock_name:
+                raise OSError("private lock failure")
+            return os.unlink(name, *args, **kwargs)
+
+        proxy = SimpleNamespace(**{**vars(os), "unlink": unlink})
+        monkeypatch.setattr(storage, "os", proxy)
+        try:
+            arguments = {"channel": pair[1]}
+            if operation == "position":
+                assert board.position(*pair) == first["seq"]
+            elif operation == "read_channel":
+                assert board.read_channel(pair[0], arguments, legacy.cli_line)[1] is None
+            elif operation == "call":
+                assert board.call(pair[0], "board_read_channel", arguments, legacy.cli_line)[1] is None
+            else:
+                with pytest.raises(MailboxRefusal):
+                    board.read_channel(pair[0], {**arguments, "limit": 0}, legacy.cli_line)
+        finally:
+            monkeypatch.setattr(storage, "os", os)
+        lock = (root if lock_name == ".write.lock" else owner_plane) / lock_name
+        advice = LockReleaseWarning(lock).as_dict()["next_action"]
+        assert caplog.text.count(advice) == 1
+        assert source.exists() == (operation == "refused")
+        lock.unlink()
+        retry = board.publish(pair[0], post("retry"))
+        assert "warnings" not in retry
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_cursor_promotion_and_rollback_reports_committed_migration(tmp_path, monkeypatch, caplog, cleanup_fails):
+    root = make_store(tmp_path)
+    pair = ("a/lane/one", "alpha")
+    with core.Board(root, **OPTIONS) as board:
+        first = board.publish(pair[0], post("first"))
+        second = board.publish(pair[0], post("second"))
+        source = seed_legacy_cursor(root, pair, first["seq"])
+        raw = source.read_bytes()
+
+        def replace(name, target, **kwargs):
+            if name != source.name:
+                raise OSError("private promotion or rollback failure")
+            return os.replace(name, target, **kwargs)
+
+        def unlink(name, *args, **kwargs):
+            if cleanup_fails and name.startswith(".pending-") and len(name) > 41:
+                raise OSError("private cleanup failure")
+            return os.unlink(name, *args, **kwargs)
+
+        proxy = SimpleNamespace(**{**vars(os), "replace": replace})
+        cleanup_proxy = SimpleNamespace(**{**vars(os), "unlink": unlink})
+        monkeypatch.setattr(core, "os", proxy)
+        monkeypatch.setattr(storage, "os", cleanup_proxy)
+        try:
+            with refused("io"):
+                board.move_position(*pair, second["seq"])
+        finally:
+            monkeypatch.setattr(core, "os", os)
+            monkeypatch.setattr(storage, "os", os)
+        path = board.position_path(*pair)
+        assert "Cursor migration committed" in caplog.text
+        assert not source.exists() and path.read_bytes() == raw
+        assert bool(list(path.parent.glob(".pending-*"))) == cleanup_fails
+        assert board.position(*pair) == first["seq"]
+        assert list(path.parent.iterdir()) == [path]
+        board.move_position(*pair, second["seq"])
+        assert board.position(*pair) == second["seq"]
+
+
+def test_tool_cursor_refuses_missing_descriptor_capability(tmp_path, monkeypatch):
+    board = legacy.Board(tmp_path / "board")
+    monkeypatch.setattr(legacy, "cursor_descriptors_supported", lambda: False)
+    with pytest.raises(ValueError, match="^unsupported board cursor platform$"):
+        board.position("a/lane/one", "alpha")
+    assert not board.path.exists()
 
 
 @pytest.mark.parametrize("shape", ["prefix100", "pem_begin_tab", "pem_key_tab", "pem_begin_newline"])
@@ -1370,18 +2095,29 @@ def test_read_snapshot_replays_once_while_another_writer_appends(tmp_path, monke
         history = sorted(path.name for path in (root / "events").iterdir())
         read = storage.Store.read
         observed = []
-        injected = []
+        writes = []
+        waiting, retry = Event(), Event()
 
-        def append_during_read(store, path, **kwargs):
-            if store is board.store and path.parent == root / "events":
-                observed.append(path.name)
-                if not injected:
-                    injected.append(True)
-                    peer.publish("a/lane/one", post("concurrent"))
-            return read(store, path, **kwargs)
+        def wait_for_reader():
+            waiting.set()
+            assert retry.wait(5)
 
-        monkeypatch.setattr(storage.Store, "read", append_during_read)
-        page, _ = board.read_channel("a/lane/one", {"channel": "alpha"}, legacy.cli_line)
+        WaitClock(wait_for_reader).inject(peer)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def append_during_read(store, path, **kwargs):
+                if store is board.store and path.parent == root / "events":
+                    observed.append(path.name)
+                    if not writes:
+                        writes.append(pool.submit(peer.publish, "a/lane/one", post("concurrent")))
+                        assert waiting.wait(5)
+                return read(store, path, **kwargs)
+
+            monkeypatch.setattr(storage.Store, "read", append_during_read)
+            try:
+                page, _ = board.read_channel("a/lane/one", {"channel": "alpha"}, legacy.cli_line)
+            finally:
+                retry.set()
+            writes[0].result(timeout=5)
         assert observed == history
         assert [p["post_id"] for p in page["posts"]] == [sent["post_id"]]
         monkeypatch.setattr(storage.Store, "read", read)

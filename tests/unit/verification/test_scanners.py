@@ -145,13 +145,30 @@ def _pad(n: int) -> str:
     return "a," * (n // 2)
 
 
-def _best_of(runs: int, fn, *args) -> float:
-    best = float("inf")
-    for _ in range(runs):
-        start = time.perf_counter()
-        fn(*args)
-        best = min(best, time.perf_counter() - start)
-    return best
+def _best_of(runs: int, fn, *args, clock=time) -> float:
+    minimum_span = 7 * 0.015625  # Seven ticks of the coarse Windows CPU clock, in seconds.
+    max_batch_size = 1 << 20
+    batch_size = 1
+    while batch_size <= max_batch_size:
+        best = float("inf")
+        # Calibrate first. Restart at a larger batch size if any trial is too short.
+        for trial in range(runs + 1):
+            start = clock.process_time()
+            for _ in range(batch_size):
+                fn(*args)
+            elapsed = clock.process_time() - start
+            if elapsed < minimum_span:
+                break
+            if trial:
+                best = min(best, elapsed)
+        else:
+            return best / batch_size
+        batch_size *= 2
+
+    raise AssertionError(
+        f"process CPU clock did not reach the minimum span of {minimum_span} s "
+        f"in a batch of {max_batch_size} calls"
+    )
 
 
 class TestLongLinesAreScanned:
@@ -229,7 +246,57 @@ class TestLongLinesAreScanned:
         def quadratic(n):
             sum(1 for _ in range(n // 100) for _ in range(n // 100))
 
-        assert _best_of(3, quadratic, 200_000) / _best_of(3, quadratic, 50_000) >= 8
+        large = _best_of(3, quadratic, 200_000)
+        small = _best_of(3, quadratic, 50_000)
+        assert small > 0
+        assert large / small >= 8
+
+    @pytest.mark.parametrize(
+        "small_cost,tick",
+        [(0.004, 0), (0.0005, 0.015625), (0.00185, 0.015625)],
+        ids=["fine-clock", "coarse-half-ms", "coarse-1.85-ms"],
+    )
+    def test_scan_ratio_ignores_scheduling_delay(self, small_cost, tick):
+        small = 50_000
+        large = 4 * small
+        scheduling_delay = 4 * small_cost
+
+        def measure(cost_power, delay):
+            elapsed = {"cpu": 0.0, "real_time": 0.0}
+            attempts = {small: 0, large: 0}
+            clock = SimpleNamespace(
+                process_time=lambda: elapsed["cpu"] // tick * tick if tick else elapsed["cpu"],
+                perf_counter=lambda: elapsed["real_time"],
+            )
+
+            def scan(size):
+                cost = small_cost * (size // small) ** cost_power
+                if attempts[size] == 0:
+                    cost *= 2  # The first trial is slower even without contention.
+                attempts[size] += 1
+                elapsed["cpu"] += cost
+                elapsed["real_time"] += cost
+                if size == small:
+                    elapsed["real_time"] += delay
+
+            return (
+                _best_of(3, scan, small, clock=clock),
+                _best_of(3, scan, large, clock=clock),
+            )
+
+        for cost_power, reaches_floor in ((1, False), (2, True)):
+            baseline = measure(cost_power, 0)
+            delayed = measure(cost_power, scheduling_delay)
+            assert baseline[0] > 0
+            assert delayed == baseline
+            assert (baseline[1] / baseline[0] >= 8) is reaches_floor
+            if not tick:
+                assert baseline == pytest.approx((small_cost, small_cost * 4 ** cost_power))
+
+    def test_scan_timing_fails_when_the_clock_does_not_advance(self):
+        clock = SimpleNamespace(process_time=lambda: 0.0, perf_counter=lambda: 0.0)
+        with pytest.raises(AssertionError, match="process CPU clock did not reach the minimum span"):
+            _best_of(1, lambda: None, clock=clock)
 
 
 class TestDataUrlPrefixDoesNotHideGateSecrets:

@@ -26,6 +26,8 @@ from aegis_core.primitives import utc_stamp
 from aegis_core.rule_integrity import ReportAttribution
 from aegis_core.storage import RowsResult, ledger_locked, read_jsonl
 from aegis_core.telemetry_engine import ledger
+from aegis_core.witness_receipt import assess_test_receipt
+from aegis_core.witness_status import WitnessSnapshot, flaky_keys, projection_checks_usable
 
 __all__ = [
     "EVENTS", "MAX_REPORT_ROWS_PER_SESSION", "CIUnavailable", "Credit", "CreditProjection",
@@ -81,8 +83,10 @@ def _event_rows(raw_rows: Iterable[Any]) -> List[Dict[str, Any]]:
 
 
 def _read_ledger_events(root: Any, view: Any = None, *,
-                        report: Optional[Tuple[Optional[str], str]] = None) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+                        report: Optional[Tuple[Optional[str], str]] = None) -> Tuple[Sequence[Dict[str, Any]], Optional[str]]:
     """The event rows and why some could not be read; use ``view``'s snapshot if present."""
+    if report is None and isinstance(view, WitnessSnapshot) and view.raw_rows is not None:
+        return view.credit_events, view.incomplete
     result, error = _read_ledger_events_with_report(root, view, report=report)
     return result.rows, error
 
@@ -91,7 +95,7 @@ def _read_ledger_events_with_report(root: Any, view: Any = None, *,
                                     report: Optional[Tuple[Optional[str], str]] = None) -> Tuple[RowsResult, Optional[str]]:
     """Keep descriptor evidence explicit while filtering a ledger read to credit events."""
     raw = getattr(view, "raw_rows", None)
-    if raw is not None:
+    if raw is not None and report is None:
         skipped = view.skipped_lines
         return RowsResult(_event_rows(raw)), view.error or (f"{len(skipped)} unreadable line(s)" if skipped else None)
     try:
@@ -122,28 +126,13 @@ def _of(rows: Iterable[Mapping[str, Any]], event: str) -> List[Mapping[str, Any]
     return [r for r in rows if r.get("event") == event]
 
 
-def flaky_keys(rows: Iterable[Mapping[str, Any]]) -> Set[Tuple[Any, Any, Any]]:
-    seen: Dict[Tuple[Any, Any, Any], Set[bool]] = {}
-    for row in _of(rows, "check"):
-        seen.setdefault((row.get("tree"), row.get("cmd_digest"), row.get("env_class")), set()).add(bool(row.get("passed")))
-    return {key for key, outcomes in seen.items() if len(outcomes) == 2}
-
-
 def _passed(check: Mapping[str, Any]) -> bool:
     return check.get("passed") is True and not check.get("partial")
 
 
 def _tested(check: Mapping[str, Any]) -> bool:
-    """A complete passing test receipt; historical rows may omit the optional completeness field.
-    A Layer-1-only row says nothing about the tests and never credits."""
-    tests = check.get("tests")
-    if not isinstance(tests, dict):
-        return False
-    exit_code, passed = tests.get("exit"), tests.get("passed")
-    failed = tests.get("failed", 0)
-    return (type(exit_code) is int and exit_code == 0 and not tests.get("timed_out")
-            and type(passed) is int and passed > 0 and type(failed) is int and failed == 0
-            and tests.get("complete", True) is True)
+    """Evaluate test evidence for a counted observation. The check verdict sets its sign."""
+    return assess_test_receipt(check.get("tests")).reason == ""
 
 
 def _sign(claimed: Any, check: Mapping[str, Any]) -> str:
@@ -695,15 +684,19 @@ class Credit:
 
 
 def derive(
-    rows: Sequence[Mapping[str, Any]], *, landed: Callable[..., Optional[str]],
+    rows: Union[Sequence[Mapping[str, Any]], WitnessSnapshot], *, landed: Callable[..., Optional[str]],
     approved: Optional[Callable[[str, Sequence[str]], bool]] = None,
     verified_ci: Optional[Mapping[str, str]] = None,
 ) -> List[Credit]:
+    snapshot = rows if isinstance(rows, WitnessSnapshot) else None
+    rows = snapshot.credit_events if snapshot is not None else rows
     voids = {str(r.get("check")): str(r.get("reason") or "voided") for r in _of(rows, "void")}
     ci_rows = {str(r.get("commit")): r for r in _of(rows, "ci") if r.get("commit")}
     c_root = getattr(landed, "_aegis_root", None)
-    flaky, credits = flaky_keys(rows), []
-    for identity, report, check in ledger.checked_reports(rows):
+    flaky = snapshot.flakes if snapshot is not None else flaky_keys(rows)
+    reports = snapshot.joined_reports if snapshot is not None else ledger.checked_reports(rows)
+    credits, tested = [], {}
+    for identity, report, check in reports:
         tree = str(check.get("tree"))
         head = check.get("head")
         commit = landed(tree, head) if isinstance(head, str) and head else landed(tree)
@@ -734,7 +727,9 @@ def derive(
         is_flaky = (check.get("tree"), check.get("cmd_digest"), check.get("env_class")) in flaky
         categories = tuple(check.get("protected") or ())
         counts = state == "confirmed" and not is_flaky
-        if counts and not _tested(check):
+        if counts and identity[0] not in tested:
+            tested[identity[0]] = _tested(check)
+        if counts and not tested[identity[0]]:
             counts, reason = False, "no_tests"
         elif counts and check.get("protected_changed") and not (approved and approved(identity[0], categories)):
             counts, reason = False, "protected_changed"
@@ -859,19 +854,24 @@ def project_credits(
     # confirm() appends ci rows, so with a client the snapshot is read again after it.
     rows, read_err = _read_ledger_events(root, view if client is None else None)
     view_err = getattr(view, "incomplete", None) if view is not None else None
-    err = view_err or read_err
+    snapshot = (view if client is None and isinstance(view, WitnessSnapshot) and view.raw_rows is not None
+                else None)
+    usable = snapshot.checks_usable if snapshot is not None else projection_checks_usable(rows)
+    err = view_err or read_err or (None if usable else "unusable check metadata")
     # Credits derive from report rows only (confirm() iterates them too): without one there is
     # nothing to land, verify or approve, so no git, no gh and no CI.
     if not any(r.get("event") == "report" for r in rows):
         return CreditProjection((), (), available=not err, error=str(err) if err else None)
+    if err:
+        return CreditProjection((), (), available=False, error=str(err))
     workflow = required_workflow(root) if workflow is None else workflow
     look = landed or landed_lookup(root)
     if client is not None:
         confirm(root, client=client, workflow=workflow, landed=look)
         rows, read_err = _read_ledger_events(root)  # confirm() appends ci rows
-        err = view_err or read_err
-    if err:
-        return CreditProjection((), (), available=False, error=str(err))
+        err = view_err or read_err or (None if projection_checks_usable(rows) else "unusable check metadata")
+        if err:
+            return CreditProjection((), (), available=False, error=str(err))
     stopped: Optional[str] = None
     p_branch: Optional[str] = None
     # Read paths (scan, status, list) pass verify_ci=False and stay offline: a ``ci`` row then counts
@@ -908,7 +908,7 @@ def project_credits(
                            f"{len(pending) - idx} commit(s) were not verified")
                 break
     app_fn = approved or approval_lookup(root, rows, landed=look, branch=p_branch)
-    derived = derive(rows, landed=look, approved=app_fn)
+    derived = derive(snapshot if snapshot is not None else rows, landed=look, approved=app_fn)
     if verify_ci and stopped is None:
         # confirm() (sync) parks a landed commit whose CI gh could not read in _UNAVAILABLE_CI, and the
         # loop above never retries it, so its credit stays landed: as cut short as a tripped breaker.

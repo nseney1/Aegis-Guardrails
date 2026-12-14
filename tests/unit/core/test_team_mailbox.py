@@ -25,6 +25,7 @@ from aegis_core import team_mailbox_store as store_module
 from aegis_core import team_mailbox_service as service_module
 from aegis_core import team_mailbox_primitives as primitives
 from aegis_core import team_mailbox_records as records_module
+from aegis_core import team_mailbox_refusals as refusals_module
 from aegis_core import message_codec as record_codec
 from aegis_core import team_mailbox_pager as pager_module
 from aegis_core import team_mailbox_guidance as guidance_module
@@ -952,6 +953,51 @@ def test_bounded_tree_surrogate_refusal_precedence(value, limit, reason, ascii_s
     with refusal(expected) as caught:
         primitives.bounded_tree(value, limit=limit, ascii_strings=ascii_strings)
     assert caught.value.as_dict() == MailboxRefusal(expected).as_dict()
+
+
+def test_mailbox_decoding_policy_defaults_stay_strict():
+    """The mailbox adapter keeps the strict policy; a copy cannot select source text."""
+    policy = primitives.MAILBOX_JSON_POLICY
+    assert type(policy) is primitives.JsonDecodingPolicy
+    assert policy.allow_surrogates is False and policy.allow_nonfinite is False
+    assert policy.budget_numeric_atoms is True and policy.retain_source_text is False
+    with pytest.raises(AttributeError):
+        policy.budget_numeric_atoms = False
+    copied = primitives.JsonDecodingPolicy(False, False, True, False)
+    assert copied == policy and copied is not policy
+    with refusal("invalid_record") as caught:
+        primitives.strict_json(b"{}", policy=copied)
+    assert caught.value.code == 1 and caught.value.as_dict()["reason"] == "invalid_record"
+    marker = "mailbox-policy-marker"
+    with refusal("invalid_record") as caught:
+        primitives.strict_json('"' + marker + '\ud800"')
+    assert marker not in str(caught.value) + repr(caught.value.as_dict())
+    with refusal("invalid_record"):
+        primitives.strict_json(b'{"edge":1,"edge":2}', policy=policy)
+    with refusal("invalid_record"):
+        primitives.strict_json(b"18446744073709551616", policy=policy)
+    assert primitives.strict_json(b"18446744073709551615", policy=policy) == 18446744073709551615
+    with refusal("too_large"):
+        primitives.strict_json(b"{}", limit=1, policy=policy)
+    with refusal("too_large"):
+        primitives.bounded_tree(10 ** 18, limit=18, policy=policy)
+    assert primitives.bounded_tree(10 ** 18, limit=18, policy=primitives.SOURCE_TEXT_JSON_POLICY) is None
+    with refusal("invalid_record"):
+        primitives.bounded_tree(float("nan"), policy=policy)
+    assert primitives.bounded_tree(float("nan"), policy=primitives.SOURCE_TEXT_JSON_POLICY) is None
+    assert primitives.strict_json(b'"retry"', policy=policy) == "retry"
+
+    def check(_index):
+        with refusal("invalid_record"):
+            primitives.strict_json('"\ud800"', policy=primitives.MAILBOX_JSON_POLICY)
+        assert primitives.strict_json('"\ud800"', policy=primitives.SOURCE_TEXT_JSON_POLICY) == "\ud800"
+        with refusal("invalid_record"):
+            primitives.strict_json(b'{"a":1,"a":2}')
+        assert primitives.strict_json(b"{}") == {}
+        return True
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(check, range(6))) == [True] * 6
 
 
 def read_binding_surface(box, surface):
@@ -4591,6 +4637,7 @@ REFUSAL_WIRE_SHA256 = {
     "delivery_context_required": "61b79521b1c89cf58c1565ac32f9d2b56db444e7576d5c3afa388dbb51aa1ee6",
     "exists": "1e6d1d86c2ea592de2adf8b07e6a9e4559d9455a75781cd81029db1d32f4cf27",
     "host_unavailable": "42b241167aa5965fa8813a96d4dc4e4210e8b7e2007a0a5476220b0871e0ea91",
+    "invalid_profile": "889e1d5a868d7f51a6a3145fc3ac3db9a6ec623eda7e865735991d73108a89d0",
     "invalid_record": "812a3301d93ed1483f1e32a9e135b5b9357be08b36e43269056e5f9bdc9fa8fc",
     "io": "362d95e88b1318c552365089907c0b06b94002a33ed217c1dc1b91b340a9b514",
     "missing": "f1f226b61b310b03d6f417806a32ee988ccf395efd81ec21f6faf90a473aab34",
@@ -4645,7 +4692,8 @@ def test_unknown_mailbox_reason_is_a_programming_error(route):
 
 @pytest.mark.parametrize("route", ["direct", "stored", "reflected", "subclass"])
 def test_busy_reason_requires_advice_through_every_constructor_route(monkeypatch, route):
-    monkeypatch.setattr(primitives, "_NEXT", {key: value for key, value in primitives._NEXT.items() if key != "busy"})
+    monkeypatch.setattr(BusyError, "advice_table",
+                        {key: value for key, value in BusyError.advice_table.items() if key != "busy"})
     class ChildBusy(BusyError):
         pass
     callback = (getattr(primitives, "BusyError") if route == "reflected"
@@ -4661,7 +4709,7 @@ def test_busy_reason_requires_advice_through_every_constructor_route(monkeypatch
 
 
 def test_refusal_wire_baseline_covers_every_advised_reason():
-    assert set(REFUSAL_WIRE_SHA256) == set(primitives._NEXT)
+    assert set(REFUSAL_WIRE_SHA256) == set(MailboxRefusal.advice_table)
 
 
 @pytest.mark.parametrize("route", REFUSAL_ROUTES)
@@ -4743,11 +4791,11 @@ def test_mailbox_reason_diagnostic_canonicalizes_redacts_then_truncates():
 
 
 def test_oversized_mailbox_reason_is_omitted_before_canonicalization(monkeypatch):
-    canonicalize = primitives.sanitize_display
+    canonicalize = refusals_module.sanitize_display
     def bounded_canonicalization(value, **kwargs):
         assert len(value) <= 81920, "oversized reason reached canonicalization"
         return canonicalize(value, **kwargs)
-    monkeypatch.setattr(primitives, "sanitize_display", bounded_canonicalization)
+    monkeypatch.setattr(refusals_module, "sanitize_display", bounded_canonicalization)
     with pytest.raises(Exception) as caught:
         MailboxRefusal("x" * 81921)
     assert type(caught.value).__name__ == "MailboxReasonError"
@@ -4807,14 +4855,14 @@ RECORD_REFUSAL_BASELINES = [
     ('mailbox_read_record', 'E_HASH', '23cd9ebdcd7d6c00850d38cdf28575b874b1f1ed1fc52dfb2bd672b0675aa0dd', 'c1ece08db8409cb8551b125526c2faf45da9fd313fcd72c7abc0a88f1ea5af0b'),
     ('mailbox_read_record', 'E_AUTH', 'b46c9efab808a152f2b42f17c6cadb729d4f6df0a779f2985a49af8022df5703', '570412bacc676c0a0484043bb716787dc885bdda877711030f2ba2c980b2b738'),
     ('mailbox_read_record', 'E_REF', 'c84a1e2601b6eba363d5731e2ae8346cb9d35d1b97baa3cf0eca979cf550c975', 'fc6ab17c22269e85913c1a8a4bc48d4074299bdcaba0838ef904ede3e46b3a61'),
-    ('mailbox_read_record', 'E_SELECTOR', '9d96c75dba68435b4701b283ce6ba2e4cdc9fdf30fa47bbb93eee887154fb1db', 'b790a82edf11706c9e856239f733dfe96f1e3faa6fa4bf6a5deec6aaffc165f2'),
+    ('mailbox_read_record', 'E_SELECTOR', '9d96c75dba68435b4701b283ce6ba2e4cdc9fdf30fa47bbb93eee887154fb1db', 'a2b0976fd9ea0482bdd96292b85fb10b8f3e6d3c8cbf59d16ee71e41297acb98'),
     ('mailbox_read_record', 'E_SPAN', '048b6b6159ee2ceb897fc3fd1b6cfcd5bebeaf59f0a4449a0c6ce1604f1fe56c', '63c62d64a50a6a7e775d6cc9b9212cf45fafb37c7c03a3f528185cfb60510870'),
     ('mailbox_read_record', 'E_LIMIT', '89bc4cf9f0ebbd089efa3172516f302960924be4020dc29e4b741c79e13d36a0', '655e39c23159b521f7b2c181886c3205f3c65636566da918cbef4a4662b16f7d'),
     ('mailbox_digest', 'E_FORMAT', '0d861ad8457ef713d99a5a2953c1aaabdc3c9ed9d8ac3ab19bad0e5455ade157', '1d64557c34dded51f96591a808c4eaae793a5ecb23985aade2cc017da5b38628'),
     ('mailbox_digest', 'E_HASH', '23cd9ebdcd7d6c00850d38cdf28575b874b1f1ed1fc52dfb2bd672b0675aa0dd', 'c1ece08db8409cb8551b125526c2faf45da9fd313fcd72c7abc0a88f1ea5af0b'),
     ('mailbox_digest', 'E_AUTH', 'b46c9efab808a152f2b42f17c6cadb729d4f6df0a779f2985a49af8022df5703', '570412bacc676c0a0484043bb716787dc885bdda877711030f2ba2c980b2b738'),
     ('mailbox_digest', 'E_REF', 'c84a1e2601b6eba363d5731e2ae8346cb9d35d1b97baa3cf0eca979cf550c975', 'fc6ab17c22269e85913c1a8a4bc48d4074299bdcaba0838ef904ede3e46b3a61'),
-    ('mailbox_digest', 'E_SELECTOR', '9d96c75dba68435b4701b283ce6ba2e4cdc9fdf30fa47bbb93eee887154fb1db', 'b790a82edf11706c9e856239f733dfe96f1e3faa6fa4bf6a5deec6aaffc165f2'),
+    ('mailbox_digest', 'E_SELECTOR', '9d96c75dba68435b4701b283ce6ba2e4cdc9fdf30fa47bbb93eee887154fb1db', 'a2b0976fd9ea0482bdd96292b85fb10b8f3e6d3c8cbf59d16ee71e41297acb98'),
     ('mailbox_digest', 'E_SPAN', '048b6b6159ee2ceb897fc3fd1b6cfcd5bebeaf59f0a4449a0c6ce1604f1fe56c', '63c62d64a50a6a7e775d6cc9b9212cf45fafb37c7c03a3f528185cfb60510870'),
     ('mailbox_digest', 'E_LIMIT', '89bc4cf9f0ebbd089efa3172516f302960924be4020dc29e4b741c79e13d36a0', '655e39c23159b521f7b2c181886c3205f3c65636566da918cbef4a4662b16f7d'),
 ]
@@ -4875,7 +4923,7 @@ def test_advice_declaration_refuses_unknown_contracts():
 def test_advice_declaration_cannot_replace_the_consumption_boundary(method):
     with pytest.raises(primitives.MailboxReasonError, match="^mailbox refusal consumption methods cannot be overridden$"):
         type("NewRefusal", (MailboxRefusal,), {
-            "advice_table": primitives._NEXT, method: lambda *args: "unadvised"})
+            "advice_table": MailboxRefusal.advice_table, method: lambda *args: "unadvised"})
 
 
 def test_declared_refusal_can_use_its_own_fixed_advice_table():
@@ -4912,9 +4960,9 @@ def test_advice_consumption_refuses_corrupted_public_state(route, field, value):
 @pytest.mark.parametrize("route", ["as_dict", "str", "repr", "reason", "next_action", "args"])
 def test_advice_consumption_covers_a_declared_initializer_bypassed_entirely(route):
     class DeclaredRefusal(MailboxRefusal):
-        advice_table = primitives._NEXT
+        advice_table = MailboxRefusal.advice_table
         def __init__(self):
-            self.reason, self.next_action = "missing", primitives._NEXT["missing"]
+            self.reason, self.next_action = "missing", MailboxRefusal.advice_table["missing"]
             self.code, self.status = 1, "refused"
             ValueError.__init__(self, "mailbox refused: missing")
         def corrupt(self):
@@ -4934,7 +4982,7 @@ def test_advice_consumption_refuses_uninitialized_objects_without_raw_attribute_
 
 def test_declared_refusal_cannot_finish_with_unadvised_state():
     class DeclaredRefusal(MailboxRefusal):
-        advice_table = primitives._NEXT
+        advice_table = MailboxRefusal.advice_table
         def __init__(self):
             self.reason, self.next_action, self.code, self.status = "brand_new", "", 1, "refused"
     with pytest.raises(primitives.MailboxReasonError, match="^mailbox refusal advice does not match reason: brand_new$"):
@@ -4944,7 +4992,7 @@ def test_declared_refusal_cannot_finish_with_unadvised_state():
 def test_advice_initialization_failure_does_not_leave_consumption_unguarded():
     retained = []
     class BrokenRefusal(MailboxRefusal):
-        advice_table = primitives._NEXT
+        advice_table = MailboxRefusal.advice_table
         def __init__(self):
             retained.append(self)
             self.reason = "brand_new"
@@ -5021,9 +5069,9 @@ def test_advice_consumption_returns_an_independent_record_detail_snapshot():
 def test_advice_consumption_and_class_checks_retry_and_run_concurrently():
     def observe(bad):
         class DeclaredRefusal(MailboxRefusal):
-            advice_table = primitives._NEXT
+            advice_table = MailboxRefusal.advice_table
             def __init__(self):
-                self.reason, self.next_action = "missing", primitives._NEXT["missing"]
+                self.reason, self.next_action = "missing", MailboxRefusal.advice_table["missing"]
                 self.code, self.status = 1, "refused"
         error = DeclaredRefusal()
         if bad:
@@ -5050,7 +5098,7 @@ def test_advice_consumption_and_class_checks_retry_and_run_concurrently():
 def test_advice_consumption_inside_an_initializer_never_exports_unadvised_fields(route):
     observed = []
     class DeclaredRefusal(MailboxRefusal):
-        advice_table = primitives._NEXT
+        advice_table = MailboxRefusal.advice_table
         def __init__(self):
             self.reason, self.next_action, self.code, self.status = "brand_new", "", 1, "refused"
             observed.append(consume_refusal(self, route))
@@ -5085,7 +5133,7 @@ def boundary_refusal(shape, *, advised=False):
     """The two reviewed class-hook bypasses; no product namespace mutation."""
     payload = {"status": "refused", "code": 1,
                "reason": "invalid_record" if advised else "brand_new",
-               "next_action": primitives._NEXT["invalid_record"] if advised else ""}
+               "next_action": MailboxRefusal.advice_table["invalid_record"] if advised else ""}
     class PayloadMixin:
         def __init__(self, payload):
             self.payload = payload
@@ -5135,7 +5183,9 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
     if route == "pager":
         return pager_module.bounded_inbox({"messages": [], "remaining": 0}, fail)
     if route == "lifecycle":
-        return lifecycle_module.boundary(fail)()
+        def fail_lifecycle():
+            raise error
+        return lifecycle_module.boundary(fail_lifecycle)()
     if route == "roles":
         monkeypatch.setattr(roles_module, "json_preflight", fail)
         return roles_module.load_registry("{}")
@@ -5297,6 +5347,74 @@ def test_public_refusal_renderer_preserves_every_record_envelope(tool, code, ope
     assert hashlib.sha256(primitives.encoded(primitives.render_mailbox_refusal(error, record=True))).hexdigest() == record
 
 
+def test_public_refusal_renderer_is_independent_of_records_import():
+    # A fresh interpreter exercises both import states without changing sys.modules.
+    code = """
+import hashlib
+import importlib
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from itertools import product
+
+from aegis_core.message_codec import CodecError
+from aegis_core import team_mailbox_primitives as primitives
+
+records_name = 'aegis_core.team_mailbox_records'
+assert records_name not in sys.modules
+owner = importlib.import_module(primitives.MailboxRefusal.__module__)
+RecordRefusal = owner.RecordRefusal
+mailbox_hashes, record_baselines = json.loads(sys.argv[1])
+render = primitives.render_mailbox_refusal
+
+def observe(family, subclass, args, payload_hash, record_hash, record, reraise):
+    expected = record_hash if record else payload_hash
+    error = type('Child', (family,), {})(*args) if subclass else family(*args)
+    try:
+        result = render(error, record=record, reraise=reraise)
+    except primitives.MailboxRefusal as recovered:
+        assert reraise and type(recovered) is family and recovered.__suppress_context__
+        assert recovered.args == error.args and str(recovered) == str(error)
+        result = render(recovered, record=record)
+    else:
+        assert not reraise
+    assert hashlib.sha256(primitives.encoded(result)).hexdigest() == expected
+
+def exercise():
+    choices = (False, True)
+    for record, reraise in product(choices, repeat=2):
+        try:
+            render(ValueError('untrusted diagnostic'), record=record, reraise=reraise)
+        except primitives.MailboxReasonError as error:
+            assert str(error) == 'mailbox refusal advice does not match reason: <non-string>'
+        else:
+            raise AssertionError('unknown exception was rendered')
+    cases = [(primitives.MailboxRefusal, ('missing',), mailbox_hashes['missing'], mailbox_hashes['missing']),
+             (primitives.BusyError, (), mailbox_hashes['busy'], mailbox_hashes['busy'])]
+    cases.extend((RecordRefusal, (CodecError(code), tool), payload, record)
+                 for tool, code, payload, record in record_baselines)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = [pool.submit(observe, family, subclass, args, payload_hash, record_hash, record, reraise)
+                   for family, args, payload_hash, record_hash in cases
+                   for subclass, record, reraise in product(choices, repeat=3)]
+        for result in pending:
+            result.result(timeout=10)
+
+exercise()
+assert records_name not in sys.modules
+records = importlib.import_module(records_name)
+assert records.RecordRefusal is RecordRefusal
+assert records.BusyError is primitives.BusyError
+assert records.MailboxRefusal is primitives.MailboxRefusal
+exercise()
+"""
+    baselines = json.dumps((REFUSAL_WIRE_SHA256, RECORD_REFUSAL_BASELINES))
+    run = subprocess.run([sys.executable, "-B", "-c", code, baselines],
+                         cwd=Path(__file__).resolve().parents[3], capture_output=True,
+                         text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+
+
 def test_public_refusal_renderer_ignores_a_subclass_advice_declaration():
     class NewAdvice(MailboxRefusal):
         advice_table = {"brand_new": "invented advice"}
@@ -5339,7 +5457,7 @@ def test_public_refusal_renderer_ignores_metaclass_policy_and_mro_overrides():
             raise AssertionError("the boundary consulted subclass class metadata")
     class NewRefusal(Intermediate, metaclass=ClassModel):
         def __init__(self):
-            self.reason, self.next_action = "missing", primitives._NEXT["missing"]
+            self.reason, self.next_action = "missing", MailboxRefusal.advice_table["missing"]
             self.code, self.status = 1, "refused"
     assert primitives.render_mailbox_refusal(NewRefusal()) == MailboxRefusal("missing").as_dict()
 
@@ -5361,7 +5479,7 @@ def test_public_refusal_renderer_preserves_busy_advice_and_rejects_family_spoofi
     class WrongFamily(Intermediate):
         advice_contract = "mailbox"
         def __init__(self):
-            self.reason, self.next_action = "missing", primitives._NEXT["missing"]
+            self.reason, self.next_action = "missing", MailboxRefusal.advice_table["missing"]
             self.code, self.status = 1, "refused"
     with pytest.raises(primitives.MailboxReasonError,
                        match="^mailbox refusal advice does not match reason: missing$"):
@@ -5443,7 +5561,7 @@ PURE_DOMAIN_BASELINES = [('host_registry',
 def overlapping_refusal(domain, shape, *, advised=False):
     payload = {"status": "refused", "code": 1,
                "reason": "invalid_record" if advised else "brand_new",
-               "next_action": primitives._NEXT["invalid_record"] if advised else ""}
+               "next_action": MailboxRefusal.advice_table["invalid_record"] if advised else ""}
     class PayloadMixin:
         def __init__(self, payload):
             self.payload = payload

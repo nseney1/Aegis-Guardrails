@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from aegis_core import approval_shape, gitsafe, gitsafe_run
+from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.manager_config import initialize, load_config, verify_owner
 from aegis_core.manager_policy import (
     ACTIONS, CONTEXT_LIMITS, DECISION_REF_LENGTH, EVIDENCE_LIMITS, MAX_EVIDENCE, MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -27,6 +28,7 @@ _REF = re.compile(r"[0-9a-f]{64}")
 _GIT_PATH_REFUSALS = frozenset({"git_path_limit", "git_path_invalid", "git_path_encoding", "git_path_record_invalid"})
 _NO_WORKTREE = b"fatal: this operation must be run in a work tree"
 _SHALLOW_FIELDS = ("true", "false", "--is-shallow-repository")
+_UNSPECIFIED_ACTIVATION = object()
 
 
 def _bounded(value, limit):
@@ -41,6 +43,28 @@ def _pending(rows):
     scanned = {row["decision_ref"] for row in rows if row["kind"] == "decision"}
     reported = {row["request"]["decision_ref"] for row in rows if row["kind"] == "outcome"}
     return sorted(scanned - reported)
+
+
+def _decision_status(rows, outcomes):
+    latest = {row["request"]["decision_ref"]: row for row in outcomes}
+    decisions = {}
+    for row in rows:
+        if row["kind"] != "decision":
+            continue
+        ref = row["decision_ref"]
+        reported = latest.get(ref)
+        legacy = "served_at" not in row
+        decisions[ref] = {
+            "action": row["action"],
+            "context": {key: receipt_value(value, limit=CONTEXT_LIMITS[key], identifier=key != "summary")
+                        for key, value in row["context"].items()},
+            "served_at": row.get("served_at"),
+            "legacy": legacy,
+            "needs_reconciliation": legacy and reported is None,
+            "outcome_state": "pending" if reported is None else "reported",
+            "reported_at": None if reported is None else reported.get("reported_at"),
+        }
+    return decisions
 
 
 def _activation(rows):
@@ -61,12 +85,79 @@ def _activation_statement(config, fingerprint, candidate, previous, head, pendin
             "expected_audit_head": head, "pending_decisions_digest": digest(pending)}
 
 
+def _changed_statement(prepared, current):
+    return {field: value for field, value in current.items() if prepared[field] != value}
+
+
+def _activation_hold(reason, rows, changed):
+    pending = _pending(rows)
+    action = ("reconcile_pending_decisions_and_preview_again" if pending
+              else "regenerate_activation_proposal")
+    error = ManagerError(reason)
+    error.activation_hold = {"status": "hold", "reason": reason, "next_action": action,
+                             "audit_head": rows[-1]["hash"], "pending_decisions": pending,
+                             "changed": changed}
+    return error
+
+
+def _expect_activation(expected, current, rows):
+    actual = current["activation_ref"] if current else None
+    if expected != actual:
+        raise _activation_hold("stale_activation", rows, {"expected_activation": actual})
+
+
 def _context(value):
     if type(value) is not dict or set(value) - CONTEXT_LIMITS.keys() or not REQUIRED_CONTEXT_FIELDS <= set(value):
         raise ManagerError("invalid_context")
     if any(not _bounded(item, CONTEXT_LIMITS[key]) for key, item in value.items()):
         raise ManagerError("invalid_context")
     return copy.deepcopy(value)
+
+
+def _serve_option(value):
+    if value is None:
+        return None
+    if type(value) is not dict or set(value) - {"why", "known_policy_digest"}:
+        raise ManagerError("invalid_arguments")
+    why = value.get("why", True)
+    if type(why) is not bool:
+        raise ManagerError("invalid_arguments")
+    known = None
+    if "known_policy_digest" in value:
+        known = value["known_policy_digest"]
+        if not _valid_ref(known):
+            raise ManagerError("invalid_arguments")
+    return why, known
+
+
+def _strip_why(text):
+    return text.partition(" Why: ")[0]
+
+
+def _served_view(rules, policy_digest, option):
+    why, known = option
+    if known == policy_digest:
+        return (
+            [{"id": rule["id"], "revision": rule["revision"]} for rule in rules],
+            {"why": False, "rules": "ids"},
+        )
+    if why:
+        return copy.deepcopy(rules), {"why": True, "rules": "full"}
+    return (
+        [{**copy.deepcopy(rule), "text": _strip_why(rule["text"])} for rule in rules],
+        {"why": False, "rules": "full"},
+    )
+
+
+def _valid_served_form(value):
+    return (
+        type(value) is dict
+        and set(value) == {"why", "rules"}
+        and type(value["why"]) is bool
+        and type(value["rules"]) is str
+        and value["rules"] in ("full", "ids")
+        and not (value["rules"] == "ids" and value["why"])
+    )
 
 
 def _member(candidate, member_id, worktree_id):
@@ -368,6 +459,8 @@ def _decision_valid(row, activation):
                 "provenance": row["provenance"], "fitness_credit": 0, "delegation_authority": False}
     if row["action"] not in ACTIONS or row["context_digest"] != digest(_context(row["context"])) or result != expected:
         raise ManagerError("audit_corrupt")
+    if "serve" in row and not _valid_served_form(row["serve"]):
+        raise ManagerError("audit_corrupt")
 
 
 def _outcome_valid(row, decision, activation):
@@ -408,7 +501,7 @@ class ManagerService:
 
     def __init__(self, config_path, provenance=None, expected_config_digest=None):
         self._bind(config_path, provenance, expected_config_digest)
-        self._rows()
+        self._rows(lock=False)
 
     def _bind(self, config_path, provenance, expected_config_digest):
         self.config_path = Path(config_path)
@@ -438,7 +531,11 @@ class ManagerService:
         try:
             for index, row in enumerate(rows):
                 kind = row["kind"]
-                if type(kind) is not str or kind not in fields or set(row) != envelope | fields[kind] or (kind == "init" and index != 0):
+                # The store has already validated the optional, kind-specific time fields.
+                optional = {"served_at", "reported_at", "serve"} if kind == "decision" else {"served_at", "reported_at"}
+                if type(kind) is not str or kind not in fields \
+                        or row.keys() - optional != envelope | fields[kind] \
+                        or (kind == "init" and index != 0):
                     raise ManagerError("audit_corrupt")
                 if kind == "activation":
                     if not _valid_ref(row["activation_ref"]) or row["activation_ref"] in activations:
@@ -467,9 +564,9 @@ class ManagerService:
             raise ManagerError("audit_corrupt") from exc
         return rows
 
-    def _rows(self):
+    def _rows(self, *, lock=True):
         load_config(self.config_path, self.config_digest)
-        return self._validate(self.store.read())
+        return self._validate(self.store.read(lock=lock))
 
     def _verified_activation(self, rows):
         current = _activation(rows)
@@ -566,32 +663,62 @@ class ManagerService:
             raise ManagerError("policy_not_active")
         return current
 
-    def candidate(self, revision):
-        rows = self._rows()
+    def _live_candidate(self, revision):
         candidate = _read_binding_candidate(self.config["control_root"], revision)
         if candidate["workspace_id"] != self.config["workspace_id"]:
             raise ManagerError("workspace_mismatch")
-        candidate["bindings"] = _bindings(candidate)
-        self._verified_activation(rows)
-        statement = _statement(self.config, self.config_digest, candidate, rows)
+        try:
+            candidate["bindings"] = _bindings(candidate)
+        except (OSError, RuntimeError):
+            raise ManagerError("membership_unavailable") from None
+        return candidate
+
+    def candidate(self, revision, *, expected=_UNSPECIFIED_ACTIVATION):
+        rows = self._rows(lock=False)
+        candidate = self._live_candidate(revision)
+        current = self._verified_activation(rows)
+        if expected is not _UNSPECIFIED_ACTIVATION:
+            _expect_activation(expected, current, rows)
+        if _pending(rows):
+            raise _activation_hold("pending_decisions", rows, {})
+        prepared = _statement(self.config, self.config_digest, candidate, rows)
+
+        candidate = self._live_candidate(revision)
+        latest = self._rows(lock=False)
+        if latest[-1]["hash"] != rows[-1]["hash"]:
+            self._verified_activation(latest)
+        statement = _statement(self.config, self.config_digest, candidate, latest)
+        changed = _changed_statement(prepared, statement)
+        if _pending(latest):
+            raise _activation_hold("pending_decisions", latest, changed)
+        if changed:
+            raise _activation_hold("stale_proposal", latest, changed)
+        approval_digest = digest(statement)
         return {"status": "awaiting_owner_approval", **candidate, "approval_statement": statement,
-                "approval_digest": digest(statement), "required_trailer": "Aegis-Manager-Approve: " + digest(statement),
-                "pending_decisions": _pending(rows), "fitness_credit": 0}
+                "approval_digest": approval_digest, "required_trailer": "Aegis-Manager-Approve: " + approval_digest,
+                "pending_decisions": [], "fitness_credit": 0}
 
     def activate(self, revision, expected, approval):
-        candidate = _read_binding_candidate(self.config["control_root"], revision)
-        if candidate["workspace_id"] != self.config["workspace_id"]:
-            raise ManagerError("workspace_mismatch")
-        candidate["bindings"] = _bindings(candidate)
         def activate(rows):
             self._validate(rows)
-            current = self._verified_activation(rows)
-            if expected != (current["activation_ref"] if current else None):
-                raise ManagerError("stale_activation")
+            load_config(self.config_path, self.config_digest)
+            candidate = self._live_candidate(revision)
+            _expect_activation(expected, self._verified_activation(rows), rows)
             if _pending(rows):
-                raise ManagerError("pending_decisions")
+                raise _activation_hold("pending_decisions", rows, {})
             statement = _statement(self.config, self.config_digest, candidate, rows)
+            if type(approval) is dict and approval.keys() == {"statement", "commit"}:
+                prepared = approval["statement"]
+                if type(prepared) is dict and prepared.keys() == statement.keys():
+                    changed = _changed_statement(prepared, statement)
+                    if changed:
+                        raise _activation_hold("approval_mismatch", rows, changed)
             owner = verify_owner(self.config, statement, approval)
+            current = _statement(self.config, self.config_digest, self._live_candidate(revision), rows)
+            load_config(self.config_path, self.config_digest)
+            changed = _changed_statement(statement, current)
+            if changed:
+                raise _activation_hold("stale_proposal", rows, changed)
             ref = digest(statement)
             event = {"kind": "activation", "workspace_id": self.config["workspace_id"],
                      "activation_ref": ref, "candidate": candidate, "approval": owner,
@@ -599,11 +726,11 @@ class ManagerService:
             result = {"status": "activated", "policy_approval": "approved", "active_revision": ref,
                       "control_commit": revision, "fitness_credit": 0, "native_enforcement_ready": False}
             return event, result
-        self._rows()
+        self._rows(lock=False)
         return self.store.transaction(activate)
 
     def status(self):
-        rows = self._rows()
+        rows = self._rows(lock=False)
         current = self._verified_activation(rows)
         outcomes = [row for row in rows if row["kind"] == "outcome"]
         references = [(row, entry) for row in outcomes for entry in row["request"]["evidence"]]
@@ -626,7 +753,8 @@ class ManagerService:
                 "control_commit": current["candidate"]["control_commit"] if current else None,
                 "policy_digest": current["candidate"]["policy_digest"] if current else None,
                 "membership_digest": current["candidate"]["membership_digest"] if current else None,
-                "pending_decisions": _pending(rows), "outcomes": len(outcomes), "evidence": states,
+                "pending_decisions": _pending(rows), "decisions": _decision_status(rows, outcomes),
+                "outcomes": len(outcomes), "evidence": states,
                 "evidence_total": len(references), "evidence_omitted": max(0, len(references) - MAX_EVIDENCE),
                 "omitted_evidence_state": "unverified", "membership": memberships,
                 "fitness_credit": 0, "native_enforcement_ready": False, "teams_mutations_enabled": False,
@@ -638,7 +766,8 @@ class ManagerService:
                 "activation_ref": current["activation_ref"], "control_commit": current["candidate"]["control_commit"],
                 "rules": copy.deepcopy(current["candidate"]["policy"]["rules"]), "fitness_credit": 0}
 
-    def scan(self, action, context):
+    def scan(self, action, context, serve=None):
+        option = _serve_option(serve)
         context = _context(context)
         if type(action) is not str or action not in ACTIONS:
             raise ManagerError("invalid_action")
@@ -660,7 +789,11 @@ class ManagerService:
             event = {"kind": "decision", "workspace_id": self.config["workspace_id"], "decision_ref": ref,
                      "activation_ref": current["activation_ref"], "action": action, "context": context,
                      "context_digest": digest(context), "result": result, "provenance": self.provenance}
-            return event, result
+            if option is None:
+                return event, result
+            served_rules, served_form = _served_view(rules, candidate["policy_digest"], option)
+            event["serve"] = served_form
+            return event, {**result, "rules": served_rules, "serve": dict(served_form)}
         self._rows()
         return self.store.transaction(scan)
 

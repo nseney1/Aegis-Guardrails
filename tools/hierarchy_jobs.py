@@ -40,6 +40,16 @@ report or ignore outside load with census_outside_policy for this pass's own job
 --expect-recipes-sha256 to enforce the reviewed recipes hash before admission. A slot is freed only with evidence: a
 lost runner leaves `unknown` and keeps the slot until root runs `resolve`.
 
+Use run-open --job <initiative>/<message-id> to select one job without admitting sibling requests. Add
+--expect-attempt to require the reviewed request digest. Use attempt-status --job <initiative>/<message-id>
+--attempt <digest> to read the attempt's state and current grant. Status refuses effects without a
+matching claim or withdrawal binding. Started includes a bound runner claim before the started
+receipt. A finished result can precede its mailbox receipt, in which case receipt is null. Earlier ledger
+reservations keep their priority. The selected row reports the original request SHA-256 as `attempt`. A caller that
+has authorized withdrawal can submit withdraw --job ... --attempt ... --disposition <sha256>. A queued withdrawal
+prevents execution. A live withdrawal is pending while the original execution holds its slot and reports the original
+terminal receipt and slot outcome after settlement. A lost execution still requires the existing stopped-job resolution.
+
 Every result lands in `<store>/jobs/<initiative>/<message-id>/` before its receipt goes out, so a
 receipt that cannot be published is retried by the next run instead of being lost.
 
@@ -77,6 +87,7 @@ from threading import Lock
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 import xml.etree.ElementTree as ElementTree
 
@@ -86,9 +97,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hierarchy_git import object_read_argv, object_read_env  # noqa: E402
 import hierarchy_hosts  # noqa: E402
 from hierarchy_mailbox_index import MailboxIndex  # noqa: E402
-from hierarchy_mailbox import (GIT_ID, GIT_STATUS_TIMEOUT_SECONDS, MAX_BYTES, SHA256, SLUG, Mailbox, encoded, fields, integer, matching,  # noqa: E402
-                               parse_time, publish_file, read_bytes, read_json, require, safe_path, strict_json, strings, text, timestamp,
-                               status_entries, writer_lock)
+from hierarchy_mailbox import (GIT_ID, GIT_STATUS_TIMEOUT_SECONDS, MAX_BYTES, SHA256, SLUG, TERMINAL_JOB_STATES,  # noqa: E402
+                               Mailbox, encoded, fields, integer, matching, parse_time, publish_file, read_bytes,
+                               read_json, require, safe_path, status_entries, strict_json, strings, text, timestamp,
+                               writer_lock)
 from hierarchy_wake import stop_group  # noqa: E402
 from hierarchy_workspace import (KINDS as LEDGER_KINDS, MAX_HEAVY, MAX_HEAVY_TESTS, Store, absolute, capacity_view,  # noqa: E402
                                  check_initiative_paths,
@@ -180,6 +192,47 @@ DEFAULT_LOCK_WAIT_SECONDS = 30.0
 PATH_ARGUMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./@+-]*(::[^\x00-\x1f]{1,512})?")
 JOB_ID = re.compile(SLUG.pattern + "/" + SLUG.pattern)
 ERRORS = (ValueError, OSError, UnicodeError, RecursionError, TypeError, KeyError, subprocess.SubprocessError)
+WITHDRAWAL_BYTES = 256
+QUEUED_WITHDRAWAL_REASON = "Withdrawn before execution."
+
+
+class JobControlRefused(ValueError):
+    """A fixed refusal code for an exact job operation."""
+
+
+def job_target(identifier):
+    if not isinstance(identifier, str) or len(identifier) > 161 or JOB_ID.fullmatch(identifier) is None:
+        raise JobControlRefused("invalid_job")
+    return identifier.split("/")
+
+
+def attempt_digest(message):
+    header = {key: value for key, value in message.items() if key != "body"}
+    return hashlib.sha256(b"---\n" + encoded(header) + b"\n---\n\n" + message["body"].encode("utf-8")).hexdigest()
+
+
+def checked_attempt(message, expected):
+    attempt = attempt_digest(message)
+    if expected is not None and attempt != expected:
+        raise JobControlRefused("job_attempt_mismatch")
+    return attempt
+
+
+def observed_job_start(records, message_id):
+    return any(message["type"] == "job_receipt" and message["in_reply_to"] == message_id
+               and message["receipt"]["state"] in ("started", "unknown")
+               for message in (record["message"] for record in records.values()))
+
+
+def is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and SHA256.fullmatch(value) is not None
+
+
+def validate_withdrawal(value, message):
+    fields(value, {"attempt", "disposition"})
+    require(value["attempt"] == attempt_digest(message) and is_digest(value["disposition"]),
+            "invalid withdrawal record")
+    return value
 PROCESS_METADATA_ACTION = ("Root: repair or remove the job's process.json; revalidate stopped-process evidence "
                            "before retrying recovery or settlement.")
 PROCESS_METADATA_REFUSAL = "job process metadata unverified; " + PROCESS_METADATA_ACTION
@@ -915,8 +968,11 @@ def merge_refusals(checkout, commit, merge, *, planned=None):
     require(bool(bases), "commit and merge have no merge base: unrelated histories are not merged")
     refuse_submodules(checkout, (commit, merge), planned=planned)
     changed = set()
-    for base in bases:
-        for side in (commit, merge):
+    sides = tuple(dict.fromkeys((commit, merge)))
+    for base in dict.fromkeys(bases):
+        for side in sides:
+            if base == side:
+                continue
             listed = pinned_git(checkout, "diff-tree", "-r", "-z", "--name-only", "--no-renames", base, side, planned=planned)
             require(listed.returncode == 0, "could not list the paths changed on either side")
             changed.update(name for name in listed.stdout.split(b"\0") if name)
@@ -1621,6 +1677,8 @@ class Job:
         self.census_publication = None
         self.census_requests = None
         self.written_result = None
+        self.exact_attempt = None
+        self.expected_attempt = None
 
     def recorded_execution_fence(self):
         observation = self.fence_observations.get(self.execution_claim_name)
@@ -1687,9 +1745,10 @@ class Job:
             value = strict_json(raw.decode("utf-8"))
             parsed = True
             required = {"job", "pid", "start", "at", "process_scope", "recipes_sha256"}
-            optional = {"census_kind"} if name == "claim.json" else set()
+            optional = {"attempt", "census_kind", "withdrawal"} if name == "claim.json" else {"attempt"}
             require(isinstance(value, dict) and required <= set(value) <= required | optional,
                     "invalid claim fields")
+            require("attempt" not in value or is_digest(value["attempt"]), "invalid claim attempt")
             require(isinstance(value["job"], str) and value["job"] == self.id, "invalid claim job")
             require(type(value["pid"]) is int and value["pid"] > 0, "invalid claim pid")
             require(isinstance(value["start"], str) and re.fullmatch(r"[0-9]+", value["start"]) is not None,
@@ -1707,6 +1766,8 @@ class Job:
             if "census_kind" in value:
                 require(isinstance(value["census_kind"], str) and value["census_kind"] in ("none", *HEAVY_KINDS),
                         "invalid census kind")
+            if "withdrawal" in value:
+                validate_withdrawal(value["withdrawal"], self.message)
             observation = ClaimObservation(FENCE_VERIFIED, value, True, True, None)
         except Exception as exc:
             observation = ClaimObservation(FENCE_UNCERTAIN, value if parsed else None, present, parsed,
@@ -1912,6 +1973,8 @@ class Job:
                  if self.census_policy is not None and self.census_kind is not None else {})
         claim = {"pid": os.getpid(), "start": process_start(os.getpid()), "job": self.id, "at": timestamp(),
                  "process_scope": process_scope(), "recipes_sha256": recipes_sha256, **extra}
+        if self.expected_attempt is not None:
+            claim["attempt"] = self.expected_attempt
         publish_file(self.claim_path, encoded(claim) + b"\n")
         observation = self.observe_fence()
         require(observation.state == FENCE_VERIFIED and observation.value == claim, "claim publication unverified")
@@ -1919,20 +1982,56 @@ class Job:
             publish_file(self.folder / "packet.md", packet_raw)
         return True
 
+    def claim_withdrawal(self, withdrawal):
+        """Use the job's exclusive directory claim to fence a never-started attempt."""
+        from hierarchy_fresh_brief import directory_flags, open_directory, sync_publication_directory
+
+        pid = os.getpid()
+        start, scope = process_start(pid), process_scope()
+        require(start is not None and scope is not None, "withdrawal process identity unavailable")
+        claim = {"pid": pid, "start": start, "job": self.id, "at": timestamp(), "process_scope": scope,
+                 "recipes_sha256": None, "withdrawal": validate_withdrawal(withdrawal, self.message)}
+        raw = encoded(claim) + b"\n"
+        require(len(raw) <= MAX_BYTES, "withdrawal claim exceeds its limit")
+        with ExitStack() as owned:
+            directory = open_directory(self.folder.parents[2])
+            owned.callback(os.close, directory)
+            for index, component in enumerate(("jobs", self.initiative["id"], self.message["message_id"])):
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    if index == 2:
+                        return False
+                else:
+                    sync_publication_directory(directory)
+                parent = directory
+                directory = os.open(component, directory_flags(), dir_fd=parent)
+                owned.callback(os.close, directory)
+            publish_job_metadata(directory, self.claim_path.name, raw)
+        return True
+
     @contextmanager
-    def disposition(self):
+    def disposition(self, directory=None):
         """Serialize execution claims and root resolution; a crashed holder cannot leave a stale file lock."""
         import fcntl  # Linux-only runner; keep recipe inspection importable on other platforms.
 
-        with open(safe_path(self.folder / "disposition.lock"), "a+b") as lock:
+        with ExitStack() as owned:
+            if directory is None:
+                lock = owned.enter_context(open(safe_path(self.folder / "disposition.lock"), "a+b"))
+                descriptor = lock.fileno()
+            else:
+                descriptor = os.open("disposition.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+                                     | os.O_CLOEXEC, 0o600, dir_fd=directory)
+                owned.callback(os.close, descriptor)
+                require(stat.S_ISREG(os.fstat(descriptor).st_mode), "invalid disposition lock")
             try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("job disposition is busy: " + self.id) from exc
             try:
                 yield
             finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
 
     def execution_publication_matches(self, claim=None, directory=None):
         """Compatibility predicate; all positive evidence comes from observe_fence."""
@@ -1992,11 +2091,15 @@ class Job:
             return self.claim(packet_raw, recipes_sha256, for_execution=True)
         self.execution_claim_name = "execution.json"
         with self.disposition():
+            if pending_staged_withdrawal(self):
+                return False
             raw = read_bytes(self.folder / "packet.md") if packet_raw is None else packet_raw
             admitted_derivation(self, raw, recipes_sha256)
             check_settlement_processes(self, {"steps": []})
             claim = {"pid": os.getpid(), "start": process_start(os.getpid()), "job": self.id, "at": timestamp(),
                      "process_scope": process_scope(), "recipes_sha256": recipes_sha256}
+            if self.expected_attempt is not None:
+                claim["attempt"] = self.expected_attempt
             try:
                 self.publish_execution_claim(encoded(claim) + b"\n")
             except Exception as exc:
@@ -2339,12 +2442,16 @@ class PlannedJob(Job):
             return self.claim(packet_raw, recipes_sha256, for_execution=True)
         self.execution_claim_name = "execution.json"
         with self.disposition():
+            if pending_staged_withdrawal(self):
+                return False
             raw = self.admission_packet if packet_raw is None else packet_raw
             require(raw is not None, "admission packet unavailable; revalidate the original mailbox request")
             admitted_derivation(self, raw, recipes_sha256)
             check_settlement_processes(self, {"steps": []})
             claim = {"pid": os.getpid(), "start": process_start(os.getpid()), "job": self.id, "at": timestamp(),
                      "process_scope": process_scope(), "recipes_sha256": recipes_sha256}
+            if self.expected_attempt is not None:
+                claim["attempt"] = self.expected_attempt
             try:
                 self.publish_execution_claim(encoded(claim) + b"\n")
             except Exception as exc:
@@ -2384,6 +2491,117 @@ class PlannedJob(Job):
 def receipt_id(job, state):
     # Stable, so publishing again after a crash finds the earlier receipt instead of adding one.
     return "receipt-" + hashlib.sha256(job.message["message_id"].encode()).hexdigest()[:24] + "-" + state
+
+
+def publish_job_metadata(directory, name, raw):
+    """Publish a validated record relative to the caller's held job directory."""
+    from hierarchy_fresh_brief import sync_publication_directory
+
+    pending = ".pending-" + uuid.uuid4().hex
+    descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=directory)
+    try:
+        try:
+            with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.link(pending, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        os.unlink(pending, dir_fd=directory)
+    sync_publication_directory(directory)
+
+
+def read_withdrawal(job, directory):
+    descriptor = None
+    try:
+        info = os.stat("withdrawal.json", dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise JobControlRefused("invalid_withdrawal_record") from exc
+    try:
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= WITHDRAWAL_BYTES, "invalid withdrawal record size")
+        descriptor = os.open("withdrawal.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=directory)
+        require(same_withdrawal_file(os.fstat(descriptor), info), "withdrawal record changed")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(WITHDRAWAL_BYTES + 1)
+        for observed in (os.fstat(descriptor), os.stat("withdrawal.json", dir_fd=directory, follow_symlinks=False)):
+            require(same_withdrawal_file(observed, info), "withdrawal record changed")
+        require(len(raw) == info.st_size, "withdrawal record changed")
+        return validate_withdrawal(strict_json(raw.decode("utf-8")), job.message)
+    except (ValueError, OSError, RecursionError) as exc:
+        raise JobControlRefused("invalid_withdrawal_record") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def same_withdrawal_file(first, second):
+    return (first.st_mode, first.st_dev, first.st_ino, first.st_size, first.st_mtime_ns, first.st_ctime_ns) == (
+        second.st_mode, second.st_dev, second.st_ino, second.st_size, second.st_mtime_ns, second.st_ctime_ns)
+
+
+def pending_staged_withdrawal(job):
+    with job.directory_descriptor() as directory:
+        return read_withdrawal(job, directory) is not None
+
+
+def prevents_job_enqueue(job):
+    try:
+        with job.directory_descriptor() as directory:
+            claim = job.observe_fence("claim.json", directory)
+            return (claim.state == FENCE_VERIFIED and "withdrawal" in claim.value
+                    or read_withdrawal(job, directory) is not None)
+    except FileNotFoundError:
+        return False
+
+
+def finish_queued_withdrawal(job, directory):
+    if job.observe_result(directory) == "absent":
+        check_settlement_processes(job, {"steps": []})
+        try:
+            write_result(job, "refused", None, reason=QUEUED_WITHDRAWAL_REASON, directory=directory)
+        except FileExistsError:
+            # Concurrent recovery can publish the same attempt's result. Settlement validates the winner.
+            require(job.observe_result(directory) == "regular", "withdrawal result unavailable")
+
+
+def recover_queued_withdrawal(store, job, nodes, wait):
+    observation = nodes["observation"]
+    queued_claim = (observation is not None and observation.state == FENCE_VERIFIED
+                    and "withdrawal" in observation.value)
+    staged = nodes["admitted"] == "regular" and nodes["execution"] == "absent"
+    if not queued_claim and not staged:
+        return None
+    if job.planned and job.metadata_uncertain:
+        return unknown_custody_row(job)
+    try:
+        with ExitStack() as owned:
+            try:
+                directory = owned.enter_context(job.directory_descriptor())
+            except (ValueError, OSError):
+                if not job.planned:
+                    raise
+                job.metadata_uncertain = True
+                return unknown_custody_row(job)
+            if staged:
+                if read_withdrawal(job, directory) is None:
+                    return None
+                with job.disposition(directory):
+                    if job.observe_fence("execution.json", directory).present is not False:
+                        return None
+                    finish_queued_withdrawal(job, directory)
+            else:
+                finish_queued_withdrawal(job, directory)
+        return settle(store, job, wait)
+    except JobControlRefused:
+        raise
+    except (ValueError, OSError, KeyError, RecursionError):
+        return {"job": job.id, "state": "settle_pending", "reason": "withdrawal_settlement_pending"}
 
 
 def receipt_matches(job, prior, receipt, body):
@@ -2516,13 +2734,19 @@ def settle(store, job, wait):
     return census_result_row(row, job)
 
 
-def write_result(job, state, exit_code, *, reason=None, recipe=None, steps=(), before=None, after=None, commit=None, **extra):
+def write_result(job, state, exit_code, *, reason=None, recipe=None, steps=(), before=None, after=None, commit=None,
+                 directory=None, **extra):
     if job.census_capacity is not None:
         extra["capacity"] = job.census_capacity
     result = {"schema": RESULT_SCHEMA, "job": job.id, "state": state, "exit_code": exit_code, "reason": reason,
               "recipe": recipe, "steps": list(steps), "before": before, "after": after, "commit": commit,
               "finished_at": timestamp(), **extra}
-    publish_file(job.result_path, encoded(result) + b"\n", limit=MAX_RESULT_BYTES)
+    raw = encoded(result) + b"\n"
+    if directory is None:
+        publish_file(job.result_path, raw, limit=MAX_RESULT_BYTES)
+    else:
+        require(len(raw) <= MAX_RESULT_BYTES, "job result exceeds its limit")
+        publish_job_metadata(directory, job.result_path.name, raw)
     job.written_result = result
 
 
@@ -2599,7 +2823,7 @@ def keep_evidence(job, keep):
 def refuse(store, job, reason, wait, recipes_sha256=None, *, outside_policy=None):
     job.census_policy = outside_policy
     if not job.admission_owned and not job.take_execution(None, recipes_sha256):
-        if job.planned:
+        if job.planned or job.exact_attempt is not None:
             return taken_execution_row(store, job, None, wait)
         return {"job": job.id, "state": "running", "process_group": job.process_group()}
     job.execution_owned = True
@@ -3015,6 +3239,8 @@ def observed_result_action():
 
 def taken_execution_row(store, job, packet, wait):
     """Record a peer's evidence without acquiring its execution custody."""
+    if job.exact_attempt is not None:
+        return {"job": job.id, "state": "running", "reason": "job_already_claimed"}
     job.observe_existing_fence()
     derived = job.admission_validated if packet is None else packet.get("derived_by") == "runner"
     if derived:
@@ -3293,6 +3519,9 @@ def visit_existing(store, job, wait):
             return unknown_custody_row(job) if job.metadata_uncertain else None
         if nodes["folder"] != "directory":
             return unknown_custody_row(job)
+        recovered = recover_queued_withdrawal(store, job, nodes, wait)
+        if recovered is not None:
+            return recovered
         if nodes["admitted"] == "regular" and nodes["execution"] == "absent":
             if job.metadata_uncertain:
                 return unknown_custody_row(job)
@@ -3326,7 +3555,10 @@ def visit_existing(store, job, wait):
                 return blocked_row(job, exc)
         if not job.folder.exists():
             return None
-        job.observe_existing_fence()
+        nodes = job.observe_existing_fence()
+        recovered = recover_queued_withdrawal(store, job, nodes, wait)
+        if recovered is not None:
+            return recovered
         if (job.folder / "admitted.json").exists() and not job.execution_path.exists():
             try:
                 check_settlement_processes(job, {"steps": []})
@@ -3389,34 +3621,92 @@ def finish_closed_jobs(store, ledger, initiative, records, open_ids, wait, rows,
                 rows.append(unknown_custody_row(job))
 
 
-def admit_requests(store, ledger, initiatives, recipes, wait, rows, admission=None):
+def exact_mailbox(initiative):
+    from hierarchy_fresh_brief import locate
+    from hierarchy_router import shadow_descriptor_supported
+
+    if not shadow_descriptor_supported():
+        raise JobControlRefused("job_control_unsupported")
+    root = Path(initiative["mailbox_root"])
+    mailbox, _, _, _ = locate(root, initiative["id"])
+    require(mailbox.root == root, "registered mailbox unavailable")
+    capture = mailbox.operation
+    # The shadow scan and the canonical reader must share descriptor-backed captures.
+    mailbox.shadow_io = SimpleNamespace(
+        lstat=lambda path: (capture.path_guard.check(path) or (None,))[0],
+        names=lambda path: [entry.name for entry in capture.entries(path)],
+        read=lambda path: capture.read(path)[1],
+    )
+    return mailbox
+
+
+def admit_requests(initiative, *, captured):
+    """Read the mailbox snapshot shared by admission and exact-attempt status."""
+    try:
+        mailbox = exact_mailbox(initiative) if captured else Mailbox(initiative["mailbox_root"])
+        records = mailbox_reader(mailbox).messages()
+        if captured:
+            mailbox.operation.verify()
+    except JobControlRefused:
+        raise
+    except ERRORS as exc:
+        if captured:
+            raise JobControlRefused("job_mailbox_unavailable") from exc
+        raise
+    return mailbox, records
+
+
+def exact_request(records, identifier):
+    record = records.get(identifier)
+    if record is None or record["message"]["type"] != "job_request":
+        raise JobControlRefused("job_not_found")
+    return record["message"]
+
+
+def admit_open_requests(store, ledger, initiatives, recipes, wait, rows, admission=None, exact=None, expected_attempt=None):
     """Settle what is finished and refuse what cannot run, in priority order. Returns the jobs ready to run."""
     ready = []
     for initiative in initiatives:
         try:
-            mailbox = Mailbox(initiative["mailbox_root"])
-            records = mailbox_reader(mailbox).messages()
+            mailbox, records = admit_requests(initiative, captured=expected_attempt is not None)
             requests = mailbox.open_job_requests(records)
+        except JobControlRefused:
+            raise
         except ERRORS as exc:
+            if exact is not None:
+                raise JobControlRefused("job_mailbox_unavailable") from exc
             if admission is not None:
                 admission.remember_initiative(initiative)
             rows.append({"initiative": initiative["id"], "state": "mailbox_error", "error": str(exc)[:512]})
             continue
-        finish_closed_jobs(store, ledger, initiative, records, {message["message_id"] for message in requests}, wait, rows,
-                           admission=admission)
+        if exact is None:
+            finish_closed_jobs(store, ledger, initiative, records, {message["message_id"] for message in requests},
+                               wait, rows, admission=admission)
+        else:
+            message = exact_request(records, exact)
+            attempt = checked_attempt(message, expected_attempt)
+            if message not in requests or observed_job_start(records, exact):
+                raise JobControlRefused("job_already_claimed")
+            requests = [message]
         for message in requests:
             job_type = PlannedJob if has_host_plan(initiative) else Job
             job = job_type(store.path, initiative, message)
             if admission is not None:
                 admission.participate(job)
-            existing = visit_existing(store, job, wait)
+            if exact is not None:
+                check_exact_launch(job, expected_attempt=expected_attempt)
+                job.exact_attempt = attempt
+                job.expected_attempt = expected_attempt
+                admission.exact_job = job
+            existing = visit_existing(store, job, wait) if exact is None else None
             if existing is not None:
                 rows.append(existing)
                 continue
             try:
                 packet, raw = admit(ledger, initiative, message, mailbox, recipes, store, job)
             except AdmissionHeld:
-                rows.append(visit_existing(store, job, wait) or {"job": job.id, "state": "waiting", "reason": "admission_busy"})
+                prior = visit_existing(store, job, wait) if exact is None else None
+                rows.append(prior or {"job": job.id, "state": "waiting", "reason": "admission_busy"})
                 continue
             except StillRunning as exc:
                 rows.append({"job": job.id, "state": "abandoned", "process_group": job.process_group(),
@@ -3433,13 +3723,28 @@ def admit_requests(store, ledger, initiatives, recipes, wait, rows, admission=No
                     rows.append(execution_error_row(job, None, exc))
                     continue
                 try:
-                    rows.append(refuse(store, job, str(exc), wait, recipes["recipes_sha256"],
+                    reason = "job_admission_refused" if exact is not None else str(exc)
+                    rows.append(refuse(store, job, reason, wait, recipes["recipes_sha256"],
                                        outside_policy=recipes.get("census_outside_policy")))
                 except ERRORS as failure:
                     rows.append(execution_error_row(job, None, failure))
                 continue
             ready.append((job, packet, raw))
     return ready
+
+
+def check_exact_launch(job, *, expected_attempt=None):
+    nodes = job.observe_existing_fence()
+    if nodes["folder"] == "absent":
+        return
+    if (nodes["admitted"], nodes["execution"], nodes["result"]) != ("regular", "absent", "absent"):
+        raise JobControlRefused("job_already_claimed")
+    with job.directory_descriptor() as directory:
+        if expected_attempt is not None:
+            claim_attempt(job.observe_fence("claim.json", directory), expected_attempt)
+        if read_withdrawal(job, directory) is not None:
+            raise JobControlRefused("job_already_claimed")
+    check_settlement_processes(job, {"steps": []})
 
 
 def enqueue(store, job, kind, wait):
@@ -3449,13 +3754,17 @@ def enqueue(store, job, kind, wait):
     kind. Nothing is filed; the caller waits for root to reconcile and settle the stale slot with evidence. A grant of
     the current kind always permits execution; settlement releases additional grants with the job's result as evidence.
     ("holder_conflict", row): another initiative has an open `kind` row carrying this job's holder. The ledger
-    de-duplicates on (kind, holder) across initiatives, so that row blocks the job's own request and is never its."""
+    de-duplicates on (kind, holder) across initiatives, so that row blocks the job's own request and is never its.
+    ("job_withdrawal_requested", None): this attempt has already recorded a withdrawal."""
     outcome = []
 
     def attempt():
         outcome.clear()
         with store.lock():
             ledger = store.load()
+            if prevents_job_enqueue(job):
+                outcome.append(("job_withdrawal_requested", None))
+                return
             own = job.initiative["id"]
             current = holder_requests(ledger.requests.values(), job.holder, kind=kind, initiative=own, states=OPEN_STATES)
             stale = [request for other in HEAVY_KINDS if other != kind for request in
@@ -3874,6 +4183,7 @@ class GrantAdmission:
     """In-memory custody of this pass's acknowledged durable grants, independent of later ledger readability."""
 
     def __init__(self, store, recipes):
+        self.exact_job = None
         self.store, self.recipes = store, recipes
         self.explicit = "census_outside_policy" in recipes
         self.records = []
@@ -4123,12 +4433,17 @@ class GrantAdmission:
 class GrantAdmissionStore(Store):
     """Reconcile immediately after the real grant event, inside grant_next's existing store lock."""
 
-    def __init__(self, store, after_grant, remember):
+    def __init__(self, store, after_grant, remember, exact_job=None):
         super().__init__(store.path)
         self.original, self.after_grant, self.remember = store, after_grant, remember
         self.last = None
+        self.exact_job = exact_job
 
     def append(self, ledger, kind, data):
+        if kind == "grant" and self.exact_job is not None:
+            request = ledger.request(data["request_id"])
+            if (request["holder"], request["initiative"]) != (self.exact_job.holder, self.exact_job.initiative["id"]):
+                raise ExactGrantBlocked()
         event = self.original.append(ledger, kind, data)
         if kind == "grant":
             # Record durability before any reconciliation can fail. Publication is attempted after unlocking, even
@@ -4140,6 +4455,10 @@ class GrantAdmissionStore(Store):
             except Exception:
                 self.last["failure"] = "post_grant_reconcile_failed"
         return event
+
+
+class ExactGrantBlocked(Exception):
+    """Dispatch reached an earlier queued reservation that an exact request cannot grant."""
 
 
 class MatchingJobGrant(Exception):
@@ -4185,7 +4504,8 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
 
     grant_store = None
     if waiting and budget > 0 and not store_busy:
-        grant_store = GrantAdmissionStore(store, reconcile, remember)
+        exact_job = next((job for job, _, _ in waiting.values() if job.exact_attempt is not None), None)
+        grant_store = GrantAdmissionStore(store, reconcile, remember, exact_job)
     while waiting and budget > 0 and not store_busy:
         publication = None
         record = None
@@ -4292,6 +4612,9 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
         except MatchingJobGrant as existing:
             granted, ledger, held = existing.holder, existing.ledger, existing.held
             census_requests = ledger.requests.values()
+        except ExactGrantBlocked:
+            held_reason = "earlier_reservation"
+            break
         except ValueError as exc:
             if any(not record["handled"] for record in admission.records):
                 raise PostGrantFailure(admission.reason(exc)) from exc
@@ -4339,10 +4662,38 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
 
 
 NEEDS_ROOT = {"waiting", "running", "abandoned", "settle_pending", "mailbox_error", "granted_elsewhere"}
+EXACT_REASONS = {"admission_busy", "all_blocked", "capacity_full", "earlier_reservation", "job_admission_refused",
+                 "job_already_claimed", "job_limit", "job_withdrawal_requested", "low_disk", "queue_empty", "store_busy"}
 
 
-def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_recipes_sha256=None):
+def exact_launch_rows(rows, job):
+    """Keep opt-in diagnostics structured and independent of recipe, path and exception text."""
+    result = []
+    for row in rows:
+        state = row["state"]
+        shown = {"job": job.id, "attempt": job.exact_attempt, "state": state}
+        if state in ("completed", "failed", "refused"):
+            shown.update(receipt=receipt_id(job, state), exit_code=row["exit_code"])
+        if "reason" in row or "error" in row:
+            reason = row.get("reason")
+            shown["reason"] = reason if isinstance(reason, str) and reason in EXACT_REASONS else "job_" + state
+        result.append(shown)
+    return result
+
+
+def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_recipes_sha256=None, *,
+             job=None, expected_attempt=None):
     require(type(max_jobs) is int and max_jobs > 0, "invalid max-jobs")
+    if expected_attempt is not None:
+        if job is None:
+            raise JobControlRefused("expected_attempt_requires_job")
+        require_attempt_digest(expected_attempt)
+    if job is not None:
+        require_exact_job_platform(wait)
+        initiative_id, message_id = job_target(job)
+        if chosen and initiative_id not in chosen:
+            raise JobControlRefused("job_outside_initiative_selection")
+        chosen = [initiative_id]
     recipes = load_recipes(recipes_path)
     if expect_recipes_sha256 is not None:
         matching(expect_recipes_sha256, SHA256, "expected recipes sha256")
@@ -4351,13 +4702,17 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
     require(Path("/proc/self/stat").exists(), "the job runner needs /proc")
     store = Store(store_path)
     ledger = store.load()
+    if job is not None and not (initiative_id in ledger.initiatives and ledger.initiatives[initiative_id]["state"] == "active"
+                                and "mailbox_root" in ledger.initiatives[initiative_id]):
+        raise JobControlRefused("job_not_found")
     for identifier in chosen:
         ledger.initiative(identifier)
     initiatives = sorted((i for i in ledger.initiatives.values() if i["state"] == "active" and "mailbox_root" in i
                           and (not chosen or i["id"] in chosen)), key=lambda i: (i["priority"], i["id"]))
     rows = []
     admission = GrantAdmission(store, recipes)
-    ready = admit_requests(store, ledger, initiatives, recipes, wait, rows, admission=admission)
+    ready = admit_open_requests(store, ledger, initiatives, recipes, wait, rows, admission=admission,
+                                exact=message_id if job is not None else None, expected_attempt=expected_attempt)
     for job, packet, _ in ready:
         admission.admitted(job, packet)
     admission.capture_rows(rows)
@@ -4381,6 +4736,10 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
             if outcome is None:
                 continue
             reason, request = outcome
+            if reason == "job_withdrawal_requested":
+                del heavy[job.holder]
+                rows.append({"job": job.id, "state": "waiting", "reason": reason})
+                continue
             if reason == "holder_conflict":
                 del heavy[job.holder]
                 rows.append(holder_conflict_row(job, job_kind(recipe), request))
@@ -4396,6 +4755,7 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
         else:
             rows.append({"job": job.id, "state": "waiting", "reason": "job_limit"})
     admission.capture_rows(rows)
+    interrupted = False
     try:
         run_heavy(store, heavy, recipes, wait, fixture, budget, rows, store_busy, admission=admission)
         if admission.records:
@@ -4404,23 +4764,218 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
             safe_path(store.path)
     except PostGrantFailure as exc:
         admission.recover(rows, heavy, exc.reason)
-        return 3, {"rows": rows}
+        interrupted = True
     except Exception as exc:
         if not admission.records:
             raise
         admission.recover(rows, heavy, admission.reason(exc))
-        return 3, {"rows": rows}
-    return (3 if any(row["state"] in NEEDS_ROOT for row in rows) else 0), {"rows": rows}
+        interrupted = True
+    code = 3 if interrupted or any(row["state"] in NEEDS_ROOT for row in rows) else 0
+    return code, {"rows": exact_launch_rows(rows, admission.exact_job) if admission.exact_job is not None else rows}
 
 
-def resolve(store_path, identifier, reason, wait, process_stopped=False):
-    require(isinstance(identifier, str) and JOB_ID.fullmatch(identifier) is not None, "invalid job: " + str(identifier)[:128])
-    text(reason, "reason")
-    initiative_id, message_id = identifier.split("/")
+def require_exact_job_platform(wait):
+    from hierarchy_fresh_brief import require_secure_publication
+
+    if type(wait) not in (int, float) or not 0 <= wait < float("inf"):
+        raise JobControlRefused("invalid_lock_wait")
+    try:
+        require(Path("/proc/self/stat").exists(), "the job runner needs /proc")
+        require_secure_publication()
+    except (ValueError, OSError) as exc:
+        raise JobControlRefused("job_control_unsupported") from exc
+
+
+def require_attempt_digest(attempt):
+    if not is_digest(attempt):
+        raise JobControlRefused("invalid_attempt")
+
+
+def claim_attempt(observation, expected):
+    if observation.state == FENCE_VERIFIED:
+        if "attempt" in observation.value and observation.value["attempt"] != expected:
+            raise JobControlRefused("job_attempt_mismatch")
+        return observation.value
+    if observation.present is not False:
+        raise JobControlRefused("job_status_unavailable")
+    return {}
+
+
+def attempt_claim_state(job, expected, queued_withdrawal):
+    try:
+        with job.directory_descriptor() as directory:
+            claim = claim_attempt(job.observe_fence("claim.json", directory), expected)
+            execution = claim_attempt(job.observe_fence("execution.json", directory), expected)
+            if not execution:
+                if "withdrawal" in claim:
+                    return "withdrawn"
+                if queued_withdrawal:
+                    try:
+                        if read_withdrawal(job, directory) is not None:
+                            return "withdrawn"
+                    except JobControlRefused as exc:
+                        raise JobControlRefused("job_status_unavailable") from exc
+            # A separate execution claim supersedes the staging claim as evidence of execution.
+            binding = execution or claim
+            if binding and binding.get("attempt") != expected:
+                raise JobControlRefused("job_status_unavailable")
+            return "started" if binding else "not_started"
+    except FileNotFoundError:
+        return "not_started"
+
+
+def attempt_status(store_path, identifier, attempt, wait=0):
+    """Read the request, published outcome and current grant without settling either resource."""
+    require_attempt_digest(attempt)
+    initiative_id, message_id = job_target(identifier)
+    require_exact_job_platform(wait)
+    try:
+        store = Store(store_path)
+        ledger = store.load()
+        initiative = ledger.initiatives.get(initiative_id, {})
+        if "mailbox_root" not in initiative:
+            raise JobControlRefused("job_not_found")
+        mailbox, records = admit_requests(initiative, captured=True)
+        message = exact_request(records, message_id)
+        checked_attempt(message, attempt)
+        job_type = PlannedJob if has_host_plan(initiative) else Job
+        job = job_type(store.path, initiative, message)
+        return read_attempt_status(store, job, attempt, ledger, mailbox, records)
+    except JobControlRefused:
+        raise
+    except ERRORS as exc:
+        raise JobControlRefused("job_status_unavailable") from exc
+
+
+def read_attempt_status(store, job, attempt, ledger, mailbox, records):
+    receipts = [record["message"] for record in records.values() if record["message"]["type"] == "job_receipt"
+                and record["message"]["in_reply_to"] == job.message["message_id"]
+                and record["message"]["receipt"]["state"] in TERMINAL_JOB_STATES]
+    if len(receipts) > 1:
+        raise JobControlRefused("job_status_unavailable")
+    receipt = receipts[0] if receipts else None
+    terminal = receipt["receipt"] if receipt else job.result()
+    queued_withdrawal = (terminal is not None and terminal["state"] == "refused"
+                         and terminal.get("reason") == QUEUED_WITHDRAWAL_REASON)
+    state = attempt_claim_state(job, attempt, queued_withdrawal)
+    started_receipt = observed_job_start(records, job.message["message_id"])
+    mailbox.operation.verify()
+    if store.load().seq != ledger.seq:
+        raise JobControlRefused("job_status_changed")
+    holds_slot = bool(holder_requests(ledger.requests.values(), job.holder, kind=ANY_KIND,
+                                      initiative=job.initiative["id"], states=("granted",)))
+    if state == "not_started" and (terminal is not None or started_receipt or holds_slot):
+        raise JobControlRefused("job_status_unavailable")
+    if state == "withdrawn" and (started_receipt or (terminal is not None and not queued_withdrawal)):
+        raise JobControlRefused("job_status_unavailable")
+    if state == "started" and terminal is not None:
+        state = "finished"
+    return 0, {"job": job.id, "attempt": attempt, "state": state, "holds_slot": holds_slot,
+               "receipt": receipt["message_id"] if receipt else None,
+               "exit_code": terminal.get("exit_code") if terminal is not None else None}
+
+
+def withdraw(store_path, identifier, attempt, disposition, wait):
+    """Record the caller-authorized disposition, keyed by the original request SHA-256."""
+    if not is_digest(attempt) or not is_digest(disposition):
+        raise JobControlRefused("invalid_withdrawal")
+    require_exact_job_platform(wait)
+    return resolve(store_path, identifier, None, wait, withdrawal={"attempt": attempt, "disposition": disposition})
+
+
+def record_withdrawal(job, directory, withdrawal, is_open):
+    claim = job.observe_fence("claim.json", directory)
+    if claim.state != FENCE_VERIFIED:
+        raise JobControlRefused("withdrawal_claim_unverified")
+    if "withdrawal" in claim.value:
+        if claim.value["withdrawal"] != withdrawal:
+            raise JobControlRefused("withdrawal_conflict")
+        finish_queued_withdrawal(job, directory)
+        return
+    prior = read_withdrawal(job, directory)
+    if prior is not None and prior != withdrawal:
+        raise JobControlRefused("withdrawal_conflict")
+    if prior is None and (not is_open or job.observe_result(directory) != "absent"):
+        raise JobControlRefused("job_finished")
+    with job.disposition(directory):
+        execution = job.observe_fence("execution.json", directory)
+        if execution.state != FENCE_VERIFIED and execution.present is not False:
+            raise JobControlRefused("withdrawal_claim_unverified")
+        prior = read_withdrawal(job, directory)
+        if prior is not None and prior != withdrawal:
+            raise JobControlRefused("withdrawal_conflict")
+        if prior is None:
+            if job.observe_result(directory) != "absent":
+                raise JobControlRefused("job_finished")
+            publish_job_metadata(directory, "withdrawal.json", encoded(withdrawal) + b"\n")
+        if execution.present is False:
+            try:
+                staged = os.stat("admitted.json", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return  # The original claim is the execution fence for an ordinary job.
+            if stat.S_ISREG(staged.st_mode):
+                finish_queued_withdrawal(job, directory)
+
+
+def apply_job_withdrawal(store, job, withdrawal, is_open, started, wait):
+    if withdrawal["attempt"] != attempt_digest(job.message):
+        raise JobControlRefused("withdrawal_attempt_mismatch")
+    if job.observe_existing_fence()["folder"] == "absent":
+        if not is_open:
+            raise JobControlRefused("job_finished")
+
+        def claim_queued():
+            with store.lock():
+                ledger = store.load()
+                if started or holder_requests(ledger.requests.values(), job.holder, kind=ANY_KIND,
+                                              initiative=job.initiative["id"], states=("granted", "released")):
+                    raise JobControlRefused("withdrawal_claim_unverified")
+                job.claim_withdrawal(withdrawal)
+
+        patient(claim_queued, wait)
+
+    def record():
+        with job.directory_descriptor() as directory:
+            record_withdrawal(job, directory, withdrawal, is_open)
+
+    patient(record, wait)
+    result = job.result()
+    receipt = None
+    if result is not None:
+        settle(store, job, wait)
+        receipt = receipt_id(job, result["state"])
+    states = {request["state"] for request in holder_requests(
+        store.load().requests.values(), job.holder, kind=ANY_KIND, initiative=job.initiative["id"],
+        states=("granted", "queued", "released", "withdrawn"))}
+    slot = next((outcome for state, outcome in (("granted", "retained"), ("queued", "queued"),
+                                                ("released", "released"), ("withdrawn", "withdrawn"))
+                 if state in states), "none")
+    return 0, {"job": job.id, **withdrawal, "state": "settled" if receipt else "pending", "receipt": receipt, "slot": slot}
+
+
+def resolve(store_path, identifier, reason, wait, process_stopped=False, *, withdrawal=None):
+    if withdrawal is None:
+        require(isinstance(identifier, str) and JOB_ID.fullmatch(identifier) is not None,
+                "invalid job: " + str(identifier)[:128])
+        text(reason, "reason")
+        initiative_id, message_id = identifier.split("/")
+    else:
+        initiative_id, message_id = job_target(identifier)
     store = Store(store_path)
-    initiative = store.load().initiative(initiative_id)
+    ledger = store.load()
+    if withdrawal is not None and "mailbox_root" not in ledger.initiatives.get(initiative_id, {}):
+        raise JobControlRefused("job_not_found")
+    initiative = ledger.initiative(initiative_id)
     mailbox = Mailbox(initiative["mailbox_root"])
-    record = mailbox_reader(mailbox).get(message_id)
+    records = mailbox_reader(mailbox).messages()
+    record = records.get(message_id)
+    if withdrawal is not None:
+        if record is None or record["message"]["type"] != "job_request":
+            raise JobControlRefused("job_not_found")
+        job_type = PlannedJob if has_host_plan(initiative) else Job
+        is_open = any(message["message_id"] == message_id for message in mailbox.open_job_requests(records))
+        return apply_job_withdrawal(store, job_type(store.path, initiative, record["message"]), withdrawal, is_open,
+                                    observed_job_start(records, message_id), wait)
     folder = safe_path(store.path / "jobs" / initiative_id / message_id)
     require(record is not None and folder.exists(), "no running job here: " + identifier)
     job_type = PlannedJob if has_host_plan(initiative) else Job
@@ -4782,16 +5337,25 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     opened = commands.add_parser("run-open", help="Run every job request that can run now")
     opened.add_argument("--initiative", action="append", default=[], help="Only this initiative; can repeat")
+    opened.add_argument("--job", help="Select one exact <initiative>/<message-id> before admission")
+    opened.add_argument("--expect-attempt", help="Require the reviewed job request SHA-256; requires --job")
     opened.add_argument("--max-jobs", type=int, default=MAX_JOBS_DEFAULT)
     opened.add_argument("--expect-recipes-sha256", help="Refuse changed recipes; pass the reviewed init hash")
     recovery = commands.add_parser("recovery-status", help="Read retained reservations, source and unknown job effects")
     recovery.add_argument("--initiative", action="append", default=[])
     recovery.add_argument("--recipes", default=argparse.SUPPRESS, help="Absolute path to root's trusted recipe file")
+    attempt = commands.add_parser("attempt-status", help="Read one exact attempt and its held slot")
+    attempt.add_argument("--job", required=True, help="<initiative>/<message-id>")
+    attempt.add_argument("--attempt", required=True, help="Original job request SHA-256 from mailbox publication")
     commands.add_parser("check-recipes", help="Validate the recipe file and summarize it")
     resolved = commands.add_parser("resolve", help="Close a job whose runner stopped, once nothing of it is running")
     resolved.add_argument("--job", required=True, help="<initiative>/<message-id>")
     resolved.add_argument("--reason", required=True)
     resolved.add_argument("--process-stopped", action="store_true", help="Confirm by hand that an unrecorded process has stopped")
+    withdrawn = commands.add_parser("withdraw", help="Record withdrawal and report the original attempt's settlement")
+    withdrawn.add_argument("--job", required=True, help="<initiative>/<message-id>")
+    withdrawn.add_argument("--attempt", required=True, help="Original job request SHA-256 from mailbox publication")
+    withdrawn.add_argument("--disposition", required=True, help="SHA-256 of the caller-authorized disposition")
     cleaned = commands.add_parser("clean", help="Remove finished jobs' work folders, keeping their logs and results")
     cleaned.add_argument("--job", help="<initiative>/<message-id>")
     cleaned.add_argument("--initiative", help="With --finished: every finished job of this initiative")
@@ -4805,9 +5369,13 @@ def main(argv=None):
             code, result = source_digest(args.checkout, planned=None)
         elif args.command == "recovery-status":
             code, result = recovery_status(args.store, args.initiative, args.recipes)
+        elif args.command == "attempt-status":
+            code, result = attempt_status(args.store, args.job, args.attempt, args.lock_wait)
         elif args.command == "resolve":
             # --recipes is accepted but not read: the result records the hash the job's claim stored, the file it ran under.
             code, result = resolve(args.store, args.job, args.reason, args.lock_wait, args.process_stopped)
+        elif args.command == "withdraw":
+            code, result = withdraw(args.store, args.job, args.attempt, args.disposition, args.lock_wait)
         elif args.command == "clean" and args.job is None:
             require(args.initiative is not None, "clean needs --job, or --initiative with --finished")
             require(args.finished, "clean --initiative needs --finished")
@@ -4833,11 +5401,15 @@ def main(argv=None):
                         result["census_outside_policy_non_default"] = True
             else:
                 code, result = run_open(args.store, args.recipes, args.initiative, args.max_jobs, args.census_fixture,
-                                        args.lock_wait, args.expect_recipes_sha256)
+                                        args.lock_wait, args.expect_recipes_sha256, job=args.job,
+                                        expected_attempt=args.expect_attempt)
     except InvalidDerivationProvenance:
         code, result = 2, {"error": "derivation provenance unverified", "next_action": PROVENANCE_REPAIR_ACTION}
-    except ERRORS as exc:
+    except JobControlRefused as exc:
         code, result = 2, {"error": str(exc)}
+    except ERRORS as exc:
+        exact = args.command == "withdraw" or (args.command == "run-open" and args.job is not None)
+        code, result = 2, {"error": "job_control_unavailable" if exact else str(exc)}
     print(json.dumps(result, sort_keys=True))
     return code
 

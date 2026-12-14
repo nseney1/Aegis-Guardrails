@@ -35,7 +35,7 @@ The manager `workspace` namespace requires `--config` and refuses `--workspace`.
 | --- | --- | --- |
 | `aegis doctor` | Setup & Environment | System health and governance audit |
 | `aegis init` | Setup & Environment | Set up governance for this project and register it with your agent hosts |
-| `aegis migrate` | Setup & Environment | Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply) |
+| `aegis migrate` | Setup & Environment | Maintain an existing Aegis workspace (dry run unless --apply) |
 | `aegis package` | Setup & Environment | Write an experimental Claude Code plugin directory (MCP server, hook, skills); nothing is published |
 | `aegis skills` | Setup & Environment | Copy the packaged skills into your hosts' project skills folders (sync) |
 | `aegis uninstall` | Setup & Environment | Remove Aegis from this workspace's hosts, AGENTS.md/CLAUDE.md and git hook (keeps .aegis/) |
@@ -91,9 +91,9 @@ Category: Setup & Environment.
 
 ### `aegis migrate`
 
-Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply)
+Maintain an existing Aegis workspace (dry run unless --apply)
 
-Plan, then with --apply perform, the move to the v4 layout: the v3 ledger becomes .aegis/state/ledger.jsonl (v2 rows), aegis.conf/slots.yaml/config.yaml become .aegis/config.json, .soma cells move to .aegis/rules/<type>/, derived counters leave rule frontmatter and v3 runtime state is removed. Every changed file is backed up to .aegis/state/migrate-backup-<time>/ first; running it again changes nothing.
+Plan maintenance for an existing .aegis workspace. Use --apply to normalize rule types and directories, remove derived keys from rule frontmatter, merge local worktree ledgers into the shared ledger, and tighten shared state permissions. Maintenance backs up affected workspace files under .aegis/state/migrate-backup-<time>/. Archive unsupported state outside the workspace before running maintenance.
 
 Category: Setup & Environment.
 
@@ -227,6 +227,8 @@ Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`
 
 Configure and inspect the team board
 
+Pipe a JSON request into aegis team board add-channel --board /absolute/board --request -
+
 Subcommands: `add-channel`, `digest`, `grant`, `init`, `read`, `revoke`, `status`, `tombstone`, `verify`.
 
 | Argument | Value | Default | Description |
@@ -240,7 +242,7 @@ Add a channel
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board digest`
 
@@ -259,7 +261,7 @@ Grant channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board init`
 
@@ -287,7 +289,7 @@ Revoke channel access
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board status`
 
@@ -304,7 +306,7 @@ Remove a post as owner
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
-| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team board verify`
 
@@ -367,7 +369,7 @@ Delete every expired lease by compare-and-swap; unreadable leases are kept. CLI 
 
 Read host capacity and per-host usage
 
-Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. Real usage readers are adapter extension points; credentials are never read.
+Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. With route policy, check and status show live preferences with source and UTC epoch expiry, and headroom in percentage points to the role threshold or credits left. Unknown headroom is null. Config show lists live preferences without reading usage. A live preference can apply without usage evidence. Pins and measured holds still apply. Real usage readers are adapter extension points; credentials are never read.
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -664,7 +666,7 @@ Append an audit outcome without fitness credit
 | `--config` | `CONFIG` |  | Explicit manager configuration path |
 | `--decision` | `DECISION` |  | Immutable decision reference returned by scan |
 | `--rules` | `[RULES ...]` | `[]` | Served manager rule IDs used in this decision |
-| `--outcome` | `OUTCOME` |  | Claimed outcome; acknowledgement grants no verified completion |
+| `--outcome` | `OUTCOME` |  | Claimed outcome. Accepted outcomes: fail, failure, fp, partial, pass, success, tp. Acknowledgement grants no verified completion |
 | `--evidence` | `EVIDENCE` | `"[]"` | Qualified evidence references as a JSON array |
 | `--idempotency-key` | `IDEMPOTENCY_KEY` |  | Stable key reused for identical outcome retries |
 
@@ -981,7 +983,6 @@ Each of these exits with status 2 and prints where to go instead.
 | `aegis drivers` | use aegis doctor |
 | `aegis handoff` | no replacement |
 | `aegis hook governance-monitor` | no replacement; remove it from your agent host's hook config |
-| `aegis hook immune-init` | no replacement; remove it from your agent host's hook config |
 | `aegis hook post-session` | no replacement; remove it from your agent host's hook config |
 | `aegis hook pre-commit` | use aegis check --hook |
 | `aegis hook pre-invocation` | no replacement; remove it from your agent host's hook config |

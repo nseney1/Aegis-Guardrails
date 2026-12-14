@@ -979,6 +979,7 @@ AST_DIGEST_PREFIX = "ast-sha256:"
 # Namespace rows store canonical AST fingerprints, not copies of another file's
 # source syntax. Other ban rows retain the existing source-syntax representation.
 BAN_REGISTRATIONS = {
+    ('tests/support/hierarchy_foundation_acceptance.py', 'load_producers', 'namespace_sys_modules', 'ast-sha256:1818be3cc4f0e07825ac610c09d3b77e2c5f46c3c5866110aa52aadef8d84cb4', 0): 'Read-only producer cache lookup distinguishes an absent entry from a negative entry before consulting finders. Replay executes the pinned bytes in a private witness.',
     ('tests/helpers_pathlookup.py', '_ModuleSnapshot.__init__', 'namespace_vars', 'ast-sha256:2d9e05cb700ccabc6070835ca14fa0ec7233b76ff26e9e9961fc8af32ce492f5', 0):
         'Read only namespace copy retains every original binding of pathlookup, gitsafe and primitives before a test; values are held by reference for identity comparison and no module dictionary is changed.',
     ('tests/helpers_pathlookup.py', '_assert_module_state', 'namespace_vars', 'ast-sha256:58c50a673338f35b3d5d600b77b0ec6a718fbd4a4eb23813126ab4a95b007b58', 0):
@@ -1848,7 +1849,7 @@ BAN_REGISTRATIONS = {
     ('tests/conftest.py', '_PatchGuard._callback_site', 'namespace___getattribute__', 'ast-sha256:88cfe19d49e4b5c80d7ce18b41d52eb09c6758213ee10ab1fd03a213dd503020', 0):
         'RF-11c round 35: authenticate bootstrap displacement and nested patch attribution.',
 }
-BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 3, 'namespace___delattr__': 2, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 13, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 13, 'namespace_sys_modules': 59, 'namespace_vars': 67}
+BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 3, 'namespace___delattr__': 2, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 13, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 13, 'namespace_sys_modules': 60, 'namespace_vars': 67}
 
 # Formal 0715 example disposition (dynamic examples intentionally unasserted):
 # security 1 / correctness 2: global/nonlocal import/from-import rebindings,
@@ -2191,6 +2192,7 @@ def _ban_identity(key):
 # Each group lists zero-based occurrences of identical syntax within its lexical scope.
 # Registrations certify today's otherwise unprovable uses, never a wildcard.
 PROOF_REGISTRATION_GROUPS = {
+    ('tests/unit/core/test_scan.py', 'isolated_scan_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'The fixture points HOME and USERPROFILE at its test-owned temporary home so user slot overrides cannot change the scan profile comparisons. Pytest restores both variables at teardown.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.setattr', 'callable', 'self.patcher.setattr', False):
         ((0,), 'This direct method call uses the public MonkeyPatch object supplied by owned_module_patch; _check_target restricts the target to an import-baseline governed module and successful strict replacements are individually recorded for the live context.'),
     ('tests/helpers_pathlookup.py', '_OwnedModulePatch.delattr', 'callable', 'self.patcher.delattr', False):
@@ -4555,10 +4557,13 @@ PROOF_REGISTRATION_GROUPS = {
         ((0,), 'present at tip 4959830f before RF-11b landed; added by 841f477085a4; Fixture delenv operation; environment, path or restoration API outside the module-attribute census.'),
     ('tests/unit/core/test_gitsafe.py', 'fake_home', 'fixture', 'monkeypatch.setenv', False):
         ((0, 1), 'present at tip 4959830f before RF-11b landed; added by 841f477085a4; Fixture setenv operation; environment, path or restoration API outside the module-attribute census.'),
-    ('tests/unit/core/test_gitsafe.py', 'git_config.configure', 'fixture', 'monkeypatch.delenv', False):
-        ((0,), 'Fixture delenv operation; environment, path or restoration API outside the module-attribute census.'),
-    ('tests/unit/core/test_gitsafe.py', 'git_config.configure', 'fixture', 'monkeypatch.setenv', False):
-        ((0, 1), 'Fixture setenv operation; environment, path or restoration API outside the module-attribute census.'),
+    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.setenv', False): ((0, 1), 'Apply fixture-owned Git paths and switches for the product call.'),
+    ('tests/unit/core/test_gitsafe.py', 'use_fixture_git_environment', 'fixture', 'monkeypatch.delenv', False): ((0,), 'Allow a supplied fixture system config when the fixture requests it.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_linked_hooks_control_ignores_launcher_global_config', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Supply the scratch launcher home and global hooks configuration to the control.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_global_config_write_stays_in_fixture_home', 'fixture', 'monkeypatch.setenv', False): ((0, 1, 2), 'Point the global-write regression at its scratch launcher HOME and XDG paths.'),
+    ('tests/unit/core/test_gitsafe.py', 'test_gitsafe_fixture_normalizes_crlf_without_system_config', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Disable the system Git configuration for the normalization control.'),
+    ('tests/unit/core/test_gitsafe.py', 'launcher_attributes', 'fixture', 'monkeypatch.setenv', False): ((0,), 'Supply a scratch XDG attributes file through the test environment.'),
+    ('tests/unit/core/test_gitsafe.py', 'fixture_linked_hooks_path', 'fixture', 'monkeypatch.context', False): ((0,), 'Scope the linked worktree Git environment to the resolver and restore it afterward.'),
     ('tests/unit/core/test_gitsafe.py', 'test_a_cached_git_never_outlives_a_path_that_only_holds_a_relative_entry', 'fixture', 'monkeypatch.chdir', False):
         ((0,), 'present at tip 4959830f before RF-11b landed; added by 7822b6c88f5f; Fixture chdir operation; environment, path or restoration API outside the module-attribute census.'),
     ('tests/unit/core/test_gitsafe.py', 'test_a_cached_git_never_outlives_a_path_that_only_holds_a_relative_entry', 'fixture', 'monkeypatch.setenv', False):
@@ -8066,6 +8071,7 @@ def test_ruling_additional_allowed_fixture_and_dictionary_shapes(source):
 # Initial shared-module baseline re-measured at tip b11638bf, before RF-11b lands.
 # After landing, reductions require lowering the recorded value.
 PROCESS_PATCH_LIMITS = {
+    'tests/unit/mcp/test_mcp_manager.py': 3,
     'tests/unit/cli/test_cli_team.py': 1,
     'tests/integration/test_hierarchy_launcher_stop_ownership.py': 18,
     'tests/contract/test_mailbox_index_rollout.py': 5,
@@ -8135,7 +8141,7 @@ PROCESS_PATCH_LIMITS = {
     'tests/unit/core/test_f_a1_human_gate_acceptance.py': 2,
     'tests/unit/core/test_f_b1_insights_acceptance.py': 2,
     'tests/unit/core/test_ghcli.py': 3,
-    'tests/unit/core/test_gitsafe.py': 8,
+    'tests/unit/core/test_gitsafe.py': 7,
     'tests/unit/core/test_go_build_cache.py': 12,
     'tests/unit/core/test_go_integration.py': 2,
     'tests/unit/core/test_human_gate.py': 1,

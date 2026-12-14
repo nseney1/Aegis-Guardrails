@@ -16,10 +16,13 @@ import pytest
 
 from aegis_core import gitsafe_run, merge_queue as mq, merge_queue_types, team_gitops, team_qualify as qual
 from tests import helpers_team_git
+from tests.helpers_reviewed_sources import git_environment, run_isolated_test
 from tests.helpers_team_git import (
-    IDENTITY, commit, copied_rig, copy_immutable_repo, git, make_store,
+    IDENTITY, copied_rig, copy_immutable_repo, make_store,
     queue_seed_env, rig_template, shared_bytes, state,
 )
+from tests.helpers_team_git import commit as seed_commit, git as seed_git
+from tests.helpers_team_git import owned_commit as commit, owned_git as git
 from tests.unit.core.test_team_custody import rig as custody_rig
 from tests.unit.core.test_team_custody_checks import rig as custody_checks_rig
 
@@ -137,19 +140,19 @@ def issue(q, rig, candidate):
                         read_mode=lambda *args: "none", identity=IDENTITY, now=100)
 
 
-def build_merge_queue_graph(repo, env=None, *, run_git=git):
+def build_merge_queue_graph(repo, env=None, *, run_git=seed_git):
     """Main at ``other``, lane/a at ``head``, both children of ``base``."""
     pinned = queue_seed_env(repo, env)
     run_git(repo, "init", "-q", "--object-format=sha1", "--template=", "-b", "main", env=pinned)
     # The seed template is empty, so init does not create info/. The merge-driver
     # test writes .git/info/attributes and needs that directory.
     (Path(repo) / ".git" / "info").mkdir(exist_ok=True)
-    base = commit(repo, "base", b"base\n", env=pinned, run_git=run_git)
+    base = seed_commit(repo, "base", b"base\n", env=pinned, run_git=run_git)
     run_git(repo, "checkout", "-qb", "lane/a", env=pinned)
-    head = commit(repo, "a", b"a\n", env=pinned, run_git=run_git)
+    head = seed_commit(repo, "a", b"a\n", env=pinned, run_git=run_git)
     tree = run_git(repo, "rev-parse", "HEAD^{tree}", env=pinned).decode().strip()
     run_git(repo, "checkout", "-q", "main", env=pinned)
-    other = commit(repo, "b", b"b\n", env=pinned, run_git=run_git)
+    other = seed_commit(repo, "b", b"b\n", env=pinned, run_git=run_git)
     return SimpleNamespace(repo=repo, base=base, head=head, tree=tree, other=other)
 
 
@@ -208,11 +211,78 @@ def sequence_stores():
 
 def _commit_identity(repo, oid, env):
     """Author and committer lines from the raw commit object. One line each."""
-    raw = git(repo, "cat-file", "commit", oid, env=env)
+    raw = seed_git(repo, "cat-file", "commit", oid, env=env)
     authors = [line for line in raw.split(b"\n") if line.startswith(b"author ")]
     committers = [line for line in raw.split(b"\n") if line.startswith(b"committer ")]
     assert len(authors) == 1 and len(committers) == 1
     return authors[0], committers[0]
+
+
+@pytest.mark.parametrize("caller", ["team_custody", "team_custody_checks", "merge_queue", "custody-template"])
+def test_fixture_git_ignores_launcher_environment(tmp_path, caller):
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    launcher = tmp_path / "launcher"
+    hooks = launcher / "template" / "hooks"
+    hooks.mkdir(parents=True)
+    hook = hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    if os.name != "nt":
+        hook.chmod(0o755)
+    config = launcher / ".gitconfig"
+    config.write_text("[core]\n\thooksPath = launcher-hooks\n[user]\n\tname = Launcher\n", encoding="ascii")
+    clean = git_environment()
+    clean.update(HOME=str(tmp_path / "clean-home"), XDG_CONFIG_HOME=str(tmp_path / "clean-config"))
+    elsewhere = launcher / "elsewhere"
+    elsewhere.mkdir()
+    redirected = launcher / "redirected.git"
+    hostile = dict(clean, HOME=str(launcher), GIT_DIR=str(redirected),
+                   GIT_WORK_TREE=str(elsewhere), GIT_CONFIG_GLOBAL=str(config),
+                   GIT_TEMPLATE_DIR=str(hooks.parent))
+    program = """
+from importlib import import_module
+from pathlib import Path
+from tests.helpers_team_git import custody_git_readers, init_custody_repo, owned_git, queue_seed_env
+
+caller, directory, config = sys.argv[2:]
+repo = Path(directory)
+if caller == 'custody-template':
+    head = init_custody_repo(repo)
+    readers = custody_git_readers(repo)
+    for _ in range(2):
+        assert readers['read_head']() == head
+        assert readers['read_branch']() == 'lane/work'
+    git, name = owned_git, 'src/a.py'
+else:
+    consumer = import_module('tests.unit.core.test_' + caller)
+    git, name = consumer.git, 'change.txt'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'lane/work')
+    if caller == 'merge_queue':
+        consumer.commit(repo, name, b'fixture data\\n')
+    else:
+        (repo / name).write_bytes(b'fixture data\\n')
+        git(repo, 'add', '--', name)
+        git(repo, 'commit', '-qm', 'fixture change')
+assert not (repo / '.git/hooks/pre-commit').exists()
+override = queue_seed_env(repo)
+override['GIT_CONFIG_GLOBAL'] = config
+assert git(repo, 'config', '--get', 'core.hooksPath', env=override).splitlines() == [b'launcher-hooks']
+print(json.dumps([
+    git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip(),
+    git(repo, 'rev-parse', 'HEAD^{tree}').decode().strip(),
+    git(repo, 'config', '--get-all', 'user.name').decode().splitlines(),
+    git(repo, 'show', 'HEAD:' + name).hex(),
+]))
+"""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        baseline_run = pool.submit(run_isolated_test, program, caller, tmp_path / "clean", config, env=clean)
+        hostile_run = pool.submit(run_isolated_test, program, caller, tmp_path / "hostile", config, env=hostile)
+        baseline, actual = baseline_run.result(), hostile_run.result()
+    assert baseline.returncode == 0, "fixture Git failed in a clean child"
+    assert actual.returncode == 0, "fixture Git failed with inherited Git settings"
+    assert json.loads(actual.stdout) == json.loads(baseline.stdout)
+    assert not redirected.exists() and not list(elsewhere.iterdir())
 
 
 def test_fresh_graph_matches_the_immutable_template(tmp_path, merge_queue_template):
@@ -322,7 +392,7 @@ def _hostile_launcher_source(root, object_format):
     return source, template
 
 
-def _sha256_supported(directory, source=None, *, run_git=git):
+def _sha256_supported(directory, source=None, *, run_git=seed_git):
     """Probe an explicit object format with the same isolation as the queue seed."""
     probe = directory / "sha256-probe"
     probe.mkdir()
@@ -345,7 +415,7 @@ def _sha256_supported(directory, source=None, *, run_git=git):
 def test_queue_seed_ignores_launcher_settings_on_direct_build(
         tmp_path, merge_queue_template, launcher_setting):
     source, hostile_template = _hostile_launcher_source(tmp_path / "launcher", "sha1")
-    run_git = git
+    run_git = seed_git
     if launcher_setting == "attributes":
         attributes = Path(source["XDG_CONFIG_HOME"]) / "git" / "attributes"
         attributes.write_text("a working-tree-encoding=UTF-16LE\n", encoding="ascii")
@@ -353,7 +423,7 @@ def test_queue_seed_ignores_launcher_settings_on_direct_build(
         def git_without_config_overrides(repo, *args, data=None, env=None):
             legacy = {key: value for key, value in env.items()
                       if key not in {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}}
-            return git(repo, *args, data=data, env=legacy)
+            return seed_git(repo, *args, data=data, env=legacy)
 
         # Both direct commands and the shared commit helper cross this boundary.
         run_git = git_without_config_overrides
@@ -386,7 +456,7 @@ def test_queue_seed_passes_its_environment_to_every_graph_command(tmp_path):
     def audit_git(cwd, *args, data=None, env=None):
         assert cwd == repo and env == expected
         calls.append(args)
-        return git(cwd, *args, data=data, env=env)
+        return seed_git(cwd, *args, data=data, env=env)
 
     build_merge_queue_graph(repo, source, run_git=audit_git)
     assert calls[0] == ("init", "-q", "--object-format=sha1", "--template=", "-b", "main")
@@ -511,9 +581,9 @@ def test_queue_graph_ids_ignore_launcher_hash_and_global_encoding(
     assert (repo / ".git" / "info").is_dir()
     assert not (repo / ".git" / "description").exists()
     env = queue_seed_env(repo, source)
-    shown = git(repo, "rev-parse", "--show-object-format", env=env).decode().strip()
+    shown = seed_git(repo, "rev-parse", "--show-object-format", env=env).decode().strip()
     assert shown == "sha1"
-    raw = git(repo, "cat-file", "commit", built.base, env=env)
+    raw = seed_git(repo, "cat-file", "commit", built.base, env=env)
     assert b"\nencoding " not in raw
     pinned_author = b"author Test <test@example.com> 1700000000 +0000"
     pinned_committer = b"committer Test <test@example.com> 1700000000 +0000"
@@ -901,6 +971,17 @@ def refusal_of(code, action):
     assert caught.value.next_action["actor"] == "custodian"
     assert caught.value.next_action["command"] == mq.REFUSALS[code]
     return caught.value
+
+
+def _refuse_restore_cycle(action):
+    with pytest.raises(mq.QueueRefused) as caught:
+        action()
+    assert caught.value.code == "state_unavailable"
+    assert str(caught.value) == mq.REFUSALS["state_unavailable"]
+    assert caught.value.next_action == {
+        "actor": "custodian",
+        "command": "reconcile durable queue dependencies before restarting",
+    }
 
 
 def _withdrawal_entry(lane, head, **changes):
@@ -2509,7 +2590,8 @@ def test_enqueue_cycle_refuses_and_open_prefix_restores(rig):
 
     restarted = fresh_queue(rig, backend=rig.backends[q], initialize=False)
     assert prepare(restarted, rig).status == "blocked-by-parent"
-    before = rig.backends[restarted].state
+    backend = rig.backends[restarted]
+    before = backend.state
     barrier = Barrier(2)
 
     def close(_):
@@ -2517,11 +2599,13 @@ def test_enqueue_cycle_refuses_and_open_prefix_restores(rig):
         try:
             return restarted.enqueue(rig.store, closing)
         except mq.QueueRefused as exc:
+            assert exc.next_action == {"actor": "custodian", "command": mq.REFUSALS["parent_cycle"]}
             return exc.code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(close, (0, 1))) == ["parent_cycle", "parent_cycle"]
     assert rig.backends[restarted].state == before
+    assert not backend.dirty and not backend.pending
     opened = replace(closing, parents=())
     assert restarted.enqueue(rig.store, opened) == "queued"
     assert restarted.enqueue(rig.store, opened) == "already"
@@ -2569,6 +2653,71 @@ def test_restart_refuses_cyclic_checkpoint_and_retries_acyclic_graph(rig):
     assert prepare(repaired, rig).lane == "new"
 
 
+def test_pending_dependency_checkpoint_at_capacity():
+    """The storage port opens a full chain and refuses corrupt snapshots read-only."""
+    lanes = tuple(f"lane-{index}" for index in range(mq.MAX_ENTRIES))
+    entries = tuple(_synthetic_entry(lane, (parent,))
+                    for lane, parent in zip(lanes, lanes[1:] + ("external",)))
+    backend = StateBackend()
+    checkpoint = mq.QueueState("integration", mq.REQUIRED_LEGS, ("linux-3.12",), entries=entries)
+    backend.state = checkpoint
+
+    def unexpected_write(*args):
+        pytest.fail("opening a checkpoint attempted a durable write")
+
+    def open_queue():
+        return mq.MergeQueue("integration", storage=port)
+
+    def concurrent_attempts(attempt):
+        barrier = Barrier(2)
+
+        def run(_):
+            barrier.wait(timeout=10)
+            attempt()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tuple(pool.map(run, (0, 1)))
+
+    port = replace(backend.port(), begin=unexpected_write, save=unexpected_write)
+    concurrent_attempts(open_queue)
+
+    # Close the full chain by replacing the only external edge.
+    closed = replace(checkpoint, entries=entries[:-1] + (replace(entries[-1], parents=(lanes[0],)),))
+    backend.state = closed
+    concurrent_attempts(lambda: _refuse_restore_cycle(open_queue))
+    _refuse_restore_cycle(open_queue)
+    assert backend.state == closed
+
+    # Break the first component away from the final two lanes, then cycle those lanes.
+    disconnected = replace(checkpoint, entries=entries[:-3] + (
+        replace(entries[-3], parents=("external",)), entries[-2],
+        replace(entries[-1], parents=(lanes[-2],)),
+    ))
+    backend.state = disconnected
+    _refuse_restore_cycle(open_queue)
+    assert backend.state == disconnected
+
+    duplicate = replace(checkpoint, entries=entries[:-1] + (entries[-2],))
+    backend.state = duplicate
+    assert refusal_of("state_unavailable", open_queue).next_action == {
+        "actor": "custodian", "command": mq.REFUSALS["state_unavailable"],
+    }
+
+    def unreadable(target):
+        raise OSError("private storage failure")
+
+    readable = port
+    port = replace(port, load=unreadable)
+    assert refusal_of("state_unavailable", open_queue).next_action == {
+        "actor": "custodian", "command": mq.REFUSALS["state_unavailable"],
+    }
+    assert backend.state == duplicate
+    port = readable
+    backend.state = checkpoint
+    concurrent_attempts(open_queue)
+    assert backend.state == checkpoint
+
+
 def test_reloaded_cycle_refuses_issued_check_until_repaired_restart(rig):
     """check_issued reloads through the same restore validation as restart."""
     q = queue(rig)
@@ -2579,10 +2728,13 @@ def test_reloaded_cycle_refuses_issued_check_until_repaired_restart(rig):
     left = entry(rig, lane="left", parents=("right",))
     right = entry(rig, lane="right", parents=("left",))
     backend.state = replace(backend.state, entries=(record.entry, left, right))
-    refused("state_unavailable", lambda: q.check_issued(
+    checkpoint = backend.state
+    _refuse_restore_cycle(lambda: q.check_issued(
         rig.store, receipt, read_target=lambda _: rig.base, read_mode=lambda *args: "none", now=100))
     refused("state_unavailable", lambda: q.check_issued(
         rig.store, receipt, read_target=lambda _: rig.base, read_mode=lambda *args: "none", now=100))
+    assert backend.state == checkpoint
+    assert not backend.dirty and not backend.pending
     backend.state = replace(backend.state, entries=(record.entry, left, replace(right, parents=("outside",))))
     restarted = fresh_queue(rig, backend=backend, initialize=False)
     restarted.restore_target(rig.store, mq.HostedResult(rig.base, True), read_target=lambda _: rig.base)

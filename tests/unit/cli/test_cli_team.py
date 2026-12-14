@@ -8,15 +8,18 @@ refused (CLAIM_REFUSALS, including legacy_paths) or a git error, 2 usage.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+from threading import Event
 import time
 from types import SimpleNamespace
 from typing import List, Optional
+from unittest.mock import patch
 
 import pytest
 
@@ -24,6 +27,7 @@ from aegis_cli.cli import main
 from aegis_cli import team_lease_output
 from aegis_core import events, primitives, team, team_queue, team_lease_custody
 from aegis_core import gitsafe as rendering_git
+from aegis_core import storage
 from aegis_core._version import __version__
 from aegis_core.errors import WorkspaceError
 
@@ -539,7 +543,7 @@ def test_sibling_policy_bytes_survive_qualify_registration(capsys, argv):
     captured = capsys.readouterr()
     assert caught.value.code == 2
     assert (captured.out, captured.err) == (
-        '{"exit_code": 2, "next_action": "Use aegis team mail or board --help and supply the required options.", '
+        '{"exit_code": 2, "next_action": "Use aegis team --help and supply the required options.", '
         '"reason": "invalid_arguments", "status": "refused"}\n',
         "",
     )
@@ -659,6 +663,146 @@ def test_absent_and_expired_refusals(ws: Path, capsys):
     old = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
     rc, _, err = _run(capsys, "transfer", "docs", "--expect", old.oid, "--owner", "b@h")
     assert rc == 1 and "expired: lane docs" in err
+
+
+def test_transfer_expiry_precedes_unreadable_branch(ws: Path, capsys):
+    branch_ref = "refs/heads/docs-work"
+    _git(ws, "symbolic-ref", branch_ref, "refs/heads/main")
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=60, now=NOW)
+    before = events.read(ws).rows
+
+    code, payload, err = _json(capsys, "transfer", "docs", "--expect", old.oid, "--owner", "b@h")
+    assert (code, err, payload["status"], payload.get("reason")) == (1, "", "refused", "expired")
+    assert payload["current"] == old.oid
+    assert _ref(ws, "docs") == old.oid and events.read(ws).rows == before
+
+    live = team.renew(ws, "docs", old.oid, ttl_s=3600)
+    before = events.read(ws).rows
+    argv = ("transfer", "docs", "--expect", live.oid, "--owner", "b@h")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["error"]) == (1, "", "error", "branch evidence unavailable")
+    assert _ref(ws, "docs") == live.oid and events.read(ws).rows == before
+
+    _git(ws, "symbolic-ref", "--delete", branch_ref)
+    _git(ws, "branch", "docs-work", "main")
+    code, payload, err = _json(capsys, *argv)
+    assert (code, err, payload["status"], payload["previous"]) == (0, "", "transferred", live.oid)
+    assert _ref(ws, "docs") == payload["oid"]
+
+
+def _assert_expired_transfer_view(code, out, err, as_json, oid):
+    assert code == 1
+    if as_json:
+        assert err == ""
+        payload = json.loads(out)
+        assert (payload["status"], payload["reason"], payload["current"]) == ("refused", "expired", oid)
+        assert payload["lease"]["oid"] == oid
+        assert payload["lease"]["expired"] is True
+    else:
+        assert out == ""
+        assert err.startswith("expired: lane docs")
+        assert "  docs  expired  owner a@h" in err
+        assert "  docs  live  owner" not in err
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize("expiry_read", [0, 2, None], ids=["before-first", "during-second", "while-live"])
+@pytest.mark.parametrize("second_read", ["error", "changed", "matching"])
+def test_transfer_uses_live_clock_during_branch_reads(ws: Path, capsys, second_read, expiry_read, as_json):
+    first_tip = _git(ws, "rev-parse", "main")
+    _git(ws, "branch", "docs-work", first_tip)
+    _git(ws, "commit", "--allow-empty", "-qm", "advance main")
+    changed_tip = _git(ws, "rev-parse", "main")
+    start = int(time.time())
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=3600, now=start)
+    event_log = events.events_path(ws)
+    before = event_log.read_bytes()
+    branch_tip = team.branch_tip
+    reads = []
+
+    def observe_branch(root, branch):
+        assert branch == "docs-work"
+        if len(reads) == 1:
+            if second_read == "error":
+                reads.append("error")
+                raise rendering_git.GitError("branch evidence unavailable", code="git_failed")
+            if second_read == "changed":
+                _git(root, "branch", "-f", branch, changed_tip)
+        tip = branch_tip(root, branch)
+        reads.append(tip)
+        return tip
+
+    def read_time():
+        if expiry_read is not None and len(reads) >= expiry_read:
+            return old.lease.expires_at
+        return start
+
+    argv = ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if as_json:
+        argv.append("--json")
+    with patch.object(team, "time", SimpleNamespace(time=read_time)), (
+            patch.object(team, "branch_tip", observe_branch)):
+        code, out, err = _run(capsys, *argv)
+
+    expected_second = {"error": "error", "changed": changed_tip, "matching": first_tip}[second_read]
+    if expiry_read is None and second_read == "matching":
+        assert reads == [first_tip, first_tip, first_tip]
+        assert (code, err) == (0, "")
+        moved = _ref(ws, "docs")
+        assert moved and moved != old.oid
+        if as_json:
+            payload = json.loads(out)
+            assert (payload["status"], payload.get("reason"), payload["oid"]) == ("transferred", None, moved)
+            assert payload["lease"]["expired"] is False
+        else:
+            assert out == f"{moved}\n"
+        after = event_log.read_bytes()
+        assert after.startswith(before)
+        appended = after[len(before):].splitlines()
+        assert len(appended) == 1
+        assert json.loads(appended[0])["result"] == "transferred"
+        return
+
+    assert reads == ([] if expiry_read == 0 else [first_tip, expected_second])
+    assert _ref(ws, "docs") == old.oid
+    assert event_log.read_bytes() == before
+    if expiry_read is not None:
+        _assert_expired_transfer_view(code, out, err, as_json, old.oid)
+    elif as_json:
+        assert (code, err) == (1, "")
+        payload = json.loads(out)
+        if second_read == "error":
+            assert (payload["status"], payload.get("reason"), payload["error"]) == (
+                "error", None, "branch evidence unavailable")
+        else:
+            assert (payload["status"], payload["reason"]) == ("refused", "branch_changed")
+        assert payload.get("lease") is None
+    else:
+        assert (code, out) == (1, "")
+        if second_read == "error":
+            assert err == "Error: branch evidence unavailable\n"
+        else:
+            assert err == "branch_changed:\nReconcile the recorded branch before retrying the transfer.\n"
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+def test_transfer_expired_refusal_view_is_not_live(ws: Path, capsys, as_json):
+    start = int(time.time())
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=3600, now=start)
+    event_log = events.events_path(ws)
+    before = event_log.read_bytes()
+    # The observed expiry still governs the refusal if the clock then moves back.
+    readings = iter([old.lease.expires_at])
+    clock = SimpleNamespace(time=lambda: next(readings, start))
+    argv = ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if as_json:
+        argv.append("--json")
+    with patch.object(team, "time", clock):
+        code, out, err = _run(capsys, *argv)
+
+    assert _ref(ws, "docs") == old.oid
+    assert event_log.read_bytes() == before
+    _assert_expired_transfer_view(code, out, err, as_json, old.oid)
 
 
 def test_gc_collects_expired_leases(ws: Path, capsys):
@@ -1409,6 +1553,7 @@ def test_pathname_repository_identity_change_refuses_and_retries(ws, capsys, mon
 # ── lease refusal reasons are one source with the core ───────────────────────
 
 _LEGACY_SECRET = "docs/token=secret src/**"
+_REFUSAL_BRANCH = "docs-work"
 
 
 def _core_lease_reasons():
@@ -1463,8 +1608,16 @@ def _refusal_argv(repo: Path, reason: str):
     """Drive one core reason through the public CLI. The repo stays writable."""
     if reason == "absent":
         return ["release", "docs", "--expect", "a" * 40]
+    if reason == "branch_changed":
+        _git(repo, "branch", _REFUSAL_BRANCH)
+        _git(repo, "commit", "--allow-empty", "-qm", "Advance main")
+        old = team.claim(repo, "docs", ["docs/**"], owner="a@h", branch=_REFUSAL_BRANCH)
+        return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
     if reason == "expired":
         old = team.claim(repo, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+        return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
+    if reason == "lease_unavailable":
+        old = team.claim(repo, "docs", ["docs/**"], owner="a@h")
         return ["transfer", "docs", "--expect", old.oid, "--owner", "b@h"]
     if reason == "legacy_paths":
         oid = _plant_blob(repo, "docs", {
@@ -1499,6 +1652,50 @@ def _invoke(root: Path, *argv: str):
     return code, out.getvalue(), err.getvalue()
 
 
+def _invoke_branch_drift(repo, *argv):
+    branch_tip = team.branch_tip
+    before = _git(repo, "rev-parse", "refs/heads/" + _REFUSAL_BRANCH)
+
+    def move_after_read(root, branch):
+        tip = branch_tip(root, branch)
+        if branch == _REFUSAL_BRANCH and tip == before:
+            _git(repo, "branch", "-f", branch, "HEAD")
+        return tip
+
+    try:
+        with patch.object(team, "branch_tip", move_after_read):
+            return _invoke(repo, *argv)
+    finally:
+        _git(repo, "branch", "-f", _REFUSAL_BRANCH, before)
+
+
+def _invoke_busy_transfer(repo, *argv):
+    held, release = Event(), Event()
+
+    def hold_workspace():
+        with storage.locked(repo):
+            held.set()
+            assert release.wait(10)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        holder = workers.submit(hold_workspace)
+        try:
+            assert held.wait(5)
+            with patch.object(team, "_TRANSFER_LOCK_TIMEOUT_S", 0.05):
+                return _invoke(repo, *argv)
+        finally:
+            release.set()
+            holder.result(timeout=5)
+
+
+def _invoke_lease_refusal(repo, reason, *argv):
+    if reason == "branch_changed":
+        return _invoke_branch_drift(repo, *argv)
+    if reason == "lease_unavailable":
+        return _invoke_busy_transfer(repo, *argv)
+    return _invoke(repo, *argv)
+
+
 def _concurrent_refusal_cli(root, argv, *, unavailable_view=False):
     import sys
     from concurrent.futures import ThreadPoolExecutor
@@ -1524,68 +1721,90 @@ def _concurrent_refusal_cli(root, argv, *, unavailable_view=False):
         return list(pool.map(once, range(3)))
 
 
-def test_claim_refusal_text_is_the_core_reason_set(ws: Path):
-    """Each core lease reason exits 1 with its fixed text; legacy paths are not echoed."""
+_LEASE_REFUSAL_CASES = (
+    "absent", "branch_changed", "expired", "lease_unavailable", "legacy_paths",
+    "overlap", "stale", "taken", "unreadable",
+)
+
+
+def test_claim_refusal_text_is_the_core_reason_set():
     from aegis_cli import team as cli_team
-    from aegis_core.primitives import utc_stamp
 
     reasons = _core_lease_reasons()
     assert cli_team.CLAIM_REFUSALS == {reason: reason + ":" for reason in reasons}
     assert "legacy_paths" in reasons
-    held = {}
-    for reason in sorted(reasons):
-        repo = _fresh_repo(ws, reason)
-        argv = _refusal_argv(repo, reason)
-        lane = "core" if reason == "overlap" else "docs"
-        current = _ref(repo, lane)
-        expected = {
-            "absent": "absent: lane docs has no lease",
-            "expired": f"expired: lane docs's lease expired at {utc_stamp(NOW + 60)}; claim or renew it instead",
-            "legacy_paths": ("legacy_paths: lane docs has legacy whitespace paths; "
-                             f"release docs --expect {current}, then claim each path as its own entry"),
-            "overlap": "overlap: lane core may overlap live lease(s) of api",
-            "stale": f"stale: lane docs holds {current}, not {argv[-1]}",
-            "taken": f"taken: lane docs is leased (oid {current})",
-            "unreadable": (f"unreadable: lane docs holds {current}, which is no readable lease; "
-                           f"release it with --expect {current}"),
-        }[reason]
-        code, out, err = _invoke(repo, *argv)
-        assert code == 1, (reason, out, err)
-        fixed = cli_team.CLAIM_REFUSALS[reason]
-        assert err.splitlines()[0] == expected, (reason, err)
-        assert _LEGACY_SECRET not in out + err
+    assert set(_LEASE_REFUSAL_CASES) == reasons
+
+
+@pytest.mark.parametrize("reason", _LEASE_REFUSAL_CASES)
+def test_claim_refusal_preserves_the_lease_on_retry(ws: Path, reason):
+    """Each core lease reason has fixed text, JSON and an unchanged ref."""
+    from aegis_cli import team as cli_team
+    from aegis_core.primitives import utc_stamp
+
+    next_actions = {
+        "branch_changed": "Reconcile the recorded branch before retrying the transfer.",
+        "lease_unavailable": "Check workspace and claim lock availability, then list leases.",
+    }
+    repo = _fresh_repo(ws, reason)
+    argv = _refusal_argv(repo, reason)
+    lane = "core" if reason == "overlap" else "docs"
+    current = _ref(repo, lane)
+    expected = {
+        "absent": "absent: lane docs has no lease",
+        "branch_changed": "branch_changed:",
+        "expired": f"expired: lane docs's lease expired at {utc_stamp(NOW + 60)}; claim or renew it instead",
+        "lease_unavailable": "lease_unavailable:",
+        "legacy_paths": ("legacy_paths: lane docs has legacy whitespace paths; "
+                         f"release docs --expect {current}, then claim each path as its own entry"),
+        "overlap": "overlap: lane core may overlap live lease(s) of api",
+        "stale": f"stale: lane docs holds {current}, not {argv[-1]}",
+        "taken": f"taken: lane docs is leased (oid {current})",
+        "unreadable": (f"unreadable: lane docs holds {current}, which is no readable lease; "
+                       f"release it with --expect {current}"),
+    }[reason]
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv)
+    assert code == 1, (reason, out, err)
+    fixed = cli_team.CLAIM_REFUSALS[reason]
+    assert err.splitlines()[0] == expected, (reason, err)
+    if reason in next_actions:
+        assert err.splitlines()[1:] == [next_actions[reason]]
+    assert _LEGACY_SECRET not in out + err
+    assert _ref(repo, lane) == current
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv, "--json")
+    assert (code, err) == (1, ""), (reason, err)
+    payload = json.loads(out)
+    assert payload["reason"] == reason
+    assert payload["message"] == expected
+    if reason in next_actions:
+        assert payload["next_action"] == next_actions[reason]
+    assert _LEGACY_SECRET not in out
+    assert _ref(repo, lane) == current
+    if reason == "legacy_paths":
+        assert payload["lease"] is None
+        assert payload["message"].endswith("claim each path as its own entry")
+        code, out, err = _invoke_lease_refusal(
+            repo, reason, "transfer", "docs", "--expect", current, "--owner", "n@h")
+        assert code == 1 and err.startswith(fixed) and _LEGACY_SECRET not in out + err
         assert _ref(repo, lane) == current
-        code, out, err = _invoke(repo, *argv, "--json")
-        assert (code, err) == (1, ""), (reason, err)
-        payload = json.loads(out)
-        assert payload["reason"] == reason
-        assert payload["message"] == expected
-        assert _LEGACY_SECRET not in out
-        assert _ref(repo, lane) == current
-        if reason == "legacy_paths":
-            assert payload["lease"] is None
-            assert payload["message"].endswith("claim each path as its own entry")
-            code, out, err = _invoke(repo, "transfer", "docs", "--expect", _ref(repo, "docs"),
-                                     "--owner", "n@h")
-            assert code == 1 and err.startswith(fixed) and _LEGACY_SECRET not in out + err
-        held[reason] = (lane, _ref(repo, lane))
     # Retry uses the lease left by the first refusal and must not write another.
     retry = {
         "absent": ["release", "docs", "--expect", "a" * 40],
+        "branch_changed": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
         "expired": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
+        "lease_unavailable": ["transfer", "docs", "--expect", "{oid}", "--owner", "c@h"],
         "legacy_paths": ["renew", "docs", "--expect", "{oid}"],
         "overlap": ["claim", "core", "--paths", "src/core/**", "--owner", "o@h"],
         "stale": ["renew", "docs", "--expect", "b" * 40],
         "taken": ["claim", "docs", "--paths", "docs/**", "--owner", "again@box"],
         "unreadable": ["renew", "docs", "--expect", "{oid}"],
     }
-    assert set(retry) == reasons
-    for reason, (lane, oid) in held.items():
-        argv = [part.replace("{oid}", oid or "") for part in retry[reason]]
-        code, out, err = _invoke(ws / reason, *argv, "--json")
-        assert code == 1 and json.loads(out)["reason"] == reason, (reason, out, err)
-        assert _LEGACY_SECRET not in out + err
-        assert _ref(ws / reason, lane) == oid
+    assert set(retry) == set(_LEASE_REFUSAL_CASES)
+    argv = [part.replace("{oid}", current or "") for part in retry[reason]]
+    code, out, err = _invoke_lease_refusal(repo, reason, *argv, "--json")
+    assert code == 1 and json.loads(out)["reason"] == reason, (reason, out, err)
+    assert _LEGACY_SECRET not in out + err
+    assert _ref(repo, lane) == current
 
 
 @pytest.mark.parametrize("action", ["renew", "transfer"])
@@ -1852,4 +2071,58 @@ def test_refusal_view_failure_follows_action_contract(ws, monkeypatch, mode, act
     else:
         assert out == "" and err.startswith(expected + "\n")
         assert "paths: docs/**" in err
+    assert _ref(ws, "docs") == held.oid
+
+
+@pytest.mark.parametrize("mode", ["text", "json"])
+@pytest.mark.parametrize("error", [rendering_git.GitError, OSError, team.TeamUsageError, ValueError],
+                         ids=["git", "os", "repository", "value"])
+def test_expired_transfer_refusal_survives_view_failure(ws, mode, error):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    if mode == "json":
+        argv.append("--json")
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+    fault = "token=synthetic-view-failure"
+
+    def assert_refusal(code, out, err):
+        assert code == 1
+        if mode == "json":
+            payload = json.loads(out) if out else {}
+            assert (payload.get("status"), payload.get("reason"), payload.get("message")) == (
+                "refused", "expired", expected)
+            assert (payload["current"], payload["lease"], err) == (held.oid, None, "")
+        else:
+            assert (out, err) == ("", expected + "\n")
+        assert fault not in out + err
+
+    with patch.object(team, "describe", side_effect=error(fault)) as describe:
+        for _ in range(2):
+            assert_refusal(*_invoke(ws, *argv))
+            assert _ref(ws, "docs") == held.oid
+    assert describe.call_count == 2
+
+    if error is rendering_git.GitError and mode == "json":
+        for result in _concurrent_refusal_cli(ws, argv, unavailable_view=True):
+            assert_refusal(result.returncode, result.stdout, result.stderr)
+        assert _ref(ws, "docs") == held.oid
+
+
+def test_expired_transfer_refusal_with_readable_view_shows_details(ws):
+    held = team.claim(ws, "docs", ["docs/**"], owner="a@h", ttl_s=60, now=NOW)
+    argv = ["transfer", "docs", "--expect", held.oid, "--owner", "late@box"]
+    expires = primitives.utc_stamp(NOW + 60)
+    expected = f"expired: lane docs's lease expired at {expires}; claim or renew it instead"
+
+    code, out, err = _invoke(ws, *argv)
+    _assert_expired_transfer_view(code, out, err, False, held.oid)
+    assert err.splitlines()[0] == expected
+    assert "    paths: docs/**\n" in err
+
+    code, out, err = _invoke(ws, *argv, "--json")
+    _assert_expired_transfer_view(code, out, err, True, held.oid)
+    payload = json.loads(out)
+    assert payload["message"] == expected
+    assert payload["lease"]["paths"] == ["docs/**"]
     assert _ref(ws, "docs") == held.oid

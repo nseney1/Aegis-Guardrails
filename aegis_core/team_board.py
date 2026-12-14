@@ -9,12 +9,13 @@ from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
+import logging
 import os
 import re
+import stat
 from threading import local
 import time
 from types import MappingProxyType
-import uuid
 
 from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import SECRET_REPLACEMENTS, guidance_value
@@ -25,6 +26,7 @@ from aegis_core.team_mailbox_primitives import (
     SHA256, GIT_ID, SLUG, bounded_tree, encoded, fields, integer, matching,
     parse_time, require, safe_path, strict_json, text, validation,
 )
+from aegis_core.team_mailbox_refusals import cursor_repair_refusal
 from aegis_core.team_mailbox_store import Store
 
 __all__ = ["Board", "initialize", "MailboxRefusal", "BusyError", "digest_text"]
@@ -53,8 +55,10 @@ ACCESS = ("read", "post")
 # One answer for forbidden and missing, so a refusal says nothing about what exists.
 NOT_AVAILABLE = "that channel or post is not available to this endpoint"
 CLOSING = ("resolved", "withdrawn")
-EVENT_NAME = re.compile(r"(\d{8})\.json")
+EVENT_NAME = re.compile(r"([0-9]{8})\.json")
 PENDING_EVENT_NAME = re.compile(r"\.pending-[0-9a-f]{32}")
+LEGACY_CURSOR_SEPARATOR = re.compile(r"--(?=[a-z0-9])")
+LOG = logging.getLogger(__name__)
 # Newline and tab stay. C0, DEL, C1 and bidirectional overrides can hide or reorder text for a reader.
 FORBIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]")
 
@@ -85,13 +89,10 @@ def clean_reference(reference):
         clean_text(reference["description"], "reference description", MAX_DESCRIPTION_BYTES)
 
 
-def checked_time(value, label):
-    return parse_time(value)
-
-
 def checked_endpoint(value, roles):
-    require(roles.endpoint_parts(value)[1] != "root")
-    return value
+    parts = roles.endpoint_parts(value)
+    require(parts[1] != "root")
+    return parts
 
 
 class State:
@@ -180,7 +181,7 @@ def apply_post(state, data, event):
         require(parent is not None and parent["channel"] == data["channel"], "reply to an unknown post")
         root = parent["thread_root"]
     if "expires_at" in data:
-        checked_time(data["expires_at"], "expires_at")
+        parse_time(data["expires_at"])
     identity = (data["channel"], data["from"], data["key"])
     require(identity not in state.keys, "duplicate key")
     state.keys[identity] = data["post_id"]
@@ -241,6 +242,21 @@ def validate_data(state, kind, data):
         text(data.get("source"), "source")
 
 
+def _cursor_stat(parent, name):
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _cursor_file_present(parent, name):
+    info = _cursor_stat(parent, name)
+    if info is None:
+        return False
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason="unsafe_path")
+    return True
+
+
 def board_operation(write=False):
     """Authorize before exclusion; normalize all expected operational failures."""
     def decorate(function):
@@ -248,13 +264,11 @@ def board_operation(write=False):
         def call(self, *args, **kwargs):
             try:
                 require(self.store.fd is not None, reason="closed")
-                for value in (*args, *kwargs.values()):
-                    if type(value) in (dict, list, tuple, str):
-                        bounded_tree(value)
+                self._cursor_arguments(function.__name__, args, kwargs)
                 if write:
                     self.roles.authorize(self.caller_role, function.__name__)
-                self._cursor_arguments(function.__name__, args, kwargs)
-                with self.lock() if write else nullcontext():
+                warnings = []
+                with self._operation_lock(warnings) if write else nullcontext():
                     with self.anchors():
                         if not write:
                             return function(self, *args, **kwargs)
@@ -268,7 +282,6 @@ def board_operation(write=False):
                                 self.calls.event_undo = None
                 # Both board and owner exclusions have now exited. A warning
                 # describes a committed result, never a failed publication.
-                warnings = self.store.drain_warnings()
                 if warnings:
                     result = {**({} if result is None else result), "warnings": warnings}
                 return result
@@ -284,7 +297,7 @@ def board_operation(write=False):
 
 @validation
 def initialize(path, *, clock, roles, hosts, caller_role):
-    """Create a complete board or roll back only entries created by this call."""
+    """Claim a new board root exclusively and roll back only this call's entries."""
     require(isinstance(roles, RoleTables) and callable(clock) and type(hosts) is dict and bool(hosts))
     roles.authorize(caller_role, "initialize")
     require(mailbox_storage.descriptor_supported(), reason="unsupported_platform")
@@ -296,7 +309,7 @@ def initialize(path, *, clock, roles, hosts, caller_role):
     event["digest"] = event_digest(event)
     with Store.from_parent(path.parent) as store, store.creation("mailbox"), store.evidence_transaction():
         require(not store.exists(path), reason="exists")
-        with store.directory(path, create=True, undo=[]) as root, ExitStack() as stack:
+        with store.directory(path, create=True, exclusive=True, undo=[]) as root, ExitStack() as stack:
             for name in ("content", "positions", "events"):
                 undo = []
                 fd = stack.enter_context(store.directory(path / name, create=True, undo=undo, parent=root))
@@ -344,6 +357,13 @@ class Board:
     def timestamp(self):
         return self.now().isoformat(timespec="microseconds").replace("+00:00", "Z")
 
+    def _cursor_arguments(self, name, args, kwargs):
+        """Bound inputs at the board refusal boundary, before opening storage."""
+        # Retain the boundary signature. Each operation validates its own pair.
+        for value in (*args, *kwargs.values()):
+            if type(value) in (dict, list, tuple, str):
+                bounded_tree(value)
+
     @contextmanager
     def anchors(self):
         if getattr(self.calls, "directories", None) is not None:
@@ -380,6 +400,22 @@ class Board:
             with self.store.creation("mailbox"), self.store.evidence_transaction(), self.writer_guard():
                 yield
 
+    @contextmanager
+    def _operation_lock(self, result_warnings=None):
+        """Keep warnings with the locking call, including reads and refusals."""
+        observed = [] if result_warnings is None else result_warnings
+        completed = False
+        with self.store._warning_listener(observed):
+            try:
+                with self.lock():
+                    yield
+                completed = True
+            finally:
+                self.store.drain_warnings()
+                if result_warnings is None or not completed:
+                    for warning in observed:
+                        LOG.warning("%s", warning["next_action"])
+
     @board_operation()
     def load(self):
         state = State(self.roles)
@@ -410,27 +446,22 @@ class Board:
         return state
 
     def _reap_stale_pending(self, parent):
-        """Unlink exact staging names before they count. The write lock excludes a live publisher."""
-        require(type(parent) is int, reason="unsafe_path")
-        names = []
-        seen = 0
-        with os.scandir(parent) as scanned:
-            for entry in scanned:
-                seen += 1
-                require(seen <= MAX_RECORDS, reason="too_large")
-                name = entry.name
-                if type(name) is not str or len(name) > 41:
+        """Check event capacity under the write lock, with a fresh census after cleanup."""
+        count, names, valid_names = self.store.append_inventory(
+            parent, raw_limit=MAX_RECORDS, record_pattern=EVENT_NAME)
+        if names:
+            require(valid_names)
+            for name in names:
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except FileNotFoundError:
                     continue
-                if PENDING_EVENT_NAME.fullmatch(name) is None:
-                    continue
-                names.append(name)
-        for name in names:
-            try:
-                os.unlink(name, dir_fd=parent)
-            except FileNotFoundError:
-                continue
+            count, _, valid_names = self.store.append_inventory(
+                parent, raw_limit=MAX_RECORDS + 1, record_pattern=EVENT_NAME)
+        require(count < MAX_RECORDS, reason="too_large")
+        require(valid_names)
 
-    def _append(self, state, kind, data, *, undo=None):
+    def _prepare_append(self, state, kind, data):
         require(state.seq < MAX_RECORDS, reason="too_large")
         event = {"schema": SCHEMA, "seq": state.seq + 1, "at": self.timestamp(), "kind": kind,
                  "data": data, "prev": self.calls.previous}
@@ -439,14 +470,17 @@ class Board:
         raw = encoded(event) + b"\n"
         path = self.events / ("%08d.json" % event["seq"])
         require(self.calls.history_bytes + len(raw) <= MAX_HISTORY_BYTES, reason="too_large")
-        parent = self.calls.directories[self.events]
-        self._reap_stale_pending(parent)
-        require(len(self.store.entries(self.events, parent=parent)) < MAX_RECORDS,
-                reason="too_large")
+        self._reap_stale_pending(self.calls.directories[self.events])
+        return event, path, raw
+
+    def _publish_append(self, event, path, raw, *, undo=None):
         undo = self.calls.event_undo if undo is None else undo
         self.store.publish(path, raw, parent=self.calls.directories[self.events], undo=undo)
         self.calls.previous = hashlib.sha256(raw).hexdigest()
         return event
+
+    def _append(self, state, kind, data, *, undo=None):
+        return self._publish_append(*self._prepare_append(state, kind, data), undo=undo)
 
     @board_operation(write=True)
     def configure(self, kind, request):
@@ -531,49 +565,78 @@ class Board:
         return {"open_blockers": rows[:MAX_LISTED_BLOCKERS], "open_blocker_count": len(rows)}
 
     def position_path(self, endpoint, channel):
-        checked_endpoint(endpoint, self.roles)
+        parts = checked_endpoint(endpoint, self.roles)
         matching(channel, SLUG, "channel")
-        require("--" not in endpoint and "--" not in channel, reason="unsafe_path")
-        size = len(endpoint.encode("utf-8")) + 2 * endpoint.count("/") + 2 + len(channel) + 5
-        require(size <= 255, reason="unsafe_path")
-        return self.positions / (endpoint.replace("/", "%2F") + "--" + channel + ".json")
+        # Dots are outside the slug alphabet. The longest name is v2 + three
+        # 80-byte slugs + lane + json + five dots, exactly 255 bytes.
+        if SLUG.fullmatch(parts[1]):
+            return self.positions / ".".join(("v2", *parts, channel, "json"))
+        # The injected role table may admit arbitrary Unicode and delimiters.
+        # A separate namespace preserves every spelling already written as v2.
+        digest = hashlib.sha256(encoded([endpoint, channel])).hexdigest()
+        return self.positions / ("v2h." + digest + ".json")
 
-    def _cursor_arguments(self, name, args, kwargs):
-        """Reject unusable explicit pairs before locks or directory opens."""
-        endpoint = args[0] if args else kwargs.get("endpoint")
-        if name in ("position", "move_position"):
-            channel = args[1] if len(args) > 1 else kwargs.get("channel")
-        elif name in ("read_channel", "publish", "call"):
-            offset = 1
-            if name == "call":
-                tool = args[1] if len(args) > 1 else kwargs.get("name")
-                if tool not in ("board_read_channel", "board_publish"):
-                    return
-                offset = 2
-            arguments = args[offset] if len(args) > offset else kwargs.get("arguments")
-            require(type(arguments) is dict and "channel" in arguments)
-            channel = arguments["channel"]
-        elif name == "configure":
-            kind = args[0] if args else kwargs.get("kind")
-            request = args[1] if len(args) > 1 else kwargs.get("request")
-            require(type(kind) is str and kind in ("channel", "grant", "revoke"))
-            require(type(request) is dict and "channel" in request)
-            endpoint = request.get("orchestrator" if kind == "channel" else "endpoint")
-            channel = request["channel"]
-        else:
-            return
-        self.position_path(endpoint, channel)
+    def _legacy_position_path(self, endpoint, channel):
+        size = len(endpoint.encode("utf-8")) + 2 * endpoint.count("/") + 2 + len(channel) + len(".json")
+        if size <= 255 and "\x00" not in endpoint:
+            return self.positions / (endpoint.replace("/", "%2F") + "--" + channel + ".json")
 
-    @board_operation()
-    def position(self, endpoint, channel):
-        return self._position(self.load(), endpoint, channel)
+    def _unambiguous_legacy_position(self, path):
+        hierarchy, tail = path.stem.split("%2F", 1)
+        candidates = 0
+        for split in LEGACY_CURSOR_SEPARATOR.finditer(tail):
+            if SLUG.fullmatch(tail[split.end():]) is None:
+                continue
+            spelling = tail[:split.start()]
+            endings = (spelling, spelling.replace("%2F", "/", 1)) if spelling.startswith("lane%2F") else (spelling,)
+            for ending in endings:
+                try:
+                    checked_endpoint(hierarchy + "/" + ending, self.roles)
+                except ValueError:
+                    continue
+                candidates += 1
+                if candidates > 1:
+                    return False
+        return candidates == 1
 
-    def _position(self, state, endpoint, channel):
+    def _cursor_stage(self, path):
+        return path.with_name(".pending-" + hashlib.sha256(path.name.encode("ascii")).hexdigest())
+
+    def _discard_cursor_stage(self, stage, parent):
+        if _cursor_file_present(parent, stage.name):
+            os.unlink(stage.name, dir_fd=parent)
+
+    @contextmanager
+    def _cursor(self, endpoint, channel, *, locked=False, after=None, denied="unauthorized"):
         path = self.position_path(endpoint, channel)
-        require(state.access(channel, endpoint) is not None, reason="unauthorized")
         parent = self.calls.directories[self.positions]
-        if not self.store.exists(path, parent=parent):
-            return 0
+        with nullcontext() if locked else self._operation_lock():
+            # Events and content, like cursors, can briefly have two links
+            # during publication. Replay only after the publisher has left.
+            state = self.load()
+            require(state.access(channel, endpoint) is not None, reason=denied)
+            if after is not None:
+                yield state, 0, path, None
+                return
+            legacy = self._legacy_position_path(endpoint, channel)
+            has_current = _cursor_file_present(parent, path.name)
+            if legacy is not None and _cursor_file_present(parent, legacy.name):
+                require("\\" not in legacy.name, reason="unsafe_path")
+                if not self._unambiguous_legacy_position(legacy):
+                    raise cursor_repair_refusal("unsafe_path")
+                if has_current:
+                    raise cursor_repair_refusal("exists")
+                seq = self._read_position(state, channel, legacy, parent)
+            else:
+                legacy = None
+                seq = self._read_position(state, channel, path, parent) if has_current else 0
+            yield state, seq, path, legacy
+            if not locked:
+                self._discard_cursor_stage(self._cursor_stage(path), parent)
+                if legacy is not None:
+                    self._replace_position(legacy, path)
+
+    def _read_position(self, state, channel, path, parent):
         value = strict_json(self.store.read(path, parent=parent))
         fields(value, {"seq", "at"})
         integer(value["seq"], "position", minimum=0, maximum=state.seq)
@@ -581,26 +644,51 @@ class Board:
         require(value["seq"] == 0 or any(post["seq"] == value["seq"] for post in state.channel_posts(channel)))
         return value["seq"]
 
+    def _replace_position(self, source, target):
+        parent = self.calls.directories[self.positions]
+        os.replace(source.name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+
+    @board_operation()
+    def position(self, endpoint, channel):
+        with self._cursor(endpoint, channel) as (_, current, _path, _legacy):
+            return current
+
     @board_operation(write=True)
     def move_position(self, endpoint, channel, seq):
-        path = self.position_path(endpoint, channel)
-        state = self.load()
-        require(state.access(channel, endpoint) is not None, reason="unauthorized")
-        integer(seq, "position", minimum=0, maximum=state.seq)
-        require(seq == 0 or any(post["seq"] == seq for post in state.channel_posts(channel)))
-        if seq <= self._position(state, endpoint, channel):
-            return
+        with self._cursor(endpoint, channel, locked=True) as (state, current, path, legacy):
+            integer(seq, "position", minimum=0, maximum=state.seq)
+            require(seq == 0 or any(post["seq"] == seq for post in state.channel_posts(channel)))
+            if seq <= current:
+                self._discard_cursor_stage(self._cursor_stage(path), self.calls.directories[self.positions])
+                if legacy is not None:
+                    self._replace_position(legacy, path)
+                return
+            self._advance_position(path, legacy, seq)
+
+    def _advance_position(self, path, legacy, seq):
         raw = encoded({"seq": seq, "at": self.timestamp()})
-        with self.store.directory(self.positions, parent=self.calls.directories[self.positions], held=True) as parent:
-            pending = self.positions / (".pending-" + uuid.uuid4().hex)
-            self.store.publish(pending, raw, parent=parent)
-            replaced = False
-            try:
-                os.replace(pending.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-                replaced = True
-            finally:
-                if not replaced:
-                    os.unlink(pending.name, dir_fd=parent)
+        pending = self._cursor_stage(path)
+        undo = []
+        migrated = False
+        try:
+            with self.store.directory(self.positions, undo=undo,
+                                      parent=self.calls.directories[self.positions], held=True) as parent:
+                self._discard_cursor_stage(pending, parent)
+                self.store.publish(pending, raw, parent=parent, undo=undo)
+                if legacy is not None:
+                    self._replace_position(legacy, path)
+                    migrated = True
+                try:
+                    self._replace_position(pending, path)
+                except OSError:
+                    if migrated:
+                        self._replace_position(path, legacy)
+                        migrated = False
+                    raise
+        except (OSError, ValueError):
+            if migrated:
+                LOG.warning("Cursor migration committed at its previous position. Retry the advance once storage is writable.")
+            raise
 
     def channel_page(self, state, channel, after, limit, render, floor=0):
         if after is not None:
@@ -615,14 +703,13 @@ class Board:
         checked_endpoint(endpoint, self.roles)
         require(callable(render))
         fields(arguments, {"channel"}, {"after_post_id", "limit"})
-        state = self.load()
-        channel = arguments["channel"]
-        require(state.access(channel, endpoint) is not None, NOT_AVAILABLE)
+        channel = matching(arguments["channel"], SLUG, "channel")
         after = arguments.get("after_post_id")
-        floor = 0 if after is not None else self._position(state, endpoint, channel)
-        page = self.channel_page(state, channel, after, arguments.get("limit", DEFAULT_PAGE_POSTS), render, floor)
-        moved = (channel, page["posts"][-1]["seq"]) if after is None and page["posts"] else None
-        return page, moved
+        limit = arguments.get("limit", DEFAULT_PAGE_POSTS)
+        with self._cursor(endpoint, channel, after=after, denied="invalid_record") as (state, floor, _path, _legacy):
+            page = self.channel_page(state, channel, after, limit, render, floor)
+            moved = (channel, page["posts"][-1]["seq"]) if after is None and page["posts"] else None
+            return page, moved
 
     @board_operation()
     def read_thread(self, endpoint, arguments, render):
@@ -650,7 +737,7 @@ class Board:
     def publish(self, endpoint, arguments):
         checked_endpoint(endpoint, self.roles)
         fields(arguments, {"channel", "key", "kind", "body"}, {"thread", "references", "expires_at"})
-        channel = arguments["channel"]
+        channel = matching(arguments["channel"], SLUG, "channel")
         state = self.load()
         access = state.access(channel, endpoint)
         require(access is not None, NOT_AVAILABLE)
@@ -670,7 +757,7 @@ class Board:
             require(parent is not None and parent["channel"] == channel, NOT_AVAILABLE)
             data["thread"] = arguments["thread"]
         if "expires_at" in arguments:
-            checked_time(arguments["expires_at"], "expires_at")
+            parse_time(arguments["expires_at"])
             data["expires_at"] = arguments["expires_at"]
         raw = encoded({"body": body, "references": references})
         data["content_sha256"] = hashlib.sha256(raw).hexdigest()
@@ -688,11 +775,13 @@ class Board:
         undo = []
         with self.store.directory(self.content, undo=undo,
                                   parent=self.calls.directories[self.content], held=True) as parent:
-            if self.store.exists(path, parent=parent):
+            has_content = self.store.exists(path, parent=parent)
+            if has_content:
                 require(self.store.read(path, parent=parent) == raw, reason="exists")
-            else:
+            append = self._prepare_append(state, "post", data)
+            if not has_content:
                 self.store.publish(path, raw, parent=parent, undo=undo)
-            self._append(state, "post", data)
+            self._publish_append(*append)
             return {**self.view(state, state.posts[data["post_id"]], self.now()), "replayed": False}
 
     @board_operation(write=True)

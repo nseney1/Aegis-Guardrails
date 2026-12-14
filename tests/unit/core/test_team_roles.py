@@ -716,6 +716,61 @@ def test_role_repairs_match_across_top_level_and_nested_validation(caller, label
     assert "x" * 64 not in error.next_action
 
 
+def test_role_and_connection_validators_share_adapter_vocabulary(monkeypatch):
+    def allowed(role):
+        return {group: set(role[group]) for group in roles.VOCABULARY}
+
+    def admitted(name, role):
+        assert roles.validate_role(name, role) is None
+        registry = deepcopy(BASE)
+        registry["roles"][name] = role
+        assert roles.validate(registry) == registry
+        assert roles.lifecycle_connection(name, role, allowed(role)) is None
+        assert roles.decision_connection(name, role, allowed(role)) is None
+
+    router = deepcopy(BASE["roles"]["router"])
+    root = deepcopy(BASE["roles"]["root"])
+    admitted("router", router)
+    admitted("root", root)
+
+    root_writer = deepcopy(root)
+    root_writer["prohibitions"]["writes"].remove("source")
+    root_writer["writes"].append("source")
+    refused("invalid_registry", roles.validate_role, "root", root_writer)
+
+    decision_router = deepcopy(router)
+    decision_router["provision"]["adapter"] = "decision"
+    decision_router["writes"].remove("mailbox")
+    refused("invalid_registry", roles.validate_role, "router", decision_router)
+    refused("invalid_registry", roles.lifecycle_connection, "router", decision_router, allowed(decision_router))
+
+    extension = "private-marker-adapter"
+    extended_router = deepcopy(router)
+    extended_router["provision"]["adapter"] = extension
+
+    def refuse_adapter(role):
+        refused("invalid_registry", roles.validate_role, "router", role)
+        refused("invalid_registry", roles.lifecycle_connection, "router", role, allowed(role))
+        refused("invalid_registry", roles.decision_connection, "router", role, allowed(role))
+
+    refuse_adapter(extended_router)
+    monkeypatch.setattr(roles, "_ADAPTERS", frozenset(roles.capability_vocabulary()["adapters"] | {extension}))
+    assert extension in roles.capability_vocabulary()["adapters"]
+
+    def retry_extended_router():
+        unregistered = deepcopy(router)
+        unregistered["provision"]["adapter"] = "private-marker-unregistered"
+        refuse_adapter(unregistered)
+        admitted("router", extended_router)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        retry = pool.submit(retry_extended_router)
+        mailbox = pool.submit(admitted, "router", router)
+        decision = pool.submit(admitted, "root", root)
+        for result in (retry, mailbox, decision):
+            result.result(timeout=10)
+
+
 @pytest.mark.parametrize("caller", ["validate", "role_tables"])
 @pytest.mark.parametrize("label,routes,action", (
     ("not-a-list", None, ROUTE_PAIRS),

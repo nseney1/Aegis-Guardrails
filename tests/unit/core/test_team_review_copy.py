@@ -4,8 +4,9 @@ from __future__ import annotations
 import errno
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
-import importlib.util
+import importlib
 import json
 import os
 from pathlib import Path
@@ -16,10 +17,12 @@ import stat
 import subprocess
 import sys
 import threading
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
 
+from tests import helpers_review_copy_limits as _REVIEW_SUPPORT
 from tests.conftest import symlink_or_skip
 from tests.unit.core.test_gitsafe import (
     _bound_ordinary_root,
@@ -35,11 +38,6 @@ from aegis_core.team_host_registry import child_environment
 
 ROOT = Path(__file__).resolve().parents[3]
 _REVIEW_WORKER = ROOT / "tests" / "helpers_review_copy_limits.py"
-_REVIEW_SUPPORT_SPEC = importlib.util.spec_from_file_location("review_copy_test_support", _REVIEW_WORKER)
-if _REVIEW_SUPPORT_SPEC is None or _REVIEW_SUPPORT_SPEC.loader is None:
-    raise ImportError("cannot load review-copy test support")
-_REVIEW_SUPPORT = importlib.util.module_from_spec(_REVIEW_SUPPORT_SPEC)
-_REVIEW_SUPPORT_SPEC.loader.exec_module(_REVIEW_SUPPORT)
 real_spawn = _REVIEW_SUPPORT.real_spawn
 _require_review_check = _REVIEW_SUPPORT.require
 _prepare_verified = _REVIEW_SUPPORT.prepare_verified
@@ -1086,24 +1084,232 @@ def test_prepare_uses_the_spawn_ports_git_outside_default_path(tmp_path, monkeyp
     assert (out / "candidate" / "src" / "app.py").read_bytes() == b"value = 2\n"
 
 
-def _wait_for_review_worker(worker, marker):
-    prefix = b".pending-"
-    size = 1 + len(prefix) + 32 if marker == b"R" else 1
-    ready, _, _ = select.select([worker.stdout], [], [], 30)
-    if not ready:
-        pytest.fail(f"no review worker checkpoint {marker!r}")
-    reply = worker.stdout.read(size)
-    if not reply:
-        _, errors = worker.communicate(timeout=5)
-        pytest.fail(f"review worker missed checkpoint {marker!r}: {errors.decode('utf-8', 'replace')}")
-    _require_review_check(len(reply) == size and reply.startswith(marker), "invalid review worker checkpoint")
+def _wait_for_review_worker(worker, marker, *, timeout=30):
+    deadline = monotonic() + timeout
+    fd = worker.stdout.fileno()
+
+    def read(size):
+        reply = _REVIEW_SUPPORT.read_checkpoint_until(fd, size, deadline)
+        _require_review_check(reply is not None, "review worker checkpoint timed out")
+        _require_review_check(len(reply) == size, "review worker closed the checkpoint pipe early")
+        return reply
+
+    _require_review_check(read(1) == marker, "invalid review worker checkpoint")
     if marker == b"R":
-        stage = reply[1:]
+        prefix = b".pending-"
+        stage = read(len(prefix) + 32)
         _require_review_check(
             stage.startswith(prefix) and all(digit in b"0123456789abcdef" for digit in stage[len(prefix):]),
             "invalid review worker stage name",
         )
         return stage.decode("ascii")
+
+
+def _require_checkpoint_poll():
+    if os.name != "posix" or not hasattr(select, "poll"):
+        pytest.skip("poll on pipe descriptors is unavailable")
+
+
+@pytest.fixture
+def checkpoint_pipe():
+    _require_checkpoint_poll()
+    with ExitStack() as cleanup:
+        def open_pipe(reply=b"", *, eof=False):
+            read_fd, write_fd = os.pipe()
+            cleanup.callback(os.close, read_fd)
+            with ExitStack() as writer:
+                writer.callback(os.close, write_fd)
+                if reply:
+                    os.write(write_fd, reply)
+                if eof:
+                    return read_fd, None
+                cleanup.enter_context(writer.pop_all())
+            return read_fd, write_fd
+
+        yield open_pipe
+
+
+def _checkpoint_worker(fd):
+    return SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: fd))
+
+
+def _nofile_resource():
+    resource = pytest.importorskip("resource")
+    if not hasattr(resource, "RLIMIT_NOFILE"):
+        pytest.skip("RLIMIT_NOFILE is unavailable")
+    return resource
+
+
+def _check_high_descriptor(checkpoint_pipe, resource):
+    fcntl = pytest.importorskip("fcntl")
+    read_fd, write_fd = checkpoint_pipe(b"B")
+    sent_fd, worker_output = checkpoint_pipe()
+    minimum = 1024
+    limit = resource.RLIMIT_NOFILE
+    soft, hard = resource.getrlimit(limit)
+    with ExitStack() as cleanup:
+        if soft != resource.RLIM_INFINITY and soft <= minimum:
+            if hard != resource.RLIM_INFINITY and hard <= minimum:
+                pytest.skip("hard RLIMIT_NOFILE does not permit descriptor 1024")
+            cleanup.callback(resource.setrlimit, limit, (soft, hard))
+            resource.setrlimit(limit, (minimum + 1, hard))
+        try:
+            high_fd = fcntl.fcntl(read_fd, fcntl.F_DUPFD, minimum)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.EMFILE):
+                raise
+            pytest.skip("descriptor limit does not permit a high descriptor")
+        cleanup.callback(os.close, high_fd)
+        # Qualify the descriptor on hosts whose select limit differs from 1024.
+        try:
+            select.select([high_fd], [], [], 0)
+        except ValueError:
+            pass
+        else:
+            pytest.skip("select accepts the allocated high descriptor")
+        _wait_for_review_worker(_checkpoint_worker(high_fd), b"B", timeout=5)
+        os.write(write_fd, b"G")
+        _REVIEW_SUPPORT.wait_for_peer(b"P", input_fd=high_fd, output_fd=worker_output, timeout=5)
+        assert _REVIEW_SUPPORT.read_checkpoint(sent_fd, 1, 5) == b"P"
+
+
+def test_review_checkpoint_accepts_high_descriptor(checkpoint_pipe):
+    _check_high_descriptor(checkpoint_pipe, _nofile_resource())
+
+
+def test_review_checkpoint_accepts_high_descriptor_from_soft_limit(checkpoint_pipe):
+    resource = _nofile_resource()
+    limit = resource.RLIMIT_NOFILE
+    original = resource.getrlimit(limit)
+    hard = original[1]
+    if hard != resource.RLIM_INFINITY and hard < 1025:
+        pytest.skip("hard RLIMIT_NOFILE does not permit descriptor 1024")
+    with ExitStack() as cleanup:
+        cleanup.callback(resource.setrlimit, limit, original)
+        resource.setrlimit(limit, (1024, hard))
+        try:
+            _check_high_descriptor(checkpoint_pipe, resource)
+        except pytest.skip.Exception as reason:
+            if str(reason) != "descriptor limit does not permit a high descriptor":
+                raise
+            pytest.fail("descriptor proof skipped despite a usable hard RLIMIT_NOFILE")
+        finally:
+            assert resource.getrlimit(limit) == (1024, hard)
+    assert resource.getrlimit(limit) == original
+
+
+@pytest.mark.parametrize("timeout", [-0.01, 0], ids=["negative", "zero"])
+def test_review_pipe_nonpositive_timeout_on_idle_pipe(monkeypatch, timeout):
+    read_fd = 42
+    pollin = 1
+    calls = []
+
+    class IdlePoll:
+        def register(self, fd, events):
+            calls.append(("register", fd, events))
+
+        def poll(self, milliseconds):
+            calls.append(("poll", milliseconds))
+            return []
+
+    monkeypatch.setattr(_REVIEW_SUPPORT, "select", SimpleNamespace(poll=IdlePoll, POLLIN=pollin))
+
+    assert _REVIEW_SUPPORT.pipe_ready(read_fd, timeout) is False
+    assert calls == [("register", read_fd, pollin), ("poll", 0)]
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "negative-inf"])
+def test_review_pipe_rejects_nonfinite_timeout(checkpoint_pipe, timeout):
+    read_fd, _ = checkpoint_pipe()
+    with pytest.raises(ValueError, match="^pipe poll timeout must be finite$"):
+        _REVIEW_SUPPORT.pipe_ready(read_fd, timeout)
+
+
+def test_review_pipe_immediate_poll_observes_data_and_eof(checkpoint_pipe):
+    data, _ = checkpoint_pipe(b"B")
+    closed, _ = checkpoint_pipe(eof=True)
+    assert _REVIEW_SUPPORT.pipe_ready(data, 0) is True
+    assert _REVIEW_SUPPORT.pipe_ready(closed, 0) is True
+
+
+@pytest.mark.parametrize(("ready_at", "expected"), [(0.9998, b"B"), (1.0002, None)], ids=["before", "after"])
+def test_review_checkpoint_rechecks_deadline_after_readiness(checkpoint_pipe, monkeypatch, ready_at, expected):
+    read_fd, write_fd = checkpoint_pipe()
+    now = [0]
+    poll = _REVIEW_SUPPORT.pipe_ready
+
+    def make_ready(fd, timeout):
+        now[0] = ready_at
+        os.write(write_fd, b"B")
+        return poll(fd, timeout)
+
+    monkeypatch.setattr(_REVIEW_SUPPORT, "monotonic", lambda: now[0])
+    monkeypatch.setattr(_REVIEW_SUPPORT, "pipe_ready", make_ready)
+    assert _REVIEW_SUPPORT.read_checkpoint(read_fd, 1, 1) == expected
+    assert poll(read_fd, 0) is (expected is None)
+
+
+@pytest.mark.parametrize("operation", ["read", "wait"])
+@pytest.mark.parametrize("ticks", [(1,), (0, 1)], ids=["expired", "expired-after-io"])
+def test_review_git_deadline_records_timeout(checkpoint_pipe, monkeypatch, operation, ticks):
+    read_fd, _ = checkpoint_pipe(b"x")
+    calls = []
+
+    def wait(*, timeout):
+        calls.append(timeout)
+        return 0
+
+    process = SimpleNamespace(args=("fixture",), stdout=_checkpoint_worker(read_fd).stdout, wait=wait)
+    witnessed = []
+    child = _REVIEW_SUPPORT.GitProcess(process, 1, 1, observe=witnessed.append)
+    clock = iter(ticks)
+    monkeypatch.setattr(_REVIEW_SUPPORT, "monotonic", lambda: next(clock))
+    run = child.read if operation == "read" else child.wait
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        run(1)
+    assert caught.value.cmd == process.args and caught.value.timeout == 1
+    assert witnessed == [(f"{operation}_timeout", None)]
+    assert calls == ([1] if operation == "wait" and len(ticks) == 2 else [])
+
+
+@pytest.mark.parametrize(("reply", "eof", "error"), [
+    (b"G", False, None),
+    (b"W", False, "peer did not acknowledge the checkpoint"),
+    (b"", True, "peer closed the acknowledgement pipe"),
+    (b"", False, "peer did not release the worker"),
+], ids=["checkpoint", "wrong", "eof", "deadline"])
+def test_review_worker_checkpoint_reply(checkpoint_pipe, reply, eof, error):
+    input_fd, _ = checkpoint_pipe(reply, eof=eof)
+    sent_fd, output_fd = checkpoint_pipe()
+    options = dict(input_fd=input_fd, output_fd=output_fd, timeout=5 if reply or eof else 0.05)
+    if error is None:
+        _REVIEW_SUPPORT.wait_for_peer(b"B", **options)
+    else:
+        with pytest.raises(AssertionError, match=f"^{error}$"):
+            _REVIEW_SUPPORT.wait_for_peer(b"B", **options)
+    assert _REVIEW_SUPPORT.read_checkpoint(sent_fd, 1, 5) == b"B"
+
+
+@pytest.mark.parametrize(("reply", "eof", "error"), [
+    (b"R.pending-" + b"a" * 32, False, None),
+    (b"W.pending-" + b"a" * 32, False, "invalid review worker checkpoint"),
+    (b"B", False, "invalid review worker checkpoint"),
+    (b"B", True, "invalid review worker checkpoint"),
+    (b"R.pending-" + b"g" * 32, False, "invalid review worker stage name"),
+    (b"", True, "review worker closed the checkpoint pipe early"),
+    (b"R.pending-", True, "review worker closed the checkpoint pipe early"),
+    (b"", False, "review worker checkpoint timed out"),
+    (b"R.pending-", False, "review worker checkpoint timed out"),
+], ids=["checkpoint", "wrong", "wrong-open", "wrong-eof", "stage", "eof", "partial-eof", "deadline", "partial-deadline"])
+def test_review_parent_checkpoint_reply(checkpoint_pipe, reply, eof, error):
+    input_fd, _ = checkpoint_pipe(reply, eof=eof)
+    worker = _checkpoint_worker(input_fd)
+    timeout = 0.05 if not eof and len(reply) < 42 else 5
+    if error is None:
+        assert _wait_for_review_worker(worker, b"R", timeout=timeout) == ".pending-" + "a" * 32
+    else:
+        with pytest.raises(AssertionError, match=f"^{error}$"):
+            _wait_for_review_worker(worker, b"R", timeout=timeout)
 
 
 def _review_entry_stat(path, checkpoint, description):
@@ -1132,6 +1338,7 @@ def _review_tree_modes(root):
 
 @pytest.mark.parametrize("phase", ["stage", "scaffold", "lock"])
 def test_prepare_rolls_back_with_a_low_descriptor_limit(tmp_path, phase):
+    _require_checkpoint_poll()
     repo, base, _, candidate, _ = make_repo(tmp_path)
     resource = pytest.importorskip("resource")
     if not hasattr(resource, "RLIMIT_NOFILE"):
@@ -1571,6 +1778,91 @@ def test_problem_fields_are_canonicalized_then_redacted_then_truncated(monkeypat
     assert any(item[0] == "sanitize" and item[1].startswith("REDACTED ") and item[2] == 200 for item in calls)
 
 
+def test_verify_keeps_fixed_reasons_visible_for_long_paths(monkeypatch, request, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    request.addfinalizer(lambda: _chmod_tree(out, 0o755, 0o644))
+    long_mode_name = "z" * 220
+    for name in ("mode", long_mode_name):
+        (scaffold / name).write_bytes(b"mode")
+    for name in ("changes.diff", "commits.txt", "extra", "x" * 220):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    token = "ghp_" + "x" * 36
+    padding = "d" * 210
+    for side, parent, commit in (("base", "", "a"), ("candidate", f"{token}/{padding}/", "b")):
+        folder = out / side / parent
+        (folder / "src").mkdir(parents=True)
+        symlink_or_skip("target", folder / "link")
+        (folder / "src" / "edited").write_bytes(b"changed")
+        listing = b"".join(
+            json.dumps({"path": parent + name, "sha256": empty}).encode("ascii") + b"\n"
+            for name in ("src/edited", "gone")
+        )
+        (out / f"{side}.files.jsonl").write_bytes(listing)
+        manifest[side] = {"commit": commit * 40, "listing_sha256": hashlib.sha256(listing).hexdigest()}
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o755, 0o444)
+    for side in ("base", "candidate"):
+        _chmod_tree(out / side, 0o555, 0o644)
+    for name in ("mode", long_mode_name):
+        (scaffold / name).chmod(0o644)
+
+    def clipped(path, reason):
+        assert len(path + reason) > 200
+        return path[:200 - len(reason) - 3] + "..." + reason
+
+    long_side = f"candidate/[REDACTED_VCS_TOKEN]/{padding}/"
+    expected = [
+        ".git changed",
+        ".git is writable",
+        ".git/mode is writable",
+        clipped(f".git/{long_mode_name}", " is writable"),
+        "base/link became a symlink",
+        "base/link was added",
+        "base/src/edited is writable",
+        "base/src/edited changed",
+        "base/gone is missing",
+        clipped(long_side + "link", " became a symlink"),
+        clipped(long_side + "link", " was added"),
+        clipped(long_side + "src/edited", " is writable"),
+        clipped(long_side + "src/edited", " changed"),
+        clipped(long_side + "gone", " is missing"),
+        "extra was added",
+        clipped("x" * 220, " was added"),
+    ]
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(expected))
+    assert token not in json.dumps(body)
+    assert all(len(line) <= 200 for line in body["problems"])
+    assert body["problems"] == expected
+
+    for cap in (0, 1, 12):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        assert review_copy.verify(str(out)) == (3, {**body, "problems": expected[:cap]})
+
+    late = out / ("z" * 220 + "\nlate")
+    late.write_bytes(b"")
+    assert review_copy.verify(str(out)) == (2, {
+        "reason": "multiline_field",
+        "code": "multiline_field",
+        "next_action": "Refuse text that contains a line break; review fields stay single-line.",
+    })
+    late.unlink()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        checks = [executor.submit(review_copy.verify, str(out)) for _ in range(2)]
+        for check in checks:
+            assert check.result(timeout=5) == (3, {**body, "problems": expected[:12]})
+
+
 def test_listing_limit_is_enforced_before_parse(monkeypatch, tmp_path):
     _require_git_descriptors()
     monkeypatch.setattr(review_copy, "MAX_LISTING_BYTES", 8)
@@ -1804,34 +2096,64 @@ def test_timeout_refuses_and_closes_without_a_copy(tmp_path):
     assert not out.exists()
 
 
-@pytest.mark.parametrize("program", [
-    "import time; time.sleep(3)",
-    "import os, time\nfor _ in range(30):\n    os.write(1, b'x')\n    time.sleep(0.1)",
-    "import os, time; os.close(1); time.sleep(3)",
+@pytest.mark.parametrize(("phase", "expected"), [
+    ("silent", [("read_timeout", None)]),
+    ("chunks", [("read", b"x"), ("read_timeout", None)]),
+    ("wait", [("read", b""), ("wait_timeout", None)]),
 ], ids=["silent", "chunks", "wait"])
-def test_real_git_deadline_refuses_and_reaps(tmp_path, program):
-    _require_git_descriptors()
-    repo = _scripted_repo(tmp_path)
+def test_real_git_deadline_refuses_and_reaps(tmp_path, phase, expected):
+    _require_checkpoint_poll()
+    repo, base, _, candidate, _ = make_repo(tmp_path)
     out = tmp_path / "review"
     children = []
+    witnessed = []
+    program = """\
+import os
+import sys
+import threading
+
+phase = sys.argv[1]
+if phase == "chunks":
+    os.write(1, b"x")
+elif phase == "wait":
+    os.close(1)
+os.write(2, b"R")
+threading.Event().wait(30)
+"""
 
     def spawn(repository, args, env, timeout):
         assert args[-2:] == ["rev-parse", "--show-toplevel"]
-        child = real_spawn(repository, [sys.executable, "-I", "-B", "-c", program], env, min(timeout, 1))
-        children.append(child.popen)
-        return child
+        budget = min(timeout, 1)
+        argv = [sys.executable, "-I", "-B", "-c", program, phase]
+        with ExitStack() as cleanup:
+            child = real_spawn(repository, argv, env, budget, stderr=subprocess.PIPE, observe=witnessed.append)
+            cleanup.callback(child.close)
+            process = child.popen
+            assert _REVIEW_SUPPORT.read_checkpoint(process.stderr.fileno(), 1, 5) == b"R"
+            assert process.poll() is None
+            children.append(process)
+            # Arm the one-second deadline after the subprocess has set up its pipe.
+            child.deadline = monotonic() + budget
+            cleanup.pop_all()
+            return child
 
-    result = review_copy.prepare(str(repo), "2" * 40, "3" * 40, str(out), **_keywords(spawn, tmp_path))
+    result = review_copy.prepare(str(repo), base, candidate, str(out), **_keywords(spawn, tmp_path))
     assert result == (2, {
         "reason": "git_timeout",
         "code": "git_timeout",
         "next_action": "Retry the local Git read within the documented time limit.",
     })
+    assert witnessed == expected
     child, = children
     assert child.returncode == -signal.SIGKILL
-    assert child.stdin.closed and child.stdout.closed
+    assert child.stdin.closed and child.stdout.closed and child.stderr.closed
     assert not out.exists()
+    assert list(tmp_path.glob(".pending-*")) == []
     assert list(Path(_records(tmp_path)).iterdir()) == []
+
+    options = _keywords(real_spawn, tmp_path)
+    _prepare_verified(str(repo), base, candidate, str(out), **options)
+    assert review_copy.remove(str(out), preparation_dir=options["preparation_dir"]) == (0, {"removed": str(out)})
 
 
 @pytest.mark.parametrize("header", [b"0" * 40 + b" blob 1\nx\n", b""])
@@ -2046,6 +2368,48 @@ def test_review_verification_is_a_public_facade_over_bounded_retention():
     assert refused.kept == [] and refused.count == 1
 
 
+@pytest.mark.parametrize("keyword", ["proved", "validated"])
+def test_overflow_observation_rejects_validation_bypasses(keyword):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(0, render, lambda text: True)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.observe_past_cap("has\nnewline", **{keyword: True})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+@pytest.mark.parametrize(("keyword", "value", "limit"), [
+    pytest.param("validated", True, 0, id="validated"),
+    pytest.param("rendered", "shown", 1, id="rendered"),
+])
+def test_problem_add_rejects_prerendering_keywords(keyword, value, limit):
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def render(_text):
+        raise review_copy.ReviewRefusal("multiline_field")
+
+    prefix = files.ProblemPrefix(limit, render, lambda text: False)
+    with pytest.raises(TypeError, match="unexpected keyword argument '%s'" % keyword):
+        prefix.add("has\nnewline", **{keyword: value})
+    assert prefix.count == 0 and prefix.kept == []
+
+
+def test_prerendered_problem_counts_without_rerendering():
+    files = importlib.import_module("aegis_core.team_review_files")
+
+    def unexpected(_text):
+        pytest.fail("Pre-rendered insertion must not call rendering or proof")
+
+    prefix = files.ProblemPrefix(1, unexpected, unexpected)
+    prefix.add_rendered("first mode", "shown first")
+    assert prefix.kept == ["shown first"] and prefix.count == 1
+    prefix.add_rendered("second mode", "shown second")
+    assert prefix.kept == ["shown first"] and prefix.count == 2
+
+
 def test_problem_cap_keeps_order_total_and_the_entry_limit(monkeypatch, tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
@@ -2136,6 +2500,74 @@ def test_scaffold_summary_precedes_modes_and_proved_lines_skip_render(monkeypatc
     assert any(text.startswith("candidate/") and text.endswith(" is writable") for text in calls)
 
 
+def test_verify_bounds_scaffold_output_and_refuses_late_multiline_names(monkeypatch, tmp_path):
+    _require_descriptors()
+    out = tmp_path / "review"
+    scaffold = out / ".git"
+    scaffold.mkdir(parents=True)
+    for side in ("base", "candidate"):
+        (out / side).mkdir()
+    for name in ("changes.diff", "commits.txt", "base.files.jsonl", "candidate.files.jsonl"):
+        (out / name).write_bytes(b"")
+    empty = hashlib.sha256(b"").hexdigest()
+    manifest = {
+        "schema": review_copy.SCHEMA,
+        "base": {"commit": "a" * 40, "listing_sha256": empty},
+        "candidate": {"commit": "b" * 40, "listing_sha256": empty},
+        "diff_sha256": empty,
+        "commits_sha256": empty,
+        "git_scaffold_sha256": empty,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    _chmod_tree(out, 0o555, 0o444)
+    assert review_copy.verify(str(out))[0] == 0
+
+    scaffold.chmod(0o755)
+    modes = [scaffold / "diagnostic-a", scaffold / "diagnostic-b"]
+    for path in modes:
+        path.write_bytes(b"extra")
+    problems = [".git changed", ".git is writable", *[f".git/{path.name} is writable" for path in modes]]
+
+    for cap in (5, 4, 3, 1):
+        monkeypatch.setattr(review_copy, "MAX_PROBLEMS", cap)
+        status, body = review_copy.verify(str(out))
+        assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+        assert body["problems"] == problems[:cap]
+
+    late = scaffold / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    before = _snapshot(out)
+    fds = _fds() if Path("/proc/self/fd").exists() else None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checks = [pool.submit(review_copy.verify, str(out)) for _ in range(2)]
+        results = [check.result(timeout=10) for check in checks]
+    for status, body in results:
+        assert (status, body["code"]) == (2, "multiline_field")
+        assert "diagnostic-z" not in json.dumps(body)
+    assert _snapshot(out) == before
+
+    late.unlink()
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"], body["problem_count"]) == (3, "copy_differs", len(problems))
+    assert body["problems"] == problems[:1]
+
+    candidate = out / "candidate"
+    candidate.chmod(0o755)
+    late = candidate / "diagnostic-z\nlate"
+    late.write_bytes(b"extra")
+    status, body = review_copy.verify(str(out))
+    assert (status, body["code"]) == (2, "multiline_field")
+    assert "diagnostic-z" not in json.dumps(body)
+    late.unlink()
+    candidate.chmod(0o555)
+    for path in modes:
+        path.unlink()
+    scaffold.chmod(0o555)
+    assert review_copy.verify(str(out))[0] == 0
+    if fds is not None:
+        assert _fds() == fds
+
+
 def test_late_multiline_refusal_survives_the_cap_and_retries_clean(monkeypatch, tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
@@ -2173,13 +2605,18 @@ def test_late_multiline_refusal_survives_the_cap_and_retries_clean(monkeypatch, 
         assert _fds() == fds
 
 
-def test_concurrent_verify_stays_read_only_and_a_stat_swap_stays_typed(monkeypatch, tmp_path):
+def test_concurrent_verify_stays_read_only(tmp_path):
     _require_git_descriptors()
     repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
     out = tmp_path / "review"
-    assert _prepare(repo, base, candidate, out)[0] == 0
+    status, prepared = _prepare(repo, base, candidate, out)
+    assert status == 0
+    clean = {
+        "ok": True, "manifest_sha256": prepared["manifest_sha256"], "base": base,
+        "candidate": candidate, "problems": [], "problem_count": 0,
+    }
     before = _snapshot(out)
-    fds = _fds() if Path("/proc/self/fd").exists() else None
+    fds = _fds()
     barrier = threading.Barrier(2)
     results = []
     errors = []
@@ -2197,38 +2634,74 @@ def test_concurrent_verify_stays_read_only_and_a_stat_swap_stays_typed(monkeypat
     for thread in threads:
         thread.join(timeout=60)
     assert errors == [] and sorted(thread.is_alive() for thread in threads) == [False, False]
-    assert [item[0] for item in results] == [0, 0]
+    assert results == [(0, clean), (0, clean)]
     assert _snapshot(out) == before
-    if fds is not None:
-        assert _fds() == fds
-    _chmod_tree(out, 0o755, 0o644)
-    armed = {"go": True}
+    assert _fds() == fds
 
-    def swap_stat(path, *args, **kwargs):
-        info = os.stat(path, *args, **kwargs)
-        dir_fd = kwargs.get("dir_fd")
-        if armed["go"] and dir_fd is not None and stat.S_ISREG(info.st_mode):
-            armed["go"] = False
-            os.unlink(path, dir_fd=dir_fd)
-            os.symlink("replaced-leaf", path, dir_fd=dir_fd)
+
+def test_verify_named_scaffold_leaf_swap_returns_filesystem_and_can_retry(monkeypatch, tmp_path):
+    _require_git_descriptors()
+    repo, base, _base_tree, candidate, _candidate_tree = make_repo(tmp_path)
+    out = tmp_path / "review"
+    status, prepared = _prepare(repo, base, candidate, out)
+    assert status == 0
+    before = _snapshot(out)
+    fds = _fds()
+    scaffold = out / ".git"
+    leaf = scaffold / "HEAD"
+    saved = tmp_path / "saved-head"
+    identity = scaffold.stat()
+    mode = stat.S_IMODE(identity.st_mode)
+    injected_name = "replaced-leaf\ninjected-scaffold-name"
+    state = {"fd": None}
+    open_errors = []
+
+    def swap_stat(path, *, dir_fd=None, follow_symlinks=True):
+        info = os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if (state["fd"] is None and path == leaf.name and dir_fd is not None and not follow_symlinks
+                and stat.S_ISREG(info.st_mode) and os.path.samestat(os.fstat(dir_fd), identity)):
+            scaffold.chmod(mode | stat.S_IWUSR)
+            leaf.rename(saved)
+            symlink_or_skip(injected_name, leaf)
+            state["fd"] = dir_fd
         return info
 
-    support = review_copy.descriptor_support
-    monkeypatch.setattr(review_copy, "os", SimpleNamespace(**{**vars(os), "stat": swap_stat}))
-    monkeypatch.setattr(review_copy, "descriptor_support", lambda: True)
-    outcome = review_copy.verify(str(out))
-    assert isinstance(outcome, tuple) and len(outcome) == 2
-    code, body = outcome
-    assert armed["go"] is False
-    assert code == 2 and isinstance(body, dict) and isinstance(body.get("code"), str)
-    rendered = json.dumps(body)
-    assert "replaced-leaf" not in rendered and "\n" not in rendered
-    if fds is not None:
-        assert _fds() == fds
-    monkeypatch.setattr(review_copy, "os", os)
-    monkeypatch.setattr(review_copy, "descriptor_support", support)
-    fresh = tmp_path / "fresh"
-    assert _prepare(repo, base, candidate, fresh)[0] == 0
-    assert review_copy.verify(str(fresh))[0] == 0
-    if fds is not None:
-        assert _fds() == fds
+    def track_open(path, flags, *args, dir_fd=None):
+        try:
+            return os.open(path, flags, *args, dir_fd=dir_fd)
+        except OSError as error:
+            if state["fd"] is not None and path == leaf.name and dir_fd == state["fd"]:
+                open_errors.append(error.errno)
+            raise
+
+    proxy = SimpleNamespace(**{**vars(os), "stat": swap_stat, "open": track_open})
+    real_os = review_copy.os
+    real_support = review_copy.descriptor_support
+    try:
+        monkeypatch.setattr(review_copy, "os", proxy)
+        monkeypatch.setattr(review_copy, "descriptor_support", lambda: True)
+        code, body = review_copy.verify(str(out))
+    finally:
+        if saved.exists():
+            leaf.unlink(missing_ok=True)
+            saved.rename(leaf)
+        scaffold.chmod(mode)
+        monkeypatch.setattr(review_copy, "os", real_os)
+        monkeypatch.setattr(review_copy, "descriptor_support", real_support)
+
+    assert state["fd"] is not None and open_errors == [errno.ELOOP]
+    assert (code, body) == (2, {
+        "code": "filesystem", "reason": "filesystem",
+        "next_action": "Retry when the output filesystem accepts the copy.",
+    })
+    for field in body.values():
+        assert field.splitlines() == [field]
+        assert all(fragment not in field for fragment in injected_name.splitlines())
+    assert _fds() == fds
+    assert _snapshot(out) == before
+    assert review_copy.verify(str(out)) == (0, {
+        "ok": True, "manifest_sha256": prepared["manifest_sha256"], "base": base,
+        "candidate": candidate, "problems": [], "problem_count": 0,
+    })
+    assert _fds() == fds
+    assert _snapshot(out) == before
