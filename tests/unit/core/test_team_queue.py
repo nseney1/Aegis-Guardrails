@@ -1850,9 +1850,11 @@ def test_claim_refuses_publication_drift(make_store, phase, change, advice):
                 json.dumps({"v": 1, "lanes": {"alpha": ["private-scope/**"]}}), encoding="utf-8")
         applied.append((gitsafe.list_refs(root, team.LANES_REF), events.events_path(root).read_bytes()))
 
+    @contextmanager
     def after_reconcile(workspace, row, decode):
-        team_claims.reconcile_completed(workspace, row, decode)
-        apply_change()
+        with team_claims.reconcile_completed(workspace, row, decode):
+            apply_change()
+            yield
 
     write = queue.atomic_write_bytes
 
@@ -1960,9 +1962,11 @@ def test_refused_claim_preserves_completed_unclaim_receipt(make_store):
     receipt = directory / "unclaim-receipts" / (revision + ".json")
     before, receipt_before = path.read_bytes(), receipt.read_bytes()
 
+    @contextmanager
     def reconcile(workspace, row, decode):
-        team_claims.reconcile_completed(workspace, row, decode)
-        team.claim(root, "beta", ["/src/file.py"], owner="peer", now=102)
+        with team_claims.reconcile_completed(workspace, row, decode):
+            team.claim(root, "beta", ["/src/file.py"], owner="peer", now=102)
+            yield
 
     proxy = SimpleNamespace(**{**vars(team_claims), "reconcile_completed": reconcile})
     with queue_patch.object(queue, "team_claims", proxy):
