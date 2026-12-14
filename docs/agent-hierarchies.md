@@ -484,7 +484,7 @@ For digest E_LIMIT, follow `error.next_action` and any measured `error.retry` ra
 | Invalid limit | pass limit as an integer from 1 to 100 |
 | Invalid max_chars | pass max_chars as an integer from 0 to 60000 |
 | History limit | ask the owner to resolve the mailbox history limit |
-| Invalid selector (E_SELECTOR) | invalid selector or cursor; check grammar or re-read without since |
+| Invalid selector (E_SELECTOR) | invalid record view. Use up to 16 `fields` selectors of 1 to 1024 characters, at most 8 levels deep. Use dotted paths, indices, one-level * or row projection (findings.*.{id,severity,file,line}). Pass `outline` as a boolean. |
 
 A digest refusal does not join a multi-line cursor into one line and does not echo the message body.
 
