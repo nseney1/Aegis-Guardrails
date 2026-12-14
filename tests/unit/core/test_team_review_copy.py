@@ -926,6 +926,86 @@ def test_prepare_rejects_a_gitfile_replaced_during_preflight(tmp_path, monkeypat
     assert review_copy.remove(str(out), preparation_dir=state)[0] == 0
 
 
+def test_prepare_rechecks_record_privacy_before_first_git_child(tmp_path, monkeypatch):
+    repo, base, _, candidate, _ = make_repo(tmp_path)
+    source = repo / "src"
+    state, out = Path(_records(tmp_path)), tmp_path / "review-parent" / "review"
+    before = _fds()
+    changed, calls = [], []
+
+    def open_and_change_mode(name, flags, *args, **kwargs):
+        if name == source.name and not changed:
+            state.chmod(0o755)
+            changed.append(True)
+        return os.open(name, flags, *args, **kwargs)
+
+    def observe(fd, argv, env, timeout):
+        if not calls:
+            assert os.path.samestat(os.fstat(fd), source.stat())
+            assert len(_fds()) == len(before) + 1
+        calls.append(argv)
+        return real_spawn(fd, argv, env, timeout)
+
+    proxy = SimpleNamespace(**{**vars(os), "open": open_and_change_mode,
+                               "supports_dir_fd": {*os.supports_dir_fd, open_and_change_mode}})
+    monkeypatch.setattr(review_copy, "os", proxy)
+    ports = _keywords(observe, tmp_path)
+    status, result = review_copy.prepare(str(source), base, candidate, str(out), **ports)
+    assert changed, result
+    assert (status, result.get("code"), calls) == (2, "record_required", [])
+    assert _fds() == before and not out.parent.exists() and not list(state.iterdir())
+
+    state.chmod(0o700)
+    status, result = review_copy.prepare(str(source), base, candidate, str(out), **ports)
+    assert status == 0, result
+    assert calls and _fds() == before
+    assert review_copy.remove(str(out), preparation_dir=str(state))[0] == 0
+
+
+@pytest.mark.parametrize("module", ["gitsafe_run", "team_review_preflight"])
+def test_preflight_closes_refused_descriptors_and_transfers_success(tmp_path, module):
+    _require_git_descriptors()
+    entry = importlib.import_module("aegis_core." + module).validate_review_preparation
+    repo = _scripted_repo(tmp_path)
+    state = Path(_records(tmp_path))
+    moved, sources = tmp_path / "moved-records", []
+    before = _fds()
+
+    def walk(inspect):
+        with ExitStack() as ancestors:
+            parent = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            ancestors.callback(os.close, parent)
+            for part in repo.parts[1:]:
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                ancestors.callback(os.close, parent)
+            inspect(parent, len(repo.parts))
+            if not sources:
+                state.rename(moved)
+                state.mkdir(mode=0o700)
+            sources.append(os.dup(parent))
+            return sources[-1]
+
+    def read_open(name, parent):
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+    with ExitStack() as source:
+        with pytest.raises(gitsafe.GitError) as caught:
+            entry(repo, state, source, walk=walk, read_open=read_open)
+        assert (caught.value.code, str(caught.value), caught.value.process_started) == (
+            "record_required", "invalid review preparation boundary", False,
+        )
+        assert _fds() == before
+    assert not list(state.iterdir()) and not list(moved.iterdir())
+    state.rmdir()
+    moved.rename(state)
+    with ExitStack() as source:
+        fd, identity = entry(repo, state, source, walk=walk, read_open=read_open)
+        assert fd == sources[-1] and os.path.samestat(os.fstat(fd), repo.stat())
+        assert identity == (state.stat().st_dev, state.stat().st_ino)
+        assert len(_fds()) == len(before) + 1
+    assert _fds() == before
+
+
 def test_prepare_uses_legacy_discovery_with_a_symlinked_inner_marker(tmp_path):
     outer, base, _, _, _ = make_repo(tmp_path)
     nested = outer / "nested"
