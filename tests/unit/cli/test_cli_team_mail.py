@@ -18,6 +18,7 @@ from aegis_core import team_mailbox_store as storage
 from aegis_core import team_profile
 from aegis_core.model_select import MAX_INPUT_BYTES
 from aegis_core.team_mailbox_primitives import MAX_BYTES, OWNER_EVIDENCE_LOCK
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 from tools import hierarchy_mailbox as legacy
 
 
@@ -165,7 +166,11 @@ def test_mail_invocation_usage_at_each_parser_level(capsys, verb, where):
     with pytest.raises(SystemExit) as caught:
         main(argv)
     assert caught.value.code == 2
-    assert_mail_board_usage(capsys.readouterr())
+    captured = capsys.readouterr()
+    if where == "root":
+        assert captured == ("", ROOT_REFUSAL)
+    else:
+        assert_mail_board_usage(captured)
 
 
 @pytest.mark.parametrize("scope", ["mail", "board"])
@@ -183,7 +188,11 @@ def test_mail_board_invocation_usage_owns_overlapping_parse_failures(capsys, sco
     with pytest.raises(SystemExit) as caught:
         main(argv)
     assert caught.value.code == 2
-    assert_mail_board_usage(capsys.readouterr())
+    captured = capsys.readouterr()
+    if overlap in {"msg", "model", "queue", "all"}:
+        assert captured == ("", ROOT_REFUSAL)
+    else:
+        assert_mail_board_usage(captured)
 
 
 @pytest.mark.parametrize("scope", ["mail", "board"])
@@ -192,7 +201,7 @@ def test_successful_retry_keeps_model_and_queue_policy_composition(capsys, scope
     with pytest.raises(SystemExit) as caught:
         main(["--json=PRIVATE_SENTINEL", *argv])
     assert caught.value.code == 2
-    assert_mail_board_usage(capsys.readouterr())
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
     assert main(argv) == 2
     captured = capsys.readouterr()
@@ -271,31 +280,40 @@ def test_mixed_cli_policies_leave_concurrent_streams_available(capsys, scope):
         try:
             assert entered.wait(10)
             assert refuse(["--json=PRIVATE_SENTINEL", "team", "board"]) == 2
-            assert_mail_board_usage(capsys.readouterr())
+            assert capsys.readouterr() == ("", ROOT_REFUSAL)
             assert refuse(["--json=ORDINARY_SENTINEL", "team", "list"]) == 2
+            assert capsys.readouterr() == ("", ROOT_REFUSAL)
+
+            assert refuse(["team", *names[scope], "--json=PRIVATE_SENTINEL"]) == 2
             captured = capsys.readouterr()
-            assert captured.out == "" and "ORDINARY_SENTINEL" in captured.err
+            if scope == "mail-model":
+                assert_mail_board_usage(captured)
+            elif scope == "model":
+                assert captured.err == "" and json.loads(captured.out) == {"error": "invalid_model_arguments"}
+            else:
+                assert captured.err == "" and json.loads(captured.out)["schema"] == "aegis.team.queue.usage/v1"
         finally:
             resume.set()
         assert pending.result(timeout=10) == 2
 
-    captured = capsys.readouterr()
-    if scope == "mail-model":
-        assert_mail_board_usage(captured)
-    elif scope == "model":
-        assert captured.err == "" and json.loads(captured.out) == {"error": "invalid_model_arguments"}
-    else:
-        assert captured.err == "" and json.loads(captured.out)["schema"] == "aegis.team.queue.usage/v1"
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
 
 def test_mail_board_invocation_policy_is_local_to_each_parse(capsys):
-    def parse(scope):
+    def parse(argv):
         with pytest.raises(SystemExit) as caught:
-            main(["--json=PRIVATE_SENTINEL", "team", scope])
+            main(argv)
         return caught.value.code
 
+    roots = [["--json=PRIVATE_SENTINEL", "team", scope] for scope in ("mail", "board")]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        codes = list(pool.map(parse, ("mail", "board"), timeout=10))
+        codes = list(pool.map(parse, roots, timeout=10))
+    assert codes == [2, 2]
+    assert capsys.readouterr() == ("", ROOT_REFUSAL * 2)
+
+    suffixes = [["team", scope, "--json=PRIVATE_SENTINEL"] for scope in ("mail", "board")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(parse, suffixes, timeout=10))
     assert codes == [2, 2]
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -306,7 +324,7 @@ def test_mail_board_invocation_policy_is_local_to_each_parse(capsys):
     with pytest.raises(SystemExit) as caught:
         main(["--json=ORDINARY_SENTINEL", "team", "list"])
     assert caught.value.code == 2
-    assert "ORDINARY_SENTINEL" in capsys.readouterr().err
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
 
 def test_profile_timeout_is_fixed_and_has_no_effect(mailbox, capsys, monkeypatch):

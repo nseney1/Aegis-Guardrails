@@ -11,6 +11,7 @@ from aegis_cli import team_qualify as adapter
 from aegis_core import hosts
 from aegis_core import team_host_qualify as qualify
 from conftest import symlink_or_skip
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 from tests.unit.core.test_team_host_qualify import _report as producer_report
 
 
@@ -37,7 +38,7 @@ def test_actual_qualify_errors_refuse_before_workspace_binding(capsys, monkeypat
         pytest.fail("workspace binding ran before usage refusal")
 
     monkeypatch.setattr("aegis_cli.cli._attach_workspace", unexpected_workspace)
-    _usage(argv, capsys, QUALIFY_USAGE)
+    _usage(argv, capsys, ROOT_REFUSAL if argv[0].startswith("--root-nope=") else QUALIFY_USAGE)
 
 
 def test_model_with_queue_workspace_value_keeps_composed_refusal(capsys):

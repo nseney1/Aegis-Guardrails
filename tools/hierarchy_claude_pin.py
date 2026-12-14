@@ -3,8 +3,12 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+import selectors
+import signal
 import stat
+import subprocess
 import sys
+import time
 
 from hierarchy_hosts import CLAUDE
 from hierarchy_mailbox import MAX_BYTES, require, strict_json
@@ -37,10 +41,16 @@ class ClaudeLoginPin:
         self._refuse = refuse
         self._stop = stop
         self._display = display
+        self._login_descriptor = None
 
     @contextmanager
     def login_lock(self, run, revalidate_run, busy_message="another login is running for this run", *, create=True):
-        """Keep one lock inode for this run; closing releases it on every success or exception, without unlinking it."""
+        """Keep one lock inode for this run, without unlinking it.
+
+        The caller's descriptor is closed on every path. credential_lock_fd() is that descriptor while the
+        lock is held, so the credential child can inherit the same open file description and keep the lock
+        after the caller exits, until the child closes its copy.
+        """
         if not CLAUDE_DESCRIPTOR_SUPPORTED:
             self._refuse("secure Claude login checks are unavailable on this platform", record_command=False)
         import fcntl  # POSIX operations only; the module itself is imported during Windows test collection.
@@ -48,6 +58,7 @@ class ClaudeLoginPin:
         with self.claude_directory(run.run) as directory:
             flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0)
             descriptor = None
+            previous = self._login_descriptor
             try:
                 try:
                     descriptor = os.open(".login.lock", flags, 0o600, dir_fd=directory.fd)
@@ -64,10 +75,21 @@ class ClaudeLoginPin:
                     self._refuse(busy_message, record_command=False)
                 except OSError:
                     self._refuse("Claude login lock is unavailable; run login again", record_command=False)
-                yield directory
+                self._login_descriptor = descriptor
+                try:
+                    yield directory
+                finally:
+                    self._login_descriptor = previous
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
+
+    def credential_lock_fd(self):
+        """The login lock descriptor held for this call, so the credential child can inherit it."""
+        descriptor = self._login_descriptor
+        if type(descriptor) is not int or descriptor < 3:
+            self._refuse("Claude login lock is unavailable; run login again", record_command=False)
+        return descriptor
 
     @contextmanager
     def claude_directory(self, path):
@@ -211,3 +233,65 @@ class ClaudeLoginPin:
                 except OSError:
                     self._refuse("Claude home changed or is unavailable", record_command=False)
                 yield env
+
+    @contextmanager
+    def claude_role_invocation(self, run, revalidate_run, require_init, child_env, accept_refresh):
+        previous = None
+
+        def remember(*args, **kwargs):
+            nonlocal previous
+            current = require_init(*args, **kwargs)
+            previous = current.get("logins")
+            return current
+
+        with self.claude_invocation(run, revalidate_run, remember, child_env) as env, \
+                self.claude_directory(run.run) as directory, \
+                self.claude_directory(run.validated_homes[CLAUDE]) as home:
+            pin = previous[CLAUDE]
+            if list(home.identity) != pin["home"]:
+                self._refuse("the run's Claude home changed since `login`", record_command=False)
+            yield env, lambda: accept_refresh(run, directory, home, env, pin)
+
+    @staticmethod
+    def refresh_auth_status(env, fail, timeout_variable):
+        """Bound both pipes and the exit wait before decoding any status bytes."""
+        timeout = float(env.get(timeout_variable, "60"))
+        require(0 < timeout <= 60, "invalid Claude refresh auth status timeout")
+        deadline = time.monotonic() + timeout
+        proc = subprocess.Popen(["claude", "auth", "status", "--json"], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        output, remaining, observed = bytearray(), MAX_BYTES, False
+        with proc.stdin, proc.stdout, proc.stderr:
+            try:
+                proc.stdin.close()
+                with selectors.DefaultSelector() as selector:
+                    for stream in (proc.stdout, proc.stderr):
+                        selector.register(stream, selectors.EVENT_READ)
+                    while selector.get_map():
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            fail("Claude refresh auth status timed out")
+                        for key, _ in selector.select(left):
+                            chunk = os.read(key.fd, min(65536, remaining + 1))
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            if len(chunk) > remaining:
+                                fail("Claude refresh auth status exceeds its byte budget")
+                            remaining -= len(chunk)
+                            if key.fileobj is proc.stdout:
+                                output.extend(chunk)
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                observed = True
+                if time.monotonic() >= deadline:
+                    fail("Claude refresh auth status timed out")
+                return code, strict_json(output.decode("utf-8"))
+            except subprocess.TimeoutExpired:
+                fail("Claude refresh auth status timed out")
+            finally:
+                if not observed:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)  # The unreaped child owns this group ID.
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)

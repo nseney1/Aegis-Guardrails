@@ -30,6 +30,7 @@ from aegis_core import gitsafe as rendering_git
 from aegis_core import storage
 from aegis_core._version import __version__
 from aegis_core.errors import WorkspaceError
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -48,6 +49,12 @@ VIEW_KEYS = ["lane", "role", "owner", "claim_id", "gen", "oid", "branch", "paths
     ["team", "model", "--bindings", "--json"],
 ])
 def test_model_usage_is_json_exit_two_without_echo(capsys, argv):
+    if argv[0].startswith("--json="):
+        with pytest.raises(SystemExit) as exited:
+            main(argv)
+        assert exited.value.code == 2
+        assert capsys.readouterr() == ("", ROOT_REFUSAL)
+        return
     assert main(argv) == 2
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -148,6 +155,12 @@ def test_abbreviated_workspace_operation_failure_is_fixed_json(tmp_path, monkeyp
 ], ids=["ambiguous-root", "ambiguous-team", "ambiguous-model", "unknown-value-root",
         "unknown-value-before", "value-before", "unknown-equals-before", "unknown-value-after", "value-after"])
 def test_parser_routes_unknown_values_to_model_json_errors(capsys, argv):
+    if argv[0] != "team":
+        with pytest.raises(SystemExit) as exited:
+            main(argv)
+        assert exited.value.code == 2
+        assert capsys.readouterr() == ("", ROOT_REFUSAL)
+        return
     assert main(argv) == 2
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -161,6 +174,12 @@ def test_parser_routes_unknown_values_to_model_json_errors(capsys, argv):
     ["--unknown", "token=private-value", "msg", "team", "model"],
 ])
 def test_model_invocation_superset_covers_preparse_refusals(capsys, argv):
+    if argv[0] == "--unknown":
+        with pytest.raises(SystemExit) as exited:
+            main(argv)
+        assert exited.value.code == 2
+        assert capsys.readouterr() == ("", ROOT_REFUSAL)
+        return
     assert main(argv) == 2
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -227,14 +246,11 @@ def test_removed_command_scan_uses_the_built_root_option_table(monkeypatch, caps
     ["--unknown", "token=private-value", "team", "--", "model"],
     ["--unknown", "token=private-value", "team=model"],
 ])
-def test_non_model_root_failures_keep_argparse_diagnostics(capsys, argv):
+def test_non_model_root_failures_use_fixed_diagnostic(capsys, argv):
     with pytest.raises(SystemExit) as exited:
         main(argv)
     assert exited.value.code == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "error:" in captured.err
-    assert "token=private-value" in captured.err
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
 
 def test_genuine_removed_audit_command_keeps_its_pointer(capsys):
