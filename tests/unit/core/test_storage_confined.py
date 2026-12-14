@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import stat
 from types import SimpleNamespace
+from typing import NamedTuple, Optional
 
 import pytest
 
@@ -73,14 +74,22 @@ class ModuleOS(SimpleNamespace):
 
 LIFETIME_ERRNOS = ("EACCES", "EIO", "ENOENT", "ELOOP", "ENOTDIR", "ESTALE", "EEXIST", "ENOSPC")
 LIFETIME_PHASES = {
-    "message": ("open_root", "open", "walk_close", "close", "body", "body_close"),
-    "manager": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close"),
-    "codec": ("open_root", "open", "walk_close", "close", "stat", "body"),
-    "clock": ("open_root", "open", "walk_close", "close", "stat", "body"),
-    "memo": ("open_root", "open", "walk_close", "close", "stat", "body"),
-    "config": ("open_root", "open", "walk_close", "close", "stat", "body"),
-    "decisions": ("open_root", "open", "walk_close", "close", "stat", "body"),
-    "confined": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close"),
+    "message": ("open_root", "open", "walk_close", "close", "body", "body_close",
+                "open_close", "open_close_errno"),
+    "manager": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close",
+                "open_close", "stat_close", "open_close_errno", "stat_close_errno", "reopen"),
+    "codec": ("open_root", "open", "walk_close", "close", "stat", "body",
+              "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify"),
+    "clock": ("open_root", "open", "walk_close", "close", "stat", "body",
+              "open_close", "stat_close", "open_close_errno", "stat_close_errno"),
+    "memo": ("open_root", "open", "walk_close", "close", "stat", "body",
+             "open_close", "stat_close", "open_close_errno", "stat_close_errno", "recheck"),
+    "config": ("open_root", "open", "walk_close", "close", "stat", "body",
+               "open_close", "stat_close", "open_close_errno", "stat_close_errno"),
+    "decisions": ("open_root", "open", "walk_close", "close", "stat", "body",
+                  "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify"),
+    "confined": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close",
+                 "open_close", "stat_close", "open_close_errno", "stat_close_errno"),
 }
 
 
@@ -317,144 +326,270 @@ def lifetime_assert_closed(fault):
 
 
 
-# Recorded against integration tip 27e02ad06cdde9f9dc20501d53e12ddb4a6ad5b9.
-# Rows index the immutable surfaces in errno order LIFETIME_ERRNOS. The recording
-# lives in writer evidence; collection and execution never require Git history.
-TIP_SURFACES = (('PermissionError', 'EACCES', None, '[Errno {errno}] rf32 lifetime fault'),
- ('OSError', 'EIO', None, '[Errno {errno}] rf32 lifetime fault'),
- ('CodecError',
-  None,
-  'E_AUTH',
-  'store access refused: unsafe directory or platform lacks anchored file operations; use a supported real directory'),
- ('OSError', 'ESTALE', None, '[Errno {errno}] rf32 lifetime fault'),
- ('FileExistsError', 'EEXIST', None, '[Errno {errno}] rf32 lifetime fault'),
- ('OSError', 'ENOSPC', None, '[Errno {errno}] rf32 lifetime fault'),
- ('FileNotFoundError', 'ENOENT', None, '[Errno {errno}] rf32 lifetime fault'),
- ('OSError', 'ELOOP', None, '[Errno {errno}] rf32 lifetime fault'),
- ('NotADirectoryError', 'ENOTDIR', None, '[Errno {errno}] rf32 lifetime fault'),
- ('ManagerError', None, None, 'unsafe_store'),
- ('ok', None, None, 'ok'),
- ('OSError', 'EBADF', None, '[Errno {errno}] Bad file descriptor'),
- ('CodecError', None, 'E_AUTH', 'store operation unavailable; check permissions, free space, write access and file descriptor limits'),
- ('ok', None, None, 'none'),
- ('ok', None, None, 'miss'),
- ('ModelSelectionError', None, None, 'invalid_bindings'),
- ('ModelSelectionError', None, None, 'unsafe_decision_path'),
- ('ConfinedFileError', None, 'CONFINED_IO', 'confined file I/O failed'),
- ('ConfinedFileError', None, 'CONFINED_MISSING', 'confined file path missing'),
- ('ConfinedFileError', None, 'CONFINED_UNSAFE', 'unsafe confined file path; regular file and directories required'),
- ('ConfinedFileError', None, 'CONFINED_EXISTS', 'confined file already exists'),
- ('ConfinedFileError', None, 'CONFINED_DURABILITY', 'confined file durability flush failed'),
- ('OSError', 'EIO', None, '[Errno {errno}] rf32 cleanup fault'),
- ('PermissionError', 'EACCES', None, '[Errno {errno}] rf32 cleanup fault'),
- ('OSError', 'ESTALE', None, '[Errno {errno}] rf32 cleanup fault'),
- ('FileExistsError', 'EEXIST', None, '[Errno {errno}] rf32 cleanup fault'),
- ('OSError', 'ENOSPC', None, '[Errno {errno}] rf32 cleanup fault'),
- ('FileNotFoundError', 'ENOENT', None, '[Errno {errno}] rf32 cleanup fault'),
- ('OSError', 'ELOOP', None, '[Errno {errno}] rf32 cleanup fault'),
- ('NotADirectoryError', 'ENOTDIR', None, '[Errno {errno}] rf32 cleanup fault'))
-
-TIP_LIFETIME_CASES = {('message', 'open_root'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('message', 'open'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('message', 'walk_close'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('message', 'close'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('message', 'body'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('message', 'body_close'): (0, 1, 2, 2, 2, 3, 4, 5),
- ('manager', 'open_root'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('manager', 'open'): (9, 9, 10, 9, 9, 9, 9, 9),
- ('manager', 'walk_close'): (11, 11, 11, 11, 11, 11, 11, 11),
- ('manager', 'close'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('manager', 'mkdir'): (0, 1, 6, 7, 8, 3, 10, 5),
- ('manager', 'fsync'): (0, 1, 6, 7, 8, 3, 10, 5),
- ('manager', 'stat'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('manager', 'body'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('manager', 'body_close'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('codec', 'open_root'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'open'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'walk_close'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'close'): (10, 10, 10, 10, 10, 10, 10, 10),
- ('codec', 'stat'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'body'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('clock', 'open_root'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'open'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'walk_close'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'close'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'stat'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'body'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('memo', 'open_root'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'open'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'walk_close'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'close'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'stat'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'body'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('config', 'open_root'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'open'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'walk_close'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'close'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'stat'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'body'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('decisions', 'open_root'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'open'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'walk_close'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'close'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('decisions', 'stat'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'body'): (0, 1, 10, 7, 8, 3, 4, 5),
- ('confined', 'open_root'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'open'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'walk_close'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'close'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'mkdir'): (17, 17, 18, 19, 19, 17, 10, 17),
- ('confined', 'fsync'): (21, 21, 21, 21, 21, 21, 21, 21),
- ('confined', 'stat'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'body'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('confined', 'body_close'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('message', 'open_close'): (22, 22, 22, 22, 22, 22, 22, 22),
- ('manager', 'open_close'): (22, 22, 22, 22, 22, 22, 22, 22),
- ('manager', 'stat_close'): (22, 22, 22, 22, 22, 22, 22, 22),
- ('codec', 'open_close'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'stat_close'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('clock', 'open_close'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'stat_close'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('memo', 'open_close'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'stat_close'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('config', 'open_close'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'stat_close'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('decisions', 'open_close'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'stat_close'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('confined', 'open_close'): (17, 17, 17, 17, 17, 17, 17, 17),
- ('confined', 'stat_close'): (17, 17, 17, 17, 17, 17, 17, 17),
- ('message', 'open_close_errno'): (23, 22, 2, 2, 2, 24, 25, 26),
- ('manager', 'open_close_errno'): (23, 22, 27, 28, 29, 24, 25, 26),
- ('manager', 'stat_close_errno'): (23, 22, 27, 28, 29, 24, 25, 26),
- ('codec', 'open_close_errno'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('codec', 'stat_close_errno'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('clock', 'open_close_errno'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('clock', 'stat_close_errno'): (13, 13, 13, 13, 13, 13, 13, 13),
- ('memo', 'open_close_errno'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('memo', 'stat_close_errno'): (14, 14, 14, 14, 14, 14, 14, 14),
- ('config', 'open_close_errno'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('config', 'stat_close_errno'): (15, 15, 15, 15, 15, 15, 15, 15),
- ('decisions', 'open_close_errno'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('decisions', 'stat_close_errno'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('confined', 'open_close_errno'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('confined', 'stat_close_errno'): (17, 17, 18, 19, 19, 17, 20, 17),
- ('manager', 'reopen'): (0, 1, 6, 7, 8, 3, 4, 5),
- ('codec', 'verify'): (12, 12, 2, 2, 2, 2, 12, 12),
- ('decisions', 'verify'): (16, 16, 16, 16, 16, 16, 16, 16),
- ('memo', 'recheck'): (14, 14, 14, 14, 14, 14, 14, 14)}
+# Public outcomes are pinned independently of the directory walk. The numeric
+# suffixes are the original pytest IDs, retained for existing exact selectors.
+class LifetimeOutcome(NamedTuple):
+    selector_suffix: int
+    kind: str
+    message: str
+    errno_name: Optional[str] = None
+    code: Optional[str] = None
+    detail: Optional[str] = None
 
 
 LIFETIME_NUMBERS = {"EACCES": errno.EACCES, "EIO": errno.EIO, "ENOENT": errno.ENOENT,
                     "ELOOP": errno.ELOOP, "ENOTDIR": errno.ENOTDIR, "ESTALE": getattr(errno, "ESTALE", errno.ENOENT),
-                    "EEXIST": errno.EEXIST, "ENOSPC": errno.ENOSPC, "EBADF": errno.EBADF}
+                    "EEXIST": errno.EEXIST, "ENOSPC": errno.ENOSPC}
 
 
-@pytest.mark.parametrize("caller,phase,injected,expected_index", [
-    (caller, phase, number, expected)
-    for (caller, phase), expectations in TIP_LIFETIME_CASES.items()
-    for number, expected in zip(LIFETIME_ERRNOS, expectations)
-])
-def test_directory_lifetime_matches_tip(tmp_path, monkeypatch, caller, phase, injected, expected_index):
+def lifetime_os_faults(*, cleanup):
+    fault = "cleanup" if cleanup else "lifetime"
+    return tuple(
+        (number, LifetimeOutcome(cleanup_id if cleanup else fault_id, kind,
+                                 f"[Errno {{errno}}] rf32 {fault} fault", errno_name=number))
+        for number, kind, fault_id, cleanup_id in (
+            ("EACCES", "PermissionError", 0, 23),
+            ("EIO", "OSError", 1, 22),
+            ("ENOENT", "FileNotFoundError", 6, 27),
+            ("ELOOP", "OSError", 7, 28),
+            ("ENOTDIR", "NotADirectoryError", 8, 29),
+            ("ESTALE", "OSError", 3, 24),
+            ("EEXIST", "FileExistsError", 4, 25),
+            ("ENOSPC", "OSError", 5, 26),
+        )
+    )
+
+
+def lifetime_replace(row, **overrides):
+    outcomes = tuple((number, overrides.pop(number, outcome)) for number, outcome in row)
+    # Preserve an unused key so collection can report it as an invalid errno.
+    return outcomes + tuple(overrides.items())
+
+
+def lifetime_uniform(outcome, **overrides):
+    return lifetime_replace(((number, outcome) for number in LIFETIME_ERRNOS), **overrides)
+
+
+OS_FAULTS = lifetime_os_faults(cleanup=False)
+OS_CLEANUP_FAULTS = lifetime_os_faults(cleanup=True)
+CLEANUP_IO = lifetime_uniform(dict(OS_CLEANUP_FAULTS)["EIO"])
+
+LIFETIME_OK = LifetimeOutcome(10, "ok", "ok")
+LIFETIME_NO_CLOCK = LifetimeOutcome(13, "ok", "none")
+LIFETIME_MEMO_MISS = LifetimeOutcome(14, "ok", "miss")
+CODEC_UNSAFE = LifetimeOutcome(
+    2, "CodecError",
+    "store access refused: unsafe directory or platform lacks anchored file operations; use a supported real directory",
+    code="E_AUTH", detail="",
+)
+CODEC_WORKSPACE = CODEC_UNSAFE._replace(detail="workspace")
+CODEC_UNAVAILABLE = LifetimeOutcome(
+    12, "CodecError",
+    "store operation unavailable; check permissions, free space, write access and file descriptor limits",
+    code="E_AUTH", detail="operation",
+)
+MANAGER_UNSAFE = LifetimeOutcome(9, "ManagerError", "unsafe_store")
+CONFIG_INVALID = LifetimeOutcome(15, "ModelSelectionError", "invalid_bindings")
+DECISIONS_UNSAFE = LifetimeOutcome(16, "ModelSelectionError", "unsafe_decision_path")
+CONFINED_IO = LifetimeOutcome(17, "ConfinedFileError", "confined file I/O failed", code="CONFINED_IO")
+CONFINED_MISSING = LifetimeOutcome(18, "ConfinedFileError", "confined file path missing", code="CONFINED_MISSING")
+CONFINED_UNSAFE = LifetimeOutcome(
+    19, "ConfinedFileError", "unsafe confined file path; regular file and directories required",
+    code="CONFINED_UNSAFE",
+)
+CONFINED_EXISTS = LifetimeOutcome(20, "ConfinedFileError", "confined file already exists", code="CONFINED_EXISTS")
+CONFINED_DURABILITY = LifetimeOutcome(
+    21, "ConfinedFileError", "confined file durability flush failed", code="CONFINED_DURABILITY",
+)
+
+MESSAGE_REFUSALS = lifetime_replace(OS_FAULTS, ENOENT=CODEC_UNSAFE, ELOOP=CODEC_UNSAFE, ENOTDIR=CODEC_UNSAFE)
+MESSAGE_OPEN_REFUSALS = lifetime_replace(MESSAGE_REFUSALS, ENOENT=CODEC_WORKSPACE)
+MESSAGE_CLEANUP_REFUSALS = lifetime_replace(
+    OS_CLEANUP_FAULTS, ENOENT=CODEC_UNSAFE, ELOOP=CODEC_UNSAFE, ENOTDIR=CODEC_UNSAFE,
+)
+MANAGER_OPEN = lifetime_uniform(MANAGER_UNSAFE, ENOENT=LIFETIME_OK)
+# Round 1d keeps the original error after successful child cleanup. Suffix 11
+# remains reserved for these selectors from before the second close was removed.
+MANAGER_WALK_CLOSE = tuple(
+    (number, outcome._replace(selector_suffix=11)) for number, outcome in OS_FAULTS
+)
+MANAGER_CREATE = lifetime_replace(OS_FAULTS, EEXIST=LIFETIME_OK)
+CODEC_REFUSALS = lifetime_uniform(
+    CODEC_UNAVAILABLE, ENOENT=CODEC_UNSAFE, ELOOP=CODEC_UNSAFE, ENOTDIR=CODEC_UNSAFE, ESTALE=CODEC_UNSAFE,
+)
+CODEC_CLOSE = lifetime_uniform(LIFETIME_OK)
+CLOCK_REFUSALS = lifetime_uniform(LIFETIME_NO_CLOCK)
+MEMO_REFUSALS = lifetime_uniform(LIFETIME_MEMO_MISS)
+CONFIG_REFUSALS = lifetime_uniform(CONFIG_INVALID)
+DECISIONS_REFUSALS = lifetime_uniform(DECISIONS_UNSAFE)
+DECISIONS_BODY = lifetime_replace(OS_FAULTS, ENOENT=LIFETIME_OK)
+CONFINED_REFUSALS = lifetime_uniform(
+    CONFINED_IO, ENOENT=CONFINED_MISSING, ELOOP=CONFINED_UNSAFE, ENOTDIR=CONFINED_UNSAFE, EEXIST=CONFINED_EXISTS,
+)
+CONFINED_MKDIR = lifetime_replace(CONFINED_REFUSALS, EEXIST=LIFETIME_OK)
+CONFINED_FLUSH = lifetime_uniform(CONFINED_DURABILITY)
+CONFINED_CLEANUP = lifetime_uniform(CONFINED_IO)
+
+
+# Keep the original caller/phase order. Tuples retain duplicates for validation
+# before pytest receives any cases.
+LIFETIME_CASES = (
+    ("message", "open_root", MESSAGE_OPEN_REFUSALS),
+    ("message", "open", MESSAGE_OPEN_REFUSALS),
+    ("message", "walk_close", MESSAGE_REFUSALS),
+    ("message", "close", MESSAGE_REFUSALS),
+    ("message", "body", MESSAGE_REFUSALS),
+    ("message", "body_close", MESSAGE_REFUSALS),
+    ("manager", "open_root", OS_FAULTS),
+    ("manager", "open", MANAGER_OPEN),
+    ("manager", "walk_close", MANAGER_WALK_CLOSE),
+    ("manager", "close", OS_FAULTS),
+    ("manager", "mkdir", MANAGER_CREATE),
+    ("manager", "fsync", MANAGER_CREATE),
+    ("manager", "stat", OS_FAULTS),
+    ("manager", "body", OS_FAULTS),
+    ("manager", "body_close", OS_FAULTS),
+    ("codec", "open_root", CODEC_REFUSALS),
+    ("codec", "open", CODEC_REFUSALS),
+    ("codec", "walk_close", CODEC_REFUSALS),
+    ("codec", "close", CODEC_CLOSE),
+    ("codec", "stat", CODEC_REFUSALS),
+    ("codec", "body", CODEC_REFUSALS),
+    ("clock", "open_root", CLOCK_REFUSALS),
+    ("clock", "open", CLOCK_REFUSALS),
+    ("clock", "walk_close", CLOCK_REFUSALS),
+    ("clock", "close", CLOCK_REFUSALS),
+    ("clock", "stat", CLOCK_REFUSALS),
+    ("clock", "body", CLOCK_REFUSALS),
+    ("memo", "open_root", MEMO_REFUSALS),
+    ("memo", "open", MEMO_REFUSALS),
+    ("memo", "walk_close", MEMO_REFUSALS),
+    ("memo", "close", MEMO_REFUSALS),
+    ("memo", "stat", MEMO_REFUSALS),
+    ("memo", "body", MEMO_REFUSALS),
+    ("config", "open_root", CONFIG_REFUSALS),
+    ("config", "open", CONFIG_REFUSALS),
+    ("config", "walk_close", CONFIG_REFUSALS),
+    ("config", "close", CONFIG_REFUSALS),
+    ("config", "stat", CONFIG_REFUSALS),
+    ("config", "body", CONFIG_REFUSALS),
+    ("decisions", "open_root", DECISIONS_REFUSALS),
+    ("decisions", "open", DECISIONS_REFUSALS),
+    ("decisions", "walk_close", DECISIONS_REFUSALS),
+    ("decisions", "close", OS_FAULTS),
+    ("decisions", "stat", DECISIONS_REFUSALS),
+    ("decisions", "body", DECISIONS_BODY),
+    ("confined", "open_root", CONFINED_REFUSALS),
+    ("confined", "open", CONFINED_REFUSALS),
+    ("confined", "walk_close", CONFINED_REFUSALS),
+    ("confined", "close", CONFINED_REFUSALS),
+    ("confined", "mkdir", CONFINED_MKDIR),
+    ("confined", "fsync", CONFINED_FLUSH),
+    ("confined", "stat", CONFINED_REFUSALS),
+    ("confined", "body", OS_FAULTS),
+    ("confined", "body_close", CONFINED_REFUSALS),
+    ("message", "open_close", CLEANUP_IO),
+    ("manager", "open_close", CLEANUP_IO),
+    ("manager", "stat_close", CLEANUP_IO),
+    ("codec", "open_close", CODEC_REFUSALS),
+    ("codec", "stat_close", CODEC_REFUSALS),
+    ("clock", "open_close", CLOCK_REFUSALS),
+    ("clock", "stat_close", CLOCK_REFUSALS),
+    ("memo", "open_close", MEMO_REFUSALS),
+    ("memo", "stat_close", MEMO_REFUSALS),
+    ("config", "open_close", CONFIG_REFUSALS),
+    ("config", "stat_close", CONFIG_REFUSALS),
+    ("decisions", "open_close", DECISIONS_REFUSALS),
+    ("decisions", "stat_close", DECISIONS_REFUSALS),
+    ("confined", "open_close", CONFINED_CLEANUP),
+    ("confined", "stat_close", CONFINED_CLEANUP),
+    ("message", "open_close_errno", MESSAGE_CLEANUP_REFUSALS),
+    ("manager", "open_close_errno", OS_CLEANUP_FAULTS),
+    ("manager", "stat_close_errno", OS_CLEANUP_FAULTS),
+    ("codec", "open_close_errno", CODEC_REFUSALS),
+    ("codec", "stat_close_errno", CODEC_REFUSALS),
+    ("clock", "open_close_errno", CLOCK_REFUSALS),
+    ("clock", "stat_close_errno", CLOCK_REFUSALS),
+    ("memo", "open_close_errno", MEMO_REFUSALS),
+    ("memo", "stat_close_errno", MEMO_REFUSALS),
+    ("config", "open_close_errno", CONFIG_REFUSALS),
+    ("config", "stat_close_errno", CONFIG_REFUSALS),
+    ("decisions", "open_close_errno", DECISIONS_REFUSALS),
+    ("decisions", "stat_close_errno", DECISIONS_REFUSALS),
+    ("confined", "open_close_errno", CONFINED_REFUSALS),
+    ("confined", "stat_close_errno", CONFINED_REFUSALS),
+    ("manager", "reopen", OS_FAULTS),
+    ("codec", "verify", CODEC_REFUSALS),
+    ("decisions", "verify", DECISIONS_REFUSALS),
+    ("memo", "recheck", MEMO_REFUSALS),
+)
+
+
+def lifetime_parameters(rows):
+    phases = {(caller, phase) for caller, names in LIFETIME_PHASES.items() for phase in names}
+    errnos = set(LIFETIME_ERRNOS)
+    seen = set()
+    parameters = []
+    for caller, phase, outcomes in rows:
+        pair = (caller, phase)
+        if pair not in phases:
+            raise ValueError(f"unexpected lifetime caller/phase: {caller}/{phase}")
+        if pair in seen:
+            raise ValueError(f"duplicate lifetime caller/phase: {caller}/{phase}")
+        seen.add(pair)
+
+        by_errno = {}
+        for injected, outcome in outcomes:
+            if injected not in errnos:
+                raise ValueError(f"unexpected lifetime errno for {caller}/{phase}: {injected}")
+            if injected in by_errno:
+                raise ValueError(f"duplicate lifetime errno for {caller}/{phase}: {injected}")
+            by_errno[injected] = outcome
+        missing = errnos - by_errno.keys()
+        if missing:
+            raise ValueError(f"missing lifetime errnos for {caller}/{phase}: {', '.join(sorted(missing))}")
+
+        for injected in LIFETIME_ERRNOS:
+            outcome = by_errno[injected]
+            expected_errno = LIFETIME_NUMBERS[outcome.errno_name] if outcome.errno_name is not None else None
+            expected = (outcome.kind, expected_errno, outcome.code,
+                        outcome.message.format(errno=expected_errno), outcome.detail)
+            selector = f"{caller}-{phase}-{injected}-{outcome.selector_suffix}"
+            parameters.append(pytest.param(caller, phase, injected, expected, id=selector))
+
+    missing = phases - seen
+    if missing:
+        labels = ", ".join(f"{caller}/{phase}" for caller, phase in sorted(missing))
+        raise ValueError(f"missing lifetime caller/phases: {labels}")
+    return parameters
+
+
+
+def test_lifetime_parameters_refuse_incomplete_or_duplicate_rows():
+    first, *rest = LIFETIME_CASES
+    caller, phase, outcomes = first
+    injected, outcome = outcomes[0]
+    malformed = (
+        (((caller, phase, outcomes[1:]), *rest),
+         f"missing lifetime errnos for {caller}/{phase}: {injected}"),
+        (((caller, phase, (*outcomes, outcomes[0])), *rest),
+         f"duplicate lifetime errno for {caller}/{phase}: {injected}"),
+        (((caller, phase, (*outcomes, ("EBADF", outcome))), *rest),
+         f"unexpected lifetime errno for {caller}/{phase}: EBADF"),
+        (rest, f"missing lifetime caller/phases: {caller}/{phase}"),
+        ((*LIFETIME_CASES, first), f"duplicate lifetime caller/phase: {caller}/{phase}"),
+    )
+    for rows, reason in malformed:
+        with pytest.raises(ValueError) as refused:
+            lifetime_parameters(rows)
+        assert str(refused.value) == reason
+
+    reordered = ((caller, phase, outcomes[::-1]), *rest)
+    assert lifetime_parameters(reordered) == lifetime_parameters(LIFETIME_CASES)
+
+
+@pytest.mark.parametrize("caller,phase,injected,expected", lifetime_parameters(LIFETIME_CASES))
+def test_directory_lifetime_matches_tip(tmp_path, monkeypatch, caller, phase, injected, expected):
     from aegis_core import credit_memo, manager_store, message_codec_store, model_select, storage_confined
     root = make_store(tmp_path)
     fault = lifetime_setup(root, caller, phase, LIFETIME_NUMBERS[injected])
@@ -480,16 +615,6 @@ def test_directory_lifetime_matches_tip(tmp_path, monkeypatch, caller, phase, in
         monkeypatch.setattr("aegis_core.model_select.os", fault)
     else:
         monkeypatch.setattr("aegis_core.storage_confined.os", fault)
-    if (caller, phase) == ("manager", "walk_close"):
-        # Round 1d: safe cleanup cannot repeat the tip's second close of the
-        # released parent. With successful child cleanup, keep the first error.
-        expected_index = TIP_LIFETIME_CASES["manager", "close"][LIFETIME_ERRNOS.index(injected)]
-    kind, number, code, message = TIP_SURFACES[expected_index]
-    expected_errno = LIFETIME_NUMBERS[number] if number is not None else None
-    detail = {2: "", 12: "operation"}.get(expected_index)
-    if caller == "message" and phase in ("open_root", "open") and injected == "ENOENT":
-        detail = "workspace"
-    expected = (kind, expected_errno, code, message.format(errno=expected_errno), detail)
     try:
         assert lifetime_surface(fault, modules) == expected
         assert fault.fired
