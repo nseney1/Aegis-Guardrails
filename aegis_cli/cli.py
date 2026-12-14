@@ -106,14 +106,76 @@ class AegisParser(argparse.ArgumentParser):
             message = project_diagnostic(message)
         super().error(message)
 
+    @staticmethod
+    def _refuse_root_option():
+        # Scoped policies can suppress argparse output or translate its exit.
+        sys.stderr.write("aegis: error: invalid root option (next action: aegis --help)\n")
+        raise SystemExit(2)
+
+    def _root_option(self, token, max_name):
+        """Look up the option shape without copying an attached operand or running an action."""
+        options = self._option_string_actions
+        equals = token.find("=", 0, max_name + 1)
+        name_length = len(token) if equals == -1 else equals
+        attached = equals != -1
+        action = options.get(token[:name_length]) if name_length <= max_name else None
+        if action is None and token.startswith("--"):
+            if name_length == 2:
+                self._refuse_root_option()
+            if self.allow_abbrev and 2 < name_length <= max_name:
+                name = token[:name_length]
+                matches = [entry for flag, entry in options.items() if flag.startswith(name)]
+                if len(matches) > 1:
+                    self._refuse_root_option()
+                if matches:
+                    action = matches[0]
+        elif action is None:
+            # argparse also accepts clusters of short switches, such as -hh.
+            action = options.get(token[:2])
+            if action is not None:
+                for index in range(2, len(token)):
+                    if action.nargs != 0:
+                        return action, True
+                    action = options.get("-" + token[index])
+                    if action is None:
+                        self._refuse_root_option()
+                attached = False
+        if action is not None and action.nargs == 0 and attached:
+            self._refuse_root_option()
+        return action, attached
+
+    def _validate_root_options(self, args):
+        max_name = max(map(len, self._option_string_actions))
+        needs_operand = False
+        for token in args:
+            if token == "--":
+                break
+            if (len(token) <= 1 or token[0] != "-"
+                    or (self._negative_number_matcher.match(token) and not self._has_negative_number_optionals)):
+                if not needs_operand:
+                    return
+                needs_operand = False
+                continue
+            action, attached = self._root_option(token, max_name)
+            if needs_operand and action is None and " " in token:
+                # An otherwise unrecognized token containing a space is positional in argparse.
+                needs_operand = False
+                continue
+            if needs_operand or action is None:
+                self._refuse_root_option()
+            # The root parser has switches and single-value options.
+            needs_operand = action.nargs != 0 and not attached
+        if needs_operand:
+            self._refuse_root_option()
+
     def parse_known_args(self, args=None, namespace=None):
         if self._scan_state["depth"] == 0:
             self._scan_state["entered"] = False
             self._scan_state["invocation"] = False
             if getattr(self, "_scan_root", False):
                 args = list(sys.argv[1:] if args is None else args)
-                # Classify early root failures (including --version=value) using
-                # the same option-value rules as the invocation's removed pointer.
+                self._validate_root_options(args)
+                # Preserve projected diagnostics that occur before the scan parser enters.
                 self._scan_state["invocation"] = _positionals(args, self)[:1] == ["scan"]
         self._scan_state["depth"] += 1
         if getattr(self, "_is_scan", False):
@@ -147,7 +209,7 @@ class AegisParser(argparse.ArgumentParser):
         return ns
 
 
-def _build_parser(prog: str = PROG, *, error_policy=None) -> argparse.ArgumentParser:
+def _build_parser(prog: str = PROG, *, error_policy=None) -> AegisParser:
     common_parser = argparse.ArgumentParser(add_help=False)
     # SUPPRESS, not False: a subparser writes its defaults over the namespace
     # the top-level parser filled, so a False default here drops a `--json`
@@ -169,8 +231,8 @@ def _build_parser(prog: str = PROG, *, error_policy=None) -> argparse.ArgumentPa
 
     sub = parser.add_subparsers(dest="command", parser_class=AegisParser)
     parsers = get_default_registry().populate_subparsers(sub, common_parser=common_parser)
+    parser._scan_root = True
     if "scan" in parsers:
-        parser._scan_root = True
         parsers["scan"]._is_scan = True
     return parser
 
@@ -438,18 +500,21 @@ def main(argv: Optional[List[str]] = None, prog: str = PROG) -> int:
     policy = _invocation_policy(argv)
     # A nested invocation must discover its own binding without the caller's fence.
     with bound_ordinary_root(None):
-        return policy.run(partial(_main, argv, prog, policy))
+        parser = None
+        if argv and argv[0].startswith("-"):
+            # Refuse before help, removed pointers, and policies that catch SystemExit.
+            parser = _build_parser(prog=prog, error_policy=policy)
+            parser._validate_root_options(argv)
+        return policy.run(partial(_main, argv, prog, policy, parser))
 
 
-def _main(argv: List[str], prog: str, policy=None) -> int:
+def _main(argv: List[str], prog: str, policy, parser) -> int:
     # Output uses emoji. On a cp1252 stdout (Windows, redirected) printing
     # one raised UnicodeEncodeError and the command exited 1 (BUG-012).
     # stderr already defaults to errors="backslashreplace".
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     argv = list(argv)
-    if policy is None:
-        policy = _invocation_policy(argv)
     hook_run = argv[:2] == ["hook", "run"] and not {"-h", "--help"} & set(argv[2:])
     if hook_run:
         from aegis_cli.hooks.pretool import run_hook_argv
@@ -458,7 +523,8 @@ def _main(argv: List[str], prog: str, policy=None) -> int:
         if not getattr(policy, "guards_usage", False):
             return run_hook_argv(argv[2:])
 
-    parser = _build_parser(prog=prog, error_policy=policy)
+    if parser is None:
+        parser = _build_parser(prog=prog, error_policy=policy)
     pointer = policy.removed_pointer(argv, partial(removed_command_pointer, parser=parser))
     if pointer is not None:
         print(pointer, file=sys.stderr)

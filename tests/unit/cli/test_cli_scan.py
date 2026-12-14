@@ -21,6 +21,7 @@ import aegis_core.scan as core_scan
 from aegis_cli.cli import _build_parser, main
 from aegis_core.workspace.layout import UserLayout
 from tests.conftest import symlink_or_skip
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 
 
 _ROWLESS_REPAIR = ("Run `aegis status` to list unloadable and ignored files; once the rules load, "
@@ -883,15 +884,12 @@ def test_scan_parser_projection_resets_between_invocations(ws, capsys, entry):
             diagnostic = capsys.readouterr().err
             shown = "Bearer REDACTED" if command[0] == "scan" else "Bearer\\t" + token
             assert diagnostic.endswith("ignored explicit argument '" + shown + "'\n")
-        # Root errors precede subparser entry. Scan's explicit --version refusal
-        # must be protected without changing a status invocation or leaking scope.
+        # The root refusal is independent of the command and the entry point.
         for command in ("scan", "status"):
             with pytest.raises(SystemExit) as error:
                 parse(["--version=" + explicit, command, "app.py"])
             assert error.value.code == 2
-            diagnostic = capsys.readouterr().err
-            shown = "Bearer REDACTED" if command == "scan" else "Bearer\\t" + token
-            assert diagnostic.endswith("ignored explicit argument '" + shown + "'\n")
+            assert capsys.readouterr() == ("", ROOT_REFUSAL)
         if entry != "main":
             result = parse(["scan", "app.py"])
             namespace = result[0] if entry == "parse_known_args" else result
@@ -923,8 +921,11 @@ def test_rejected_explicit_flag_value_projects_repr_escaped_token(ws, capsys, fl
         assert error.value.code == 2
         captured = capsys.readouterr()
         assert captured.out == "" and token not in captured.err
-        shown = "Bearer REDACTED" if scheme == "bearer" else " ghp_REDACTED"
-        assert captured.err.splitlines()[-1].endswith("ignored explicit argument '" + shown + "'")
+        if flag == "--version":
+            assert captured.err == ROOT_REFUSAL
+        else:
+            shown = "Bearer REDACTED" if scheme == "bearer" else " ghp_REDACTED"
+            assert captured.err.splitlines()[-1].endswith("ignored explicit argument '" + shown + "'")
 
 
 @pytest.mark.parametrize("separator", ["\t", "\udc80", "\ue000", "\uffff", "\U0010ffff", "\u0378"],
