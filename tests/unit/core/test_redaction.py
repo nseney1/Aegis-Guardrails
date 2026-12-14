@@ -2168,6 +2168,48 @@ def test_named_cleaner_policies_preserve_url_and_whitespace_contracts(policy):
     assert clip_atomic_text("xxghp_REDACTED tail", 6, policy=policy) == expected
 
 
+def test_atomic_clipping_preserves_bracketed_markers_in_both_policies():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aegis_core.guidance_projection import project_display_text
+    from aegis_core.redaction import RedactionRefusal, clip_atomic_text
+
+    def check_policy(policy):
+        def clip(value, limit):
+            return clip_atomic_text(value, limit, policy=policy)
+
+        with pytest.raises(RedactionRefusal, match="^invalid$") as refused:
+            clip("[REDACTED_URL]", -1)
+        assert refused.value.code == "invalid"
+        assert clip("[REDACTED_URL]", 10) == ""
+
+        for marker in ("[REDACTED]", "[REDACTED_URL]", "[REDACTED_CUSTOM_KIND]"):
+            head = "keep "
+            value = head + marker + ". tail"
+            end = len(head) + len(marker)
+            for limit, expected in (
+                (0, ""),
+                (len(head) + 1, head if policy == "guidance" else head.rstrip()),
+                (end - 1, head if policy == "guidance" else head.rstrip()),
+                (end, head + marker),
+                (end + 1, head + marker + "."),
+                (len(value) + 1, value),
+            ):
+                clipped = clip(value, limit)
+                assert clipped == expected
+                assert len(clipped) <= limit
+                assert clip(clipped, limit) == clipped
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        guidance = pool.submit(check_policy, "guidance")
+        proposal = pool.submit(check_policy, "proposal")
+        guidance.result(timeout=10)
+        proposal.result(timeout=10)
+
+    prefix = "x" * 52 + " "
+    assert project_display_text(prefix + "https://ci.example/job?sig=(hunter2)", 64) == prefix + "..."
+
+
 @pytest.mark.parametrize("name", ["remove_url_credentials", "clip_atomic_text"])
 @pytest.mark.parametrize("policy", ["guidance", "proposal"])
 def test_named_cleaner_policies_bound_input_and_retry_concurrently(name, policy):
