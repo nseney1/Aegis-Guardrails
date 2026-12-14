@@ -4,7 +4,6 @@ import errno
 import hashlib
 import json
 import os
-import shlex
 import shutil
 import stat
 import sys
@@ -1579,7 +1578,7 @@ def test_queue_lock_io_allows_retry_on_the_same_grant(owner_factory, monkeypatch
 
 
 @pytest.mark.parametrize("missing_expiry", [False, True], ids=["wait", "hold"])
-def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypatch, capsys, missing_expiry):
+def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypatch, missing_expiry):
     from aegis_core import gitsafe, team
 
     if shutil.which("git") is None:
@@ -1618,27 +1617,20 @@ def test_owner_claim_reports_lease_snapshot_and_retries(owner_factory, monkeypat
         assert (refused["status"], refused["reason"]) == ("hold", "lease_overlap_hold")
         assert blocker["readable"] is False
         assert "holder" not in blocker and "expires_at" not in blocker and "wait_until" not in refused
+        assert refused["next_action"] == "Reconcile the listed blockers, then list and retry with the current revision."
     else:
         assert (refused["status"], refused["reason"]) == ("wait", "lease_overlap_wait")
         assert blocker["holder"] == "Thread keeper"
         assert refused["wait_until"] == blocker["expires_at"] == lease.lease.expires_at
         assert refused["next_action"] == (
-            f'aegis team queue claim CLOTH --expect {arguments["expect"]} --lane {lane}'
-            " --capability fabric --branch study/stitches --ttl 600"
+            "After the covering leases clear, repeat aegis_team_queue_claim on this connection with these arguments: "
+            + json.dumps(arguments, sort_keys=True)
         )
     assert queue_file.read_bytes() == before
     team.release(workspace, blocker_lane, oid, caller="owner")
     monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
-    if missing_expiry:
-        retry = claim(arguments)
-    else:
-        from aegis_cli.cli import main
-
-        command = shlex.split(refused["next_action"])
-        code = main(["--workspace", str(workspace), *command[1:], "--json"])
-        retry = json.loads(capsys.readouterr().out)
-        assert code == 0, retry
-        assert retry["item"]["expires_at"] == 701
+    retry = claim(arguments)
+    assert retry["exit_code"] == 0 and retry["item"]["expires_at"] == 701
     assert retry["refused"] is False and retry["item"]["state"] == "claimed"
     assert retry["item"]["branch"] == "study/stitches"
     assert retry["warnings"][0]["reason"] == "event_not_recorded"

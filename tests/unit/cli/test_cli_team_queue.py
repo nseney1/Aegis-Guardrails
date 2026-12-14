@@ -18,6 +18,7 @@ import aegis_core.gitsafe as compatibility_git
 from aegis_cli.cli import main
 from aegis_cli import team as cli_team
 from aegis_cli import msg as cli_msg
+from aegis_cli import team_queue as cli_queue
 from aegis_core import events, message_codec, model_select, storage, team, team_claims, team_profile, team_queue
 from aegis_core import team_writer_binding as binding
 from tests.helpers_writer_binding import prepare_passwd_home
@@ -1133,6 +1134,9 @@ def test_cli_completed_filter_compact_and_retry(workspace, capsys):
     ([], "-draft"),
 ], ids=["no-capability", "quoted-branch", "full-capabilities", "option-like-branch"])
 def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, capabilities, branch):
+    original = workspace.with_name("original workspace's queue")
+    workspace.rename(original)
+    workspace = original
     value = {"id": "ONE", "title": "Work", "paths": ["src/**"],
              "capabilities": capabilities[:1], "brief_paths": ["src/a.py"]}
     monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
@@ -1156,11 +1160,25 @@ def test_cli_brief_and_foreign_lease_preflight(workspace, capsys, monkeypatch, c
     assert queue_file.read_bytes() == before
     team.release(workspace, "foreign", lease.oid, caller="owner")
     monkeypatch.setattr(team_queue, "events", SimpleNamespace(try_append=lambda *a, **kw: OSError("append failed")))
-    retry = shlex.split(refused["next_action"])
-    assert retry[:3] == ["aegis", "team", "queue"]
-    code, claimed = run(capsys, workspace, *retry[3:])
+    command = ["aegis", "--workspace", str(workspace), "team", "queue", *arguments]
+    if len(shlex.join(command)) > team_queue.MAX_TEXT:
+        assert refused["next_action"] == (
+            "Return to the original workspace and repeat the claim after the covering leases clear."
+        )
+        retry = command
+    else:
+        assert refused["next_action"] == shlex.join(command)
+        retry = shlex.split(refused["next_action"])
+    elsewhere = workspace.with_name("elsewhere")
+    elsewhere.mkdir()
+    previous = Path.cwd()
+    os.chdir(elsewhere)
+    try:
+        code = main([*retry[1:], "--json"])
+    finally:
+        os.chdir(previous)
+    claimed = json.loads(capsys.readouterr().out)
     assert code == 0 and claimed["status"] == "done", claimed
-    assert refused["next_action"] == shlex.join(["aegis", "team", "queue", *arguments])
     assert claimed["item"]["branch"] == branch
     assert claimed["item"]["expires_at"] == 154
     assert claimed["warnings"][0]["reason"] == "event_not_recorded"
@@ -1177,7 +1195,7 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
     for lane, holder in holders:
         team.claim(workspace, lane, [f"src/{lane}/**"], owner=holder, now=100, ttl_s=20)
     arguments = ["claim", "ONE", "--expect", added["item"]["revision"], "--lane", "writer", "--branch", branch]
-    command = shlex.join(["aegis", "team", "queue", *arguments, "--ttl", "3600"])
+    command = shlex.join(["aegis", "--workspace", str(workspace), "team", "queue", *arguments, "--ttl", "3600"])
     advice = "Wait for the foreign repository lease to expire or be released."
     expected = [
         {"refused": True, "reason": "foreign_lease", "next_action": advice,
@@ -1188,17 +1206,37 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
     before = queue_file.read_bytes()
     seen = []
     redact = team_queue.redact_command_secrets
+    project = cli_queue.project_display_text
     reject_command = False
+    lock_state = SimpleNamespace(held=False)
+    queue_lock = team_queue.locked
 
-    def screen(value):
-        if value in (branch, "Different keeper", "holder", advice, command):
-            seen.append(value)
+    @contextmanager
+    def track_lock(*args, **kwargs):
+        with queue_lock(*args, **kwargs) as handle:
+            lock_state.held = True
+            try:
+                yield handle
+            finally:
+                lock_state.held = False
+
+    def screen(value, *, max_len):
+        seen.append(value)
+        if value == command:
+            assert not lock_state.held
         if reject_command and value == command:
             return "[redacted]"
+        return project(value, max_len=max_len)
+
+    def screen_blockers(value):
+        if value in (branch, "Different keeper", "holder", advice):
+            seen.append(value)
         return redact(value)
 
-    monkeypatch.setattr(team_queue, "redact_command_secrets", screen)
-    for action in (command, "Retry the claim with the current revision after the covering leases clear."):
+    monkeypatch.setattr(team_queue, "redact_command_secrets", screen_blockers)
+    monkeypatch.setattr(cli_queue, "project_display_text", screen)
+    monkeypatch.setattr(team_queue, "locked", track_lock)
+    for action in (command, "Return to the original workspace and repeat the claim after the covering leases clear."):
         code, result = run(capsys, workspace, *arguments)
         assert code == 1 and (result["status"], result["reason"]) == ("wait", "lease_overlap_wait")
         assert result["wait_until"] == 120 and result["next_action"] == action
@@ -1211,6 +1249,33 @@ def test_cli_wait_screens_repeated_blockers_once_per_response(workspace, capsys,
         }
         seen.clear()
         reject_command = True
+
+
+@pytest.mark.parametrize("context", [
+    "sensitive-workspace",
+    pytest.param("multiline-workspace", marks=pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain newline")),
+    "sensitive-branch",
+])
+def test_cli_wait_withholds_an_unsafe_retry(workspace, capsys, monkeypatch, context):
+    private = "hidden-retry-value"
+    branch = []
+    if context == "sensitive-branch":
+        branch = ["--branch", "study/token=" + private]
+    else:
+        prefix = "token=" if context == "sensitive-workspace" else "workspace\n"
+        original = workspace.with_name(prefix + private)
+        workspace.rename(original)
+        workspace = original
+    monkeypatch.setattr(team_queue, "time", SimpleNamespace(time=lambda: 101))
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    team.claim(workspace, "foreign", ["src/**"], owner="owner", now=100, ttl_s=10)
+    code, result = run(capsys, workspace, "claim", "ONE", "--expect", added["item"]["revision"],
+                       "--lane", "writer", *branch)
+    assert (code, result["status"], result["reason"], result["wait_until"]) == (1, "wait", "lease_overlap_wait", 110)
+    assert result["next_action"] == "Return to the original workspace and repeat the claim after the covering leases clear."
+    assert private not in json.dumps(result)
 
 
 def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, monkeypatch):
