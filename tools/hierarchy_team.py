@@ -47,7 +47,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
-from hierarchy_mailbox import (GIT_ID, SLUG, Mailbox, endpoint_parts, fields, matching, read_json, require,  # noqa: E402
+from hierarchy_mailbox import (GIT_ID, MAX_BYTES, SLUG, Mailbox, endpoint_parts, fields, matching, read_json, require,  # noqa: E402
                                strict_json, text, timestamp)
 import hierarchy_absolute  # noqa: E402
 import hierarchy_hosts  # noqa: E402
@@ -1244,7 +1244,8 @@ def login_claude(run, timeout, home):
         update_state(run, invalidate)
     written = None
     try:
-        proc = subprocess.run(["claude", "auth", "login", "--claudeai"], env=child_env(run))
+        proc = subprocess.run(["claude", "auth", "login", "--claudeai"], env=child_env(run),
+                              pass_fds=(claude_pin.credential_lock_fd(),))
         written = claude_pin.credential_observation(run, home, cleanup=True, missing_ok=True)
         if proc.returncode != 0:
             fail("claude auth login exited %d" % proc.returncode)
@@ -1287,6 +1288,61 @@ def login_claude(run, timeout, home):
                        record_command=exc.record_command, **exc.detail) from exc
         # Keep TimeoutExpired intact: main maps subprocess failures to exit 3.
         raise
+
+
+def accept_claude_refresh(run, directory, home, env, pin):
+    """Called only after the role process returns, while admission still holds the login lock."""
+    from aegis_core.storage import confined_file, file_lock
+
+    def observe():
+        try:
+            revalidate_homes(run)
+            home.check()
+            require(os.fstat(home.fd).st_uid == os.getuid(), "Claude home owner changed")
+        except (Stop, ValueError, OSError):
+            fail("the run's Claude home changed during its invocation")
+        return claude_pin.credential_observation(run, home, admission=True)
+
+    def current_pin(record):
+        def owned(info):
+            require(info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o022,
+                    "unsafe Claude login state")
+
+        raw, _ = record.read_checked(MAX_BYTES, policy=owned)
+        current = require_init(run, state=strict_json(raw.decode("utf-8")), record_command=False)
+        if current.get("logins", {}).get(CLAUDE) != pin:
+            fail("the run's Claude login changed during its invocation")
+        return current
+
+    try:
+        candidate = observe()
+        digest = candidate["identity"][2]
+        if digest == pin["credentials_sha256"]:
+            return
+        with confined_file(run.run, (run.state_path.name,)) as record:
+            parent = record.parent_stat()
+            require((parent.st_dev, parent.st_ino) == directory.identity, "Claude login directory changed")
+            current_pin(record)
+            code, status = claude_pin.refresh_auth_status(env, fail, CLAUDE_AUTH_STATUS_TIMEOUT)
+            if hierarchy_hosts.claude_auth_check(code, status, run.validated_homes[CLAUDE])[1]:
+                fail("Claude refreshed credentials could not be validated")
+            with file_lock(run.run / ".state.lock", dir_fd=directory.fd):
+                current = current_pin(record)
+                require(observe() == candidate, "Claude credentials changed during status")
+                current["logins"][CLAUDE]["credentials_sha256"] = digest
+                raw = bytearray()
+                for part in json.JSONEncoder(indent=1, sort_keys=True, allow_nan=False).iterencode(current):
+                    chunk = part.encode("utf-8")
+                    require(len(chunk) < MAX_BYTES - len(raw), "Claude login state exceeds its byte budget")
+                    raw.extend(chunk)
+                directory.check()
+                record.publish_bytes(bytes(raw) + b"\n", replace=True)
+    except Stop as exc:
+        if exc.code == FAILED:
+            raise
+        fail("Claude refreshed credentials could not be validated")
+    except (ValueError, OSError, RecursionError, AttributeError, KeyError, subprocess.SubprocessError):
+        fail("Claude refreshed credentials could not be validated")
 
 
 def adapter_tools(run, connection):
@@ -1698,9 +1754,10 @@ def turn(run, args):
     argv = profile["argv"] + ([args.prompt] if by_argv else [])
     from hierarchy_mailbox import writer_lock
     from hierarchy_wake import claim_wake
-    context = (claude_pin.claude_invocation(run, revalidate_run, require_init, child_env)
-               if run.uses(CLAUDE) and history[-1]["host"] == CLAUDE else nullcontext())
-    with context as env:
+    claude_role = run.uses(CLAUDE) and history[-1]["host"] == CLAUDE
+    context = (claude_pin.claude_role_invocation(run, revalidate_run, require_init, child_env, accept_claude_refresh)
+               if claude_role else nullcontext((None, None)))
+    with context as (env, refresh):
         with writer_lock(mailbox.root):
             current = Mailbox(mailbox.root).current_binding(endpoint)
             if run.uses(CLAUDE) and current["host"] != history[-1]["host"]:
@@ -1711,6 +1768,8 @@ def turn(run, args):
         proc = subprocess.run(argv, cwd=profile["cwd"], env=child_env(run) if env is None else env, capture_output=True,
                               input=None if by_argv else args.prompt.encode("utf-8"),
                               stdin=subprocess.DEVNULL if by_argv else None)
+        if refresh is not None and proc.returncode >= 0:
+            refresh()
         # An interrupted or uncertain launch retains the marker for inspection.
         marker.unlink()
         log = append_evidence(run, "role-turns-%s.jsonl" % quoted, proc.stdout)

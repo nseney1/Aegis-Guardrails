@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 import types
 import uuid
 
@@ -64,6 +65,18 @@ if argv[:2] == ["auth", "login"] and env.get("WRAP_KEEP_CREDENTIALS"):
     sys.exit(0)
 if argv[:2] == ["auth", "status"] and os.environ.get("WRAP_STATUS_API_KEY"):
     env["ANTHROPIC_API_KEY"] = "sk-ant-fixture"
+refresh_fault = env.get("WRAP_REFRESH_FAULT")
+if argv[:2] == ["auth", "status"]:
+    if refresh_fault == "foreign_pin":
+        state_path = home.parent / "team-state.json"
+        state = json.loads(state_path.read_text())
+        state["logins"]["claude-code"]["credentials_sha256"] = "6" * 64
+        state_path.write_text(json.dumps(state))
+    if refresh_fault in ("stdout", "stderr"):
+        stream = sys.stdout if refresh_fault == "stdout" else sys.stderr
+        stream.write(" " * 262145)
+        stream.flush()
+        time.sleep(15)
 if argv[:2] == ["auth", "status"] and env.get("WRAP_STATUS"):
     mode = env["WRAP_STATUS"]
     if mode == "timeout":
@@ -79,6 +92,8 @@ if argv[:2] == ["auth", "status"] and env.get("WRAP_STATUS"):
         sys.exit(0)
     if mode == "replaced-credential":
         credentials.write_text("credential changed after login", encoding="utf-8")
+    if mode == "changed-during-probe":
+        credentials.write_text("credential changed during status", encoding="utf-8")
     if mode == "rehome":
         alias = Path(env["WRAP_HOME_ALIAS"])
         alias.unlink()
@@ -86,6 +101,10 @@ if argv[:2] == ["auth", "status"] and env.get("WRAP_STATUS"):
     print("{" if mode == "malformed" else json.dumps(answer))
     sys.exit(7 if mode in ("exit", "replaced-credential") else proc.returncode)
 code = subprocess.call([sys.executable, %(fake)r, *argv], env=env)
+if "--resume" in argv and refresh_fault == "home":
+    previous = home.with_name("previous-claude-home")
+    home.rename(previous)
+    home.symlink_to(previous, target_is_directory=True)
 if argv[:2] == ["auth", "login"]:
     if env.get("WRAP_REMOVE_EXECUTABLE"):
         Path(sys.argv[0]).unlink()
@@ -148,7 +167,7 @@ class HomesRun(Run):
 def make(tmp_path, monkeypatch):
     built = []
 
-    def factory(root=CODEX, team=CLAUDE, v1=False):
+    def factory(root=CODEX, team=CLAUDE, v1=False, *, tmp_path=tmp_path):
         run = Run(tmp_path, monkeypatch) if v1 else HomesRun(tmp_path, monkeypatch, root, team)
         built.append(run)
         return run
@@ -1407,6 +1426,282 @@ def test_claude_pin_before_root_or_role(make, capsys, monkeypatch):
     assert (files(run.run), (run.run / "team-commands.jsonl").read_bytes(), run.claude_calls()) == before
     assert in_process(run, *role, capsys=capsys)[0] == 0
     assert not failures
+
+
+REFRESH_ENDPOINT = "pilot/lane/review"
+REFRESH_TURN = ("turn", REFRESH_ENDPOINT, "Check in.")
+
+
+@pytest.fixture
+def refresh_run(make):
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires descriptor-relative opens without symlink following")
+    run = make(CODEX, CLAUDE)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.config["preflight"] = {"recipes": [], "expect": {}}
+    run.save()
+    run.team("init")
+    run.team("login")
+    session = str(uuid.uuid4())
+    request = run.write("role.json", {"base": str(run.base_dir), "endpoint": REFRESH_ENDPOINT, "host": CLAUDE,
+                                      "session": session, "cwd": str(run.project)})
+    provision = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/hierarchy_provision.py"),
+                                "add-role", "--request", str(request)], env=run.env(), capture_output=True,
+                               text=True, timeout=60)
+    assert provision.returncode == 0, provision.stdout + provision.stderr
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(run.project))
+    transcript = run.claude_home / "projects" / slug / (session + ".jsonl")
+    transcript.parent.mkdir(parents=True)
+    transcript.touch()
+    return run
+
+
+def refresh_pin(run):
+    return state(run)["logins"][CLAUDE]["credentials_sha256"]
+
+
+def test_fix13_owned_claude_refresh_repins_but_external_change_refuses(refresh_run, make, tmp_path):
+    run = refresh_run
+    credentials = run.claude_home / ".credentials.json"
+    old = refresh_pin(run)
+    for _ in range(2):
+        assert run.team(*REFRESH_TURN, FAKE_CLAUDE_REFRESH="1")["exit_code"] == 0
+        assert refresh_pin(run) == sha(credentials) != old
+        old = refresh_pin(run)
+    assert sum(call["argv"] == ["auth", "status", "--json"] for call in run.claude_calls()) == 3
+    assert_no_secrets(run, old)
+    credentials.write_bytes(b"external change")
+    before = files(run.run), run.claude_calls()
+    assert run.team(*REFRESH_TURN, expect=2) == {"error": "the run's Claude login changed since `login`"}
+    assert (files(run.run), run.claude_calls()) == before
+
+    control_path = tmp_path / "control"
+    control_path.mkdir()
+    control = make(v1=True, tmp_path=control_path)
+    control.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    control.config["preflight"] = {"recipes": [], "expect": {}}
+    control.save()
+    control.ready("--no-loop")
+    (control.base_dir / "host-plan.json").unlink()
+    assert team_module().hierarchy_hosts.governing_plan(control.base_dir, control.mailbox().root, "pilot") is None
+    answer = control.team(*REFRESH_TURN, FAKE_CLAUDE_REFRESH="1", AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT="invalid")
+    assert answer["endpoint"] == REFRESH_ENDPOINT and answer["exit_code"] == 0
+    assert answer["items"][-1] == {"type": "agent_message", "text": "DONE"}
+    assert CLAUDE not in state(control).get("logins", {})
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("home", "the run's Claude home changed during its invocation"),
+    ("auth", "Claude refreshed credentials could not be validated"),
+    ("foreign_pin", "the run's Claude login changed during its invocation"),
+    ("changed-during-probe", "Claude refreshed credentials could not be validated"),
+    ("malformed", "Claude refreshed credentials could not be validated"),
+    ("deadline", "Claude refresh auth status timed out"),
+])
+def test_fix13_refresh_never_accepts_changed_home_untrusted_auth_or_foreign_pin(refresh_run, fault, expected):
+    run = refresh_run
+    if fault == "home":
+        link = run.tmp / "test-link"
+        symlink_or_skip(run.claude_home, link, target_is_directory=True)
+        link.unlink()
+    run.wrap_claude()
+    before = refresh_pin(run)
+    extra = {"FAKE_CLAUDE_REFRESH": "1", "WRAP_REFRESH_FAULT": fault}
+    if fault == "auth":
+        extra["FAKE_CLAUDE_STATUS_DIR"] = str(run.tmp / "foreign-home")
+    if fault == "deadline":
+        extra.update(WRAP_STATUS="timeout", AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT="0.1")
+    if fault in ("changed-during-probe", "malformed"):
+        extra["WRAP_STATUS"] = fault
+    assert run.team(*REFRESH_TURN, expect=3, **extra) == {"error": expected}
+    assert refresh_pin(run) == ("6" * 64 if fault == "foreign_pin" else before)
+    assert run.mailbox().wake_marker(REFRESH_ENDPOINT).exists()
+    assert sum("--resume" in call["argv"] for call in run.claude_calls()) == 1
+    if fault == "home":
+        run.claude_home.unlink()
+        run.claude_home.with_name("previous-claude-home").rename(run.claude_home)
+    assert "a wake is running" in run.team(*REFRESH_TURN, expect=2)["error"]
+    assert sum("--resume" in call["argv"] for call in run.claude_calls()) == 1
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_fix13b_refresh_auth_output_is_bounded_before_parsing(refresh_run, stream):
+    run = refresh_run
+    run.wrap_claude()
+    before = refresh_pin(run)
+    answer = run.team(*REFRESH_TURN, expect=3, FAKE_CLAUDE_REFRESH="1", WRAP_REFRESH_FAULT=stream,
+                      AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT="5")
+    assert answer == {"error": "Claude refresh auth status exceeds its byte budget"}
+    assert refresh_pin(run) == before
+    assert run.mailbox().wake_marker(REFRESH_ENDPOINT).exists()
+    assert sum("--resume" in call["argv"] for call in run.claude_calls()) == 1
+
+
+def test_incomplete_claude_refresh_leaves_the_previous_pin(refresh_run):
+    run = refresh_run
+    credentials = run.claude_home / ".credentials.json"
+    before = refresh_pin(run)
+    calls = run.claude_calls()
+    with subprocess.Popen([sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), *REFRESH_TURN],
+                          env=run.env(FAKE_CLAUDE_REFRESH="1", FAKE_CLAUDE_MODE="hang"),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as caller:
+        try:
+            deadline = time.monotonic() + 15
+            while sha(credentials) == before and caller.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert sha(credentials) != before
+            assert run.team("login", expect=2) == {"error": "another login is running for this run"}
+            os.killpg(caller.pid, signal.SIGKILL)
+            assert caller.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            if caller.returncode is None:
+                try:
+                    os.killpg(caller.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    assert refresh_pin(run) == before
+    assert run.mailbox().wake_marker(REFRESH_ENDPOINT).exists()
+    [call] = run.claude_calls()[len(calls):]
+    assert "--resume" in call["argv"]
+
+
+def drop_fixture_codex_auth(run):
+    """The sealed codex fake creates auth.json with O_CREAT|O_EXCL. A mixed plan runs that login before
+    `claude auth login`, so a later team login exits before the Claude child and never writes the login gate.
+    Drop only this fixture file. It is not the Claude credential pin."""
+    auth = run.codex_home / "auth.json"
+    if auth.is_symlink():
+        raise AssertionError("refusing to remove a symlinked codex auth.json")
+    if auth.is_file():
+        auth.unlink()
+
+
+def wait_for_gate(predicate, process=None, result=None):
+    deadline = time.monotonic() + 15
+    while not predicate():
+        if process is not None and process.poll() is not None:
+            result["stdout"], result["stderr"] = process.communicate(timeout=5)
+            result["code"] = process.returncode
+            raise AssertionError("the command exited %s before the gate: stdout=%r stderr=%r" % (
+                result["code"], result["stdout"][-1500:], result["stderr"][-1500:]))
+        assert time.monotonic() < deadline, "the fake did not reach the expected gate"
+        time.sleep(0.01)
+
+
+@contextmanager
+def gated_refresh_command(run, words, variable, *, new_session=False):
+    gate = run.tmp / variable
+    release = gate.with_suffix(".release")
+    result = {}
+    argv = [sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), *words]
+    with subprocess.Popen(argv, env=run.env(**{variable: str(gate)}), text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=new_session) as caller:
+        try:
+            wait_for_gate(gate.with_suffix(".ready").is_file, caller, result)
+            yield caller, release, result
+        finally:
+            release.touch()
+            if "code" not in result:
+                result["stdout"], result["stderr"] = caller.communicate(timeout=35)
+                result["code"] = caller.returncode
+
+
+def test_orphan_claude_login_cannot_supply_an_observed_turn_pin(refresh_run):
+    run = refresh_run
+    credentials = run.claude_home / ".credentials.json"
+    original = credentials.read_bytes()
+    drop_fixture_codex_auth(run)
+    with gated_refresh_command(run, ("login",), "FAKE_CLAUDE_LOGIN_GATE") as (caller, release, orphan):
+        assert run.team("login", expect=2) == {"error": "another login is running for this run"}
+        caller.kill()
+        assert caller.wait(timeout=5) == -signal.SIGKILL
+        drop_fixture_codex_auth(run)
+        retry = subprocess.run([sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), "login"],
+                               env=run.env(), capture_output=True, text=True, timeout=30)
+        answer = json.loads(retry.stdout.splitlines()[-1])
+        if retry.returncode == 0:
+            accepted = refresh_pin(run)
+            assert accepted == sha(credentials)
+            with gated_refresh_command(run, REFRESH_TURN, "FAKE_CLAUDE_TURN_GATE") as (turn, _, result):
+                assert turn.poll() is None
+                release.touch()
+                wait_for_gate(lambda: credentials.read_bytes() == original + b" ")
+            assert (result["code"], refresh_pin(run)) == (3, accepted), result
+            assert json.loads(result["stdout"].splitlines()[-1]) == {
+                "error": "Claude refreshed credentials could not be validated"}
+        else:
+            assert (retry.returncode, answer) == (2, {"error": "another login is running for this run"})
+            calls = run.claude_calls()
+            assert run.team(*REFRESH_TURN, expect=2) == {"error": "a login is in progress"}
+            assert run.claude_calls() == calls
+            assert credentials.read_bytes() == original and CLAUDE not in state(run).get("logins", {})
+    assert orphan["code"] == -signal.SIGKILL
+    assert "Login successful." in orphan["stdout"] and credentials.read_bytes() == original + b" "
+    assert run.team(*REFRESH_TURN, expect=2) == {"error": "Claude login must be recorded again with login"}
+    run.team("login")
+    before = refresh_pin(run)
+    assert run.team(*REFRESH_TURN, FAKE_CLAUDE_REFRESH="1")["exit_code"] == 0
+    assert refresh_pin(run) == sha(credentials) != before
+
+
+def pending_login_pid(run):
+    pids = [call["pid"] for call in run.claude_calls() if call["argv"][:2] == ["auth", "login"]]
+    assert pids, "the login child did not start"
+    return pids[-1]
+
+
+def test_parent_only_login_loss_cannot_replace_the_observed_pin(refresh_run):
+    """Kill only the login caller. Its child stays in that group and must not become the next pin."""
+    run = refresh_run
+    credentials = run.claude_home / ".credentials.json"
+    original = credentials.read_bytes()
+    drop_fixture_codex_auth(run)
+    with gated_refresh_command(run, ("login",), "FAKE_CLAUDE_LOGIN_GATE", new_session=True) as (caller, release, orphan):
+        group = os.getpgid(caller.pid)
+        child = pending_login_pid(run)
+        assert os.getpgid(child) == group
+        os.kill(caller.pid, signal.SIGKILL)
+        assert caller.wait(timeout=5) == -signal.SIGKILL
+        assert os.getpgid(child) == group, "the login child died with the caller"
+        drop_fixture_codex_auth(run)
+        retry = subprocess.run([sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), "login"],
+                               env=run.env(), capture_output=True, text=True, timeout=30)
+        if retry.returncode == 0:
+            accepted = refresh_pin(run)
+            with gated_refresh_command(run, REFRESH_TURN, "FAKE_CLAUDE_TURN_GATE") as (turn, _, result):
+                assert turn.poll() is None
+                release.touch()
+                wait_for_gate(lambda: credentials.read_bytes() == original + b" ")
+            answer = json.loads(result["stdout"].splitlines()[-1])
+            assert (result["code"], refresh_pin(run), answer.get("error")) == (
+                3, accepted, "Claude refreshed credentials could not be validated"), (
+                    result["code"], refresh_pin(run), accepted, sha(credentials), answer)
+            assert refresh_pin(run) != sha(credentials)
+        else:
+            answer = json.loads(retry.stdout.splitlines()[-1])
+            assert (retry.returncode, answer) == (2, {"error": "another login is running for this run"})
+            assert run.team(*REFRESH_TURN, expect=2) == {"error": "a login is in progress"}
+            assert credentials.read_bytes() == original and CLAUDE not in state(run).get("logins", {})
+    assert orphan["code"] == -signal.SIGKILL
+    if retry.returncode != 0:
+        assert "Login successful." in orphan["stdout"] and credentials.read_bytes() == original + b" "
+        assert run.team(*REFRESH_TURN, expect=2) == {"error": "Claude login must be recorded again with login"}
+        run.team("login")
+        before = refresh_pin(run)
+        assert run.team(*REFRESH_TURN, FAKE_CLAUDE_REFRESH="1")["exit_code"] == 0
+        assert refresh_pin(run) == sha(credentials) != before
+
+
+def test_claude_refresh_admission_refuses_without_descriptor_support(refresh_run, monkeypatch, capsys):
+    run = refresh_run
+    team_module()
+    cli_environment(run, FAKE_CLAUDE_REFRESH="1")
+    before = files(run.run), run.claude_calls()
+    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", False)
+    assert in_process(run, *REFRESH_TURN, capsys=capsys) == (
+        2, {"error": "secure Claude login checks are unavailable on this platform"})
+    assert (files(run.run), run.claude_calls()) == before
 
 
 def test_root_refuses_a_claude_root_without_writing_and_up_still_starts_a_codex_team(make):
