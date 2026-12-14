@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 import re
 import secrets
-from shlex import quote
 import time
 
 from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_paths, team_profile, team_writer_binding
@@ -505,23 +504,7 @@ def _capacity(index, lane, policy):
     return len(index["occupied"]) + (lane not in index["occupied"]) <= policy["writers_max"]
 
 
-def _claim_retry_action(row, lane, capabilities, branch, ttl_s):
-    """Render a complete command from bounded, validated claim arguments."""
-    fallback = _NEXT["lease_overlap_wait"]
-    if branch is not None and _shown(branch) != branch:
-        return fallback
-    command = f'aegis team queue claim {row["item"]["id"]} --expect {row["revision"]} --lane {lane}'
-    command += "".join(" --capability " + quote(capability) for capability in capabilities)
-    if branch is not None:
-        flag = " --branch=" if branch.startswith("-") else " --branch "
-        command += flag + quote(branch)
-    command += " --ttl " + quote(str(ttl_s))
-    # A projection that changes any byte could change shell or CLI parsing.
-    clean = primitives.sanitize_display(command, max_len=None)
-    return command if clean == command and redact_command_secrets(clean) == command else fallback
-
-
-def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch, ttl_s):
+def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, *, lane, capabilities, branch):
     """Validate the locked claim and return the branch and policy snapshots for publication."""
     _require(row["state"] != "done", "item_done")
     _require(not _live(row, now), "already_claimed")
@@ -546,8 +529,7 @@ def _check_claim(root, state, row, lanes, found, now, queue_paths, comparisons, 
         blockers.append(_block("coordinator", "Ask the coordinator to configure the requested lane in .aegis/team.json."))
     if overlaps:
         if not blockers and all(block.get("expires_at", now) > now for block in overlaps):
-            action = _claim_retry_action(row, lane, capabilities, branch, ttl_s)
-            raise QueueRefusal("lease_overlap_wait", blockers=overlaps, next_action=action,
+            raise QueueRefusal("lease_overlap_wait", blockers=overlaps,
                                wait_until=min(block["expires_at"] for block in overlaps))
         raise QueueRefusal("lease_overlap_hold", blockers=blockers + overlaps)
     if blockers:
@@ -664,7 +646,8 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
         _require(row["revision"] == expect, "stale_revision")
     previous = dict(row) if row is not None else None
     if verb == "claim":
-        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons, capabilities=capabilities, **arguments)
+        tip, policy = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons,
+                                   lane=arguments["lane"], capabilities=capabilities, branch=arguments["branch"])
     row = _change(state, verb, moment, row, **arguments)
     if verb == "claim":
         _publish_claim(root, state, original, previous, lanes, found, policy, arguments["branch"], tip)
@@ -886,8 +869,6 @@ def _project(payload, error=None):
             payload["blockers"] = error.blockers
         if isinstance(error, QueueRefusal) and error.wait_until is not None:
             payload.update(status="wait", wait_until=error.wait_until)
-            # The bounded retry action has been screened as a whole command.
-            return {**_shown(payload, {}), "next_action": error.next_action}
         elif error.reason == "lease_overlap_hold":
             payload["status"] = "hold"
     elif isinstance(error, storage.LockTimeoutError) or (

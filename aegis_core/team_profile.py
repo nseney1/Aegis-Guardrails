@@ -227,7 +227,7 @@ JSON_SCHEMA = {
     }),
 }
 
-
+_RESOLVED_SCHEMA = {**JSON_SCHEMA, "error_path": "", "node_budget": 4 * MAX_NODES}
 _LAYER_FILES = {"repo": "/".join(REPO_PATH), "user": "~/" + "/".join(USER_PATH), "flags": "<command-line>"}
 _USER_SETTINGS = {**JSON_SCHEMA["properties"]["model_settings"], "properties": {
     **JSON_SCHEMA["properties"]["model_settings"]["properties"],
@@ -470,17 +470,9 @@ def _review_routes(profile, families):
                 refuse(rule, route, entry, allowed, cross)
 
 
-def _complete(profile, *, registry_fields=None):
+def _complete(profile):
     settings = profile["model_settings"]
     hosts, roles = settings["hosts"], settings["roles"]
-    if len(hosts) > MAX_HOSTS:
-        raise ProfileError("profile host limit exceeded", path="model_settings.hosts")
-    try:
-        team_profile_schema.validate_input(
-            profile, {**JSON_SCHEMA, "error_path": "", "node_budget": 4 * MAX_NODES},
-            "", "repo", resolved=True, landing=True, registry_fields=registry_fields)
-    except team_supervisor.SupervisorError as error:
-        raise ProfileError(str(error), path=error.path) from None  # resolve() attributes the layer
     _reject_terminal_hosts(hosts, ProfileError, "model_settings.hosts")
     for name in sorted(hosts):
         host = hosts[name]
@@ -716,6 +708,12 @@ def _resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
         raise _context(ProfileError("governance floor: signatures required for main"), "repo")
     if result["run_config"]["autopilot"]["rulings"] != "owner":
         raise _context(ProfileError("governance floor: rulings remain with owner"), "repo")
+    if len(result["model_settings"]["hosts"]) > MAX_HOSTS:
+        raise ProfileError("profile host limit exceeded", path="model_settings.hosts")
+    try:
+        team_profile_schema.validate_input(result, _RESOLVED_SCHEMA, resolved=True, landing=True)
+    except team_supervisor.SupervisorError as error:
+        raise ProfileError(str(error), path=error.path) from None  # resolve() attributes the layer
     _complete(result)
     try:
         supervisor, supervisor_origins = team_supervisor.assemble(fragments.get("user", {}), fragments.get("repo", {}))
@@ -944,12 +942,12 @@ def validate_resolved(resolved, root=None):
 def _validate_resolved(resolved, root=None, *, registry_fields=None):
     file = str(_repository_root(root).joinpath(*REPO_PATH)) if root is not None else None
     def complete(body):
-        _complete(body, registry_fields=registry_fields)
+        _complete(body)
         team_supervisor.require_resolved(body["supervisor"])
 
     try:
         envelope = {"validation_order": ("profile", "values", "write_scope", "repository_profile_exists"), **_object({
-            "profile": {**JSON_SCHEMA, "error_path": "", "node_budget": 4 * MAX_NODES, "after": complete},
+            "profile": {**_RESOLVED_SCHEMA, "landing_refusal": ProfileError, "after": complete},
             "values": {"type": "provenance", "schema": JSON_SCHEMA, "user_schema": USER_JSON_SCHEMA},
             "write_scope": _array(_TEXT), "repository_profile_exists": _BOOL,
         })}

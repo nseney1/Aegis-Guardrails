@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -19,9 +20,11 @@ import stat
 import subprocess
 import sys
 import types
+import uuid
 
 import pytest
 
+from tests.conftest import symlink_or_skip
 from tests.integration.hierarchy_fake_claude import BILLING, HERE as FAKE_CLAUDE, install, require_fake
 from tests.integration.test_hierarchy_mailbox import ROOT
 from tests.integration.test_hierarchy_team import ROLE_ORDER, TEAM, Run, in_process, sha
@@ -1302,6 +1305,109 @@ def test_child_processes_and_the_loop_get_the_runs_claude_home(make):
 
 
 # -- root and up ----------------------------------------------------------------------------------------------------------
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
+                    reason="requires descriptor-relative opens without symlink following")
+def test_claude_pin_before_root_or_role(make, capsys, monkeypatch):
+    import fcntl
+
+    run = make(CLAUDE, CLAUDE)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.config["preflight"] = {"recipes": [], "expect": {}}
+    run.save()
+    run.team("init")
+    run.team("login")
+    endpoint, session = "pilot/lane/review", str(uuid.uuid4())
+    request = run.write("role.json", {"base": str(run.base_dir), "endpoint": endpoint, "host": CLAUDE,
+                                      "session": session, "cwd": str(run.project)})
+    provision = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/hierarchy_provision.py"),
+                                "add-role", "--request", str(request)], env=run.env(), capture_output=True,
+                               text=True, timeout=60)
+    assert provision.returncode == 0, provision.stdout + provision.stderr
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(run.project))
+    transcript = run.claude_home / "projects" / slug / (session + ".jsonl")
+    transcript.parent.mkdir(parents=True)
+    transcript.touch()
+    cli_environment(run)
+
+    root = ("root", "--session", str(uuid.uuid4()))
+    role = ("turn", endpoint, "Check in.")
+    credentials = run.claude_home / ".credentials.json"
+    original = credentials.read_bytes()
+    failures = []
+
+    def refusal(case, expected, *, reason=None):
+        marker = run.mailbox().wake_marker(endpoint)
+        log = run.run / "team-commands.jsonl"
+        before = files(run.run), log.read_bytes(), run.claude_calls()
+        for words in (root, role):
+            code, answer = in_process(run, *words, capsys=capsys)
+            after = files(run.run), log.read_bytes(), run.claude_calls()
+            if (code != 2 or expected not in answer.get("error", "") or marker.exists() or before != after or
+                    (reason is not None and answer.get("custody_problem", {}).get("reason") != reason)):
+                failures.append((case, words[0], code, answer.get("error"), before == after, marker.exists()))
+
+    assert in_process(run, *role, capsys=capsys)[0] == 0
+    assert in_process(run, *root, capsys=capsys) == (
+        2, {"error": "this team command binds a claude-code ROOT from T2(a) PR 6"})
+    credentials.write_bytes(b"changed login")
+    refusal("changed", "the run's Claude login changed since `login`")
+    credentials.write_bytes(original + b" " * (1 << 20))
+    refusal("oversized", "byte budget", reason="byte budget")
+    credentials.write_bytes(original)
+
+    link = run.claude_home / "linked-history"
+    symlink_or_skip(run.project, link, target_is_directory=True)
+    refusal("linked history", "claude_home contains a symlink")
+    link.unlink()
+    alternate = run.tmp / "alternate-credentials"
+    credentials.rename(alternate)
+    symlink_or_skip(alternate, credentials)
+    refusal("linked credential", "symlink")
+    credentials.unlink()
+    os.link(alternate, credentials)
+    refusal("hard-linked credential", "hard link")
+    alternate.unlink()
+
+    # The same bytes in another directory do not carry the recorded home identity.
+    previous = run.tmp / "previous-claude-home"
+    run.claude_home.rename(previous)
+    shutil.copytree(previous, run.claude_home)
+    refusal("replaced home", "Claude home changed since `login`")
+    run.claude_home.rename(run.tmp / "replacement")
+    previous.rename(run.claude_home)
+
+    with (run.run / ".login.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refusal("concurrent login", "a login is in progress")
+
+    team_module()
+    import hierarchy_claude_pin
+
+    supported = hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED
+    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", False)
+    refusal("unsupported", "secure Claude login checks are unavailable on this platform")
+    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", supported)
+
+    check_tree = hierarchy_claude_pin.ClaudeLoginPin.check_claude_tree
+
+    def replace_home_after_scan(pin, directory, remaining, depth=0):
+        left = check_tree(pin, directory, remaining, depth)
+        if depth == 0:
+            run.claude_home.rename(previous)
+            symlink_or_skip(previous, run.claude_home, target_is_directory=True)
+        return left
+
+    before = files(run.run), (run.run / "team-commands.jsonl").read_bytes(), run.claude_calls()
+    monkeypatch.setattr("hierarchy_claude_pin.ClaudeLoginPin.check_claude_tree", replace_home_after_scan)
+    assert in_process(run, *role, capsys=capsys) == (2, {"error": "Claude credentials changed or are unavailable"})
+    monkeypatch.setattr("hierarchy_claude_pin.ClaudeLoginPin.check_claude_tree", check_tree)
+    run.claude_home.unlink()
+    previous.rename(run.claude_home)
+    assert (files(run.run), (run.run / "team-commands.jsonl").read_bytes(), run.claude_calls()) == before
+    assert in_process(run, *role, capsys=capsys)[0] == 0
+    assert not failures
+
 
 def test_root_refuses_a_claude_root_without_writing_and_up_still_starts_a_codex_team(make):
     run = make(CLAUDE, CODEX)
