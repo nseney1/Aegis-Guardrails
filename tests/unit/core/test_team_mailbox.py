@@ -36,6 +36,7 @@ from aegis_core import team_host_plan as host_plan_module
 from aegis_core import team_host_registry as host_registry_module
 from aegis_core.team_mailbox_primitives import BusyError, MailboxRefusal, RoleTables
 from aegis_core.workspace.layout import UserLayout
+from tests.helpers_owner_plane import owner_plane
 from tools import hierarchy_mailbox as legacy
 
 
@@ -48,24 +49,27 @@ ROLES = RoleTables(writes={"owner": frozenset({"bind", "publish", "acknowledge_h
 HOSTS = {"test-host": SimpleNamespace()}
 
 
-@pytest.fixture(autouse=True)
-def owner_plane(tmp_path_factory, monkeypatch):
-    layout = UserLayout(tmp_path_factory.mktemp("mailbox-owner"))
-    layout.aegis_dir.mkdir(mode=0o700)
+def test_owner_plane_uses_shared_fixture():
+    from tests import helpers_owner_plane
 
-    class IsolatedLayout(UserLayout):
-        def __init__(self, home):
-            assert Path(home) == layout.home, "test attempted to reach a real account home"
-            super().__init__(home)
+    assert owner_plane is helpers_owner_plane.owner_plane
 
-        @classmethod
-        def current(cls):
-            return layout
 
-    monkeypatch.setattr(store_module, "UserLayout", IsolatedLayout)
-    monkeypatch.setattr(store_module, "pwd", SimpleNamespace(
-        getpwuid=lambda uid: SimpleNamespace(pw_dir=str(layout.home))))
-    return layout.aegis_dir
+def test_owner_plane_rejects_other_home_under_optimization(tmp_path, request):
+    if not sys.flags.optimize:
+        code = "import sys, pytest; sys.exit(pytest.main(sys.argv[1:]))"
+        run = subprocess.run(
+            [sys.executable, "-O", "-B", "-c", code, "-q", "-n", "0", "-p", "no:cacheprovider",
+             "--basetemp", str(tmp_path / "optimized"), request.node.nodeid],
+            cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=60,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        return
+
+    isolated = store_module.UserLayout.current()
+    assert store_module.UserLayout(isolated.home).home == isolated.home
+    with pytest.raises(AssertionError, match="^test attempted to reach a real account home$"):
+        store_module.UserLayout(isolated.home / "other-home")
 
 
 def make_store(tmp_path, name="mail"):

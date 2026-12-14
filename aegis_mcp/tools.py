@@ -46,6 +46,7 @@ def _handle_team_config(args: dict) -> dict:
     from aegis_core import team_profile
     from aegis_core.config import env_workspace
     from aegis_core.team_profile import display_profile
+    from aegis_core.team_profile_schema import landing_key_advice
     from aegis_core.workspace.base import Workspace
     from aegis_core.workspace.binding import resolve_cli_root
 
@@ -74,6 +75,7 @@ def _handle_team_config(args: dict) -> dict:
     except team_profile.ProfileError as exc:
         payload.update(status="refused", reason=str(exc), layer=exc.layer, file=exc.file,
                        next_action="Correct the indicated file or command-line layer, then retry. Run aegis team config presets --json for preset and host choices; repository policy changes need aegis approve before merge.")
+        payload.update(landing_key_advice(str(exc), exc.path, team_profile.JSON_SCHEMA))
     except (OSError, ValueError, RuntimeError):
         payload.update(status="refused", reason="profile operation unavailable", layer="filesystem",
                        file=str(root.joinpath(*team_profile.REPO_PATH)),
