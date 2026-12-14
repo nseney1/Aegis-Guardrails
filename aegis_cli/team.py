@@ -474,6 +474,7 @@ _HANDLERS: Dict[str, Callable[[argparse.Namespace, Path, int], Any]] = {
 def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
     """Configuration has its own envelope; lease payloads remain unchanged."""
     from aegis_core import team_profile
+    from aegis_core.team_profile_schema import landing_key_advice
 
     noun = args.team_action
     verb = getattr(args, "config_action", None) if noun == "config" else getattr(args, "hosts_action", None)
@@ -530,6 +531,8 @@ def _profile_command(args: argparse.Namespace, root: Path, now: int) -> int:
     except team_profile.ProfileError as exc:
         payload.update(status="refused", reason=str(exc), layer=exc.layer, file=exc.file,
                        next_action="Correct the indicated file or command-line layer, then retry. Run aegis team config presets --json for preset and host choices; repository policy changes need aegis approve before merge.")
+        if noun == "config" and verb == "show":
+            payload.update(landing_key_advice(str(exc), exc.path, team_profile.JSON_SCHEMA))
         code = exc.exit_code
     except (OSError, ValueError, RuntimeError):
         payload.update(status="refused", reason="profile operation unavailable", layer="filesystem",
