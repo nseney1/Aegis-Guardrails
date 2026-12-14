@@ -57,23 +57,24 @@ def _landing_path(value, kind):
         return False
 
 
-def _check_landing_field(value, spec, path, layer):
+def _check_landing_field(value, spec, path, layer, refusal):
     if ("landing_path" in spec and not _landing_path(value, spec["landing_path"])
             or spec.get("landing_line") and not _landing_line(value)):
-        raise SupervisorError("invalid value: " + path, layer=layer, path=path)
+        raise refusal("invalid value: " + path, layer=layer, path=path)
 
 
 def _finish_landing(value, spec, path, layer, records, registry_fields):
+    refusal = spec.get("landing_refusal", SupervisorError)
     # A copied value can start at a field of a landing record.
-    _check_landing_field(value, spec, path, layer)
+    _check_landing_field(value, spec, path, layer, refusal)
     # Stable order puts registry rows first and retains array and sorted map order.
     for record, record_spec, at in sorted(records, key=lambda entry: entry[1]["landing_order"]):
         # Landing records declare required fields in semantic refusal order.
         for name, field in record_spec["properties"].items():
             field_at = at + "." + name
             if name not in record:
-                raise SupervisorError("invalid value: " + field_at, layer=layer, path=field_at)
-            _check_landing_field(record[name], field, field_at, layer)
+                raise refusal("invalid value: " + field_at, layer=layer, path=field_at)
+            _check_landing_field(record[name], field, field_at, layer, refusal)
             if registry_fields is not None and "registry_display" in field:
                 registry_fields.setdefault(id(record), {})[name] = field["registry_display"]
 
@@ -226,11 +227,13 @@ def _display_input(value, profile_keys):
     return shown, snapshot
 
 
-def _after_input(item, spec, path, landing_records):
+def _after_input(item, spec, path, layer, records, registry_fields):
+    if records is not None and "landing_order" in spec:
+        records.append((item, spec, path))
+    if "landing_refusal" in spec:
+        _finish_landing(item, spec, path, layer, records, registry_fields)
     if "after" in spec:
         spec["after"](item)
-    if landing_records is not None and "landing_order" in spec:
-        landing_records.append((item, spec, path))
 
 
 def _object_keys(item, spec, at, expected, refuse):
@@ -251,6 +254,7 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
     Required leaves use a trusted template; partial inputs omit it. Limits precede walks and allocation.
     Roots return a native Path; display returns a native copy. validation_order sets field priorities;
     remaining fields use identifier order, and error_path marks an embedded schema root.
+    An embedded schema with landing_refusal collects and checks its records before its after callback.
     """
     from aegis_core.team_profile_display import reject_terminal_hosts
     budget = [4096]
@@ -259,7 +263,7 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
     def refuse(reason, at):
         raise SupervisorError(reason, layer=layer, path=at)
 
-    def check(item, spec, at, template, depth, remaining):
+    def check(item, spec, at, template, depth, remaining, records):
         if "error_path" in spec:
             remaining, depth = [spec.get("node_budget", 4096)], 0
         at = spec.get("error_path", at)
@@ -294,6 +298,7 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
         if type(item) in (int, float):
             if not spec.get("minimum", 0) <= item <= spec.get("maximum", 1000000):
                 refuse("value out of range: " + at, at)
+        records = [] if "landing_refusal" in spec else records
         if actual == "object":
             expected = template if type(template) is dict else {}
             keys = _object_keys(item, spec, at, expected, refuse)
@@ -322,18 +327,18 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
                     refuse(spec.get("unknown_key_refusal", "unknown key: " + child_at), child_at)
                 child_at = at + "." + key if at else key
                 child_template = template.get(key) if type(template) is dict else None
-                check(child, child_spec, child_at, child_template, depth + 1, remaining)
+                check(child, child_spec, child_at, child_template, depth + 1, remaining, records)
         elif actual == "array":
             if len(item) > spec["maxItems"]:
                 refuse("profile array size limit exceeded: " + at, at)
             for index, child in enumerate(item):
-                check(child, spec["items"], at + "." + str(index), None, depth + 1, remaining)
+                check(child, spec["items"], at + "." + str(index), None, depth + 1, remaining, records)
             if at == "supervisor.pauses" and len(set(item)) != len(item):
                 refuse("invalid value: supervisor.pauses", at)
-        _after_input(item, spec, at, landing_records)
+        _after_input(item, spec, at, layer, records, registry_fields)
 
     try:
-        result = check(value, schema, path, required, 0, budget)
+        result = check(value, schema, path, required, 0, budget, landing_records)
         if landing_records is not None:
             _finish_landing(value, schema, path, layer, landing_records, registry_fields)
         return result
