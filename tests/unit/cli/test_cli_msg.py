@@ -20,6 +20,7 @@ from conftest import symlink_or_skip
 from aegis_cli.cli import main
 from aegis_core import message_codec as codec
 from aegis_core import message_codec_store
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
 from tests.unit.core.test_message_codec import (make_store, stored_log, _counting, _CANONICAL, _ISOLATE,
                                                 _LOOKUP, _PARSE, _STORE_READ, _STORE_VERIFIED)
 
@@ -284,9 +285,16 @@ def test_msg_usage_errors_are_fixed_json(argv, capsys):
     (["--bogus", "SECRETVAL", "--", "msg"], "SECRETVAL"),
 ])
 def test_round6_msg_argv_errors_never_echo_values(argv, secret, capsys):
-    assert main(argv) == 2
-    output = capsys.readouterr()
-    assert_error(output, "E_FORMAT", "arguments")
+    if argv[0] in {"--store", "--bogus", "--json=sk-private-HOSTILE_MARKER"}:
+        with pytest.raises(SystemExit) as caught:
+            main(argv)
+        assert caught.value.code == 2
+        output = capsys.readouterr()
+        assert output == ("", ROOT_REFUSAL)
+    else:
+        assert main(argv) == 2
+        output = capsys.readouterr()
+        assert_error(output, "E_FORMAT", "arguments")
     assert secret not in output.out and secret not in output.err
 
 
@@ -312,7 +320,10 @@ def test_round6_non_msg_errors_keep_argparse(argv, echoed, capsys):
     assert caught.value.code == 2
     output = capsys.readouterr()
     assert output.out == ""
-    assert "usage: aegis" in output.err and echoed in output.err
+    if argv[0] == "--bogus":
+        assert output.err == ROOT_REFUSAL
+    else:
+        assert "usage: aegis" in output.err and echoed in output.err
 
 
 def test_round6_successful_non_msg_parse_with_msg_value_is_unchanged(capsys):
@@ -1075,8 +1086,10 @@ def test_installed_entrypoint_write_read_verify(workspace, encoding):
     ["--work", "target", "--json=sk-private-HOSTILE_MARKER"],
 ])
 def test_malformed_global_options_do_not_echo_values(flags, capsys):
-    assert main([*flags, "msg", "verify", "a" * 64]) == 2
-    assert_error(capsys.readouterr(), "E_FORMAT", "arguments")
+    with pytest.raises(SystemExit) as caught:
+        main([*flags, "msg", "verify", "a" * 64])
+    assert caught.value.code == 2
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
 
 @pytest.mark.parametrize("argv", [
@@ -1201,10 +1214,16 @@ def test_argon_unavailable_stdin_is_fixed_json(case, store, workspace, monkeypat
 @pytest.mark.usefixtures("store")
 def test_argon_removed_name_as_workspace_is_not_a_command(malformed_global, workspace, capsys):
     (workspace / "verify" / ".aegis").mkdir(parents=True)
-    flags = ["--json=sk-private-HOSTILE_MARKER"] if malformed_global else []
-    assert main(["--work", "verify", *flags, "msg", "read", "a" * 64]) == 2
-    assert_error(capsys.readouterr(), "E_FORMAT" if malformed_global else "E_REF",
-                 "arguments" if malformed_global else "resolution")
+    argv = ["--work", "verify", "msg", "read", "a" * 64]
+    if malformed_global:
+        argv.insert(2, "--json=sk-private-HOSTILE_MARKER")
+        with pytest.raises(SystemExit) as caught:
+            main(argv)
+        assert caught.value.code == 2
+        assert capsys.readouterr() == ("", ROOT_REFUSAL)
+    else:
+        assert main(argv) == 2
+        assert_error(capsys.readouterr(), "E_REF", "resolution")
     assert not (workspace / "verify" / ".aegis" / "state").exists()
 
 

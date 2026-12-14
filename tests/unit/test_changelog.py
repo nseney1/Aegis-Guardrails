@@ -85,7 +85,10 @@ def test_each_removed_flag_in_the_entry_exits_2(argv, written, pointer, tmp_path
     rc, err = _run(argv, capsys)
     assert rc == 2
     lines = err.strip().splitlines()
-    if pointer:
+    if argv[0].startswith("-"):
+        assert "was removed in v4" not in err
+        assert err == "aegis: error: invalid root option (next action: aegis --help)\n"
+    elif pointer:
         assert len(lines) == 1 and " was removed in v4: " in lines[0], err
     else:
         assert "was removed in v4" not in err

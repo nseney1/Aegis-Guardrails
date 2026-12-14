@@ -1,7 +1,9 @@
 """Public tree and insight identity APIs retain Git record path spellings."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -12,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import gitops_fds, gitsafe, gitsafe_run, pathlookup_fence, storage_confined, treeid
+from aegis_core import git_path_codec, gitops_fds, gitsafe, gitsafe_run, pathlookup_fence, storage_confined, treeid
 from aegis_core.insights import keys
 from aegis_core.workspace import hooks
+from tests.conftest import symlink_or_skip
 from tests.helpers_reviewed_sources import git as census_git
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -162,6 +165,617 @@ def test_bad_record_refuses_with_fixed_error_and_recovers(tmp_path, monkeypatch,
         _observe(api, root, admin, common, expected)
 
 
+def _marker_read_requests(*sizes):
+    sentinel = git_path_codec.MAX_PATH_BYTES + 1
+    requests = []
+    for size in sizes:
+        requests.append(sentinel)
+        if 0 < size < sentinel:
+            requests.append(sentinel - size)
+    return requests
+
+
+def _record_marker_reads(monkeypatch):
+    requests = []
+
+    def read(fd, amount):
+        requests.append(amount)
+        return os.read(fd, amount)
+
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "read": read}))
+    return requests
+
+
+@pytest.fixture(scope="module")
+def marker_open_guard():
+    protected = ContextVar("protected_git_marker_paths", default=None)
+    fence_calls = {pathlookup_fence.open_leaf.__code__, pathlookup_fence.open_directory.__code__}
+
+    def spellings(path):
+        return {os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.realpath(path))}
+
+    def audit(event, args):
+        watching = protected.get()
+        if watching is None or event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
+            return
+        paths, names = watching
+        name = os.fsdecode(os.fspath(args[0]))
+        if os.path.isabs(name):
+            matches = bool(spellings(name) & paths)
+        else:
+            # The audit event does not identify the directory descriptor.
+            matches = os.path.normcase(os.path.basename(name)) in names
+        if not matches:
+            return
+        caller = sys._getframe(1)
+        if caller.f_code in fence_calls and caller.f_back.f_globals is vars(git_path_codec):
+            return
+        raise AssertionError("direct Git marker open bypassed the bounded reader")
+
+    sys.addaudithook(audit)
+
+    @contextmanager
+    def guard(*paths):
+        full_paths = set().union(*(spellings(os.fspath(path)) for path in paths))
+        names = {os.path.normcase(os.path.basename(path)) for path in full_paths}
+        token = protected.set((full_paths, names))
+        try:
+            yield
+        finally:
+            protected.reset(token)
+
+    return guard
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("kind", ["gitfile", "commondir", "aliased-commondir", "backlink"])
+@pytest.mark.parametrize("form", ["pathlib", "os-open", "file-io", "str", "bytes"])
+def test_marker_reread_outside_bounded_reader_fails_guard(tmp_path, monkeypatch, marker_open_guard, api, kind, form):
+    if kind == "backlink":
+        root, admin, common, expected = _linked_worktree(tmp_path.resolve())
+        selected = admin / "gitdir"
+    else:
+        record = "gitdir" if kind == "gitfile" else "commondir"
+        root, admin, common, selected, _, expected = _layout(tmp_path.resolve(), record)
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    target = selected
+    if kind == "aliased-commondir":
+        target = selected.with_name("record")
+        selected.rename(target)
+        symlink_or_skip(target.name, selected)
+    decode = git_path_codec.path_text
+    protected = (root / ".git", selected, target, admin / "commondir")
+    with marker_open_guard(*protected):
+        _observe(api, root, admin, common, expected)
+
+    def reread(raw, *, gitfile=False, record=False):
+        if gitfile == (kind == "gitfile"):
+            if form == "pathlib":
+                target.read_bytes()
+            elif form == "os-open":
+                os.close(os.open(target, os.O_RDONLY))
+            elif form == "file-io":
+                with io.FileIO(target):
+                    pass
+            else:
+                name = os.fsencode(target) if form == "bytes" else str(target)
+                with open(name, "rb"):
+                    pass
+        return decode(raw, gitfile=gitfile, record=record)
+
+    monkeypatch.setattr(git_path_codec, "path_text", reread)
+    with marker_open_guard(*protected), pytest.raises(AssertionError, match="direct Git marker open"):
+        _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("shape", ["regular", "one-hop", "two-hops", "linked-target-directory",
+                                    "linked-admin-directory", "linked-gitfile"])
+def test_chained_commondir_alias_matches_tip_at_limit_over_limit_and_after_repair(
+        tmp_path, monkeypatch, marker_open_guard, api, shape):
+    record = "gitdir" if shape == "linked-gitfile" else "commondir"
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), record)
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    target = selected
+    if shape in {"one-hop", "two-hops", "linked-target-directory", "linked-gitfile"}:
+        target = tmp_path / "record" if record == "gitdir" else admin / "record"
+        selected.rename(target)
+        if shape == "two-hops":
+            middle = admin / "middle"
+            symlink_or_skip(target.name, middle)
+            symlink_or_skip(middle.name, selected)
+        elif shape == "linked-target-directory":
+            symlink_or_skip(admin, admin / "redirect", target_is_directory=True)
+            symlink_or_skip(Path("redirect") / target.name, selected)
+        else:
+            symlink_or_skip(target, selected)
+    elif shape == "linked-admin-directory":
+        symlink_or_skip(admin, admin / "redirect", target_is_directory=True)
+        (root / ".git").write_bytes(b"gitdir: admin/redirect\n")
+
+    limit = git_path_codec.MAX_PATH_BYTES
+    exact = good.ljust(limit, b"\n")
+    gitfile = root / ".git"
+    prefix = [gitfile.stat().st_size] if record == "commondir" else []
+    requests = _record_marker_reads(monkeypatch)
+    target.write_bytes(exact)
+    with marker_open_guard(gitfile, selected, target, admin / "middle"):
+        _observe(api, root, admin, common, expected)
+    assert requests == _marker_read_requests(*prefix, limit)
+    requests.clear()
+    target.write_bytes(exact + b"\n")
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with marker_open_guard(gitfile, selected, target, admin / "middle"), pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_limit", "Git path output exceeds its byte limit.")
+    assert requests == _marker_read_requests(*prefix, limit + 1)
+    requests.clear()
+    target.write_bytes(good)
+    with marker_open_guard(gitfile, selected, target, admin / "middle"):
+        _observe(api, root, admin, common, expected)
+    assert requests == _marker_read_requests(*prefix, len(good))
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("bad", ["hop-bound", "loop"])
+def test_alias_chain_over_hop_bound_or_loop_refuses(tmp_path, monkeypatch, api, bad):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    target = selected.with_name("record")
+    selected.rename(target)
+    if bad == "loop":
+        middle = admin / "middle"
+        symlink_or_skip(selected.name, middle)
+        symlink_or_skip(middle.name, selected)
+    else:
+        next_name = target.name
+        for number in range(1, git_path_codec.MAX_MARKER_LINK_HOPS + 1):
+            link = admin / f"hop-{number}"
+            symlink_or_skip(next_name, link)
+            next_name = link.name
+            if number == git_path_codec.MAX_MARKER_LINK_HOPS - 1:
+                symlink_or_skip(next_name, selected)
+                _observe(api, root, admin, common, expected)
+                selected.unlink()
+        symlink_or_skip(next_name, selected)
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    selected.unlink()
+    target.rename(selected)
+    assert selected.read_bytes() == good
+    _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_aliased_commondir_obeys_the_limit_and_recovers(tmp_path, monkeypatch, marker_open_guard, api, absolute):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    target = selected.with_name("shared-marker")
+    selected.rename(target)
+    symlink_or_skip(target if absolute else target.name, selected)
+    limit = git_path_codec.MAX_PATH_BYTES
+    exact = good.ljust(limit, b"\n")
+    gitfile_size = (root / ".git").stat().st_size
+    requests = _record_marker_reads(monkeypatch)
+    target.write_bytes(exact + b"\n")
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with marker_open_guard(root / ".git", selected, target), pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_limit", "Git path output exceeds its byte limit.")
+    assert requests == _marker_read_requests(gitfile_size, limit + 1)
+    requests.clear()
+    target.write_bytes(exact)
+    with marker_open_guard(root / ".git", selected, target):
+        _observe(api, root, admin, common, expected)
+    assert requests == _marker_read_requests(gitfile_size, limit)
+    requests.clear()
+    target.write_bytes(good)
+    with marker_open_guard(root / ".git", selected, target):
+        _observe(api, root, admin, common, expected)
+    assert requests == _marker_read_requests(gitfile_size, len(good))
+
+
+def test_tree_follows_stable_commondir_redirect_and_recovers(tmp_path, monkeypatch):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    saved = selected.with_name("saved-marker")
+    selected.rename(saved)
+    redirect = admin / "redirect"
+    symlink_or_skip(admin, redirect, target_is_directory=True)
+    symlink_or_skip(redirect / saved.name, selected)
+    _observe("treeid", root, admin, common, expected)
+    selected.unlink()
+    saved.rename(selected)
+    assert selected.read_bytes() == good
+    _observe("treeid", root, admin, common, expected)
+
+
+@pytest.mark.skipif(os.name != "posix" or not git_path_codec.descriptor_supported(),
+                    reason="injects a link replacement during a POSIX descriptor read")
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+def test_commondir_alias_replacement_during_read(tmp_path, monkeypatch, api):
+    root, admin, common, selected, _, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    target = selected.with_name("shared-marker")
+    selected.rename(target)
+    middle = admin / "middle"
+    symlink_or_skip(target.name, middle)
+    symlink_or_skip(middle.name, selected)
+    alternate = selected.with_name("alternate-marker")
+    alternate.write_bytes(b"alternate\0record\n")
+    target_inode = target.stat().st_ino
+    replacements = []
+
+    def read(fd, amount):
+        if not replacements and os.fstat(fd).st_ino == target_inode:
+            middle.unlink()
+            symlink_or_skip(alternate.name, middle)
+            replacements.append(fd)
+        return os.read(fd, amount)
+
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "read": read}))
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    assert len(replacements) == 1
+    with pytest.raises(OSError):
+        os.fstat(replacements[0])
+    middle.unlink()
+    symlink_or_skip(target.name, middle)
+    _observe(api, root, admin, common, expected)
+
+
+def test_tree_checks_marker_ancestors_before_processing_parent_components(tmp_path, monkeypatch):
+    root, admin, common, _, _, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    (root / "alternate").mkdir()
+    symlink_or_skip("redirect", root / "redirect", target_is_directory=True)
+    marker = root / ".git"
+    good = marker.read_bytes()
+    marker.write_bytes(b"gitdir: redirect/../admin\n")
+    with pytest.raises(treeid.TreeError) as caught:
+        with treeid.bind(root):
+            pytest.fail("accepted a symlink component before the parent step")
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    marker.write_bytes(good)
+    (root / "redirect").unlink()
+    _observe("treeid", root, admin, common, expected)
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("size", ["exact", "over", "valid"])
+def test_missing_gitdir_component_before_parent_step_refuses(tmp_path, monkeypatch, api, size):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    gitfile = root / ".git"
+    original = gitfile.read_bytes()
+    invalid = b"gitdir: missing/../admin\n"
+    limit = git_path_codec.MAX_PATH_BYTES
+    payload = good if size == "valid" else good.ljust(limit + (size == "over"), b"\n")
+    selected.write_bytes(payload)
+    gitfile.write_bytes(invalid)
+    requests = _record_marker_reads(monkeypatch)
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    assert requests == _marker_read_requests(len(invalid))
+
+    gitfile.write_bytes(original)
+    requests.clear()
+    if size == "over":
+        with pytest.raises(error) as caught:
+            _observe(api, root, admin, common, expected)
+        assert (caught.value.code, str(caught.value)) == (
+            "git_path_limit", "Git path output exceeds its byte limit.")
+    else:
+        _observe(api, root, admin, common, expected)
+    assert requests == _marker_read_requests(len(original), len(payload))
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("marker", ["gitdir", "commondir", "missing-commondir"])
+def test_marker_walk_and_resolved_path_agree_or_refuse(tmp_path, monkeypatch, api, marker):
+    record = "commondir" if marker == "commondir" else "gitdir"
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), record)
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    parent = root if marker == "gitdir" else admin
+    name = ".git" if marker == "gitdir" else "commondir"
+    (decoy / name).write_bytes(good)
+
+    def realpath(path, *args, **kwargs):
+        if Path(path) == parent:
+            return str(decoy)
+        return os.path.realpath(path, *args, **kwargs)
+
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "path": SimpleNamespace(
+        **{**vars(os.path), "realpath": realpath})}))
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    monkeypatch.setattr(git_path_codec, "os", os)
+    assert selected.read_bytes() == good
+    _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.skipif(os.name != "posix" or not git_path_codec.descriptor_supported(),
+                    reason="replaces a marker while its POSIX descriptor is held")
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+def test_marker_replaced_between_measurement_and_resolution(tmp_path, monkeypatch, api):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    saved = selected.with_name("original-marker")
+    reads = []
+
+    def read(fd, amount):
+        reads.append((fd, amount))
+        return os.read(fd, amount)
+
+    def realpath(path, *args, **kwargs):
+        if Path(path) == admin:
+            selected.rename(saved)
+            selected.write_bytes(good)
+        return os.path.realpath(path, *args, **kwargs)
+
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "read": read, "path": SimpleNamespace(
+        **{**vars(os.path), "realpath": realpath})}))
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    monkeypatch.setattr(git_path_codec, "os", os)
+    assert [amount for _, amount in reads] == _marker_read_requests((root / ".git").stat().st_size, len(good))
+    with pytest.raises(OSError):
+        os.fstat(reads[-1][0])
+    assert selected.stat().st_ino != saved.stat().st_ino
+    saved.replace(selected)
+    _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.parametrize("target", [".", "..", "anchor"])
+def test_marker_directory_alias_classifies_as_missing(tmp_path, target):
+    parent = tmp_path.resolve()
+    marker = parent / "commondir"
+    symlink_or_skip(parent.anchor if target == "anchor" else target, marker, target_is_directory=True)
+    assert git_path_codec.read_marker(marker, checkout=parent, missing_ok=True) == (None, parent)
+
+
+def test_marker_directory_required_link_refuses_regular_file(tmp_path):
+    parent = tmp_path.resolve()
+    marker = parent / "commondir"
+    target = parent / "record"
+    good = b"common\n"
+    target.write_bytes(good)
+    spelling = target.name if os.name == "nt" else target.name + "/"
+    symlink_or_skip(spelling, marker, target_is_directory=True)
+    with pytest.raises(gitsafe.GitError) as caught:
+        git_path_codec.read_marker(marker, checkout=parent, missing_ok=True)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    marker.unlink()
+    symlink_or_skip(target.name, marker)
+    assert git_path_codec.read_marker(marker, checkout=parent, missing_ok=True) == (good, parent)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses the fixture filesystem's POSIX name bound")
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+def test_identity_refuses_an_unusable_gitdir_component(tmp_path, monkeypatch, api):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "gitdir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    component_limit = os.pathconf(root, "PC_NAME_MAX")
+    assert 0 < component_limit < git_path_codec.MAX_PATH_BYTES - len(b"gitdir: \n")
+    selected.write_bytes(b"gitdir: " + b"x" * (component_limit + 1) + b"\n")
+    error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+    with pytest.raises(error) as caught:
+        _observe(api, root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    selected.write_bytes(good)
+    _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+@pytest.mark.parametrize("record", ["gitdir", "commondir"])
+def test_identity_marker_read_bound_failure_and_repair(tmp_path, monkeypatch, marker_open_guard, api, record):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), record)
+    if api == "treeid":
+        monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    else:
+        monkeypatch.setattr(keys, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: None}))
+    limit = git_path_codec.MAX_PATH_BYTES
+    prefix_reads = _marker_read_requests((root / ".git").stat().st_size) if record == "commondir" else []
+    reads = []
+    closed = set()
+    unreadable = False
+
+    def read(fd, amount):
+        reads.append((fd, amount))
+        if unreadable and os.fstat(fd).st_size >= limit:
+            raise OSError("private marker diagnostic")
+        return os.read(fd, amount)
+
+    def close(fd):
+        os.close(fd)
+        closed.add(fd)
+
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "read": read, "close": close}))
+    markers = (root / ".git", selected)
+    exact = good.ljust(limit, b"\n")
+    selected.write_bytes(exact)
+    with marker_open_guard(*markers):
+        _observe(api, root, admin, common, expected)
+    assert max(amount for _, amount in reads) == limit + 1
+    assert [amount for _, amount in reads] == prefix_reads + _marker_read_requests(limit)
+    for _ in range(2):
+        reads.clear()
+        selected.write_bytes(exact + b"\n")
+        error = treeid.TreeError if api == "treeid" else gitsafe.GitError
+        with marker_open_guard(*markers), pytest.raises(error) as caught:
+            _observe(api, root, admin, common, expected)
+        assert (caught.value.code, str(caught.value)) == (
+            "git_path_limit", "Git path output exceeds its byte limit.")
+        assert [amount for _, amount in reads] == prefix_reads + [limit + 1]
+
+    selected.write_bytes(exact)
+    unreadable = True
+    for _ in range(2):
+        reads.clear()
+        closed.clear()
+        if api == "treeid":
+            with marker_open_guard(*markers), pytest.raises(treeid.TreeError) as caught:
+                _observe(api, root, admin, common, expected)
+            assert (caught.value.code, str(caught.value)) == (
+                "git_path_unavailable", "Git metadata path is unavailable.")
+        else:
+            canon = root.as_posix() if record == "gitdir" else admin.as_posix() + "\x00."
+            with marker_open_guard(*markers):
+                assert keys.insight_workspace_id(root) == hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+        assert [amount for _, amount in reads] == prefix_reads + [limit + 1]
+        assert reads[-1][0] in closed
+
+    unreadable = False
+    for _ in range(2):
+        reads.clear()
+        with marker_open_guard(*markers):
+            _observe(api, root, admin, common, expected)
+        assert [amount for _, amount in reads] == prefix_reads + _marker_read_requests(limit)
+    selected.write_bytes(good)
+    for _ in range(2):
+        reads.clear()
+        with marker_open_guard(*markers):
+            _observe(api, root, admin, common, expected)
+        assert [amount for _, amount in reads] == prefix_reads + _marker_read_requests(len(good))
+
+
+@pytest.mark.parametrize("failure", ["nonregular", pytest.param("open", marks=pytest.mark.skipif(
+    os.name != "posix" or not git_path_codec.descriptor_supported(), reason="injects a POSIX leaf-open failure"))])
+def test_insight_ordinary_commondir_failure_keeps_fallback(tmp_path, monkeypatch, failure):
+    root, admin, common, selected, good, expected = _layout(tmp_path.resolve(), "commondir")
+    if failure == "nonregular":
+        selected.unlink()
+        selected.mkdir()
+    else:
+        def open_leaf(parent, name):
+            if name == "commondir":
+                raise PermissionError("unreadable marker")
+            return pathlookup_fence.open_leaf(parent, name)
+
+        monkeypatch.setattr(git_path_codec, "pathlookup_fence", SimpleNamespace(
+            open_directory=pathlookup_fence.open_directory, open_leaf=open_leaf))
+    canon = admin.as_posix() + "\x00."
+    assert keys.insight_workspace_id(root) == hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+    if failure == "nonregular":
+        selected.rmdir()
+        selected.write_bytes(good)
+    else:
+        monkeypatch.setattr(git_path_codec, "pathlookup_fence", pathlookup_fence)
+    _observe("insights", root, admin, common, expected)
+
+
+def test_insight_commondir_failure_under_linked_admin_keeps_fallback(tmp_path, monkeypatch):
+    root, admin, common, selected, _, expected = _layout(tmp_path.resolve(), "commondir")
+    symlink_or_skip(admin, admin / "redirect", target_is_directory=True)
+    (root / ".git").write_bytes(b"gitdir: admin/redirect\n")
+
+    def read(fd, amount):
+        if os.fstat(fd).st_size == selected.stat().st_size:
+            raise PermissionError("unreadable marker")
+        return os.read(fd, amount)
+
+    monkeypatch.setattr(git_path_codec, "os", SimpleNamespace(**{**vars(os), "read": read}))
+    canon = admin.as_posix() + "\x00."
+    assert keys.insight_workspace_id(root) == hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+    monkeypatch.setattr(git_path_codec, "os", os)
+    _observe("insights", root, admin, common, expected)
+
+
+def test_insight_linked_git_directory_keeps_discovery_fallback(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    _git(root, "init", "-q")
+    (root / ".aegis").mkdir()
+    expected = keys.insight_workspace_id(root)
+    marker = root / ".git"
+    target = tmp_path / "admin"
+    marker.rename(target)
+    symlink_or_skip(target, marker, target_is_directory=True)
+    canon = target.resolve().as_posix() + "\x00."
+    assert keys.insight_workspace_id(root) == hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+    marker.unlink()
+    target.rename(marker)
+    assert keys.insight_workspace_id(root) == expected
+
+
+@pytest.mark.skipif(os.name != "posix" or not git_path_codec.descriptor_supported(),
+                    reason="injects a directory rename into the POSIX descriptor walk")
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+def test_commondir_parent_replacement_during_read(tmp_path, monkeypatch, api):
+    root, admin, common, selected, _, expected = _layout(tmp_path.resolve(), "commondir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    kept = admin.with_name("saved-parent")
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    (alternate / "commondir").write_bytes(b"alternate\0secret\n")
+    opened = []
+
+    def replace_before_open(parent, name):
+        if name == "commondir":
+            admin.rename(kept)
+            symlink_or_skip(alternate, admin, target_is_directory=True)
+            opened.append(os.fstat(parent).st_ino)
+            assert opened[-1] == kept.stat().st_ino
+        return pathlookup_fence.open_leaf(parent, name)
+
+    monkeypatch.setattr(git_path_codec, "pathlookup_fence", SimpleNamespace(
+        open_directory=pathlookup_fence.open_directory, open_leaf=replace_before_open))
+    if api == "treeid":
+        with pytest.raises(treeid.TreeError) as caught:
+            _observe(api, root, admin, common, expected)
+        assert (caught.value.code, str(caught.value)) == (
+            "git_path_unavailable", "Git metadata path is unavailable.")
+    else:
+        canon = admin.as_posix() + "\x00."
+        assert keys.insight_workspace_id(root) == hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+    monkeypatch.setattr(git_path_codec, "pathlookup_fence", pathlookup_fence)
+    assert len(opened) == 1
+    admin.unlink()
+    kept.rename(admin)
+    assert selected.is_file()
+    _observe(api, root, admin, common, expected)
+
+
+def test_identity_marker_read_refuses_when_descriptor_probe_is_false(tmp_path, monkeypatch):
+    root, admin, common, _, _, expected = _layout(tmp_path.resolve(), "gitdir")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+    monkeypatch.setattr(keys, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: None}))
+    probe = git_path_codec.descriptor_supported
+    monkeypatch.setattr(git_path_codec, "descriptor_supported", lambda: False)
+    with pytest.raises(treeid.TreeError) as caught:
+        _observe("treeid", root, admin, common, expected)
+    assert (caught.value.code, str(caught.value)) == (
+        "git_path_unavailable", "Git metadata path is unavailable.")
+    fallback = hashlib.sha256(root.as_posix().encode("utf-8")).hexdigest()[:16]
+    assert keys.insight_workspace_id(root) == fallback
+    monkeypatch.setattr(git_path_codec, "descriptor_supported", probe)
+    _observe("treeid", root, admin, common, expected)
+    _observe("insights", root, admin, common, expected)
+
+
 @pytest.mark.parametrize(("api", "record"), [
     ("treeid", "gitdir"),
     ("treeid", "commondir"),
@@ -285,6 +899,10 @@ def test_git_command_output_keeps_a_trailing_cr_in_the_name(tmp_path):
 def test_linked_worktree_accepts_one_line_parent_commondir(tmp_path, api):
     if api == "effect" and not (gitops_fds.descriptor_supported() and storage_confined.descriptor_supported()):
         pytest.skip("effect discovery requires descriptor custody")
+    _observe(api, *_linked_worktree(tmp_path))
+
+
+def _linked_worktree(tmp_path):
     repo = tmp_path / "shared repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -296,16 +914,37 @@ def test_linked_worktree_accepts_one_line_parent_commondir(tmp_path, api):
     common = repo / ".git"
     admin = common / "worktrees" / "linked"
     assert (admin / "commondir").read_bytes() == b"../..\n"
-    _observe(api, root, admin, common, expected_tree)
+    return root, admin, common, expected_tree
 
 
-@pytest.mark.parametrize("content", [b"not a gitfile\n", b"", b"\xff", b"bad\0marker", b"x" * 65537,
-    b"gitdir:missing-space\n"], ids=["text", "empty", "encoding", "nul", "limit", "missing-space"])
-def test_insight_non_gitfile_keeps_the_standalone_fallthrough(tmp_path, content):
+@pytest.mark.parametrize("api", ["treeid", "insights"])
+def test_linked_admin_directory_anchors_parent_commondir(tmp_path, monkeypatch, api):
+    root, admin, common, expected = _linked_worktree(tmp_path.resolve())
+    alias = tmp_path / "admin-link"
+    symlink_or_skip(admin, alias, target_is_directory=True)
+    (root / ".git").write_bytes(b"gitdir: " + os.fsencode(alias) + b"\n")
+    monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
+
+    # Emulate the platform that lexically removes parent steps before following a link.
+    def realpath(path):
+        return os.path.realpath(os.path.normpath(path))
+
+    monkeypatch.setattr(treeid, "os", SimpleNamespace(**{**vars(os), "path": SimpleNamespace(
+        **{**vars(os.path), "realpath": realpath})}))
+    _observe(api, root, admin, common, expected)
+
+
+@pytest.mark.parametrize("content", [b"not a gitfile\n", b"", b"\xff", b"bad\0marker",
+    b"x" * git_path_codec.MAX_PATH_BYTES, b"x" * (git_path_codec.MAX_PATH_BYTES + 1),
+    b"gitdir:missing-space\n"], ids=["text", "empty", "encoding", "nul", "limit", "over-limit", "missing-space"])
+def test_insight_non_gitfile_keeps_the_standalone_fallthrough(tmp_path, monkeypatch, marker_open_guard, content):
+    requests = _record_marker_reads(monkeypatch)
     (tmp_path / ".aegis").mkdir()
     (tmp_path / ".git").write_bytes(content)
     expected = hashlib.sha256(tmp_path.resolve().as_posix().encode("utf-8")).hexdigest()[:16]
-    assert keys.insight_workspace_id(tmp_path) == expected
+    with marker_open_guard(tmp_path / ".git"):
+        assert keys.insight_workspace_id(tmp_path) == expected
+    assert requests == _marker_read_requests(len(content))
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -315,35 +954,11 @@ def test_insight_non_gitfile_keeps_the_standalone_fallthrough(tmp_path, content)
     nested.mkdir(parents=True)
     (odd / ".git").write_bytes(content)
     assert hooks._find_git_dirs(nested) == (repo.resolve() / ".git",) * 2
+    requests.clear()
     expected = hashlib.sha256(nested.resolve().as_posix().encode("utf-8")).hexdigest()[:16]
-    assert keys.insight_workspace_id(nested) == expected
-
-
-@pytest.mark.parametrize("raw, gitfile, expected", [
-    (None, False, None),
-    (b"", False, ""),
-    (b" leading \n", False, " leading "),
-    (b"gitdir:  leading \n", True, " leading "),
-    (b"trailing\n\n", False, "trailing\n"),
-    (b"trailing\r\n", False, "trailing\r"),
-])
-def test_transport_path_decoder_preserves_shared_results(raw, gitfile, expected):
-    from aegis_core import git_path_codec
-    assert gitsafe_run.path_text(raw, gitfile=gitfile) == expected
-    assert git_path_codec.path_text(raw, gitfile=gitfile) == expected
-
-
-@pytest.mark.parametrize("raw, code, message", [
-    (b"private-\xff", "git_path_encoding", "Git path is not decodable."),
-    (b"private\0path", "git_path_invalid", "Git path framing is invalid."),
-    (b"x" * 65537, "git_path_limit", "Git path output exceeds its byte limit."),
-], ids=["encoding", "nul", "limit"])
-def test_transport_path_decoder_preserves_fixed_refusals_and_recovers(raw, code, message):
-    for _ in range(2):
-        with pytest.raises(gitsafe.GitError) as caught:
-            gitsafe_run.path_text(raw)
-        assert (caught.value.code, str(caught.value)) == (code, message)
-        assert gitsafe_run.path_text(b" repaired \n") == " repaired "
+    with marker_open_guard(odd / ".git"):
+        assert keys.insight_workspace_id(nested) == expected
+    assert requests == _marker_read_requests(len(content))
 
 
 @pytest.mark.parametrize("record", [

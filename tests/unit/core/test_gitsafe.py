@@ -9902,31 +9902,175 @@ _STRICT_CENSUS_SOURCES = {
 }
 
 _STRICT_SITE_PROOFS = {
-    ('test_gitsafe', 'test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup'): ('141afd0b0e5474a14e57b2f2c6a00a7a3f5381ef876c15f86b69b871c2f863bd', 'The program probe is forced false; custody_program must refuse unsupported_effect_platform before spawn on every platform.'),
-    ('test_gitsafe', 'test_effect_descriptor_refused_before_any_spawn'): ('3ba4a1239a5d6bc0afda856923c3a932de3bbf8d833399e3ed76220f811b658e', 'Invalid receipt descriptors refuse in pass_through before executable lookup.'),
-    ('test_gitsafe', 'test_effect_unsupported_platform_is_a_pre_spawn_refusal'): ('7f8cda6196f2aff455585bc804290ba6e3616e4ecb68607ed32ea7ff90f80f37', 'The effect-platform probe is forced false; pass_through refuses before lookup.'),
-    ('test_gitsafe', 'test_effect_write_roots_refuse_before_expansion'): ('c799e6d83cd32925b692b48c4e680cc122859a4bd37c82d014060609a8edae6d', 'Invalid or oversized root containers refuse before executable lookup.'),
-    ('test_gitsafe', 'test_envelope_kind_cannot_cross_a_public_boundary'): ('c6b441cbe1a7923f8f2963bd4da3f99d2ea2e0f5efa91e1cef4cd6e30f7f0d23', 'Every source kind differs from the target boundary; constructor validation refuses before lookup.'),
-    ('test_gitsafe', 'test_strict_executable_platform_probe_has_its_own_refusal'): ('c26c24a220cd30cb3b4c46b1965c9727842f2183fa2d6d84107dc9161da964cb', 'The program capability probe is forced false and its documented refusal is asserted.'),
-    ('test_gitsafe', 'test_strict_capture_own_bindings_do_not_admit_injected_locations'): ('78a676899c909bb533795951b9057f16512b4480580a7e7a4a02ed026280326b', 'Only capture issues a clean lane; it calls the shared guard. All other entries inject a forbidden selector before issuance.'),
-    ('test_gitsafe', 'test_selector_inputs_refuse_before_git_spawn'): ('c1b935b06767c6b7b902cc55f5cfdde362c42ef514bc44cd3822bacba9e1054b', 'Clean baseline and preissued variants call the shared guard; other variants supply forbidden selectors before lookup.'),
-    ('test_gitsafe', 'test_per_call_selectors_refuse_before_effect_spawn'): ('b74b29712ca84f4fcb7b15dc0edb895568c4db1a95bef7125751a1aca2213d7a', 'Lane and reused-source variants guard clean setup; raw, custody and strict calls reject the per-call selector before lookup.'),
-    ('test_team_git', 'test_ambient_environment_disappearing_during_snapshot_has_a_public_refusal'): ('153ae9da3fbf92ca0a2817d999b8d7c5646dcf41f8d74e1cdb24ee518b364e5d', 'Input snapshot raises before lookup; successful recovery uses the shared optional guard.'),
-    ('test_team_git', 'test_ambient_key_diagnostics_canonicalize_and_redact_before_display'): ('5acdfc974780a818fc6a19f5bbfe86fbe4eb13479f80aced9fd03804cae87800', 'Forbidden ambient Git selector refuses before lookup.'),
-    ('test_team_git', 'test_ambient_lowercase_key_refuses_with_its_real_spelling'): ('3d4c462a8dc08273121ce4e084b3abc7ea23c57faa7e8916e07e2f05ccb2fe4f', 'Forbidden lowercase selector refuses before lookup; helper guard is deliberately bypassed.'),
-    ('test_team_git', 'test_ambient_refusal_is_deterministic_and_lists_every_exact_key'): ('29fe6bc8d5274beee29e0a77e957175e6e27f2bd522a652202821708e28fd954', 'Every subprocess environment contains forbidden Git location/trace selectors before lookup.'),
-    ('test_team_git', 'test_invalid_root_identity_precedes_git_or_metadata'): ('d08cd9c5fbb33bb31b87cf9f13d652da43a28a55330d36bb4405423630fb1b1c', 'Every supplied root is relative, traversal-bearing or contains NUL; root validation precedes Git.'),
-    ('test_team_git', 'test_missing_fenced_git_refuses_before_discovery_and_retries'): ('34311605be3cd567e7f19bb97d81fd2f5658d60fb3bdd3b9b3354b25e49d5d65', 'The resolver callback lacks its required environ argument and refuses before lookup; successful recovery is guarded.'),
-    ('test_team_git', 'test_relative_cwd_public_routes_share_the_git_error_hierarchy'): ('94b2cfc21ce24401758b5f55cc874b79a6f8a935d4370a76d3a4d110beac713b', 'Capture guards its valid executable setup; every other route supplies a relative root and refuses before lookup.'),
-    ('test_team_git', 'test_runner_ambient_redirect_before_entry_refuses_and_retries'): ('f6d22cbb652d556adfaee52f04a1215b43dd13f29595bd396879cd2cd3e240b1', 'Forbidden environment inputs refuse before lookup; only successful recovery is guarded.'),
-    ('test_team_git', 'test_store_entry_environment_bounds_have_public_refusal_and_retry'): ('1383f0c2e836cf9413f249a9919be2876f073813b22ffaac18c5abcede4a136b', 'Oversized inputs refuse before lookup; only bounded successful recovery is guarded.'),
-    ('test_gitsafe', 'test_effect_capture_spawn_golden_and_exactly_one_extra_fd'): ('c0605386669ed256cd445537eb25d34ae3e5c585e5034a927677d40cab6d577c', 'Only the ordinary capture variant avoids strict lookup; every other variant calls the shared guard first.'),
+    ('test_gitsafe', 'test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup'): ('414da7ef032d29e28838d0bf79f3f81e939ef135d59cba8968c5533d916d93f6', 'The program probe is forced false; custody_program must refuse unsupported_effect_platform before spawn on every platform.'),
+    ('test_gitsafe', 'test_effect_descriptor_refused_before_any_spawn'): ('3b812d6b8a9775791c43d8701221f92151dcac8fda8db52063259cabbac2eb53', 'Invalid receipt descriptors refuse in pass_through before executable lookup.'),
+    ('test_gitsafe', 'test_effect_unsupported_platform_is_a_pre_spawn_refusal'): ('c13942a961e4744431742d9062a39b185723b380621e82c7be3a96737f8c7f5e', 'The effect-platform probe is forced false; pass_through refuses before lookup.'),
+    ('test_gitsafe', 'test_effect_write_roots_refuse_before_expansion'): ('961549c05f6ff7248fa76486c582d00020a3da853e991cafce53699a14c84780', 'Invalid or oversized root containers refuse before executable lookup.'),
+    ('test_gitsafe', 'test_envelope_kind_cannot_cross_a_public_boundary'): ('a9e304b0d8e7fb7fca0e10b2bb0e60813ec2f195102b79dc2f2e22bd75166eec', 'Every source kind differs from the target boundary; constructor validation refuses before lookup.'),
+    ('test_gitsafe', 'test_strict_executable_platform_probe_has_its_own_refusal'): ('74b9ec35356476e73155138904285c46acbae095994583dd3a0bcc48c13e3dd2', 'The program capability probe is forced false and its documented refusal is asserted.'),
+    ('test_gitsafe', 'test_strict_capture_own_bindings_do_not_admit_injected_locations'): ('fbce8a3cfe33b0cdbf7e83020b488784b6c620844f6393d0bd062fd4ab7afa4b', 'Only capture issues a clean lane; it calls the shared guard. All other entries inject a forbidden selector before issuance.'),
+    ('test_gitsafe', 'test_selector_inputs_refuse_before_git_spawn'): ('ded5e02fa4ba489ee3324ad21ada6889bc64eaff99fd40ef88b1c0ccecb8805f', 'Clean baseline and preissued variants call the shared guard; other variants supply forbidden selectors before lookup.'),
+    ('test_gitsafe', 'test_per_call_selectors_refuse_before_effect_spawn'): ('670ee7137609bce7eecbe812fc1fbcdccfc695bc8c71ee75d829bc885c3fbdc5', 'Lane and reused-source variants guard clean setup; raw, custody and strict calls reject the per-call selector before lookup.'),
+    ('test_team_git', 'test_ambient_environment_disappearing_during_snapshot_has_a_public_refusal'): ('9485b154de9b12292df729024efcf61128e41e3f04eeb416e415f73214590a79', 'Input snapshot raises before lookup; successful recovery uses the shared optional guard.'),
+    ('test_team_git', 'test_ambient_key_diagnostics_canonicalize_and_redact_before_display'): ('5104e091ef8e33ca833d049e1fae1f961e39036692158af2672572bae902ea59', 'Forbidden ambient Git selector refuses before lookup.'),
+    ('test_team_git', 'test_ambient_lowercase_key_refuses_with_its_real_spelling'): ('aa98419d9f6069596fd6c7daf848014177d811ee87a62f5eb2d5424ac841a2fc', 'Forbidden lowercase selector refuses before lookup; helper guard is deliberately bypassed.'),
+    ('test_team_git', 'test_ambient_refusal_is_deterministic_and_lists_every_exact_key'): ('d6565543699166c4ef58f9cfd9bd5b2a08d36b79e773706dbfe71e7d74559dfd', 'Every subprocess environment contains forbidden Git location/trace selectors before lookup.'),
+    ('test_team_git', 'test_invalid_root_identity_precedes_git_or_metadata'): ('e1b172e5359072197e33f01fab352bca2359c98087ca46a6885907c140ea3a06', 'Every supplied root is relative, traversal-bearing or contains NUL; root validation precedes Git.'),
+    ('test_team_git', 'test_missing_fenced_git_refuses_before_discovery_and_retries'): ('63f9da71f38c7b0564ed4c957fca765bbebd561dc563759835a389621dece1b4', 'The resolver callback lacks its required environ argument and refuses before lookup; successful recovery is guarded.'),
+    ('test_team_git', 'test_relative_cwd_public_routes_share_the_git_error_hierarchy'): ('24b72163fdc48fceb10c984d6a2b6086a368e6a706556153336987637ea2f01e', 'Capture guards its valid executable setup; every other route supplies a relative root and refuses before lookup.'),
+    ('test_team_git', 'test_runner_ambient_redirect_before_entry_refuses_and_retries'): ('5149364610f85405fefed92aeff9c8bcc3d7c824b2c31a85c3c40ba3c08eb7a7', 'Forbidden environment inputs refuse before lookup; only successful recovery is guarded.'),
+    ('test_team_git', 'test_store_entry_environment_bounds_have_public_refusal_and_retry'): ('aadf340f89a139cbde2ec741e0fb30862064cbb46f7ea5fd5479929c3cd130a4', 'Oversized inputs refuse before lookup; only bounded successful recovery is guarded.'),
+    ('test_gitsafe', 'test_effect_capture_spawn_golden_and_exactly_one_extra_fd'): ('19365bdf2aab30f7ff3db2f7e225c342fdf978fe4baa3228bdd1c9ad826b9031', 'Only the ordinary capture variant avoids strict lookup; every other variant calls the shared guard first.'),
 }
 
 
-def _strict_proof_digest(tree, name):
-    """Bind an early-refusal proof to its body, helpers and embedded programs."""
+def _strict_imports(node):
+    """Yield a binding, its import path, and any explicit member or dotted suffix."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            root, _, suffix = alias.name.partition(".")
+            yield alias.asname or root, alias.name, None, suffix if not alias.asname else ""
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            yield alias.asname or alias.name, "." * node.level + (node.module or ""), alias.name, ""
+
+
+# Classify absolute imports relative to the same trusted test directory that pytest adds to sys.path.
+_STRICT_TEST_MODULE_ROOTS = frozenset(
+    path.stem for path in (ROOT / "tests").iterdir()
+    if path.suffix == ".py" or path.is_dir() and path.name.isidentifier() and not path.name.startswith("__")
+)
+
+
+def _strict_test_import(path):
+    if path.startswith("."):
+        return True
+    root, *_ = path.split(".")
+    return not root.startswith("aegis_") and (
+        root == "tests" or root in _STRICT_TEST_MODULE_ROOTS or
+        any(part == "conftest" or part.startswith(("test_", "helpers_")) for part in path.split("."))
+    )
+
+
+def _strict_proof_bindings(tree):
+    """Index binding sites without looking into the namespaces of local functions."""
+    bindings = {}
+    stars = []
+    top_level = set(tree.body)
+    pending = list(tree.body)
+
+    def record(name, node, imported=None):
+        bindings.setdefault(name, []).append((node, imported))
+
+    while pending:
+        node = pending.pop()
+        direct = node in top_level
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            eligible = direct and not isinstance(node, ast.ClassDef)
+            record(node.name, node if eligible else None)
+            pending.extend(child for child in ast.iter_child_nodes(node) if child not in node.body)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, path, member, suffix in _strict_imports(node):
+                if name == "*":
+                    stars.append(path)
+                else:
+                    record(name, node if direct else None, (path, member, suffix))
+            continue
+        if isinstance(node, ast.Assign):
+            if direct and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                record(node.targets[0].id, node)
+                pending.append(node.value)
+                continue
+        if isinstance(node, ast.AnnAssign):
+            if direct and isinstance(node.target, ast.Name) and node.value is not None:
+                record(node.target.id, node)
+                pending.extend((node.annotation, node.value))
+                continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            record(node.id, None)
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            record(node.name, None)
+        if type(node).__name__ in {"MatchAs", "MatchStar"} and node.name:
+            record(node.name, None)
+        if type(node).__name__ == "MatchMapping" and node.rest:
+            record(node.rest, None)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Comprehension targets are local. Assignment expressions bind in the enclosing scope.
+            pending.extend(child for child in ast.walk(node) if isinstance(child, ast.NamedExpr))
+        elif not isinstance(node, ast.Lambda):
+            pending.extend(ast.iter_child_nodes(node))
+    return bindings, any(_strict_test_import(path) for path in stars)
+
+
+_STRICT_BUILTIN_FIXTURES = frozenset({
+    "cache", "capfd", "capfdbinary", "caplog", "capsys", "capsysbinary",
+    "doctest_namespace", "monkeypatch", "pytestconfig", "record_property",
+    "record_testsuite_property", "record_xml_attribute", "recwarn", "request",
+    "tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory",
+})
+
+
+def _strict_fixture_dependencies(node, entry):
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return set(), False
+    fixtures, direct = set(), set()
+    is_fixture = False
+    for decorator in node.decorator_list:
+        call = decorator.func if isinstance(decorator, ast.Call) else decorator
+        spelling = ast.unparse(call)
+        if spelling == "pytest.fixture":
+            is_fixture = True
+        if spelling == "pytest.mark.usefixtures" and isinstance(decorator, ast.Call):
+            if decorator.keywords or any(not isinstance(arg, ast.Constant) or not isinstance(arg.value, str)
+                                         for arg in decorator.args):
+                return None, is_fixture
+            fixtures.update(arg.value for arg in decorator.args)
+        if spelling == "pytest.mark.parametrize" and isinstance(decorator, ast.Call):
+            options = {kw.arg: kw.value for kw in decorator.keywords}
+            argnames = decorator.args[0] if decorator.args else options.get("argnames")
+            if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+                names = {arg.strip() for arg in argnames.value.split(",")}
+            elif isinstance(argnames, (ast.List, ast.Tuple)) and all(
+                    isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in argnames.elts):
+                names = {arg.value for arg in argnames.elts}
+            else:
+                return None, is_fixture
+            indirect = options.get("indirect")
+            if indirect is None or isinstance(indirect, ast.Constant) and indirect.value is False:
+                direct.update(names)
+            elif isinstance(indirect, (ast.List, ast.Tuple)) and all(
+                    isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in indirect.elts):
+                direct.update(names - {arg.value for arg in indirect.elts})
+            elif not isinstance(indirect, ast.Constant) or indirect.value is not True:
+                return None, is_fixture
+    if entry or is_fixture:
+        positional = node.args.posonlyargs + node.args.args
+        required = positional[:len(positional) - len(node.args.defaults)]
+        required += [arg for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults) if default is None]
+        fixtures.update({arg.arg for arg in required} - direct)
+    return fixtures, is_fixture
+
+
+def _strict_proof_globals(node):
+    """Compile without executing to distinguish global reads from lexical locals."""
+    import dis
+    from types import CodeType
+
+    pending = [compile(ast.unparse(node), "<strict proof>", "exec", dont_inherit=True, optimize=0)]
+    globals_read = set()
+    while pending:
+        code = pending.pop()
+        globals_read.update(instruction.argval for instruction in dis.get_instructions(code)
+                            if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+        pending.extend(value for value in code.co_consts if isinstance(value, CodeType))
+    return globals_read
+
+
+def _strict_proof_digest(tree, name, *, module="", trees=None):
+    """Hash transitive dependencies only when the proof has closed, explicit bindings."""
     import hashlib
+
     def stable(node):
         if isinstance(node, ast.AST):
             fields = dict(ast.iter_fields(node))
@@ -9937,21 +10081,97 @@ def _strict_proof_digest(tree, name):
         if isinstance(node, list):
             return tuple(stable(value) for value in node)
         return node
-    definitions = {}
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
-            definitions[node.name] = node
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    definitions[target.id] = node
-    pending, included = [name], {}
+
+    reviewed = {}
+    for key, path in _STRICT_CENSUS_SOURCES.items():
+        dotted = path[:-3].replace("/", ".")
+        reviewed[dotted] = key
+        reviewed[dotted.removeprefix("tests.")] = key
+
+    inventory = {owner: _strict_proof_bindings(parsed)
+                 for owner, parsed in {**(trees or {}), module: tree}.items()}
+    builtin_names = __builtins__ if isinstance(__builtins__, dict) else dir(__builtins__)
+    implicit = set(builtin_names) | {"__file__", "__name__", "__package__"}
+    entry = module, name
+    pending, seen, included = [((module, name, (), "entry"), ())], set(), {}
     while pending:
-        key = pending.pop()
-        if key in included or key not in definitions:
+        reference, chain = pending.pop()
+        owner, symbol, attrs, role = reference
+        if (owner, symbol) in chain:
+            return None
+        if reference in seen:
             continue
-        node = included[key] = definitions[key]
-        pending.extend(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+        seen.add(reference)
+        bindings, test_star = inventory.get(owner, ({}, False))
+        if test_star:
+            return None
+        choices = bindings.get(symbol, ())
+        if not choices:
+            if role == "fixture" and symbol in _STRICT_BUILTIN_FIXTURES:
+                continue
+            if role == "read" and symbol in implicit:
+                continue
+            return None
+        if role == "read" and all(imported and not _strict_test_import(imported[0])
+                                  for _, imported in choices):
+            continue
+        if len(choices) != 1 or choices[0][0] is None:
+            return None
+        node, imported = choices[0]
+        key = owner, symbol
+        included[key] = node
+        if imported:
+            path, member, suffix = imported
+            if path not in reviewed or reviewed[path] not in inventory:
+                return None
+            if member is None:
+                prefix = tuple(suffix.split(".")) if suffix else ()
+                if not attrs or attrs[:len(prefix)] != prefix or len(attrs) <= len(prefix):
+                    return None
+                member, *attrs = attrs[len(prefix):]
+            pending.append(((reviewed[path], member, tuple(attrs), role), (*chain, key)))
+            continue
+        if role == "entry" and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        fixtures, is_fixture = _strict_fixture_dependencies(node, key == entry)
+        if fixtures is None or role == "fixture" and not is_fixture:
+            return None
+        pending.extend(((owner, fixture, (), "fixture"), ()) for fixture in fixtures)
+
+        nodes = list(ast.walk(node))
+        parents = {child: parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+        for child in nodes:
+            if isinstance(child, ast.Global):
+                return None
+            for bound, path, _, _ in _strict_imports(child):
+                if _strict_test_import(path) or any(not origin or _strict_test_import(origin[0])
+                                                    for _, origin in bindings.get(bound, ())):
+                    return None
+            if isinstance(child, ast.Constant) and isinstance(child.value, str) and "import" in child.value:
+                try:
+                    embedded = ast.parse(child.value)
+                except SyntaxError:
+                    continue
+                if any(_strict_test_import(path) for statement in ast.walk(embedded)
+                       for _, path, _, _ in _strict_imports(statement)):
+                    return None
+        try:
+            globals_read = _strict_proof_globals(node)
+        except SyntaxError:
+            return None
+        references = [ref for ref in nodes if isinstance(ref, ast.Name) and
+                      isinstance(ref.ctx, ast.Load) and ref.id in globals_read]
+        # Class-private names are mangled by the compiler before a global read.
+        # Preserve those reads even when the source spelling differs.
+        pending.extend(((owner, name, (), "read"), ())
+                       for name in globals_read - {ref.id for ref in references})
+        for ref in references:
+            attrs = []
+            value = ref
+            while isinstance(parents.get(value), ast.Attribute):
+                value = parents[value]
+                attrs.append(value.attr)
+            pending.append(((owner, ref.id, tuple(attrs), "read"), ()))
     return hashlib.sha256(ascii(sorted((key, stable(node)) for key, node in included.items())).encode("ascii")).hexdigest()
 
 
@@ -9969,6 +10189,8 @@ def _census_parse_schema(source, schema):
 
 
 def _strict_runner_census(sources, *, parse=ast.parse):
+    from functools import cache
+
     names = {"lane_runner", "issue_runner", "LaneRunner", "custody_program", "GitStore",
              "strict_request", "new_store", "make_store", "_effect_call", "_assert_effect_survives_owner"}
     functions, trees, calls, sites, aliases = {}, {}, [], [], {}
@@ -10036,10 +10258,12 @@ def _strict_runner_census(sources, *, parse=ast.parse):
     for module, scope, node, kind, line in calls:
         if call_name(module, scope, node) in constructing:
             sites.append((module, scope, node, kind, line))
+    @cache
     def proof(key):
         fn = functions.get(key)
         record = _STRICT_SITE_PROOFS.get(key)
-        return fn is not None and record is not None and _strict_proof_digest(trees[key[0]], key[1]) == record[0]
+        return fn is not None and record is not None and _strict_proof_digest(
+            trees[key[0]], key[1], module=key[0], trees=trees) == record[0]
     def guarded(key, line, seen=()):
         fn = functions.get(key)
         if fn is None: return False
@@ -10094,10 +10318,120 @@ def test_every_strict_runner_construction_has_a_shared_capability_guard():
 
 
 def test_strict_proof_changes_with_a_helper_or_embedded_program():
-    source = "CODE='gitsafe.lane_runner(repo,scratch)'\ndef initialize(): subprocess.run(CODE)\ndef test_new(): initialize()"
+    source = "import subprocess\nCODE='gitsafe.lane_runner(repo,scratch)'\ndef initialize(): subprocess.run(CODE)\ndef test_new(): initialize()"
     original = _strict_proof_digest(ast.parse(source), "test_new")
     assert original != _strict_proof_digest(ast.parse(source.replace("repo,scratch", "other,scratch")), "test_new")
     assert original != _strict_proof_digest(ast.parse(source.replace("subprocess.run(CODE)", "subprocess.Popen(CODE)")), "test_new")
+
+
+def test_strict_census_refuses_a_proof_after_an_imported_helper_changes():
+    sources = {name: (ROOT / path).read_text(encoding="utf-8")
+               for name, path in _STRICT_CENSUS_SOURCES.items()}
+    scope = ("test_gitsafe", "test_per_call_selectors_refuse_before_effect_spawn")
+
+    def proof_rows(inventory):
+        return {row["guarded"] for row in _strict_runner_census(inventory)
+                if (row["module"], row["scope"]) == scope}
+
+    assert proof_rows(sources) == {True}
+    mutations = (
+        ("test_gitsafe", '"core.autocrlf", "true"', '"core.autocrlf", "false"', {False}),
+        ("helpers_team_git", "return supported", "return False", {False}),
+        ("helpers_team_git", 'GIT_DEFAULT_HASH="sha1"', 'GIT_DEFAULT_HASH="sha256"', {False}),
+        ("helpers_team_git", "def owned_git(", "def removed_owned_git(", {False}),
+        ("helpers_team_git", '"custody-template"', '"unused-template"', {True}),
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = []
+        for module, old, new, expected in mutations:
+            assert old in sources[module]
+            changed = dict(sources, **{module: sources[module].replace(old, new, 1)})
+            pending.append((pool.submit(proof_rows, changed), expected))
+        for result, expected in pending:
+            assert result.result(timeout=60) == expected
+    assert proof_rows(sources) == {True}
+
+
+@pytest.mark.parametrize("source", [
+    "from tests.helpers_extra import first\ndef proof(): first()",
+    "def proof():\n from tests.helpers_team_git import first as check\n check()\n"
+    " def nested():\n  from tests.helpers_team_git import second as check\n  check()",
+    "from tests.helpers_team_git import *\ndef proof(): first()",
+    "import tests.helpers_team_git as helpers\nother = helpers\ndef proof(): other.first()",
+    "if True:\n from tests.helpers_team_git import first\ndef proof(): first()",
+    "def first(): return 1\nfirst = partial(first)\ndef proof(): first()",
+    "if True:\n def first(): return 1\ndef proof(): first()",
+    "first, second = (lambda: 1), (lambda: 2)\ndef proof(): first()",
+    "import subprocess\ndef proof():\n code = 'from tests.helpers_team_git import first\\nfirst()'\n"
+    " subprocess.run(code)",
+    "from tests.helpers_team_git import first as check\n"
+    "def proof():\n import math as check\n check()\n",
+    "from tests.helpers_team_git import first as check\n"
+    "if True:\n import math as check\ndef proof(): check()",
+    "import tests.helpers_team_git as helpers\nhelpers = None\ndef proof(): helpers.first()",
+    "import tests\ndef proof(): tests.helpers_team_git.first()",
+    "import unit\ndef proof(): unit.core.test_gitsafe.first()",
+    "import contract\ndef proof(): contract.test_monkeypatch_raising.first()",
+    "def proof(unknown_fixture): pass",
+    "def proof(): unknown_helper()",
+], ids=[
+    "outside-inventory", "nested-import-alias", "star-import", "assigned-module-alias",
+    "conditional-test-import", "rebound-helper", "conditional-helper", "unpacked-helper", "embedded-import",
+    "nested-external-shadow", "conditional-external-shadow", "rebound-module-alias",
+    "test-package-prefix", "relative-package-prefix", "unreviewed-relative-package",
+    "unknown-fixture", "unknown-helper",
+])
+def test_strict_proof_refuses_unreviewed_bindings(source):
+    helper = ast.parse("def first(): return 1\ndef second(): return 2")
+    trees = {"helpers_team_git": helper}
+    assert _strict_proof_digest(ast.parse(source), "proof", module="test_gitsafe", trees=trees) is None
+
+
+@pytest.mark.parametrize("source,dependency", [
+    ("from helpers_team_git import first\ndef proof(): first()", "import"),
+    ("import tests.helpers_team_git\ndef proof(): tests.helpers_team_git.first()", "import"),
+    ("import tests.helpers_team_git as helpers\ndef proof(): helpers.first()", "import"),
+    ("from tests.helpers_team_git import first as _Receiver__first\ndef proof():\n"
+     " class Receiver:\n  def check(self): return __first()\n return Receiver().check()", "import"),
+    ("from tests.helpers_team_git import first\n"
+     "def proof():\n from types import SimpleNamespace\n"
+     " if True:\n  import math as maths\n  return SimpleNamespace(value=maths.ceil(first()))", "import"),
+    ("import pytest\n@pytest.fixture\ndef first(): return 1\ndef proof(first): pass", "fixture"),
+    ("import pytest\n@pytest.fixture\ndef first(): return 1\n"
+     "@pytest.mark.usefixtures('first')\ndef proof(): pass", "fixture"),
+    ("from tests.helpers_team_git import first\n"
+     "import pytest\n@pytest.mark.parametrize('tmp_path', [first()] + [first for first in (1,)])\n"
+     "def proof(tmp_path): pass", "import"),
+], ids=[
+    "tests-directory-relative", "qualified-module", "aliased-module", "mangled-global", "allowed-local-imports",
+    "fixture-parameter", "usefixtures", "decorator-comprehension",
+])
+def test_strict_proof_hashes_allowed_dependencies(source, dependency):
+    def digest(value):
+        helper = ast.parse(f"def first(): return {value}")
+        adjusted = source.replace("return 1", f"return {value}") if dependency == "fixture" else source
+        return _strict_proof_digest(ast.parse(adjusted), "proof", module="test_gitsafe",
+                                    trees={"helpers_team_git": helper})
+
+    baseline = digest(1)
+    assert baseline is not None
+    assert digest(2) != baseline
+    assert digest(1) == baseline
+
+
+def test_strict_proof_hashes_the_live_fresh_git_lookup_fixture():
+    trees = {module: ast.parse((ROOT / path).read_text(encoding="utf-8"))
+             for module, path in _STRICT_CENSUS_SOURCES.items()}
+    module = "test_gitsafe"
+    proof = "test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup"
+    tree = trees[module]
+    original = _strict_proof_digest(tree, proof, module=module, trees=trees)
+    assert original == _STRICT_SITE_PROOFS[module, proof][0]
+    fixture = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name == "fresh_git_lookup")
+    fixture.body.append(ast.Pass())
+    changed = _strict_proof_digest(tree, proof, module=module, trees=trees)
+    assert changed is not None and changed != original
 
 
 def test_strict_census_guard_forms_are_schema_independent():
