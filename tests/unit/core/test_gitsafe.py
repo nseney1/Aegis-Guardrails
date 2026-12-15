@@ -2560,6 +2560,45 @@ def test_lane_discovery_paths_refuse_and_retry(tmp_path, monkeypatch, bad):
     assert lane.cwd == tmp_path
 
 
+@pytest.mark.usefixtures("strict_program")
+def test_lane_discovery_checks_exit_before_decoding(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    cases = (
+        (128, b"ordinary-path\n", "invalid_repository", "Lane repository discovery refused."),
+        (128, b"bad-path-\xff\n", "invalid_repository", "Lane repository discovery refused."),
+        (0, b"bad-path-\xff\n", "git_path_encoding", "Git path is not decodable."),
+        (0, b"", "invalid_repository", "Lane repository discovery refused."),
+    )
+    roots = [tmp_path / str(index) for index in range(len(cases))]
+    failures = {root: iter(((status, stdout),))
+                for root, (status, stdout, _, _) in zip(roots, cases)}
+    first_queries = Barrier(len(cases), timeout=10)
+
+    def capture(argv, *, cwd, **kwargs):
+        failure = next(failures[cwd], None)
+        if failure is not None:
+            first_queries.wait()
+            status, stdout = failure
+        else:
+            status, stdout = 0, os.fsencode(cwd / "repository") + b"\n"
+        return subprocess.CompletedProcess(argv, status, stdout, b"")
+
+    monkeypatch.setattr(gitsafe_run, "capture", capture)
+    monkeypatch.setattr(gitsafe, "custody_program", lambda *args, **kwargs: "/trusted/git")
+
+    def verify(root, case):
+        scratch = root / "scratch"
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.lane_runner(root, scratch, environ={})
+        assert (caught.value.code, str(caught.value)) == case[2:]
+        lane = gitsafe.lane_runner(root, scratch, environ={})
+        assert lane.paths() == ((root / "repository").resolve(),) * 3
+
+    with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        list(pool.map(verify, roots, cases, timeout=15))
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows normalizes trailing whitespace in paths")
 def test_git_path_whitespace_roundtrips_across_worktrees_and_threads(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
