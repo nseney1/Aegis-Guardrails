@@ -826,18 +826,17 @@ def test_the_cli_exits_0_silently_for_an_unknown_event_or_host(ws, home, args):
 
 
 @pytest.fixture
-def legacy_dir(tmp_path) -> Path:
-    path = tmp_path / "legacy"
-    (path / ".soma").mkdir(parents=True)
+def other_workspace(tmp_path) -> Path:
+    path = tmp_path / "other-workspace"
+    (path / ".aegis" / "rules").mkdir(parents=True)
     return path
 
 
-@pytest.mark.parametrize("where", ["home", "legacy", "plain"])
-def test_the_cli_decides_from_the_payload_whatever_the_process_cwd(ws, home, legacy_dir, tmp_path, where):
-    """User-scope hooks fire from any cwd: $HOME (the global agy hooks file runs outside
-    every repository, LIVE), a directory with an unmigrated .soma/, or any plain one. The
-    workspace comes from the payload; the CLI's own workspace attachment must not run."""
-    cwd = {"home": home, "legacy": legacy_dir, "plain": tmp_path}[where]
+@pytest.mark.parametrize("where", ["home", "other-workspace", "plain"])
+def test_the_cli_decides_from_the_payload_whatever_the_process_cwd(ws, home, other_workspace, tmp_path, where):
+    """User-scope hooks use the payload's workspace from home, another workspace,
+    or a plain directory."""
+    cwd = {"home": home, "other-workspace": other_workspace, "plain": tmp_path}[where]
     proc = _cli(["pre-tool", "--host", "antigravity"], agy(ws, "run_command", {"CommandLine": "rm -rf ~"}), cwd, home)
     assert (proc.returncode, proc.stdout) == (75, b"")
     assert proc.stderr.decode().startswith("aegis: blocked rm-recursive-dangerous")
