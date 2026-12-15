@@ -9,8 +9,8 @@ import sys
 import pytest
 
 from tests.conftest import symlink_or_skip
+from tests.integration.helpers_launch_journal import assert_launch_record_added
 from tests.integration.hierarchy_fake_wrapper import shell_exec
-from tests.integration.test_hierarchy_launcher import assert_launch_record_added
 from tests.integration.test_hierarchy_mailbox import ROOT, git
 from tests.integration.test_hierarchy_provision import copy_source, worker_source_seed
 from tools.hierarchy_team import API_KEYS

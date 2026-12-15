@@ -413,8 +413,8 @@ def issue_runner(cwd, scratch, services, effect_fds=None, *, environ=None, write
         for args in (("--absolute-git-dir",), ("--git-common-dir",), ("--show-toplevel",), ("--git-path", "index")):
             result = capture((program, *DEFAULT_HARDENING, *_LANE_OPTIONS, "rev-parse", *args), cwd=cwd,
                 env=base, stdin=None, timeout=60, error=services.error, _policy=policy, effect_fds=effect_fds, worktree_root=base.root if effect_fds is not None else None)
-            raw = path_text(result.stdout)
-            if result.returncode or not raw or "\n" in raw or "\r" in raw: raise services.error("Lane repository discovery refused.", code="invalid_repository")
+            raw = path_text(result.stdout) if result.returncode == 0 else None
+            if not raw or "\n" in raw or "\r" in raw: raise services.error("Lane repository discovery refused.", code="invalid_repository")
             values.append(Path(cwd, raw).resolve())
         git_dir, common, top, index = values
         resolved = scratch.resolve()
