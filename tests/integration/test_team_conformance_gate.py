@@ -171,6 +171,10 @@ def version_exceptions():
 ENVIRONMENT_EXCEPTIONS = {
     "tests/contract/test_version.py::test_the_build_takes_its_version_from_the_module":
         "setuptools.config.pyprojecttoml",
+    "tests/contract/test_private_state_exclusions.py::test_manifest_character_ranges_leave_private_files_in_the_source_list":
+        "setuptools.command.egg_info",
+    "tests/contract/test_private_state_exclusions.py::test_private_state_stays_out_of_sdist":
+        "setuptools.command.egg_info",
 }
 
 
@@ -378,9 +382,15 @@ class LauncherFakes:
         monkeypatch.setattr(fake_claude, "install", install)
 
 
+def environment_exception_package(entries):
+    packages = {module.split(".", 1)[0] for module in entries.values()}
+    if len(packages) != 1 or "" in packages:
+        raise GateRefusal("contract environment exceptions must share one top-level package")
+    return next(iter(packages))
+
+
 def package_missing(entries, find_package=find_spec):
-    module, = entries.values()
-    package = module.split(".", 1)[0]
+    package = environment_exception_package(entries)
     try:
         return find_package(package) is None
     except (ImportError, ValueError):
@@ -390,9 +400,9 @@ def package_missing(entries, find_package=find_spec):
 def active_environment_exceptions(entries, inventory, parent_missing, child_missing):
     if not entries.keys() <= inventory:
         raise GateRefusal("environment exception absent from the independent inventory")
+    package = environment_exception_package(entries)
     if parent_missing != child_missing:
-        module, = entries.values()
-        raise GateRefusal(f"contract environment exception package availability disagrees for {module}")
+        raise GateRefusal(f"contract environment exception package availability disagrees for {package}")
     return entries if parent_missing else {}
 
 
@@ -646,6 +656,7 @@ def completion_controls(tmp_path):
     assert "required fixture reason" in receipt
     assert "second line" not in receipt
     environment_exception_controls(tmp_path)
+    grouped_environment_exception_controls(tmp_path)
 
 
 def environment_exception_controls(tmp_path):
@@ -699,6 +710,47 @@ def environment_exception_controls(tmp_path):
         with pytest.raises(GateRefusal, match="contract environment exception package availability disagrees"):
             active_environment_exceptions(entries, {node}, observation, not observation)
     run(accepted, active)
+
+
+def grouped_environment_exception_controls(tmp_path):
+    root = tmp_path / "grouped-environment-exceptions"
+    root.mkdir()
+    package = "_team_conformance_gate_missing_group_control"
+    first = f"{package}.config"
+    second = f"{package}.backend"
+    probes = []
+
+    def find_package(name):
+        probes.append(name)
+        return PathFinder.find_spec(name, [str(root)])
+
+    for label, body, state in (
+        ("exact", f"pytest.importorskip({second!r})", None),
+        ("pass", "pass", "passed"),
+        ("wrong_skip", "pytest.skip('different cause')", "skipped"),
+    ):
+        name = write_control(root / f"test_grouped_{label}.py", "import pytest\n"
+                             f"def test_first():\n    pytest.importorskip({first!r})\n"
+                             f"def test_second():\n    {body}\n")
+        node = f"{name}::test_second"
+        entries = {f"{name}::test_first": first, node: second}
+        inventory = collect_inventory(root, (name,))
+        probes.clear()
+        missing = package_missing(entries, find_package)
+        assert missing and probes == [package]
+        active = active_environment_exceptions(entries, inventory, missing, missing)
+        if state is None:
+            verify_run(root, (name,), inventory, environment_exceptions=active)
+        else:
+            with pytest.raises(GateRefusal, match=f"incomplete nodes 1 .*{node}.*call={state}"):
+                verify_run(root, (name,), inventory, environment_exceptions=active)
+
+    mixed = {**entries, node: "_other_package.backend"}
+    with pytest.raises(GateRefusal, match="^contract environment exceptions must share one top-level package$"):
+        package_missing(mixed, find_package)
+    assert probes == [package]
+    with pytest.raises(GateRefusal, match="^contract environment exceptions must share one top-level package$"):
+        active_environment_exceptions(mixed, inventory, True, True)
 
 
 def test_completion_controls(tmp_path, monkeypatch):

@@ -165,6 +165,8 @@ AUDIT_WRITERS = {
     ("aegis_core/team_landing_runs.py", "_withdrawal_record"): "BL-16-L10 persists an immutable 0o600 disposition bound to the exact landing reservation before issued withdrawal, using descriptor-relative confined storage in the private owner namespace.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
+    ("aegis_core/team_mailbox_host_ports.py", "_status_common_links"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create fixed-name links to held read-only Git data descriptors in the private status projection.",
+    ("aegis_core/team_mailbox_host_ports.py", "_status_snapshot"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create and remove the private projection beneath held scratch and link its sealed configuration by descriptor.",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
     ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a / MAILBOX-INIT-ONE-WALK: create private directories under held descriptors and roll back only owned entries. The selected-parent board root claim refuses a competing mkdir.",
     ("aegis_core/team_mailbox_store.py", "Store.lock"): "TA-1a: exclusive private lock creation and cleanup under a held directory; typed BusyError",

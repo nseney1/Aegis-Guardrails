@@ -448,18 +448,18 @@ _REGULAR_MODES = frozenset({"100644", "100755"})
 _LINK_MODE = "120000"
 
 
-def filter_overrides(cwd: Path | str, scope: str = "untrusted") -> Optional[Tuple[str, ...]]:
+def filter_overrides(cwd: Path | str, scope: str = "untrusted", *, timeout: float = GIT_TIMEOUT_SECONDS) -> Optional[Tuple[str, ...]]:
     """``-c`` options that switch off every filter driver the repository's config defines
     (``scope="all"``: every configured driver, whoever wrote it), or None when git cannot
     list them or a driver's name cannot be given to ``-c`` (it splits at the first ``=``)."""
     listing = ["config", "--null", "--name-only", "--get-regexp", r"^filter\."]
-    res = _completed([listing[0], "--show-scope", *listing[1:]] if scope == "untrusted" else listing, cwd)
+    res = _completed([listing[0], "--show-scope", *listing[1:]] if scope == "untrusted" else listing, cwd, timeout=timeout)
     if res is None:
         return None
     if res.returncode == 1:  # no filter driver is configured anywhere
         return ()
     if res.returncode != 0:  # git before 2.26 has no --show-scope: switch off every driver
-        return filter_overrides(cwd, "all") if scope == "untrusted" else None
+        return filter_overrides(cwd, "all", timeout=timeout) if scope == "untrusted" else None
     fields = res.stdout.split(b"\0")
     keys = [key for key in fields if key] if scope != "untrusted" else [
         key for where, key in zip(fields[0::2], fields[1::2])

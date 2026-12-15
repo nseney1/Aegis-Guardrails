@@ -534,51 +534,6 @@
       "reason": "An entry in the mathematical decision grid; no project metaphor."
     },
     {
-      "file": "tests/unit/core/test_message_codec.py",
-      "text": "def test_tsv_opt_in_escapes_cells_and_view_is_bounded():",
-      "occurrence": 0,
-      "counts": {
-        "cell": 1
-      },
-      "reason": "A table field or table-field rendering variable; ordinary technical English."
-    },
-    {
-      "file": "tests/unit/core/test_message_codec.py",
-      "text": "    cells = [line.split(\"\\t\")[1] for line in output.splitlines() if line.startswith(\"@row\\t\")]",
-      "occurrence": 0,
-      "counts": {
-        "cell": 1
-      },
-      "reason": "A table field or table-field rendering variable; ordinary technical English."
-    },
-    {
-      "file": "tests/unit/core/test_message_codec.py",
-      "text": "    assert len(set(cells)) == len(rows)",
-      "occurrence": 0,
-      "counts": {
-        "cell": 1
-      },
-      "reason": "A table field or table-field rendering variable; ordinary technical English."
-    },
-    {
-      "file": "tests/unit/core/test_message_codec.py",
-      "text": "    assert cells[3] == \"\"",
-      "occurrence": 0,
-      "counts": {
-        "cell": 1
-      },
-      "reason": "A table field or table-field rendering variable; ordinary technical English."
-    },
-    {
-      "file": "tests/unit/core/test_message_codec.py",
-      "text": "    assert [json.loads(cell) for i, cell in enumerate(cells) if i != 3] == [row[\"x\"] for row in rows if \"x\" in row]",
-      "occurrence": 0,
-      "counts": {
-        "cell": 3
-      },
-      "reason": "A table field or table-field rendering variable; ordinary technical English."
-    },
-    {
       "file": "tests/unit/core/test_rule_lint.py",
       "text": "    cells = [r.split(\"|\")[1].strip() for r in rows[1:]]  # rows[0] is the header row",
       "occurrence": 0,
@@ -1048,114 +1003,6 @@
         "homeostasis": 0
       }
     },
-    ".gitignore": {
-      "reason": "STRIP-LEGACY-2: retained historical ignore names await coordinated removal; round 4 added four private-state protections without changing these names.",
-      "counts": {
-        "soma": 19,
-        "cell": 3,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 1,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
-    "MANIFEST.in": {
-      "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
-      "counts": {
-        "soma": 1,
-        "cell": 0,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 0,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
-    "NOTICE": {
-      "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
-      "counts": {
-        "soma": 1,
-        "cell": 0,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 0,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
     "aegis_cli/cli.py": {
       "reason": "STRIP-LEGACY-2 (f6 lease): remove retained layout constant and _migratable checks, then remove dead refuse_unmigrated_v3 and unconverted_rule_files calls, including their doctor_base.py setup/fix callers; keep the v4 maintenance command.",
       "counts": {
@@ -1372,82 +1219,10 @@
         "homeostasis": 0
       }
     },
-    "tests/conftest.py": {
-      "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
-      "counts": {
-        "soma": 3,
-        "cell": 0,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 0,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
     "tests/contract/cli_tree.json": {
       "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
       "counts": {
         "soma": 0,
-        "cell": 0,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 0,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
-    "tests/unit/cli/test_hook_run.py": {
-      "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
-      "counts": {
-        "soma": 2,
         "cell": 0,
         "genome": 0,
         "enzyme": 0,
@@ -1560,42 +1335,6 @@
         "genome": 0,
         "enzyme": 0,
         "wall": 0,
-        "membrane": 0,
-        "vacuole": 0,
-        "organ": 0,
-        "organelle": 0,
-        "telomere": 0,
-        "chloroplast": 0,
-        "plasmodesmata": 0,
-        "immune": 0,
-        "phylogeny": 0,
-        "mitosis": 0,
-        "apoptosis": 0,
-        "spore": 0,
-        "mycelium": 0,
-        "thorn": 0,
-        "bedrock": 0,
-        "mulch": 0,
-        "nucleus": 0,
-        "cytoplasm": 0,
-        "ribosome": 0,
-        "symbiosis": 0,
-        "germline": 0,
-        "phenotype": 0,
-        "genotype": 0,
-        "organism": 0,
-        "metabolism": 0,
-        "homeostasis": 0
-      }
-    },
-    "tests/unit/mcp/test_mcp_argument_values.py": {
-      "reason": "STRIP-LEGACY-2: outside the round-1 admitted path list; source unchanged.",
-      "counts": {
-        "soma": 0,
-        "cell": 0,
-        "genome": 0,
-        "enzyme": 0,
-        "wall": 2,
         "membrane": 0,
         "vacuole": 0,
         "organ": 0,
