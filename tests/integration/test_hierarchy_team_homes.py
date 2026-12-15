@@ -28,7 +28,11 @@ import pytest
 from tests.conftest import symlink_or_skip
 from tests.integration.hierarchy_fake_claude import BILLING, HERE as FAKE_CLAUDE, install, require_fake
 from tests.integration.test_hierarchy_mailbox import ROOT
-from tests.integration.test_hierarchy_team import ROLE_ORDER, TEAM, Run, in_process, sha
+from tests.integration.test_hierarchy_team import (
+    REVIEWER, ROLE_ORDER, TEAM, Run, cli_json, command_bytes, expect_child_argv, expect_child_environment,
+    expect_cli, expect_receipts, expected_no_plan_environment, git, historical_prefix, in_process, no_plan_cli,
+    no_plan_main, no_plan_parent_environment, no_plan_tool, prepare_no_plan, role_turn_result, sha,
+)
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
@@ -1860,3 +1864,310 @@ def test_a_codex_only_run_ignores_claude_and_writes_what_it_wrote_before(make, s
                                                                                            environ["PATH"])
     down = run.team("down", CLAUDE_CONFIG_DIR=elsewhere)
     assert down["loop"]["state"] == "stopped" and down["codex_home"] == "kept" and "claude_home" not in down
+
+
+def expected_root_probe_argv(run):
+    return [run.config["recipes"]["python"], "-I", "-B", str(run.base_dir / "runtime-source.py"), "--provision",
+            str(run.base_dir / "provision.json"), "--entry", str(run.source / "tools/hierarchy_mailbox_mcp.py"),
+            "--", "--root", str(run.base_dir / "mailbox"), "serve", "--endpoint", "pilot/root",
+            "--host", "codex-cli", "--session", "root-session", "--generation", "1", "--lifecycle",
+            str(run.run / "lifecycle"), "--actor", "root-1", "--loop-state", str(run.run / "loop"),
+            "--evidence", str(run.evidence)]
+
+
+def expected_no_plan_root(run):
+    """ROOT's measured result, with the fixture's own paths."""
+    tools = ["root_decide", "team_status", "team_pending", "team_request"]
+    python, *args = expected_root_probe_argv(run)
+    settings = ",".join('%s={approval_mode="approve"}' % name for name in tools)
+    config = ("mcp_servers={aegis_decision={command=%s,args=%s,required=true,enabled_tools=%s,tools={%s}}}"
+              % (json.dumps(python), json.dumps(args), json.dumps(tools), settings))
+    return {"connection": str(run.base_dir / "connections/pilot%2Froot-g1.json"), "endpoint": "pilot/root",
+            "generation": 1, "mcp_config": config, "session": "root-session", "tools": tools}
+
+
+def expect_child_path(actual, expected):
+    matches = actual.get("PATH") == expected.get("PATH")
+    assert matches, "child PATH differs from the fixture PATH"
+
+
+def test_no_plan_path_oracle_detects_stripped_entry():
+    parent = {"PATH": os.pathsep.join(("/fixture/bin", "."))}
+    child = {"PATH": "/fixture/bin"}
+    expect_child_path(parent, parent)
+    with pytest.raises(AssertionError, match="child PATH differs from the fixture PATH"):
+        expect_child_path(child, parent)
+
+
+def observe_root_git(run):
+    directory = run.tmp / "historical-git"
+    directory.mkdir()
+    executable, log = directory / "git", directory / "argv.jsonl"
+    original = str((run.bin / "git").resolve())
+    executable.write_text(
+        "#!%s\nimport json, os, sys\nfrom pathlib import Path\n"
+        "with Path(%r).open('a', encoding='utf-8') as stream:\n    stream.write(json.dumps(sys.argv) + '\\n')\n"
+        "os.execv(%r, [%r, *sys.argv[1:]])\n" % (sys.executable, str(log), original, original), encoding="utf-8")
+    executable.chmod(0o777)
+    source = git(run.source, "rev-parse", "HEAD")
+    prefix = [str(executable), "--no-optional-locks", "--no-replace-objects",
+              "-c", "core.fsmonitor=false", "-c", "protocol.allow=never"]
+    commands = [
+        ["rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"], ["ls-files", "-v", "-z"],
+        ["diff-index", "--cached", "--name-only", source, "--"], ["ls-files", "--others", "-z"],
+        ["ls-tree", "-r", "-z", source], ["cat-file", "--batch"],
+    ]
+    return executable, log, [prefix + command for command in commands] * 3
+
+
+@pytest.mark.parametrize("condition", ["ordinary", "dot-path", "missing-path", "project-source", "git-trust",
+                                       "default-path", "probe-failure"])
+def test_no_plan_root_bytes_and_path_lookup(make, capsys, condition):
+    run = make(v1=True)
+    if condition == "project-source":
+        target = run.source / "tests/test_app.py"
+        target.parent.mkdir()
+        shutil.copyfile(run.project / "tests/test_app.py", target)
+        git(run.source, "add", "tests/test_app.py")
+        git(run.source, "commit", "-qm", "fixture project and source")
+        run.project = run.source
+        run.base = git(run.project, "rev-parse", "HEAD")
+        run.config.update(project=str(run.project), base=run.base)
+        run.save()
+    prepare_no_plan(run, capsys, ready=False)
+    env = no_plan_parent_environment(run)
+    tool = no_plan_tool()
+    observed = []
+    if condition == "dot-path":
+        env["PATH"] += os.pathsep + "."
+    elif condition == "missing-path":
+        env["PATH"] += os.pathsep + str(run.tmp / "absent")
+    elif condition == "git-trust":
+        executable, git_log, git_argv = observe_root_git(run)
+        env["PATH"] = str(executable.parent) + os.pathsep + env["PATH"]
+    for name, value in env.items():
+        run.monkeypatch.setenv(name, value)
+    if condition == "default-path":
+        env.pop("PATH")
+        fixture_default = os.pathsep.join((str(run.bin), os.defpath))
+        tool.os = types.SimpleNamespace(**{**vars(os), "environ": env, "defpath": fixture_default})
+    git_lookups = []
+
+    def which(program, path=None, **options):
+        if condition == "default-path" and path is None:
+            path = fixture_default
+        found = shutil.which(program, path=path, **options)
+        if program == "git":
+            git_lookups.append(found)
+        return found
+
+    tool.shutil = types.SimpleNamespace(**{**vars(shutil), "which": which})
+    expected_env = expected_no_plan_environment(run, env)
+
+    def execute(argv, **kwargs):
+        frames = kwargs.get("input")
+        if isinstance(frames, str) and "tools/list" in frames:
+            observed.append("PATH" in kwargs["env"])
+            expect_child_argv(argv, expected_root_probe_argv(run))
+            expect_child_path(kwargs["env"], env)
+            expect_child_environment(kwargs["env"], expected_env)
+            if condition == "probe-failure":
+                raise OSError("fixture: ROOT tool probe refused")
+        return subprocess.run(argv, **kwargs)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    result = no_plan_main(tool, run, capsys, "root", "--session", "root-session")
+    if condition == "probe-failure":
+        assert result == (3, cli_json({"error": "fixture: ROOT tool probe refused"}), b"")
+        assert state(run)["root"] is None
+        expect_receipts(run, before, ("root", 3))
+    else:
+        assert result == (0, cli_json(expected_no_plan_root(run)), b"")
+        assert run.mailbox().current_binding("pilot/root")["session"] == "root-session"
+        expect_receipts(run, before, ("root", 0))
+    assert observed == [condition != "default-path"]
+    assert git_lookups == [str(executable if condition == "git-trust" else run.bin / "git")]
+    if condition == "git-trust":
+        assert [json.loads(row) for row in git_log.read_text(encoding="utf-8").splitlines()] == git_argv
+
+
+def test_no_plan_status_keeps_json_bytes_with_malformed_pid(make, capsys):
+    run = make(v1=True)
+    prepare_no_plan(run, capsys)
+    (run.run / "loop.pid").write_bytes(b"garbage\n")
+    roles = {}
+    for endpoint in ROLE_ORDER:
+        [record] = (run.base_dir / "launches" / endpoint.replace("/", "%2F")).glob("*.json")
+        launch = json.loads(record.read_bytes())
+        roles[endpoint] = {
+            "binding": {"host": "codex-cli", "generation": 1, "session": launch["session"]},
+            "last": {"action": "start", "state": "bound", "at": launch["at"]}, "records": 1,
+        }
+    root = expected_no_plan_root(run)
+    del root["endpoint"]
+    root["at"] = state(run)["root"]["at"]
+    # The genuine historical prefix leaves 21 evidence files after up.
+    expected = {
+        "schema": "aegis.team-run-status/v1", "run": str(run.run), "initiative": "pilot",
+        "init": {"complete": True, "next_step": None}, "root": root, "roles": roles,
+        "loop": {"state": "not_running", "pid": None, "pid_alive": False}, "pending": [],
+        "team": {
+            "schema": "aegis.team-status/v1", "content_trust": "untrusted_data", "execution_enabled": False,
+            "requests": [], "pending": [], "delegated_decisions": [],
+            "holds_by_act": {"owner": [], "root": [], "router": []},
+            "evidence": {"directory": str(run.evidence), "files": 21, "present": True, "sha256sums": None, "listed": None},
+            "loop": {"state": "absent", "pass_id": None, "interval": None, "finished_at": None,
+                     "current_step": None, "step_started_at": None},
+        },
+    }
+    before = command_bytes(run)
+    expect_cli(no_plan_cli(run, "status"), 0, expected)
+    expect_receipts(run, before)
+
+
+def test_no_plan_turn_keeps_inherited_environment(make, capsys):
+    run = make(v1=True)
+    prepare_no_plan(run, capsys)
+    inherited = {"HTTPS_PROXY": "http://fixture.invalid:8080", "SSL_CERT_FILE": "/fixture-ca.pem",
+                 "LEGACY_OWNER_SETTING": "fixture-value", "AWS_PROFILE": "fixture-profile",
+                 "AWS_REGION": "fixture-region", "CLAUDECODE": "fixture", "CLAUDE_PID": "1234",
+                 "CLAUDE_CODE_SESSION_TOKEN": "fixture", "GROQ_API_KEY": "fixture", "SSH_AUTH_SOCK": "/fixture.sock",
+                 "WRAP_SECRET": "fixture"}
+    for key, value in run.env(**inherited).items():
+        run.monkeypatch.setenv(key, value)
+    expected = dict(os.environ, CODEX_HOME=str(run.codex_home), PYTHONDONTWRITEBYTECODE="1")
+    tool = no_plan_tool()
+    observed = []
+
+    def execute(argv, **kwargs):
+        received = kwargs["env"]
+        # Report differences by variable name so a failure never prints inherited values.
+        observed.append(sorted(key for key in expected.keys() | received.keys() if received.get(key) != expected.get(key)))
+        return subprocess.run(argv, **kwargs, timeout=30)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    assert no_plan_main(tool, run, capsys, "turn", REVIEWER, "Check in.") == (
+        0, cli_json(role_turn_result(run)), b"")
+    assert observed == [[]]
+    expect_receipts(run, before, ("turn", 0))
+
+
+def test_no_plan_turn_below_symlinked_parent(make, capsys):
+    run = make(v1=True)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.save()
+    prepare_no_plan(run, capsys)
+    alias = run.tmp / "temporary-alias"
+    symlink_or_skip(run.tmp, alias, target_is_directory=True)
+    saved = state(run)
+    state_path = run.run / "team-state.json"
+    marker = run.mailbox().wake_marker(REVIEWER)
+    expected = role_turn_result(run)
+    log = Path(expected["log"])
+    child_log = run.tmp / "alias-turn.jsonl"
+    words = ("turn", REVIEWER, "Check in.")
+
+    run.config["run"] = str(alias / run.run.name)
+    run.save()
+    saved["custody"]["run"] = run.config["run"]
+    state_path.write_bytes(cli_json(saved))
+    before = command_bytes(run)
+    expect_cli(no_plan_cli(run, *words, FAKE_CODEX_LOG=str(child_log)), 2,
+               {"error": "symlink paths are not supported: " + str(alias)})
+    expect_receipts(run, before, ("turn", 2))
+    assert state_path.read_bytes() == cli_json(saved)
+    assert not child_log.exists() and not log.exists() and not marker.exists()
+
+    # Keep control files on their canonical path and alias only the Codex home.
+    run.config.update(run=str(run.run), codex_home=str(alias / run.codex_home.relative_to(run.tmp)))
+    run.save()
+    saved["custody"].update(run=run.config["run"], codex_home=run.config["codex_home"])
+    state_path.write_bytes(cli_json(saved))
+    before = command_bytes(run)
+    expect_cli(no_plan_cli(run, *words, FAKE_CODEX_LOG=str(child_log)), 0, expected)
+    expect_receipts(run, before, ("turn", 0))
+    [call] = child_log.read_text(encoding="utf-8").splitlines()
+    assert Path(run.config["codex_home"]) in Path(json.loads(call)["rollout"]).parents
+    assert log.is_file() and not marker.exists()
+    assert not (run.run / ".state.lock").exists()
+
+
+@pytest.mark.parametrize("name", ["custody", "claude-tree", "passwd-tree", "missing-passwd"])
+def test_no_plan_historical_home_names(make, capsys, name):
+    run = make(v1=True)
+    homes = {"custody": run.run / ".owner-custody", "claude-tree": run.home / ".claude" / "legacy-codex",
+             "passwd-tree": run.tmp / "passwd-home" / ".codex" / "legacy-codex"}
+    if name in homes:
+        run.codex_home = homes[name]
+        run.config["codex_home"] = str(run.codex_home)
+        run.save()
+    prepare_no_plan(run, capsys, ready=False)
+    tool = no_plan_tool()
+    if name == "missing-passwd":
+        tool.os = types.SimpleNamespace(**{**vars(os), "getuid": lambda: 2147483646})
+    elif name == "passwd-tree":
+        tool.owner_homes = lambda _kind: [run.home / ".codex", run.tmp / "passwd-home" / ".codex"]
+    before = command_bytes(run)
+    expected = ("team pilot at %s\ninit: complete\nloop: not_running\npending ROOT decisions: none\n" % run.run).encode()
+    assert no_plan_main(tool, run, capsys, "status", "--text") == (0, expected, b"")
+    expect_receipts(run, before)
+    assert run.team("down")["codex_home"] == "kept"
+    assert run.codex_home.is_dir() and not (run.codex_home / "plan-issued.json").exists()
+
+
+@pytest.mark.parametrize("condition", ["ordinary", "dot-path", "project-source", "project-controls"])
+def test_no_plan_historical_front_door_can_continue_init(make, capsys, condition):
+    run = make(v1=True)
+    if condition == "project-source":
+        target = run.source / "tests/test_app.py"
+        target.parent.mkdir()
+        shutil.copyfile(run.project / "tests/test_app.py", target)
+        git(run.source, "add", "tests/test_app.py")
+        git(run.source, "commit", "-qm", "fixture project and source")
+        run.project = run.source
+        run.base = git(run.project, "rev-parse", "HEAD")
+        run.config.update(project=str(run.project), base=run.base)
+    elif condition == "project-controls":
+        (run.project / ".gitignore").write_text("run/\n", encoding="utf-8")
+        git(run.project, "add", ".gitignore")
+        git(run.project, "commit", "-qm", "fixture ignored run directory")
+        run.run = run.project / "run"
+        run.codex_home = run.tmp / "historical-codex-home"
+        run.base = git(run.project, "rev-parse", "HEAD")
+        run.config.update(run=str(run.run), codex_home=str(run.codex_home), base=run.base)
+    run.save()
+    tool = historical_prefix(run, capsys)
+    profile = run.base_dir / "profiles/pilot%2Ffront-door-g1.wake.json"
+    front = profile.read_bytes()
+    assert json.loads(front)["cwd"] == str(run.run)
+    phase = ["policy", "lifecycle", "slots", "worktrees", "leases", "checkouts", "preflight"]
+    path = os.environ["PATH"] + os.pathsep + "." if condition == "dot-path" else os.environ["PATH"]
+    env = run.env(PATH=path)
+    calls = []
+
+    def execute(argv, **kwargs):
+        child_env = kwargs.get("env")
+        expect_child_path(os.environ if child_env is None else child_env, env)
+        calls.append(argv[0])
+        return subprocess.run(argv, **kwargs)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    with run.monkeypatch.context() as parent:
+        for name, value in env.items():
+            parent.setenv(name, value)
+        observed = no_plan_main(tool, run, capsys, "init", "--continue")
+    expected = {"init": "complete", "ran": phase, "run": str(run.run), "evidence": str(run.evidence),
+                "next": "login, then root --session <your ROOT session>, then up"}
+    assert observed == (0, cli_json(expected), b"")
+    assert calls
+    expect_receipts(run, before, ("init", 0))
+    assert profile.read_bytes() == front
+    assert not (run.base_dir / "host-plan.json").exists()
+    expect_cli(no_plan_cli(run, "login"), 0, {
+        "auth_sha256": "419f41d32974a39a5c8135b509db4f998e55d6e8eca10f7d542deac6eef10db1",
+        "codex_home": str(run.codex_home), "entries": [MARK, "auth.json", "log"],
+    }, prefix=b"Successfully logged in\n")
+    expect_cli(no_plan_cli(run, "root", "--session", "root-session"), 0, expected_no_plan_root(run))
