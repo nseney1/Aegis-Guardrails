@@ -111,15 +111,19 @@ def read_confined_bytes(root: Path, path: Path, error_type=PathTraversalError, m
             return None
         raise FileNotFoundError(path)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise error_type(f"{path.relative_to(root)} is not a regular file; no rule, config.json or .aegis/.gitignore was changed")
-        if max_bytes is not None:
-            data = stream.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise error_type(f"{path.relative_to(root)} exceeds {max_bytes} bytes; no rule, config.json or .aegis/.gitignore was changed")
-            return data
-        return stream.read()
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise error_type(f"{path.relative_to(root)} is not a regular file; no rule, config.json or .aegis/.gitignore was changed")
+            if max_bytes is not None:
+                data = stream.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise error_type(f"{path.relative_to(root)} exceeds {max_bytes} bytes; no rule, config.json or .aegis/.gitignore was changed")
+                return data
+            return stream.read()
+    finally:
+        os.close(fd)
 
 
 def iter_confined_files(root: Path, directory: Path, suffix: str = ".md", *, skip_root_git: bool = False):

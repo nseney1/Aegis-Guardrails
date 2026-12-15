@@ -39,11 +39,15 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 # Module (or package prefix) -> layer. The longest matching prefix wins. The package's
 # own __init__ (version only) is L0; it is not a prefix, so a new module has no layer.
 CORE_LAYERS: Dict[str, int] = {
+    "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
     "aegis_core.display_attribution": 0,
     "aegis_core.errors": 0,
     "aegis_core.taxonomy": 0,
+    "aegis_core.merge_queue": 2,
+    "aegis_core.merge_queue_model": 1,
+    "aegis_core.merge_queue_types": 0,
     # Canonical message records and untrusted views (stdlib only).
     "aegis_core.message_codec": 0,
     # Shared format primitives and anchored content-addressed storage.
@@ -63,14 +67,21 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.gitops_holder": 0,
     "aegis_core.gitops_rows": 0,
     "aegis_core.gitsafe": 0,
+    "aegis_core.gitsafe_bound": 0,
     "aegis_core.gitsafe_policy": 0,
     "aegis_core.gitsafe_run": 0,
     "aegis_core.team_board": 1,
+    "aegis_core.team_capacity_policy": 0,
     "aegis_core.team_claims": 2,
     "aegis_core.team_custody": 1,
     "aegis_core.team_custody_checks": 1,
+    "aegis_core.team_decision_envelope": 0,
+    "aegis_core.team_gate": 0,
+    "aegis_core.team_gate_runner": 1,
     "aegis_core.team_git": 0,
     "aegis_core.atomicio": 0,
+    "aegis_core.git_path_codec": 0,
+    "aegis_core.git_tree_path": 0,
     # Read-only repository facts keyed by full object ids; imports gitsafe and errors only.
     "aegis_core.gitevidence": 0,
     # The one PATH lookup of a program Aegis runs or registers (stdlib only).
@@ -97,14 +108,19 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.rule_lint": 2,
     "aegis_core.rule_lint_capture": 2,
     "aegis_core.rule_lint_grammar": 2,
+    "aegis_core.rule_lint_reasons": 0,
     "aegis_core.rules": 1,
     "aegis_core.rule_inventory": 1,
     "aegis_core.yaml_engine": 1,
     "aegis_core.match": 1,
+    "aegis_core.team_workspace_display": 0,
+    "aegis_core.team_workspace_events": 0,
+    "aegis_core.team_workspace_store": 0,
     "aegis_core.team_writer_binding": 1,
     "aegis_core.telemetry_engine": 1,
     "aegis_core.fitness": 1,
     "aegis_core.ast": 1,
+    "aegis_core.scan_exposure": 1,
     "aegis_core.scan_simulation": 2,
     "aegis_core.skills": 1,
     "aegis_core.command_safety": 1,
@@ -112,23 +128,52 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team": 1,
     "aegis_core.team_host_adapter": 0,
     "aegis_core.team_host_agy": 1,
+    "aegis_core.team_isolation": 0,
     "aegis_core.team_isolation_capability": 0,
     "aegis_core.team_isolation_mounts": 0,
+    "aegis_core.team_isolation_refusal": 0,
+    "aegis_core.team_isolation_report_config": 0,
     "aegis_core.team_isolation_verify": 0,
+    "aegis_core.team_jobs_recipes": 0,
+    "aegis_core.team_jobs_source": 0,
+    "aegis_core.team_land_plan": 0,
+    "aegis_core.team_landing": 2,
+    "aegis_core.team_landing_registry": 0,
+    "aegis_core.team_landing_runs": 2,
+    "aegis_core.team_lane": 3,
+    "aegis_core.team_lane_brief": 2,
+    "aegis_core.team_lease_branch_read": 0,
+    "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
+    "aegis_core.team_lease_lock": 0,
     "aegis_core.team_lifecycle": 1,
+    "aegis_core.team_lifecycle_refusal_advice": 0,
+    "aegis_core.team_lifecycle_schema": 1,
     "aegis_core.team_lifecycle_writers": 1,
     "aegis_core.team_mailbox": 1,
     "aegis_core.team_mailbox_delivery": 1,
+    "aegis_core.team_mailbox_doctor": 1,
     "aegis_core.team_mailbox_guidance": 1,
+    "aegis_core.team_mailbox_host_ports": 0,
     "aegis_core.team_mailbox_index": 1,
     "aegis_core.team_mailbox_index_scan": 0,
     "aegis_core.team_mailbox_pager": 0,
     "aegis_core.team_mailbox_primitives": 0,
     "aegis_core.team_mailbox_records": 1,
+    "aegis_core.team_mailbox_refusals": 0,
     "aegis_core.team_mailbox_service": 1,
     "aegis_core.team_mailbox_store": 0,
+    "aegis_core.team_meter": 0,
+    "aegis_core.team_meter_reducers": 0,
     "aegis_core.team_metrics": 1,
+    "aegis_core.team_native_authority": 1,
+    "aegis_core.team_native_bridge": 1,
+    "aegis_core.team_native_codemode": 0,
+    "aegis_core.team_native_events": 0,
+    "aegis_core.team_native_keys": 0,
+    "aegis_core.team_native_rollout": 0,
+    "aegis_core.team_native_session": 1,
+    "aegis_core.team_native_wire": 0,
     "aegis_core.team_paths": 1,
     "aegis_core.team_profile": 1,
     "aegis_core.team_profile_display": 0,
@@ -137,7 +182,9 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_supervisor_start": 1,
     "aegis_core.team_templates": 0,
     "aegis_core.team_host_plan": 0,
+    "aegis_core.team_host_qualify": 0,
     "aegis_core.team_host_qualify_evidence": 0,
+    "aegis_core.team_host_qualify_report": 0,
     "aegis_core.team_host_registry": 0,
     "aegis_core.team_hosts": 2,
     "aegis_core.team_git_snapshot": 0,
@@ -145,7 +192,9 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.model_select": 1,
     # Manager-only policy and append-only audit domain; no repository credit imports.
     "aegis_core.manager_policy": 1,
+    "aegis_core.manager_runtime": 2,
     "aegis_core.manager_store": 1,
+    "aegis_core.manager_adjudication": 3,
     # Startup-pinned configuration and owner approval over the audit domain.
     "aegis_core.manager_config": 2,
     # Shared manager decision/report service over the pinned activation service.
@@ -166,6 +215,8 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.human_gate": 1,
     "aegis_core.approval_policy": 1,
     "aegis_core.approval_shape": 0,
+    "aegis_core.witness_receipt": 0,
+    "aegis_core.witness_status": 1,
     # Literal workflow parsing (text in, verdicts out; stdlib only).
     "aegis_core.workflow_jobs": 0,
     # v4.3 verified checks: the tree identity (gitsafe, pathlookup), the credit state machine over the ledger
@@ -186,6 +237,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.release_verify": 1,
     # v4.3 T8: human insights closed loop, a package (user-scope JSONL, cue detector, TF-IDF review, recurrence).
     "aegis_core.insights": 2,
+    "aegis_core.redaction_patterns": 0,
     # v4.3 T5: fail-to-pass regression check (gitsafe, testexec's snapshot pytest runner, human_gate exemptions).
     "aegis_core.regression": 2,
     "aegis_core.scan": 2,
@@ -194,6 +246,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.lifecycle": 2,
     "aegis_core.migrate": 2,
     "aegis_core.metrics": 2,
+    "aegis_core.model_served": 1,
     "aegis_core.outcomes": 2,
     "aegis_core.verification": 2,
     "aegis_core.inference_provider": 2,
@@ -205,7 +258,21 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_publish": 2,
     "aegis_core.team_qualify": 0,
     "aegis_core.team_queue": 2,
+    "aegis_core.team_queue_next": 0,
+    "aegis_core.team_review": 0,
+    "aegis_core.team_review_control": 0,
+    "aegis_core.team_review_copy": 0,
+    "aegis_core.team_review_files": 0,
+    "aegis_core.team_review_preflight": 0,
+    "aegis_core.team_review_schedule": 2,
+    "aegis_core.team_review_verify": 0,
     "aegis_core.team_roles": 0,
+    "aegis_core.team_route_policy": 0,
+    "aegis_core.team_session_census": 1,
+    "aegis_core.team_session_custody": 1,
+    "aegis_core.team_session_stop": 1,
+    "aegis_core.team_session_wake": 1,
+    "aegis_core.team_source": 0,
     # Read-only lane status report over lease declarations and the existing tip gate.
     "aegis_core.team_status": 3,
     # Rule packs (rule export/import): the loader, migrate's stripper, the lifecycle's id checks and events.
@@ -352,6 +419,22 @@ def test_every_core_module_has_a_layer():
     assert unplaced == [], f"give these modules a layer in CORE_LAYERS: {unplaced}"
 
 
+def test_tree_path_consumers_share_the_native_policy(edges):
+    policy = "aegis_core.git_tree_path"
+    pairs = {(edge.source, edge.target) for edge in edges}
+    expected = {("aegis_core.team_git", policy), ("aegis_core.team_profile_schema", policy)}
+    assert expected <= pairs, f"missing shared tree path policy imports: {sorted(expected - pairs)}"
+    assert not {edge.target for edge in edges if edge.source == policy and _top(edge.target) in PACKAGES}
+
+
+def test_job_source_public_names_survive_witness_config_extraction():
+    from aegis_core import team_jobs_source
+
+    for name in ("JobSource", "JobSourceRefusal", "GitReadError", "descriptor_supported"):
+        assert name in team_jobs_source.__all__
+        assert callable(getattr(team_jobs_source, name))
+
+
 def test_the_layer_table_names_only_existing_modules():
     modules = set(_module_files())
     stale = sorted(p for p in CORE_LAYERS if not any(m == p or m.startswith(p + ".") for m in modules))
@@ -419,6 +502,15 @@ def test_the_checker_rejects(source, target):
 )
 def test_the_checker_accepts(source, target):
     assert boundary_violations([Edge(source, target, "x.py:1")]) == []
+
+
+def test_lifecycle_schema_is_domain_policy():
+    schema = "aegis_core.team_lifecycle_schema"
+    primitive_edge = Edge("aegis_core.storage", schema, "aegis_core/storage.py:1")
+    lifecycle_edge = Edge("aegis_core.team_lifecycle", schema, "aegis_core/team_lifecycle.py:19")
+    assert boundary_violations([primitive_edge, lifecycle_edge]) == [
+        f"{primitive_edge}: L0 imports L1",
+    ]
 
 
 def test_the_checker_flags_third_party_imports():

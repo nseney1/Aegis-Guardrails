@@ -270,15 +270,20 @@ def test_a_pin_that_disagrees_with_the_target_holds_before_the_command_runs(home
 def test_migrate_never_walks_above_the_git_toplevel(home, tmp_path, capsys, monkeypatch):
     outer = tmp_path / "outer"
     (outer / ".aegis").mkdir(parents=True)
+    (outer / ".aegis/config.json").write_text('{"v": 1}', encoding="utf-8")
     sub = outer / "repo" / "sub"
     (outer / "repo" / ".git").mkdir(parents=True)
     sub.mkdir()
     monkeypatch.chdir(sub)
+    before = _tree(outer)
 
-    rc = main(["migrate", "--json"])
+    rc = main(["migrate", "--json", "--apply"])
 
-    assert rc == 0
-    assert json.loads(capsys.readouterr().out)["root"] == str(sub.resolve())
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+    assert _tree(outer) == before
 
 
 def test_migrate_below_home_never_plans_the_user_plane(home, capsys, monkeypatch):
@@ -287,13 +292,15 @@ def test_migrate_below_home_never_plans_the_user_plane(home, capsys, monkeypatch
     sub = home / "proj" / "sub"
     sub.mkdir(parents=True)
     monkeypatch.chdir(sub)
+    before = _tree(home)
 
-    rc = main(["migrate", "--json"])
+    rc = main(["migrate", "--json", "--apply"])
 
-    report = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    assert report["root"] == str(sub)
-    assert report["ledger"] is None
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "Error: not an Aegis workspace (missing .aegis/); run aegis init\n"
+    assert _tree(home) == before
 
 
 @pytest.mark.parametrize("argv", [["migrate", "--json"], ["uninstall", "--dry-run"]])

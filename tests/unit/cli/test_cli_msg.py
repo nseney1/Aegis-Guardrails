@@ -1,6 +1,8 @@
 """Public message CLI contracts; codec output is passed through verbatim."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
+import hashlib
 import io
 from itertools import combinations
 import json
@@ -9,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +19,10 @@ from conftest import symlink_or_skip
 
 from aegis_cli.cli import main
 from aegis_core import message_codec as codec
-from tests.unit.core.test_message_codec import make_store
+from aegis_core import message_codec_store
+from tests.unit.cli.test_cli_root_option_privacy import ROOT_REFUSAL
+from tests.unit.core.test_message_codec import (make_store, stored_log, _counting, _CANONICAL, _ISOLATE,
+                                                _LOOKUP, _PARSE, _STORE_READ, _STORE_VERIFIED)
 
 
 GOLDENS = json.loads((Path(__file__).parents[1] / "core" / "message_codec_goldens.json").read_text(encoding="utf-8"))
@@ -279,9 +285,16 @@ def test_msg_usage_errors_are_fixed_json(argv, capsys):
     (["--bogus", "SECRETVAL", "--", "msg"], "SECRETVAL"),
 ])
 def test_round6_msg_argv_errors_never_echo_values(argv, secret, capsys):
-    assert main(argv) == 2
-    output = capsys.readouterr()
-    assert_error(output, "E_FORMAT", "arguments")
+    if argv[0] in {"--store", "--bogus", "--json=sk-private-HOSTILE_MARKER"}:
+        with pytest.raises(SystemExit) as caught:
+            main(argv)
+        assert caught.value.code == 2
+        output = capsys.readouterr()
+        assert output == ("", ROOT_REFUSAL)
+    else:
+        assert main(argv) == 2
+        output = capsys.readouterr()
+        assert_error(output, "E_FORMAT", "arguments")
     assert secret not in output.out and secret not in output.err
 
 
@@ -307,7 +320,10 @@ def test_round6_non_msg_errors_keep_argparse(argv, echoed, capsys):
     assert caught.value.code == 2
     output = capsys.readouterr()
     assert output.out == ""
-    assert "usage: aegis" in output.err and echoed in output.err
+    if argv[0] == "--bogus":
+        assert output.err == ROOT_REFUSAL
+    else:
+        assert "usage: aegis" in output.err and echoed in output.err
 
 
 def test_round6_successful_non_msg_parse_with_msg_value_is_unchanged(capsys):
@@ -345,6 +361,132 @@ def test_round6_missing_anchored_capabilities_refuse_fixed_json(
     assert not (workspace / ".aegis" / "state").exists()
 
 
+@pytest.fixture
+def without_descriptor_scandir(tmp_path, monkeypatch):
+    make_store(tmp_path).close()
+    unsupported_os = SimpleNamespace(
+        supports_dir_fd=os.supports_dir_fd,
+        supports_follow_symlinks=os.supports_follow_symlinks,
+        supports_fd=os.supports_fd - {os.scandir},
+        O_DIRECTORY=os.O_DIRECTORY,
+        O_NOFOLLOW=os.O_NOFOLLOW,
+        geteuid=os.geteuid,
+    )
+    monkeypatch.setattr(message_codec_store, "os", unsupported_os)
+
+
+@pytest.mark.parametrize("entry", ["cli", "storage"])
+@pytest.mark.parametrize("existing_state", [False, True])
+@pytest.mark.usefixtures("without_descriptor_scandir")
+def test_default_write_preflights_descriptor_scandir(
+        entry, existing_state, workspace, tmp_path, monkeypatch, capsys):
+    from aegis_core import storage
+    from aegis_core.workspace.base import Workspace
+
+    state = workspace / ".aegis" / "state"
+    if existing_state:
+        state.mkdir()
+        (state / "sentinel").write_bytes(b"unchanged")
+    source = tmp_path / "content.json"
+    source.write_text(json.dumps(content(GOLDENS[0]["record"])), encoding="utf-8")
+    argv = ["msg", "write", "--kind", "text", "--in", str(source)]
+    bound = Workspace(workspace)
+    ready = Barrier(2, timeout=5)
+
+    def refuse_storage_write():
+        ready.wait()
+        with pytest.raises(codec.CodecError) as caught:
+            with storage.message_store(bound, write=True):
+                pytest.fail("unsupported store admitted a writer")
+        assert caught.value.as_dict() == codec.CodecError("E_AUTH").as_dict()
+
+    if entry == "cli":
+        assert main(argv) == 2
+        refusal = capsys.readouterr()
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writers = [pool.submit(refuse_storage_write) for _ in range(2)]
+            for writer in writers:
+                writer.result(timeout=5)
+    if existing_state:
+        assert sorted(path.name for path in state.iterdir()) == ["sentinel"]
+        assert (state / "sentinel").read_bytes() == b"unchanged"
+    else:
+        assert not state.exists()
+    if entry == "cli":
+        assert refusal.err == ""
+        assert json.loads(refusal.out) == {"error": {"code": "E_AUTH", "message":
+            "platform unsupported; message stores require anchored file operations"}}
+
+    monkeypatch.setattr(message_codec_store, "os", os)
+    if entry == "cli":
+        assert main(argv) == 0
+        rid = json.loads(capsys.readouterr().out)["id"]
+    else:
+        with storage.message_store(bound, write=True) as default_store:
+            rid = default_store.write(GOLDENS[0]["record"])
+    assert (state / "messages" / rid[:2] / (rid + ".json")).is_file()
+
+
+@pytest.mark.usefixtures("without_descriptor_scandir")
+@pytest.mark.parametrize("action", ["read", "verify"])
+@pytest.mark.parametrize("present", [False, True])
+def test_default_cli_reads_preserve_refusals_without_descriptor_scandir(action, present, workspace, capsys):
+    directory = workspace / ".aegis" / "state" / "messages"
+    if present:
+        directory.mkdir(parents=True, mode=0o700)
+    assert main(["msg", action, "a" * 64]) == 2
+    assert_error(capsys.readouterr(), "E_AUTH" if present else "E_REF", None if present else "resolution")
+    assert directory.exists() == present
+    assert not (directory.parent / ".gitignore").exists()
+
+
+@pytest.mark.usefixtures("without_descriptor_scandir")
+@pytest.mark.parametrize("action, payload, code", [
+    ("read", None, "E_AUTH"),
+    ("verify", None, "E_AUTH"),
+    ("write", '{"fields":{},"body":"","refs":{}}', "E_AUTH"),
+    ("write", '{"body":', "E_FORMAT"),
+], ids=["read", "verify", "valid-write", "malformed-write"])
+def test_explicit_store_preserves_refusals_without_descriptor_scandir(action, payload, code, workspace, tmp_path, capsys):
+    directory = tmp_path / "explicit"
+    directory.mkdir(mode=0o700)
+    if payload is None:
+        args = ["a" * 64]
+    else:
+        source = tmp_path / "content.json"
+        source.write_text(payload, encoding="utf-8")
+        args = ["--kind", "text", "--in", str(source)]
+    assert main(["msg", "--store", str(directory), action, *args]) == 2
+    assert_error(capsys.readouterr(), code)
+    assert list(directory.iterdir()) == []
+    assert not (workspace / ".aegis" / "state").exists()
+
+
+@pytest.mark.usefixtures("without_descriptor_scandir")
+@pytest.mark.parametrize("entry", ["storage", "mcp"])
+@pytest.mark.parametrize("present", [False, True])
+def test_default_core_reads_preserve_refusals_without_descriptor_scandir(entry, present, workspace):
+    from aegis_core import storage
+    from aegis_core.workspace.base import Workspace
+    from aegis_mcp.handlers.msg import handle_msg_read
+
+    directory = workspace / ".aegis" / "state" / "messages"
+    if present:
+        directory.mkdir(parents=True, mode=0o700)
+    bound = Workspace(workspace)
+    expected = (codec.CodecError("E_AUTH") if present else codec.CodecError("E_REF", detail="resolution")).as_dict()
+    if entry == "storage":
+        with pytest.raises(codec.CodecError) as caught:
+            with storage.message_store(bound):
+                pytest.fail("unavailable store admitted a reader")
+        assert caught.value.as_dict() == expected
+    else:
+        assert handle_msg_read({"workspace": bound, "ref": "a" * 64}) == expected
+    assert directory.exists() == present
+    assert not (directory.parent / ".gitignore").exists()
+
+
 @pytest.mark.parametrize("token", [
     b"0.30000000000000000001", b"1e2", b"12345678901234567890.5", b"1.0e0", b"-0",
 ])
@@ -370,7 +512,7 @@ def test_round6_write_stores_numeric_bytes_verbatim(token, store, workspace, mon
     output = capsys.readouterr()
     assert not output.err
     rid = json.loads(output.out)["id"]
-    stored = (store.root / (rid + ".json")).read_bytes()
+    stored = (store.root / rid[:2] / (rid + ".json")).read_bytes()
     expected = store.read(rid)
     expected["fields"]["value"] = None
     assert stored == codec.canonical(expected).replace(b'"value":null', b'"value":' + token)
@@ -398,7 +540,7 @@ def test_round6b_store_preserves_relative_root_refusals(action, directory, works
 def test_round6b_selector_count_precedes_allocation_and_record_read(record_state, store, workspace, capsys):
     rid = store.write(GOLDENS[0]["record"])
     if record_state == "corrupt":
-        (store.root / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
+        (store.root / rid[:2] / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
     elif record_state == "missing":
         rid = "a" * 64
     slices = [0]
@@ -646,10 +788,87 @@ def test_verify_checks_bytes_and_reports_full_id(store, workspace, capsys):
     rid = store.write(GOLDENS[0]["record"])
     assert invoke(store, "verify", rid[:16]) == 0
     assert json.loads(capsys.readouterr().out) == {"id": rid, "ref": rid[:16], "verified": True}
-    (store.root / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
+    (store.root / rid[:2] / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
     for action in ("verify", "read"):
         assert invoke(store, action, rid) == 2
         assert_error(capsys.readouterr(), "E_HASH")
+
+
+@pytest.mark.parametrize("action", ["read", "verify", "write"])
+@pytest.mark.parametrize("use_default", [False, True], ids=["explicit", "default"])
+def test_rf44_cli_refuses_flat_store(action, use_default, store, workspace, tmp_path, capsys):
+    directory = store.root
+    store_options = ["--store", str(directory)]
+    if use_default:
+        directory = workspace / ".aegis" / "state" / "messages"
+        directory.mkdir(parents=True, mode=0o700)
+        store_options = []
+    value = GOLDENS[0]["record"]
+    data = codec.canonical(value)
+    rid = hashlib.sha256(data).hexdigest()
+    path = directory / (rid + ".json")
+    path.write_bytes(data)
+    arguments = [rid[:16]]
+    if action == "write":
+        source = workspace / "content.json"
+        source.write_bytes(json.dumps(content(value)).encode())
+        arguments = ["--kind", value["kind"], "--in", str(source)]
+    expected = {"error": {"code": "E_AUTH", "message":
+        "flat message store layout is unsupported. Retry with --store DIR pointing to a new empty store "
+        "directory. Old references are unavailable in the new store."}}
+    for _ in range(2):
+        assert main(["msg", *store_options, action, *arguments]) == 2
+        output = capsys.readouterr()
+        assert not output.err
+        assert output.out == json.dumps(expected, separators=(",", ":")) + "\n"
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir(mode=0o700)
+    retry = ["msg", "--store", str(fresh)]
+    if action == "write":
+        assert main([*retry, action, *arguments]) == 0
+        written = json.loads(capsys.readouterr().out)["id"]
+        assert main([*retry, "read", written]) == 0
+        assert json.loads(capsys.readouterr().out)["data"]["body"] == value["body"]
+    else:
+        assert main([*retry, action, *arguments]) == 2
+        assert_error(capsys.readouterr(), "E_REF", "resolution")
+    assert list(directory.iterdir()) == [path]
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("width", [16, 64])
+def test_rf43_verify_encodes_once_per_call(store, workspace, capsys, width):
+    rid = store.write(GOLDENS[0]["record"])
+    encodes = []
+
+    def count_encodes(frame, event, _arg):
+        if event == "call" and frame.f_code == codec.canonical.__code__:
+            encodes.append(event)
+
+    previous = sys.getprofile()
+    sys.setprofile(count_encodes)
+    try:
+        assert invoke(store, "verify", rid[:width]) == 0
+    finally:
+        sys.setprofile(previous)
+    output = capsys.readouterr()
+    assert not output.err
+    assert json.loads(output.out) == {"id": rid, "ref": rid[:16], "verified": True}
+    assert len(encodes) == 1
+
+
+def test_rf43_verify_refuses_noncanonical_bytes_with_matching_hash(store, workspace, capsys):
+    data = b" " + codec.canonical(GOLDENS[0]["record"])
+    rid = hashlib.sha256(data).hexdigest()
+    path = store.root / rid[:2] / (rid + ".json")
+    path.parent.mkdir(mode=0o700)
+    path.write_bytes(data)
+    assert invoke(store, "verify", rid[:16]) == 2
+    assert_error(capsys.readouterr(), "E_FORMAT")
+    path.unlink()
+    assert invoke(store, "verify", rid[:16]) == 2
+    assert_error(capsys.readouterr(), "E_REF", "resolution")
 
 
 @pytest.mark.parametrize("position", ["global", "group", "action"])
@@ -665,7 +884,7 @@ def test_default_store_uses_target_workspace(position, workspace, tmp_path, monk
     assert main(argv) == 0
     rid = json.loads(capsys.readouterr().out)["id"]
     directory = target / ".aegis" / "state" / "messages"
-    assert (directory / (rid + ".json")).is_file()
+    assert (directory / rid[:2] / (rid + ".json")).is_file()
     assert directory.stat().st_mode & 0o077 == 0
     assert (directory.parent / ".gitignore").read_text().endswith("*\n")
     assert not (workspace / ".aegis" / "state").exists()
@@ -809,12 +1028,14 @@ def test_write_refuses_unresolvable_refs(reference, store, workspace, tmp_path, 
         child = store.write(GOLDENS[0]["record"])[:16]
     elif reference == "malformed":
         child = "HOSTILE_MARKER"
-    before = {p.name: p.read_bytes() for p in store.root.iterdir()}
+    before = {p.relative_to(store.root): None if p.is_dir() else p.read_bytes()
+              for p in store.root.rglob("*")}
     payload = json.dumps({"fields": {}, "body": "parent", "refs": {"child": child}}).encode()
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload)))
     assert invoke(store, "write", "--kind", "text", "--in", "-") == 2
     assert_error(capsys.readouterr(), "E_REF", "write_ref")
-    assert {p.name: p.read_bytes() for p in store.root.iterdir()} == before
+    assert {p.relative_to(store.root): None if p.is_dir() else p.read_bytes()
+              for p in store.root.rglob("*")} == before
 
 
 def test_write_resolves_refs_in_target_store(store, workspace, monkeypatch, capsys):
@@ -865,8 +1086,10 @@ def test_installed_entrypoint_write_read_verify(workspace, encoding):
     ["--work", "target", "--json=sk-private-HOSTILE_MARKER"],
 ])
 def test_malformed_global_options_do_not_echo_values(flags, capsys):
-    assert main([*flags, "msg", "verify", "a" * 64]) == 2
-    assert_error(capsys.readouterr(), "E_FORMAT", "arguments")
+    with pytest.raises(SystemExit) as caught:
+        main([*flags, "msg", "verify", "a" * 64])
+    assert caught.value.code == 2
+    assert capsys.readouterr() == ("", ROOT_REFUSAL)
 
 
 @pytest.mark.parametrize("argv", [
@@ -991,10 +1214,16 @@ def test_argon_unavailable_stdin_is_fixed_json(case, store, workspace, monkeypat
 @pytest.mark.usefixtures("store")
 def test_argon_removed_name_as_workspace_is_not_a_command(malformed_global, workspace, capsys):
     (workspace / "verify" / ".aegis").mkdir(parents=True)
-    flags = ["--json=sk-private-HOSTILE_MARKER"] if malformed_global else []
-    assert main(["--work", "verify", *flags, "msg", "read", "a" * 64]) == 2
-    assert_error(capsys.readouterr(), "E_FORMAT" if malformed_global else "E_REF",
-                 "arguments" if malformed_global else "resolution")
+    argv = ["--work", "verify", "msg", "read", "a" * 64]
+    if malformed_global:
+        argv.insert(2, "--json=sk-private-HOSTILE_MARKER")
+        with pytest.raises(SystemExit) as caught:
+            main(argv)
+        assert caught.value.code == 2
+        assert capsys.readouterr() == ("", ROOT_REFUSAL)
+    else:
+        assert main(argv) == 2
+        assert_error(capsys.readouterr(), "E_REF", "resolution")
     assert not (workspace / "verify" / ".aegis" / "state").exists()
 
 
@@ -1068,7 +1297,7 @@ def test_invalid_read_options_have_identical_frontend_refusals_before_io(
         try:
             if record_state == "corrupt-record":
                 rid = probe.write(GOLDENS[0]["record"])
-                (directory / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
+                (directory / rid[:2] / (rid + ".json")).write_bytes(b"HOSTILE_MARKER")
         finally:
             probe.close()
     for name, value in server.fresh_state().items():
@@ -1105,3 +1334,148 @@ def test_invalid_read_options_have_identical_frontend_refusals_before_io(
     assert not opened
     if record_state == "no-store":
         assert not directory.parent.exists()
+
+
+def _observe(codes):
+    seen = {code: [] for code in codes}
+    previous = sys.getprofile()
+
+    def observe(frame, event, _arg):
+        # A generator resume after yield is another call event for the same scope.
+        if (event == "call" and frame.f_code in seen and
+                frame.f_lineno == frame.f_code.co_firstlineno):
+            seen[frame.f_code].append(frame.f_locals.get("reference"))
+
+    sys.setprofile(observe)
+    return seen, previous
+
+
+@pytest.mark.parametrize("width", [16, 64])
+def test_verify_one_scope_both_widths(store, workspace, capsys, width):
+    rid = store.write(GOLDENS[0]["record"])
+    lookup, canonical = codec.Store._lookup.__wrapped__.__code__, codec.canonical.__code__
+    seen, previous = _observe((lookup, canonical))
+    try:
+        status = invoke(store, "verify", rid[:width])
+    finally:
+        sys.setprofile(previous)
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    assert json.loads(output.out) == {"id": rid, "ref": rid[:16], "verified": True}
+    assert seen[lookup] == [rid[:width]]
+    assert len(seen[canonical]) == 1
+
+
+def test_verify_failure_is_one_scope_and_retries(store, workspace, capsys):
+    value = GOLDENS[0]["record"]
+    rid = store.write(value)
+    path = store.root / rid[:2] / (rid + ".json")
+    original = path.read_bytes()
+    path.write_bytes(b"HOSTILE_MARKER")
+    lookup = codec.Store._lookup.__wrapped__.__code__
+    seen, previous = _observe((lookup,))
+    try:
+        status = invoke(store, "verify", rid)
+    finally:
+        sys.setprofile(previous)
+    assert status == 2
+    assert_error(capsys.readouterr(), "E_HASH")
+    assert seen[lookup] == [rid]
+    assert path.read_bytes() == b"HOSTILE_MARKER"
+    assert list(path.parent.iterdir()) == [path]
+    path.write_bytes(original)
+    assert invoke(store, "verify", rid[:16]) == 0
+    assert json.loads(capsys.readouterr().out) == {"id": rid, "ref": rid[:16], "verified": True}
+    assert invoke(store, "verify", "abcd\n" + "e" * 16) == 2
+    assert_error(capsys.readouterr(), "E_REF", "handle")
+
+
+def test_verify_sharded_ambiguity_preserves_bytes(store, workspace, capsys):
+    rid = store.write(GOLDENS[0]["record"])
+    sibling = rid[:16] + ("b" * 48 if rid[16:] != "b" * 48 else "c" * 48)
+    sibling_path = store.root / sibling[:2] / (sibling + ".json")
+    sibling_path.write_bytes(b"{}")
+    real = store.root / rid[:2] / (rid + ".json")
+    before = real.read_bytes()
+    assert invoke(store, "verify", rid[:16]) == 2
+    assert_error(capsys.readouterr(), "E_REF", "resolution")
+    assert real.read_bytes() == before and sibling_path.read_bytes() == b"{}"
+    assert invoke(store, "verify", rid) == 0
+    assert json.loads(capsys.readouterr().out) == {"id": rid, "ref": rid[:16], "verified": True}
+    assert real.read_bytes() == before and sibling_path.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("fmt", ["json", "md", "tsv"])
+def test_stored_outline_encode_count_matches_one_verified_read(store, workspace, capsys, fmt):
+    value = copy.deepcopy(GOLDENS[0]["record"])
+    value["body"] = "outline\n" + "x" * 2000
+    rid = store.write(value)
+    canonical = codec.canonical.__code__
+    seen, previous = _observe((canonical,))
+    try:
+        status = invoke(store, "read", rid[:16], "--outline", "--format", fmt)
+    finally:
+        sys.setprofile(previous)
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    assert len(seen[canonical]) == 1
+    assert output.out == codec.read_view(store.read(rid), outline=True, format=fmt, store=store)
+
+
+def test_stored_selection_still_encodes_after_verification(store, workspace, capsys):
+    rid = store.write(GOLDENS[0]["record"])
+    canonical = codec.canonical.__code__
+    seen, previous = _observe((canonical,))
+    try:
+        status = invoke(store, "read", rid, "--fields", "body", "--outline")
+    finally:
+        sys.setprofile(previous)
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    assert len(seen[canonical]) == 2
+    assert output.out == codec.read_view(store.read(rid), selectors=["body"], outline=True, store=store)
+
+
+def test_cli_stored_selection_uses_the_boundary_plan(store, workspace, capsys):
+    value = GOLDENS[0]["record"]
+    rid = store.write(value)
+    parse_selector = codec._selector.__code__
+    with _counting(parse_selector, _LOOKUP) as seen:
+        status = invoke(store, "read", rid[:16], "--fields", "body,meta.from", "--format", "md")
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    assert output.out == codec.read_view(value, selectors=["body", "meta.from"], format="md")
+    assert len(seen[parse_selector]) == 4  # CLI preflight and store-boundary recheck.
+    assert seen[_LOOKUP] == [rid[:16]]
+
+
+@pytest.mark.parametrize("width", [16, 64])
+@pytest.mark.parametrize("action,flags,options", [
+    ("verify", [], {}),
+    ("read", ["--outline"], {"outline": True}),
+    ("read", [], {}),
+    ("read", ["--outline", "--fields", "body"], {"outline": True, "selectors": ["body"]}),
+    ("read", ["--outline", "--spans", "0"], {"outline": True, "spans": [0]}),
+    ("read", ["--outline", "--since", "0", "--fields", "rows.0"],
+     {"outline": True, "since": "0", "selectors": ["rows.0"]}),
+    ("read", ["--outline", "--expand", "child"], {"outline": True, "expand": ["child"]}),
+], ids=["verify", "outline", "default", "selected", "span", "cursor", "expand"])
+def test_cli_stored_operation_has_no_record_copy(store, workspace, capsys, width, action, flags, options):
+    value, rid = stored_log(store, with_child="expand" in options)
+    with _counting(_LOOKUP, _PARSE, _CANONICAL, _ISOLATE, _STORE_READ, _STORE_VERIFIED) as seen:
+        status = invoke(store, action, rid[:width], *flags)
+
+    output = capsys.readouterr()
+    assert status == 0 and not output.err
+    if action == "verify":
+        assert output.out == json.dumps({"id": rid, "ref": rid[:16], "verified": True}, separators=(",", ":")) + "\n"
+    else:
+        assert output.out == codec.read_view(value, store=store, **options)
+    child = list(value["refs"].values())
+    assert seen[_LOOKUP] == [rid[:width], *child]
+    assert len(seen[_PARSE]) == 1 + len(child)
+    assert len(seen[_ISOLATE]) == 0
+    verified = action == "verify" or options == {"outline": True}
+    assert seen[_STORE_VERIFIED] == ([rid[:width]] if verified else [])
+    assert seen[_STORE_READ] == ([] if verified else [rid[:width], *child])
+    assert len(seen[_CANONICAL]) == (1 if verified else 2 + len(child))

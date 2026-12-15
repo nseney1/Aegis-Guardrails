@@ -33,7 +33,9 @@ end, time out, or the fake gets SIGTERM.
 Knobs: FAKE_CLAUDE_LOG (one JSON line per call), FAKE_CLAUDE_STATUS_DIR (the configDirectory status reports),
 FAKE_CLAUDE_LOGIN=fail, FAKE_CLAUDE_EXTRA_TOOLS, FAKE_CLAUDE_SERVED_MODEL, FAKE_CLAUDE_REPLY, FAKE_CLAUDE_USAGE,
 FAKE_CLAUDE_MCP_TIMEOUT (seconds per MCP probe, default 20), FAKE_CLAUDE_MODE ("no-result": a turn whose result event
-never arrived, exit 0; "fail"; "hang"), and FAKE_HOST_PLAN, which runs hierarchy_fake_host.py inside the turn as the
+never arrived, exit 0; "fail"; "hang"), FAKE_CLAUDE_REFRESH (append to the fake login during a turn),
+FAKE_CLAUDE_LOGIN_GATE and FAKE_CLAUDE_TURN_GATE (test-owned ready and release paths), and
+FAKE_HOST_PLAN, which runs hierarchy_fake_host.py inside the turn as the
 Codex fake does, for at most FAKE_CLAUDE_TURN_TIMEOUT seconds (default 60).
 """
 from datetime import datetime, timezone
@@ -197,13 +199,31 @@ def status(home, as_text):
     return 0 if answer["loggedIn"] else 1
 
 
+def wait_at_gate(variable):
+    location = os.environ.get(variable)
+    if not location:
+        return False
+    gate = Path(location)
+    gate.with_suffix(".ready").touch()
+    deadline = time.monotonic() + 30
+    release = gate.with_suffix(".release")
+    while not release.is_file():
+        if time.monotonic() >= deadline:
+            refuse(2, "fake claude: fixture gate timed out")
+        time.sleep(0.01)
+    return True
+
+
 def login(home):
     if os.environ.get("FAKE_CLAUDE_LOGIN") == "fail":
         refuse(1, "fake claude: login failed")
+    delayed = wait_at_gate("FAKE_CLAUDE_LOGIN_GATE")
     descriptor = open_inside(home, [".credentials.json"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     # O_CREAT's mode only applies to a new file; a login over an older, looser file still ends at 0600.
     os.fchmod(descriptor, 0o600)
     write_closing(descriptor, json.dumps({"fake": "written by hierarchy_fake_claude.py; not a credential"}))
+    if delayed:
+        refresh_credentials(home)
     print("Login successful.")
     return 0
 
@@ -330,6 +350,9 @@ def print_mode(home, argv):
               "claude_code_version": "0.0.0-fake"})
         append(transcript, {"type": "user", "message": {"role": "user", "content": prompt}, "sessionId": session,
                             "timestamp": now(), "cwd": cwd, "uuid": str(uuid.uuid4())})
+        wait_at_gate("FAKE_CLAUDE_TURN_GATE")
+        if os.environ.get("FAKE_CLAUDE_REFRESH"):
+            refresh_credentials(home)
         if mode == "hang":
             while True:
                 time.sleep(3600)
@@ -354,6 +377,14 @@ def print_mode(home, argv):
         return 0
     finally:
         os.close(transcript)
+
+
+def refresh_credentials(home):
+    descriptor = open_inside(home, [".credentials.json"], os.O_WRONLY | os.O_APPEND)
+    try:
+        os.write(descriptor, b" ")
+    finally:
+        os.close(descriptor)
 
 
 def result(session, usage, error=False):

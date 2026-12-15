@@ -2,24 +2,27 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stderr
 from functools import partial
 import json
+from shlex import quote
 
+from aegis_cli.base import ParserActionError
 from aegis_core import team
+from aegis_core.guidance_projection import project_display_text
 
 EXIT_OK = 0
 EXIT_USAGE = 2
 _ARGUMENT_NAMES = frozenset(("ITEM", "--item", "--expect", "--lane", "--branch",
                              "--capability", "--ttl", "--reason", "--workspace", "--view"))
 _VERBS = ("add", "list", "claim", "release", "unclaim", "done", "audit", "compact")
+_RETURN_TO_WORKSPACE = "Return to the original workspace and repeat the claim after the covering leases clear."
 
 
 def _emit(payload):
     print(json.dumps(payload, indent=2))
 
 
-class QueueArgumentError(ValueError):
+class QueueArgumentError(ParserActionError):
     """Parser signal that never retains untrusted diagnostic text."""
 
     def __init__(self, category=None, names=(), verb=None):
@@ -41,14 +44,6 @@ def _parser_refusal(error=None):
     return result
 
 
-class _DiscardOutput:
-    def write(self, text):
-        return len(text)
-
-    def flush(self):
-        pass
-
-
 class QueueErrorPolicy:
     """Compose queue parsing explicitly, without rewriting parser policies."""
 
@@ -57,9 +52,12 @@ class QueueErrorPolicy:
         self.active = active
         self.output = output
         self.parser_error = parser_error
+        self.qualify_parsing = None
 
     def __call__(self):
         self.fallback()
+        if self.active:
+            raise QueueArgumentError()
 
     def run(self, operation):
         return self.fallback.run(operation)
@@ -80,19 +78,23 @@ class QueueErrorPolicy:
 
         diagnostic = None
         try:
-            with redirect_stderr(_DiscardOutput()):
-                args = parser.parse_args(argv)
-                raw = args.workspace
-                if raw is not None and not team_queue.valid_workspace_spelling(raw):
-                    raise QueueArgumentError()
+            args = parser.parse_args(argv)
+            if self.qualify_parsing is not None and self.qualify_parsing.entered:
                 return args
+            raw = args.workspace
+            if raw is not None and not team_queue.valid_workspace_spelling(raw):
+                raise QueueArgumentError()
+            return args
         except SystemExit as error:
+            if self.qualify_parsing is not None and self.qualify_parsing.entered:
+                raise
             if error.code == 0:
                 return EXIT_OK
         except QueueArgumentError as error:
             diagnostic = error
         except (self.parser_error, MsgArgumentError):
             pass
+        parser.refuse_scoped_usage()
         result = _parser_refusal(diagnostic)
         if self.output is not None:
             return self.output(result)
@@ -106,6 +108,33 @@ class QueueErrorPolicy:
             result = team_queue.refusal("queue_io_unavailable", verb=getattr(args, "queue_action", "usage"))
             return _output(args, result)
         return self.fallback.workspace_error(args, error)
+
+
+def _retry_text_unchanged(value):
+    return value.isprintable() and project_display_text(value, max_len=None) == value
+
+
+def _claim_retry_action(root, args, limit):
+    """Show the exact validated invocation only if every field and the command fit safely."""
+    fields = [("aegis --workspace ", str(root)), (" team queue claim ", args.item_id),
+              (" --expect ", args.expect), (" --lane ", args.lane)]
+    fields.extend((" --capability ", value) for value in args.capabilities or ())
+    if args.branch is not None:
+        flag = "--branch=" if args.branch.startswith("-") else "--branch "
+        fields.append((" " + flag, args.branch))
+    fields.append((" --ttl ", str(args.ttl)))
+    parts = []
+    for prefix, value in fields:
+        limit -= len(prefix)
+        if len(value) > limit or not _retry_text_unchanged(value):
+            return _RETURN_TO_WORKSPACE
+        quoted = quote(value)
+        limit -= len(quoted)
+        if limit < 0:
+            return _RETURN_TO_WORKSPACE
+        parts.extend((prefix, quoted))
+    command = "".join(parts)
+    return command if _retry_text_unchanged(command) else _RETURN_TO_WORKSPACE
 
 
 def run_queue(args):
@@ -127,6 +156,8 @@ def run_queue(args):
     elif verb == "claim":
         result = team_queue.claim(root, args.item_id, expect=args.expect, lane=args.lane,
                                   capabilities=args.capabilities or [], ttl_s=args.ttl, branch=args.branch)
+        if result.get("reason") == "lease_overlap_wait":
+            result["next_action"] = _claim_retry_action(root, args, team_queue.MAX_TEXT)
     elif verb in ("release", "done"):
         result = getattr(team_queue, verb)(root, args.item_id, expect=args.expect, lane=args.lane)
     elif verb == "unclaim":

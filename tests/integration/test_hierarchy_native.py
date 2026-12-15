@@ -7,6 +7,9 @@ import sys
 
 import pytest
 
+from aegis_core import team_meter_reducers, team_native_rollout
+from tools import hierarchy_meter
+
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "hierarchy_native.py"
 CID = "11111111-1111-7111-8111-111111111111"
@@ -581,6 +584,42 @@ def test_malformed_item_completed_records_fail_closed(tmp_path, item, error):
 
 def aborted(turn):
     return {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": turn, "reason": "interrupted"}}
+
+
+def test_terminal_events_match_active_turn_in_inspectors_and_meters(tmp_path):
+    prefix = [META, started("prior"), turn("prior"), started("current"), turn("current", service_tier="default")]
+    for terminal in (aborted, completed):
+        open_rows = [*prefix, terminal("prior"), settings("ultrafast")]
+        closed_rows = [*open_rows, terminal("current")]
+        unnamed = {"type": "event_msg", "payload": {"type": terminal("current")["payload"]["type"]}}
+        cases = [
+            ("prior", open_rows, 0.0, 0, True, "ultrafast"),
+            ("current", [*closed_rows, terminal("current"), settings("flex", "current")], 4.0, 1, False, "ultrafast"),
+            ("unnamed", [*open_rows, unnamed, settings("flex", "current")], 4.0, 1, False, "ultrafast"),
+            ("successor", [*closed_rows, settings("flex", "successor"), started("successor"),
+                           turn("successor"), terminal("successor")], 6.0, 2, False, "flex"),
+        ]
+        for case, rows, active, count, open_turn, tier in cases:
+            records = [{**row, "timestamp": f"2026-11-03T21:53:{index:02d}Z"} for index, row in enumerate(rows)]
+            path = rollout(tmp_path, records)
+            observation = invoke(path, "inspect")
+            unknown = [{"started_at": records[1]["timestamp"], "last_record_at": records[2]["timestamp"]}]
+            if open_turn:
+                unknown.append({"started_at": records[3]["timestamp"], "last_record_at": records[-1]["timestamp"]})
+            expected = active, count, unknown, open_turn
+            assert {
+                "core meter": team_meter_reducers.codex_turns(iter(records)),
+                "standalone meter": hierarchy_meter.codex_turns(records),
+                "standalone inspector": observation["served_tier"],
+            } == {"core meter": expected, "standalone meter": expected, "standalone inspector": tier}, (
+                terminal.__name__, case
+            )
+            assert observation["served_tier_source"] == "thread_settings_applied"
+            assert observation["applied_settings"]["service_tier"] == tier
+            if team_native_rollout.descriptor_supported():
+                core = team_native_rollout.inspect_codex(path, CID)
+                for field in ("served_tier", "served_tier_source", "applied_settings", "settings_record"):
+                    assert observation[field] == core[field]
 
 
 @pytest.mark.parametrize("end", [[], ["aborted"]])

@@ -12,7 +12,9 @@ import select
 import queue
 from threading import Event, Thread
 import signal
+import stat
 import subprocess
+from sys import exc_info
 import tempfile
 import time
 from types import MappingProxyType
@@ -20,7 +22,7 @@ from typing import Mapping, Optional
 from aegis_core.errors import AegisError
 from aegis_core.primitives import sanitize_display, key_within, real_key
 from aegis_core.redaction import redact_insight_text
-from aegis_core import gitsafe_policy
+from aegis_core import gitsafe_policy, pathlookup
 from aegis_core.gitsafe_policy import (
     BASE_ENV,
     LOCAL_ENV,
@@ -91,18 +93,26 @@ def _argv(args, program, hardening, policy):
 def request_environment(source=None, *, profile="ordinary", scope=None, overrides=None, base=None,
                         roots=(), root=None, repository=None, bindings=None, error=GitError, scrub=False, allowed=None, kind=None):
     """Snapshot the facade's ambient source; all request rules live below transport."""
+    replacement = _replacement_environment(source, allow=profile == "ordinary"
+        and scope is None and overrides is None and bindings is None
+        and (base is None or type(base) is dict and not base), error=error)
+    if replacement is not None:
+        return gitsafe_policy.request_environment(replacement, base=base)
     return gitsafe_policy.request_environment(os.environ if source is None else source,
         profile=profile, scope=scope, overrides=overrides, base=base, roots=roots, root=root,
         repository=repository, bindings=bindings, error=error, scrub=scrub, allowed=allowed, kind=kind,
         ambient=source is None or type(source) is _ENVIRON_TYPE, environ_type=_ENVIRON_TYPE)
 __all__ = ["BASE_ENV", "DEFAULT_HARDENING", "HARDENING_KEEP_HOOKS_PATH", "LOCAL_ENV",
            "capture", "checked", "completed", "custody", "custody_active",
-           "execute", "memo_context", "output", "query_result",
+           "execute", "memo_context", "output", "path_text", "query_result", "validate_review_preparation",
            "private_headers", "private_object", "private_objects", "scrubbed", "text", "update_once",
-           "strict_active", "lane_update_ref", "validate_update_input", "find_executable", "git_path",
-           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services"]
+           "strict_active", "lane_update_ref", "validate_update_input", "find_executable", "git_path", "bound_metadata_reader",
+           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET"]
 _SCRUB = contextvars.ContextVar("aegis_git_scrub", default=False)
 _CUSTODY = contextvars.ContextVar("aegis_git_custody", default=None)
+# Mailbox launches require a proved directory. Other custody callers leave this unset.
+mailbox_program_root = contextvars.ContextVar("aegis_mailbox_program_root", default=False)
+REPLACEMENT_UNSET = object()
 _MAX_CAPTURE = 128 * 1024 * 1024
 _MAX_INPUT = 128 * 1024 * 1024
 _CHUNK = 65536
@@ -151,8 +161,10 @@ def _pin_program(path, roots, error, stack):
     except (OSError, ValueError, UnicodeError, storage_confined.ConfinedFileError):
         environment_refusal(error, "effect_command_refused")
     environment_refusal(error, "effect_command_refused")
-def find_executable(cache, environ, lookup, *, error, profile="ordinary", cwd=None, missing_ok=False, stack=None):
+def find_executable(cache, environ, lookup, *, error, profile="ordinary", cwd=None, missing_ok=False, stack=None, ordinary_git=False):
     """Sole resolver; callbacks retain the facade's program-specific PATH lookup."""
+    if ordinary_git:
+        cache, environ, lookup, error = _git_lookup(cache, environ, cwd, lookup, error)
     environ = request_environment(environ, profile=profile, base={}, root=cwd, error=error) if not isinstance(environ, Environment) else request_environment(environ, profile="strict/effect", error=error)
     roots = environ.roots if isinstance(environ, Environment) else ()
     key = (environ.get("PATH"), environ.get("PATHEXT"), roots)
@@ -171,6 +183,37 @@ def find_executable(cache, environ, lookup, *, error, profile="ordinary", cwd=No
             fd = _pin_program(found, roots, error, stack if stack is not None else temporary)
             if stack is not None: return f"/proc/{os.getpid()}/fd/{fd}"
     return found
+def _git_lookup(cache, environ, cwd, lookup, error):
+    replacement = _replacement_environment(environ, error=error)
+    if environ is not None:
+        return {}, environ, lambda effective: lookup({
+            "outside": getattr(effective, "root", cwd), "path": effective.get("PATH", os.defpath),
+        }), error
+    cache = cache.for_cwd(cwd)
+    settings = {"outside": cache.fence, "fence_program": True, "descriptors": False}
+    if replacement is None:
+        return cache, None, lambda effective: lookup(settings), cache.error(error)
+    policy = _CUSTODY.get()
+    program = policy.program
+    root = policy.worktree_root
+    if program is not None:
+        hook = mailbox_program_root.get()
+        if ((hook and root is None)
+                or (callable(hook) and hook(program, root) is not True)
+                or (root is not None and pathlookup.fenced_program(program, root, descriptors=False) is None)
+                or pathlookup.fenced_program(program, cache.fence, descriptors=False) is None):
+            raise error("invalid custody program", code="invalid_custody", process_started=False)
+        return {}, None, lambda _: program, cache.error(error)
+    return {}, None, lambda effective: lookup(
+        dict(settings, path=effective.get("PATH", os.defpath), pathext=effective.get("PATHEXT", ""))), cache.error(error)
+
+def validate_review_preparation(repo, preparation, stack, *, walk, read_open):
+    """Forward the public transport entry to the review preflight owner."""
+    from aegis_core.team_review_preflight import validate_review_preparation as validate
+
+    return validate(repo, preparation, stack, walk=walk, read_open=read_open)
+
+
 @dataclass(frozen=True)
 class _TransportServices:
     environment: object
@@ -184,6 +227,30 @@ def git_path(cwd, name, *, runner, hardening):
     if not text: return None
     path = Path(text)
     return path if path.is_absolute() else (Path(cwd) / path).resolve()
+
+
+def bound_metadata_reader(program, checkout, git_dir, deadline):
+    from aegis_core.git_path_codec import MAX_PATH_BYTES
+
+    if custody_active():
+        raise GitError("Git metadata path is unavailable.", code="git_path_unavailable")
+    env = request_environment(scrub=_SCRUB.get())
+    for key in tuple(env):
+        if key.upper() in LOCATION_ENV:
+            del env[key]
+    env.update(GIT_DIR=str(git_dir), GIT_WORK_TREE=str(checkout))
+    policy = _Policy(checkout, {}, MAX_PATH_BYTES, MAX_PATH_BYTES, False)
+    command = (program, *HARDENING_KEEP_HOOKS_PATH, "rev-parse")
+
+    def read(args):
+        if args not in (("--git-path", "hooks"), ("--path-format=absolute", "--git-path", "hooks"),
+                        ("--path-format=absolute", "--git-dir"), ("--path-format=absolute", "--git-common-dir")):
+            raise GitError("Git metadata path is unavailable.", code="git_path_unavailable")
+        return capture((*command, *args), cwd=checkout, env=env, stdin=None,
+                       timeout=deadline - time.monotonic(), _policy=policy)
+    return read
+
+
 def hashed_blob(cwd, data, write, *, runner, hasher, error):
     # From stdin with no --path, hash-object applies no attribute, filter or line-ending
     # conversion: the blob is exactly ``data``, named in the repository's hash format.
@@ -212,6 +279,8 @@ class _Policy:
     services: object = None
     worktree_root: object = None
     boundary: str = "git"
+    replace_env: bool = False
+    program: Optional[str] = None
 @contextmanager
 def scrubbed():
     """Drop ambient repository-local GIT_* variables, preserving explicit _env."""
@@ -222,33 +291,79 @@ def scrubbed():
         _SCRUB.reset(token)
 @contextmanager
 def custody(*, scratch: Path, env: Optional[Mapping[str, str]] = None,
-            stdout_limit: int = 16 * 1024 * 1024, stderr_limit: int = 65536, strict_lane: bool = False, _services=None, worktree_root=None, _boundary=None):
-    """Bound a dynamic scope to existing owner-controlled scratch; nested scopes replace env."""
+            stdout_limit: int = 16 * 1024 * 1024, stderr_limit: int = 65536, strict_lane: bool = False, _services=None, worktree_root=None, _boundary=None,
+            replace_env=REPLACEMENT_UNSET, program: Optional[str] = None):
+    """Bound a dynamic scope to owner-controlled scratch and preserve replacement inputs."""
+    outer = _CUSTODY.get()
+    inherited = _replacement_environment(allow=replace_env is not False and type(env) is not _ENVIRON_TYPE)
     if not isinstance(strict_lane, bool): raise GitError("invalid custody mode", code="invalid_custody")
     strict_lane = strict_lane or strict_active()
+    if replace_env is not REPLACEMENT_UNSET and type(replace_env) is not bool:
+        raise GitError("invalid custody environment mode", code="invalid_custody", process_started=False)
+    if program is not None and (replace_env is not True or type(program) is not str or not 1 <= len(program) <= 16384
+                                or "\0" in program or not Path(program).is_absolute()):
+        raise GitError("invalid custody program", code="invalid_custody", process_started=False)
+    replace_env = replace_env is True or inherited is not None
+    if strict_lane and replace_env:
+        raise GitError("replacement environment requires ordinary custody", code="invalid_custody", process_started=False)
+    if inherited is not None:
+        if program is not None and program != outer.program:
+            raise GitError("invalid custody program", code="invalid_custody", process_started=False)
+        program = outer.program
     if strict_lane and env is not None: env = strict_environment(env, 64, environ_type=_ENVIRON_TYPE)
     for cap in (stdout_limit, stderr_limit):
         if isinstance(cap, bool) or not isinstance(cap, int) or not 0 <= cap <= _MAX_CAPTURE: raise GitError("invalid custody limit", code="invalid_custody")
     if not isinstance(scratch, (str, Path)) or not str(scratch) or len(str(scratch)) > 16384 or "\0" in str(scratch): raise GitError("invalid custody scratch", code="invalid_custody")
     path = Path(scratch)
     if not path.is_absolute() or ".." in path.parts: raise GitError("invalid custody scratch", code="invalid_custody")
-    if env is not None and (not isinstance(env, Mapping) or len(env) > 64): raise GitError("invalid custody environment", code="invalid_custody")
-    copied = {}
-    for key, value in (env or {}).items():
-        if (not isinstance(key, str) or not isinstance(value, str) or len(key) > 128 or len(value) > 65536
-                or "\0" in key or "\0" in value or "=" in key):
-            raise GitError("invalid custody environment", code="invalid_custody")
-        copied[key] = value
-    token = _CUSTODY.set(_Policy(path, MappingProxyType(copied), stdout_limit, stderr_limit, strict_lane, _services, worktree_root, _boundary or ("lane" if strict_lane else "git")))
+    try:
+        copied = _custody_environment(env, replace_env) if env is not None or inherited is None else inherited
+    except (KeyError, RuntimeError):
+        if not replace_env:
+            raise
+        raise GitError("invalid custody environment", code="invalid_custody", process_started=False) from None
+    if inherited is not None and copied != inherited:
+        raise GitError("invalid custody environment", code="invalid_custody", process_started=False)
+    token = _CUSTODY.set(_Policy(path, copied if inherited is None else inherited, stdout_limit, stderr_limit, strict_lane, _services, worktree_root, _boundary or ("lane" if strict_lane else "git"), replace_env, program))
     try:
         with scrubbed():
             yield
     finally:
         _CUSTODY.reset(token)
+def _custody_environment(env, replace_env):
+    if env is not None and (not isinstance(env, Mapping) or len(env) > 64):
+        raise _custody_environment_error(replace_env)
+    copied = {}
+    for count, (key, value) in enumerate((env or {}).items(), 1):
+        if (replace_env and count > 64 or not isinstance(key, str) or not isinstance(value, str)
+                or len(key) > 128 or len(value) > 65536
+                or "\0" in key or "\0" in value or "=" in key):
+            raise _custody_environment_error(replace_env)
+        if replace_env and os.name == "nt":
+            key = str.upper(key)
+            if len(key) > 128 or key in copied and copied[key] != value:
+                raise GitError("invalid custody environment", code="invalid_custody", process_started=False)
+        copied[key] = value
+    return MappingProxyType(copied)
+def _custody_environment_error(replace_env):
+    if replace_env:
+        return GitError("invalid custody environment", code="invalid_custody", process_started=False)
+    return GitError("invalid custody environment", code="invalid_custody")
 def custody_inputs():
     """The current caller's scoped input, separate from issued bindings."""
+    replacement = _replacement_environment()
+    if replacement is not None:
+        return replacement
     policy = _CUSTODY.get()
     return {} if policy is None else policy.env
+def _replacement_environment(source=None, *, allow=True, error=GitError):
+    """Return the only permitted environment when replacement custody is active."""
+    policy = _CUSTODY.get()
+    if policy is None or not policy.replace_env:
+        return None
+    if source is not None or not allow:
+        raise error("invalid replacement custody override", code="invalid_custody", process_started=False)
+    return policy.env
 def custody_active() -> bool:
     return _CUSTODY.get() is not None
 def strict_active() -> bool:
@@ -278,6 +393,7 @@ class _LaneBinding:
     write_roots: object = ()
     ambient: bool = False
 def issue_runner(cwd, scratch, services, effect_fds=None, *, environ=None, write_roots=(), worktree_root=None):
+    _replacement_environment(allow=False, error=services.error)
     if type(write_roots) not in (tuple, list) or len(write_roots) > 15: raise services.error("Git operation effect roots unavailable.", code="effect_environment_unavailable", process_started=False, next_action="Supply at most fifteen write roots; no effect process started.")
     write_roots = tuple(write_roots)
     cwd, scratch = Path(strict_root(cwd)), Path(strict_root(scratch))
@@ -297,9 +413,9 @@ def issue_runner(cwd, scratch, services, effect_fds=None, *, environ=None, write
         for args in (("--absolute-git-dir",), ("--git-common-dir",), ("--show-toplevel",), ("--git-path", "index")):
             result = capture((program, *DEFAULT_HARDENING, *_LANE_OPTIONS, "rev-parse", *args), cwd=cwd,
                 env=base, stdin=None, timeout=60, error=services.error, _policy=policy, effect_fds=effect_fds, worktree_root=base.root if effect_fds is not None else None)
-            raw = result.stdout.rstrip(b"\r\n")
-            if result.returncode or not raw or b"\0" in raw or b"\n" in raw or b"\r" in raw: raise services.error("Lane repository discovery refused.", code="invalid_repository")
-            values.append(Path(cwd, os.fsdecode(raw)).resolve())
+            raw = path_text(result.stdout)
+            if result.returncode or not raw or "\n" in raw or "\r" in raw: raise services.error("Lane repository discovery refused.", code="invalid_repository")
+            values.append(Path(cwd, raw).resolve())
         git_dir, common, top, index = values
         resolved = scratch.resolve()
         if resolved.is_relative_to(common) or resolved.is_relative_to(top): raise services.error("Lane scratch refused.", code="unsafe_scratch")
@@ -432,6 +548,9 @@ class LaneRunner:
 def memo_context():
     """Legacy boolean key, or a private-store-aware key in custody scopes."""
     policy = _CUSTODY.get()
+    replacement = _replacement_environment()
+    if replacement is not None:
+        return (_SCRUB.get(), tuple(sorted(replacement.items())), True, policy.program)
     return (_SCRUB.get(), tuple(sorted(policy.env.items()))) if policy is not None else _SCRUB.get()
 def _collect_threaded(process, policy, deadline, error):
     """Blocking Windows pipe readers; a bounded queue applies backpressure."""
@@ -536,6 +655,7 @@ def _capture_limits(policy, timeout, stdin, error):
         raise error("invalid custody capture", code="invalid_custody")
     if stdin is not None and (not isinstance(stdin, bytes) or len(stdin) > _MAX_INPUT): raise error("git custody input limit exceeded", code="git_input_limit")
 def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None):
+    replacement = _replacement_environment(env, allow=effect_fds is None and _lane is None and _policy is None, error=error)
     policy = _CUSTODY.get() if _policy is None else _policy
     error = _lane.services.error if _lane is not None else (GitError if policy is not None and policy.strict_lane else error)
     source_envelope = type(env) is Environment
@@ -560,7 +680,7 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
                 if services is None or not argv or argv[0] != services.program(cwd, environ=env): strict_refuse()
                 args, _ = _command(argv, cwd, stdin, _grant)
         if not isinstance(env, Environment):
-            env = request_environment(env, profile="ordinary", base={})
+            env = request_environment(env, profile="ordinary", base={} if replacement is None else None)
         elif effect_fds is None and not (_lane is not None or policy is not None and policy.strict_lane): env = request_environment(env, profile="strict/effect", kind=policy.boundary if policy is not None else "git", error=error)
         _capture_limits(policy, timeout, stdin, error)
         if _lane is None and policy.strict_lane:
@@ -599,13 +719,14 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
             if (gitops_fds.cleanup_holder(process) if effect_fds is not None else _finish(process, stop=process.returncode is None)): raise error("git custody cleanup failed", code="git_cleanup_failed", process_started=True) from None
 def execute(args, cwd, *, executable, legacy_runner, error, environ, timeout, stdin, hardening, env, tty,
             legacy_namespace=None, effect_fds=None, write_roots=(), worktree_root=None):
+    policy = _CUSTODY.get()
+    replacement = _replacement_environment(environ, allow=effect_fds is None and env is None, error=error)
     if effect_fds is not None:
         from aegis_core import gitops_fds
         gitops_fds.pass_through(effect_fds, error=error)
         gitops_fds.effect_inputs(args, stdin, timeout, effect_fds, error=error, hardening=hardening)
         return gitops_fds.execute_effect(args, cwd, environ, env, hardening, _CUSTODY.get(), timeout, stdin, tty, effect_fds,
             error=error, observe=capture, scope=custody, build=_argv, base=BASE_ENV, resolver=executable, issue=issue_runner, identity=lambda values, command: identity_environment(values, command, environ_type=_ENVIRON_TYPE), write_roots=write_roots, worktree_root=worktree_root, preflight=lambda argv: _command(argv, cwd, stdin) if tty is False and tuple(hardening) == DEFAULT_HARDENING and len(args) <= 450 else strict_refuse(), transport=transport_services())
-    policy = _CUSTODY.get()
     if strict_active():
         services = policy.services
         if services is None or executable is not services.executable: strict_refuse()
@@ -619,9 +740,12 @@ def execute(args, cwd, *, executable, legacy_runner, error, environ, timeout, st
         return issue_runner(cwd, policy.scratch, services, effect_fds, environ=effective, worktree_root=worktree_root or policy.worktree_root, write_roots=write_roots).run(args, cwd, timeout, stdin, hardening,
             supplied, tty, stdout_limit=policy.stdout_limit, stderr_limit=policy.stderr_limit, effect_fds=effect_fds)
     argv = _argv(args, executable(), hardening, policy)
+    if replacement is not None:
+        return capture(argv, cwd=cwd, env=None, stdin=stdin, timeout=timeout, error=error)
     namespace = subprocess if legacy_namespace is None else legacy_namespace
     scrub = _SCRUB.get()
-    effective = request_environment(environ, profile="ordinary", scrub=scrub, scope=policy.env if policy is not None else None, overrides=env)
+    effective = request_environment(environ, profile="ordinary", scrub=scrub, overrides=env,
+                                    scope=policy.env if policy is not None else None)
     if policy is not None: return capture(argv, cwd=cwd, env=effective, stdin=stdin, timeout=timeout, error=error)
     try:
         return legacy_runner(argv, cwd=str(cwd), env=effective, input=stdin,
@@ -669,11 +793,27 @@ def output(args, cwd, *, completed, **kwargs):
     result = completed(args, cwd, **kwargs)
     return result.stdout if result is not None and result.returncode == 0 else None
 
+def path_text(out, *, gitfile=False, record=False):
+    """Decode on first use without adding the codec to ordinary hook imports."""
+    from aegis_core.git_path_codec import path_text as decode_path
+
+    return decode_path(out, gitfile=gitfile, record=record)
+
 def text(args, cwd, *, output, **kwargs):
     out = output(args, cwd, **kwargs)
     if out is None: return None
+    if len(args) > 1 and args[0] == "rev-parse" and args[1] in (
+            "--git-path", "--git-dir", "--absolute-git-dir", "--git-common-dir", "--show-prefix", "--show-toplevel"):
+        return path_text(out)
     value = os.fsdecode(out.strip())
     return value or None
+
+
+@dataclass(frozen=True)
+class _RefUpdateFailure:
+    definite: bool
+    cause: tuple[Optional[int], Optional[int]]
+
 
 def update_once(cwd, ref, new, old, command, *, runner, observer, error, conflict):
     """Execute one prevalidated ref transaction and classify its acknowledgment.
@@ -683,20 +823,27 @@ def update_once(cwd, ref, new, old, command, *, runner, observer, error, conflic
     acknowledgment. Preflight refusals retain their code; a definite rejection
     with the old value intact is explicitly retriable by the caller.
     """
+    # Keep snapshot helpers off the ordinary Git import path.
+    from aegis_core.team_git_snapshot import failure_observation
+
+    ambient = exc_info()[1]
     try:
         result = runner(["update-ref", "--no-deref", "-z", "--stdin"], cwd, stdin=command)
     except error as exc:
         if exc.code not in ("git_timeout", "git_failed", "ERR_AEGIS", "git_cleanup_failed", "git_output_limit"): raise
         definite = exc.code == "git_failed" and getattr(exc, "effect_process_started", getattr(exc, "process_started", None)) is False
-        result = None
+        failure = _RefUpdateFailure(definite, failure_observation(exc, ambient))
     else:
-        definite = True
-    if result is not None and result.returncode == 0: return "updated"
+        if result is not None and result.returncode == 0: return "updated"
+        failure = _RefUpdateFailure(True, failure_observation(result))
+        del result
     current = observer(cwd, ref)
     if current == new: return "already"
     if current != old: raise conflict("ref compare-and-swap mismatch", ref=ref, expected=old, current=current)
-    if definite: raise error("ref update failed", code="ref_update_failed")
-    raise error("ref update outcome unknown", code="ref_update_unknown")
+    os_errno, status = failure.cause
+    if failure.definite:
+        raise error("ref update failed", code="ref_update_failed", errno=os_errno, returncode=status)
+    raise error("ref update outcome unknown", code="ref_update_unknown", errno=os_errno, returncode=status)
 
 def validate_update_input(single_attempt, new, old, *, error):
     """Original public update_ref validation; strict mode has a fixed refusal."""

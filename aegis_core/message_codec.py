@@ -8,8 +8,11 @@ since is '<n>:<sha256(canonical rows[:n])>'; '0' starts; row_limit pages first.
 Unsafe/closed/unsupported stores refuse E_AUTH; Windows support is deferred.
 JSON is default; MD fences that JSON; TSV marks data and uses JSON cells.
 JSON short escapes are preserved; outline alone emits only envelope and outline.
+A pure stored outline renders the protected snapshot and reuses its id and length only when coverage is empty.
 """
+from functools import partial
 import hashlib
+from itertools import islice
 from threading import RLock
 from typing import NamedTuple
 
@@ -20,7 +23,7 @@ from .message_codec_format import (
     INDEX, KEYS, STRING, INTEGER, Budget, require, object_schema, array_schema, KEY_MARKER, CURSOR_PATTERN,
     json_chunks, escape_char, neutral_text, canonical, parse, compose, record_id,
 )
-from .message_codec_store import Store
+from .message_codec_store import Store, VerifiedRead
 
 
 __all__ = ["CodecError", "Store", "canonical", "parse", "compose", "record_id", "read_view",
@@ -201,11 +204,12 @@ class _Coverage:
         self.spans.append((start, end))
         self.ranges.setdefault(("body",), None)
 
-    def omitted(self, size):
+    def measure(self, size, chunks):
         if self.spans:
             self.budget.charge(len(self.value["body"]))
-        for _chunk in json_chunks(self.value, ranges=self.ranges):
-            pass
+        digest = hashlib.sha256()
+        for chunk in chunks(self.value, ranges=self.ranges):
+            digest.update(chunk.encode("ascii"))
         intervals = [self.ranges[path] for path in self.paths]
         if self.spans:
             offsets, previous, position = {}, 0, self.ranges[("body",)][0] + 1
@@ -217,7 +221,7 @@ class _Coverage:
         for start, stop in sorted(intervals):
             covered += max(0, stop - max(start, end))
             end = max(end, stop)
-        return size - covered
+        return digest.hexdigest(), size - covered
 
 
 _MISSING = object()
@@ -312,14 +316,33 @@ def _renderer(limit):
     return _views.Renderer(require, escape_char, neutral_text, limit)
 
 
+_STORED_READ_OPTION_KEYS = frozenset(("selectors", "spans", "expand", "since", "row_limit", "outline",
+                                     "format", "max_chars"))
+
+
 class _ReadOptions(NamedTuple):
     options: dict
     planned: dict
 
+    @property
+    def outline_only(self):
+        opts = self.options
+        return (type(opts) is dict and opts.get("outline") is True
+                and not (opts.get("selectors") or opts.get("spans") or opts.get("expand")
+                         or opts.get("since") is not None or opts.get("row_limit") is not None))
+
+
+def _read_sequence(items, limit, code):
+    require((type(items) is list or type(items) is tuple) and len(items) <= limit, code)
+    # Include one extra slot to detect growth between the size check and the copy.
+    snapshot = items[:limit + 1]
+    require(len(snapshot) <= limit, code)
+    return snapshot
+
 
 def _read_selectors(groups, cli):
     """Bound both representations before slicing CLI groups into selector entries."""
-    require(type(groups) in (list, tuple) and len(groups) <= MAX_SELECTORS, "E_SELECTOR")
+    groups = _read_sequence(groups, MAX_SELECTORS, "E_SELECTOR")
     if not cli:
         require(all(type(n) is str and 0 < len(n) <= 1024 for n in groups), "E_SELECTOR")
         return groups
@@ -358,12 +381,12 @@ def preflight_read(cli=False, /, *, selectors=(), spans=(), expand=(), since=Non
     Record-specific schema and reference checks follow record verification.
     """
     require(type(cli) is bool, "E_SELECTOR")
-    require(type(expand) in (list, tuple) and len(expand) <= MAX_REFS, "E_REF")
+    expand = _read_sequence(expand, MAX_REFS, "E_REF")
     require(all(type(n) is str and REF_NAME.fullmatch(n) for n in expand), "E_REF")
     require(store is None or type(store) is Store or type(store) is ReadContext, "E_REF")
     selectors = _read_selectors(selectors, cli)
-    require(type(spans) in (list, tuple) and len(spans) <= MAX_SPANS, "E_SPAN")
-    spans = [_read_integer(n, MAX_NODES - 1, "E_SPAN", cli) for n in spans]
+    spans = [_read_integer(n, MAX_NODES - 1, "E_SPAN", cli)
+             for n in _read_sequence(spans, MAX_SPANS, "E_SPAN")]
     require(since is None or (type(since) is str and len(since) <= 70 and
                            (since == "0" or CURSOR_PATTERN.fullmatch(since))), "E_SELECTOR")
     require(row_limit is None or (type(row_limit) is int and 1 <= row_limit <= MAX_NODES), "E_LIMIT")
@@ -387,37 +410,105 @@ def prepare_read(value, *, selectors=(), spans=(), expand=(), since=None, row_li
     """Public record-aware preparation; validate options without reading refs."""
     prepared = preflight_read(selectors=selectors, spans=spans, expand=expand, since=since, row_limit=row_limit,
                               outline=outline, format=format, max_chars=max_chars, store=store, **unknown)
-    planned = prepared.planned
-    if type(value) is dict and type(value.get("kind")) is str and value["kind"] in KIND_SCHEMAS:
-        for parts in planned:
-            _schema_path(_record_schema(value["kind"]), parts)
+    _validate_read_plan(value, prepared)
+    return prepared
+
+
+def _validate_read_plan(value, prepared):
+    if prepared.planned and type(value) is dict and type(value.get("kind")) is str and value["kind"] in KIND_SCHEMAS:
+        schema = _record_schema(value["kind"])
+        for parts in prepared.planned:
+            _schema_path(schema, parts)
+    expand = prepared.options["expand"]
     require(not expand or (type(value) is dict and type(value.get("refs")) is dict and
                          all(name in value["refs"] for name in expand)), "E_REF")
-    return prepared
+
+
+def read_stored_view(store, reference, prepared):
+    """Revalidate prepared options before reading from an exact Store."""
+    require(type(store) is Store, "E_REF")
+    require(type(prepared) is _ReadOptions and len(prepared) == 2, "E_SELECTOR", detail="option")
+    options = prepared.options
+    require(type(options) is dict and len(options) == len(_STORED_READ_OPTION_KEYS), "E_SELECTOR", detail="option")
+    try:
+        entries = tuple(islice(options.items(), len(_STORED_READ_OPTION_KEYS) + 1))
+    except RuntimeError:
+        raise CodecError("E_SELECTOR", detail="option") from None
+    require(len(entries) == len(_STORED_READ_OPTION_KEYS) and all(type(key) is str for key, _ in entries),
+            "E_SELECTOR", detail="option")
+    options = dict(entries)
+    require(options.keys() == _STORED_READ_OPTION_KEYS, "E_SELECTOR", detail="option")
+    prepared = preflight_read(store=store, **options)
+    value = store.verified(reference) if prepared.outline_only else store.read(reference)
+    value, bound = _read_record(value)
+    return _render_read(value, bound, prepared, store)
+
+
+def _read_record(value):
+    if type(value) is VerifiedRead:
+        # Borrow within the codec. Public attribute access only returns an isolate.
+        return object.__getattribute__(value, "_verifiedread_for_render"), value
+    return value, None
 
 
 def read_view(value, *, selectors=(), spans=(), outline=False, since=None, row_limit=None,
               expand=(), store=None, format="json", max_chars=60000, **unknown):
     """Total for data inputs, including unknown options; wrong arity is programmer error."""
-    planned = prepare_read(value, selectors=selectors, spans=spans, expand=expand, since=since, row_limit=row_limit,
-                           outline=outline, format=format, max_chars=max_chars, store=store, **unknown).planned
+    def selected_items(value, schema, planned, spans, missing, coverage, budget, extra_refs):
+        return _selected_items(value, schema, planned, spans, missing, coverage, budget, extra_refs)
+
+    value, bound = _read_record(value)
+    prepared = preflight_read(selectors=selectors, spans=spans, expand=expand, since=since, row_limit=row_limit,
+                              outline=outline, format=format, max_chars=max_chars, store=store, **unknown)
+    return _render_read(value, bound, prepared, store, selected_items)
+
+
+def _selected_items(value, schema, planned, spans, missing, coverage, budget, extra_refs):
+    for parts, selector in planned.items():
+        coverage.wildcards = {i for i, part in enumerate(parts) if part == "*"}
+        selected = _select(value, schema, parts, (), missing, coverage, budget)
+        if selected is not _MISSING:
+            yield selector, selected
+    for index in dict.fromkeys(spans):
+        start, end, _title = value["spans"][index]
+        if coverage.active:
+            budget.stage(end - start)
+            coverage.span(start, end)
+        yield "span:" + str(index), _views.Text(value["body"], start, end)
+    if extra_refs and "refs" not in planned.values():
+        yield "refs", value["refs"]
+
+
+def _render_read(value, bound, prepared, store, select_items=_selected_items):
+    _validate_read_plan(value, prepared)
+    planned = prepared.planned
+    options = prepared.options
+    spans, expand = options["spans"], options["expand"]
+    since, row_limit = options["since"], options["row_limit"]
+    outline, format, max_chars = options["outline"], options["format"], options["max_chars"]
     renderer, budget = _renderer(max_chars), Budget(MAX_WORK_BYTES)
-    raw = canonical(value)
+    outline_only = prepared.outline_only
+    pure = bound is not None and outline_only
+    size = bound.length if pure else canonical(value, _size_only=True)
+    require(type(value) is dict and type(value.get("meta")) is dict and type(value["meta"].get("from")) is str
+            and type(value.get("kind")) is str and value["kind"] in KIND_SCHEMAS
+            and type(value.get("body")) is str and type(value.get("fields")) is dict
+            and type(value.get("spans")) is list and type(value.get("refs")) is dict, "E_FORMAT")
     require(all(index < len(value["spans"]) for index in spans), "E_SPAN")
-    rid = hashlib.sha256(raw).hexdigest()
-    handle = _views.Text(rid, 0, 16)
-    outline_only = outline and not (selectors or spans or since is not None or expand)
-    view = {"ref": handle, "kind": value["kind"], "from": value["meta"]["from"],
+    view = {"ref": _views.Text("0" * 16), "kind": value["kind"], "from": value["meta"]["from"],
             "untrusted": True, "omitted_chars": 0}
     if not outline_only:
         view["data"] = {}
     renderer.measure(view, format)  # Minimum envelope; no output can be smaller.
+    # The envelope fits, so there is room for at least one escaped character.
+    # Source hashes may cover the entire record, but each encoding stays bounded.
+    chunks = partial(json_chunks, chunk_size=min(128, (max_chars - 2) // 12))
     page, cursor, original = None, None, value
     if since is not None:
-        value, page, cursor = _views.page(value, since, row_limit, json_chunks, require)
+        value, page, cursor = _views.page(value, since, row_limit, chunks, require)
     coverage, schema = _Coverage(original, budget, renderer, page, bool(value["refs"])), _record_schema(value["kind"])
     data, missing = {}, {}
-    default = not (selectors or spans or since is not None or outline_only)
+    default = not (planned or spans or since is not None or outline_only)
     include_refs = default or bool(expand) or any(parts[0] == "refs" for parts in planned)
     if include_refs:
         paths = [parts for parts in planned if parts[0] == "refs"]
@@ -426,34 +517,20 @@ def read_view(value, *, selectors=(), spans=(), outline=False, since=None, row_l
         coverage.names = names & value["refs"].keys()
         value = dict(value, refs=_refs(value, store, expand, budget, names, renderer))
     extra_refs = include_refs and (default or bool(expand))
-    def selected_items():
-        for parts, selector in planned.items():
-            coverage.wildcards = {i for i, part in enumerate(parts) if part == "*"}
-            selected = _select(value, schema, parts, (), missing, coverage, budget)
-            if selected is not _MISSING:
-                yield selector, selected
-        for index in dict.fromkeys(spans):
-            start, end, _title = value["spans"][index]
-            if coverage.active:
-                budget.stage(end - start)
-                coverage.span(start, end)
-            yield "span:" + str(index), _views.Text(value["body"], start, end)
-        if extra_refs and "refs" not in planned.values():
-            yield "refs", value["refs"]
-    if selectors or spans:
-        data = _views.Object(selected_items)
-    whole = not (selectors or spans or since is not None or outline) and len(raw) <= 4000
+    if planned or spans:
+        data = _views.Object(partial(select_items, value, schema, planned, spans, missing, coverage, budget, extra_refs))
+    whole = not (planned or spans or since is not None or outline) and size <= 4000
     if whole:
         data = dict(value)
         coverage.add(()) if not value["refs"] or store is None else None
-    elif since is not None and not selectors and not spans:
+    elif since is not None and not planned and not spans:
         data = {"rows": value["fields"]["rows"]}
         coverage.add(("fields", "rows"))
-    elif not selectors and not spans and not outline_only:
+    elif not planned and not spans and not outline_only:
         data = {key: value[key] for key in ("schema", "kind")}
         data["fields"] = {key: item for key, item in value["fields"].items() if type(item) not in (dict, list)}
         outline = True
-    if not selectors and since is None and not spans:
+    if not planned and since is None and not spans:
         for key in data:
             if key == "fields":
                 for field in data[key]:
@@ -466,7 +543,14 @@ def read_view(value, *, selectors=(), spans=(), outline=False, since=None, row_l
         coverage.add(("refs",))
     renderer.json_size(data, MAX_OUTPUT_CHARS if format == "tsv" else max_chars)
     coverage.active = False  # Replay plans without recharging selection analysis.
-    view["omitted_chars"] = coverage.omitted(len(raw))
+    if pure and not coverage.paths and not coverage.spans:
+        view["ref"] = _views.Text(bound.rid, 0, 16)
+        view["omitted_chars"] = size
+    else:
+        if pure:
+            size = canonical(original, _size_only=True)
+        rid, view["omitted_chars"] = coverage.measure(size, chunks)
+        view["ref"] = _views.Text(rid, 0, 16)
     if not outline_only:
         view["data"] = data
     if cursor is not None:

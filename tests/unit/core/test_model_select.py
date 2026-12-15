@@ -57,6 +57,181 @@ def choose(bindings, policy, **kwargs):
     return select_model(bindings, policy, "T9", "implementer", [], **kwargs)
 
 
+def routed_model_inputs(bindings, policy, *, review_role="reviewer.correctness"):
+    from aegis_core import team_profile, team_review_schedule as schedule
+
+    original = next(row for row in bindings["hosts"] if row["host"] == "claude-code" and row["class"] == "coding")
+    selected = "orchard-reader"
+    row = {**original, "host": selected, "model": "orchard-review", "effort_encoding": "model_suffix"}
+    bindings["hosts"].append(row)
+    hosts = ("codex-cli", "claude-code", selected)
+    policy.update(team_family="codex", manager_family="claude", family_order=["codex", "claude"],
+                  target_shares={"codex": 0.7, "claude": 0.3}, task_intents={},
+                  family_hosts={"codex": ["codex-cli"], "claude": ["claude-code", selected]},
+                  review_families={"T4": {"primary": "claude"}, "T5": {"primary": "codex"},
+                                   "T6": {"primary": "codex", "whole": "claude"},
+                                   "T8": {"primary": "opposite", "second": "author"}})
+    voting = review_role == "reviewer.correctness"
+    correct_host = selected if voting else "claude-code"
+    tiers = [{"name": "swift", "host": selected, "class": "coding", "effort": "deep"}]
+    chains = {review_role: ["swift"]}
+    if not voting:
+        tiers.append({"name": "checked", "host": correct_host, "class": "coding", "effort": "deep"})
+        chains["reviewer.correctness"] = ["checked"]
+    registry = {**bindings, "hosts": [item for item in bindings["hosts"] if item["host"] in hosts]}
+    doc = {"version": 1, "preset": "ci-only", "policy": {
+        "landing": {"target_branch": "workbench/orchard"}, "review": {
+            "require_cross_family": True, "vote_deadline_s": 2,
+            "lenses": [] if voting else [{"name": review_role, "host_pref": [selected], "voting": False}],
+        }},
+        "model_settings": {
+            "hosts": {host: {"kind": "codex-cli" if host == "codex-cli" else "claude-code"} for host in hosts},
+            "roles": {"writer": {"hosts": ["codex-cli"]}, "reviewer.correctness": {"hosts": [correct_host]}},
+            "capacity": {host: {"usage_source": "credits"} for host in (selected, correct_host)},
+            "route_policy": {"bindings": registry, "tiers": tiers, "chains": chains},
+        }}
+    profile = team_profile.resolve(repo=doc)
+    target = schedule.ReviewTarget("orchard", "a" * 40, "round-one", "owner", "codex")
+    vote = schedule.VoteAttempt(target, "review-attempt", review_role)
+    state = schedule.queue_vote(schedule.create_schedule(profile).state, vote, now=98).state
+    live = tuple(schedule.HostCapacity(host, "reader", "claude", 1) for host in dict.fromkeys((selected, correct_host)))
+    measurements = {"swift": {"credits_left": 1}}
+    if not voting:
+        measurements["checked"] = {"credits_left": 0}
+    issued = schedule.reserve_vote(state, "first-run", live, now=98, tier_capacity=measurements,
+                                   current_profile=profile)
+    return schedule.RouteAuthority(issued.state), issued.effect, hosts
+
+
+def test_selected_route_uses_the_exact_host_and_current_binding(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    args = (bindings, policy, "T8", "reviewer", [])
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99}
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    baseline, original = select_model(*args, **request)
+    assert select_model(*args, route=None, **request) == (baseline, original)
+    assert baseline["host"] == "claude-code"
+    choice, decision = select_model(*args, route=selection, **request)
+    assert (choice["host"], choice["model"], choice["level"], decision["intent"]) == (
+        route["host"], route["model"] + "-" + route["effort"], route["effort"], route["intent"])
+    assert decision["choice"] == choice
+    with pytest.raises(ModelSelectionError, match="^invalid_route$"):
+        select_model(*args, route=selection, **{**request, "now": route["deadline"]})
+    for changes in ({"attempt": "old-attempt"}, {"disposition": "historical"}, {"tier": "swift\nagain"},
+                    {"host": ["broken"]}, {"host": "codex-cli"}, {"intent": "deep\nlight"}):
+        with pytest.raises(ModelSelectionError, match="^invalid_route$"):
+            changed = authority.selection({**route, **changes}, role="reviewer.correctness", voting=True)
+            select_model(*args, route=changed, **request)
+    for changes in ({"model": "old-model"}, {"family": "first"}, {"effort": "high\nlow"},
+                    {"class": "frontier"}, {"effort_encoding": "flag"}):
+        with pytest.raises(ModelSelectionError, match="^route_binding_mismatch$"):
+            changed = authority.selection({**route, **changes}, role="reviewer.correctness", voting=True)
+            select_model(*args, route=changed, **request)
+
+
+@requires_anchored_io
+def test_selected_route_refusal_leaves_history_untouched_and_retry_can_append(bindings, policy, tmp_path):
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    path = tmp_path / "decisions.jsonl"
+    args = (path, bindings, policy, "T8", "reviewer")
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99}
+    _, earlier = core.select_and_append(*args, **request)
+    before = path.read_bytes()
+    with pytest.raises(ModelSelectionError, match="^route_binding_mismatch$"):
+        changed = authority.selection({**route, "model": "changed"}, role="reviewer.correctness", voting=True)
+        core.select_and_append(*args, route=changed, **request)
+    assert path.read_bytes() == before
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    choice, routed = core.select_and_append(*args, route=selection, **request)
+    assert choice["host"] == route["host"]
+    assert read_decisions(path) == [earlier, routed]
+
+
+def test_nonvoting_lens_route_cannot_select_formal_correctness(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy, review_role="style")
+    route = effect.route
+    assert (route["role"], route["voting"]) == ("style", False)
+    selection = authority.selection(route, role="style", voting=False)
+    with pytest.raises(ModelSelectionError, match="^route_role_mismatch$"):
+        select_model(bindings, policy, "T4", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                     author_family="codex", route=selection, now=99)
+    with pytest.raises(ModelSelectionError, match="^route_role_mismatch$"):
+        select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                     author_family="codex", route=authority.selection(route, role="style", voting=True), now=99)
+    choice, _ = select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=route["attempt"],
+                             author_family="codex", route=selection, now=99)
+    assert choice["host"] == route["host"]
+
+
+@requires_anchored_io
+def test_selected_and_appended_route_cannot_be_used_twice(bindings, policy, tmp_path):
+    from aegis_core import team_review_schedule as schedule
+
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+    selection = authority.selection(route, role="reviewer.correctness", voting=True)
+    path = tmp_path / "decisions.jsonl"
+    args = (path, bindings, policy, "T8", "reviewer")
+    request = {"host_kinds": hosts, "subject": route["attempt"], "author_family": "codex", "now": 99, "route": selection}
+    issued_state = authority.state
+    _, first = core.select_and_append(*args, **request)
+    with pytest.raises(ModelSelectionError, match="^route_already_consumed$"):
+        core.select_and_append(*args, **request)
+    restored = schedule.RouteAuthority(issued_state)
+    with pytest.raises(ModelSelectionError, match="^route_already_consumed$"):
+        core.select_and_append(*args, **{**request, "route": restored.selection(
+            route, role="reviewer.correctness", voting=True)})
+    assert restored.state is issued_state
+    row = effect.reservation
+    terminal = schedule.TerminalVote(row.vote, row.host, row.reviewer, row.family, 99, "completed", "accept", "b" * 64)
+    before = authority.state
+    done = schedule.settle_vote(before, terminal, now=99)
+    assert done.effect.status == "settled" and authority.publish(before, done)
+    with pytest.raises(ModelSelectionError, match="^route_not_current$"):
+        core.select_and_append(*args, **request)
+    assert read_decisions(path) == [first]
+
+
+def test_saved_unconsumed_route_refuses_after_settlement(bindings, policy):
+    from aegis_core import team_review_schedule as schedule
+
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    selection = authority.selection(effect.route, role="reviewer.correctness", voting=True)
+    row = effect.reservation
+    terminal = schedule.TerminalVote(row.vote, row.host, row.reviewer, row.family, 99, "completed", "accept", "b" * 64)
+    before = authority.state
+    done = schedule.settle_vote(before, terminal, now=99)
+    assert done.effect.status == "settled" and authority.publish(before, done)
+    with pytest.raises(ModelSelectionError, match="^route_not_current$"):
+        select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts, subject=row.vote.attempt,
+                     author_family="codex", route=selection, now=99)
+    assert authority.state is done.state
+
+
+def test_concurrent_routed_model_selection_consumes_only_once(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    route = effect.route
+
+    def select():
+        try:
+            choice, _ = select_model(bindings, policy, "T8", "reviewer", [], host_kinds=hosts,
+                                     subject=route["attempt"], author_family="codex", now=99,
+                                     route=authority.selection(route, role="reviewer.correctness", voting=True))
+        except ModelSelectionError as exc:
+            return str(exc)
+        return choice["host"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(select) for _ in range(2)]
+        assert {call.result(timeout=2) for call in calls} == {"orchard-reader", "route_already_consumed"}
+
+
 def _warm_measured(action):
     """Run the traced entry point once so first-import allocations stay outside the peak.
 
@@ -72,6 +247,41 @@ def admission_refusal(host, intent, role, *, within_band=False):
     message = ("binding_not_admitted: %s/coding intent %s for %s; "
                "probe the level or repair model-bindings.json" % (host, intent, role))
     return message + (" or choose an admitted level within the band" if within_band else "")
+
+
+@requires_anchored_io
+def test_probe_staging_uses_the_current_registry_model_and_effort(bindings, policy, tmp_path):
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    row = next(row for row in bindings["hosts"] if row["host"] == "codex-cli" and row["class"] == "coding")
+    row["model"] = "new-release"
+    row["effort_encoding"] = "model_suffix"
+    path = tmp_path / "decisions.jsonl"
+    hosts = ("codex-cli", "claude-code")
+    choice, attempt = core.select_and_append(path, bindings, policy, "T2", "implementer", subject="planned",
+                                             host_kinds=hosts, probe_attempt=True)
+    assert (choice["host"], choice["model"], choice["level"]) == ("codex-cli", "new-release-high", "high")
+    assert attempt["outcome"] == {"launch_status": "not_launched"}
+    assert attempt["counts_scope"] == "ordinary"
+    assert read_decisions(path) == [attempt]
+    before = path.read_bytes()
+    with pytest.raises(ModelSelectionError, match="^unknown_intent$"):
+        core.select_and_append(path, bindings, policy, "T2", "implementer", subject="unknown",
+                               host_kinds=hosts, probe_attempt=True, intent="unlisted")
+    row["admission"]["extended"] = "unprobed"
+    assert path.read_bytes() == before
+    choice, staged = core.select_and_append(path, bindings, policy, "T2", "implementer", subject="unprobed",
+                                            host_kinds=hosts, probe_attempt=True, intent="extended")
+    assert choice["admission"] == staged["admission"] == "unprobed"
+    assert staged["outcome"] == {"launch_status": "not_launched"}
+    assert read_decisions(path)[-1] == staged
+    row["admission"]["extended"] = "rejected"
+    before = path.read_bytes()
+    with pytest.raises(ModelSelectionError) as refused:
+        core.select_and_append(path, bindings, policy, "T2", "implementer", subject="rejected",
+                               host_kinds=hosts, probe_attempt=True, intent="extended")
+    assert str(refused.value) == admission_refusal("codex-cli", "extended", "implementer", within_band=True)
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("failure", ["planned", "null", "admission"])
@@ -1370,6 +1580,34 @@ def test_os_log_path_rejections_keep_stable_codes(bindings, policy, tmp_path, mo
 
 
 @requires_anchored_io
+def test_decision_read_stream_error_propagates_unchanged(bindings, policy, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    path = tmp_path / "log"
+    _, record = choose(bindings, policy)
+    append_decision(path, record)
+    error = OSError(errno.EIO, "injected decision stream failure")
+    descriptors = []
+
+    def fail_stream(descriptor, mode):
+        descriptors.append(descriptor)
+        raise error
+
+    monkeypatch.setattr(core, "os", SimpleNamespace(**{**vars(os), "fdopen": fail_stream}))
+    with pytest.raises(OSError) as raised:
+        read_decisions(path)
+    monkeypatch.setattr(core, "os", os)
+    assert raised.value is error
+    assert len(descriptors) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptors[0])
+    assert closed.value.errno == errno.EBADF
+    assert read_decisions(path) == [record]
+
+
+@requires_anchored_io
 def test_log_disappearing_before_locked_open_has_stable_code(bindings, policy, tmp_path, monkeypatch):
     path = tmp_path / "log"
     _, record = choose(bindings, policy)
@@ -2543,3 +2781,65 @@ def test_mr3c_stale_probe_fdopen_failure_closes_descriptor(bindings, policy, tmp
     assert closed.value.errno == errno.EBADF
     assert path.read_bytes() == original
     assert not list(tmp_path.glob(".model-select-*"))
+
+
+def test_selection_hashes_canonical_json_from_dumps(bindings, policy, monkeypatch):
+    from types import SimpleNamespace
+
+    encoded = []
+
+    def capture_dumps(value, **options):
+        serialized = json.dumps(value, **options)
+        encoded.append(serialized.encode("ascii"))
+        return serialized
+
+    monkeypatch.setattr(core, "json", SimpleNamespace(
+        JSONEncoder=json.JSONEncoder, dumps=capture_dumps, loads=json.loads))
+    _, record = choose(bindings, policy)
+
+    identity = {key: value for key, value in record.items() if key not in ("outcome", "decision_id")}
+    split = {key: policy[key] for key in ("target_shares", "family_order")}
+    legacy_encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    expected = ["".join(legacy_encoder.iterencode(value)).encode("ascii") for value in (policy, split, identity)]
+    assert all(payload in encoded for payload in expected)
+    assert [record[key] for key in ("policy_id", "split_id", "decision_id")] == [
+        hashlib.sha256(payload).hexdigest() for payload in expected]
+
+
+@requires_anchored_io
+def test_replay_preserves_legacy_bytes_at_the_line_limit(bindings, policy, tmp_path):
+    path = tmp_path / "log"
+    _, row = choose(bindings, policy)
+    row["outcome"] = {
+        "text": '\u00e9\U0001f642\ud800\x7f"\\\b\f\n\r\t',
+        "numbers": [-0.0, 5e-324, 1.7976931348623157e308, (1 << 425) - 1],
+        "padding": "",
+    }
+    legacy_encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+    def legacy_line(record):
+        return ("".join(legacy_encoder.iterencode(record)) + "\n").encode("ascii")
+
+    row["outcome"]["padding"] = "x" * (MAX_LINE_BYTES - len(legacy_line(row)))
+    expected = legacy_line(row)
+    assert len(expected) == MAX_LINE_BYTES
+    append_decision(path, row)
+    assert path.read_bytes() == expected
+    assert read_decisions(path) == [row]
+
+    too_large = dict(row, outcome=dict(row["outcome"], padding=row["outcome"]["padding"] + "x"))
+    with pytest.raises(ModelSelectionError, match="^decision_line_too_large$"):
+        append_decision(path, too_large)
+    assert path.read_bytes() == expected
+
+    noncanonical = expected.replace(rb"\u00e9", rb"\u00E9")
+    assert noncanonical != expected and json.loads(noncanonical) == row
+    path.write_bytes(noncanonical)
+    with pytest.raises(ModelSelectionError, match="^invalid_history$"):
+        read_decisions(path)
+    path.write_bytes(expected)
+
+    _, next_row = core.select_and_append(path, bindings, policy, "T9", "implementer",
+                                         host_kinds=("codex-cli", "claude-code"), subject="next")
+    assert path.read_bytes() == expected + legacy_line(next_row)
+    assert read_decisions(path) == [row, next_row]

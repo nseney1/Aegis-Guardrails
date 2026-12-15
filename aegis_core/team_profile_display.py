@@ -14,7 +14,6 @@ __all__ = ["NEXT_ACTION_TEMPLATES", "TERMINAL_NAMES", "closed_object", "provenan
 
 TERMINAL_NAMES = ("hold", "skip")
 
-
 NEXT_ACTION_TEMPLATES = {
     "start": ("Start the job on ", "; capacity advice grants no execution authority."),
     "check": ("Run aegis team hosts check ", " ", " --json; use that declared host if admitted."),
@@ -73,7 +72,7 @@ def _display_action_parts(parts, shown, pattern, max_string):
     return sanitize_display("".join(rendered), max_len=512)
 
 
-def render_profile(value: Any, *, identifier_pattern: str, max_string: int, capacity=False) -> Any:
+def render_profile(value: Any, *, identifier_pattern: str, max_string: int, registry_fields, capacity=False) -> Any:
     """Canonicalize/redact/truncate; capacity views opt into typed actions.
 
     The default retains config-only redaction for the read-only MCP tool.
@@ -102,14 +101,30 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, capa
         if len(components) == 5 and components[:3] == ("user", "run_config", "runners") and components[-1] == "credentials":
             secrets.add(("values", label, "value"))
 
+    # Validated text fields bound the keys. Each result is clipped by shown().
+    registry_text = {}
+
     def walk(item, path=(), identifier=False):
         if path in secrets:
             return "[REDACTED]"
         if type(item) is dict:
             result = {}
+            # Validation records field policies on the same detached rows rendered here.
+            fields = registry_fields.get(id(item))
             action = (_display_action_parts(item["next_action_parts"], shown, identifier_pattern, max_string)
                       if capacity and "next_action" in item and "next_action_parts" in item else None)
+            override = capacity and (path[-1:] == ("override",) or path[:1] == ("effective_overrides",)
+                                     or path[-2:] == ("override", "provenance"))
             for key, child in item.items():
+                mode = fields.get(key) if fields else None
+                if mode == "text":
+                    if child not in registry_text:
+                        registry_text[child] = shown(child)
+                    result[key] = registry_text[child]
+                    continue
+                if mode is not None:
+                    result[key] = child if mode == "enum" else shown(child)
+                    continue
                 reference = key in {"runner", "hosts", "host_pref", "applied_to", "applied_paths", "path"}
                 reference = reference or (capacity and key in {"host", "host_kind", "selected_host", "kind", "decision"})
                 reference = reference or (key == "next_action_parts" and action is not None)
@@ -127,7 +142,7 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, capa
                     components = tuple(values[path[1]]["path"])
                     reference = components[-1:] in (("hosts",), ("host_pref",)) or components[-2:] in (("fallback", "review"), ("fallback", "doc"))
                     reference = reference or (capacity and components[-2:-1] == ("fallback",))
-                result[shown(key, identifier=True)] = walk(child, (*path, key), reference)
+                result[shown(key, identifier=True)] = walk(child, (*path, key), reference and not override)
             if action is not None:
                 result["next_action"] = action
             return result

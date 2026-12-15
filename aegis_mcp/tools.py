@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 from pathlib import Path
 
+from aegis_core import scan_exposure
 from aegis_core.primitives import sanitize_display
 from aegis_core.guidance_grammar import clip_redacted
 from aegis_core.guidance_projection import (
@@ -45,6 +46,7 @@ def _handle_team_config(args: dict) -> dict:
     from aegis_core import team_profile
     from aegis_core.config import env_workspace
     from aegis_core.team_profile import display_profile
+    from aegis_core.team_profile_schema import landing_key_advice
     from aegis_core.workspace.base import Workspace
     from aegis_core.workspace.binding import resolve_cli_root
 
@@ -73,6 +75,7 @@ def _handle_team_config(args: dict) -> dict:
     except team_profile.ProfileError as exc:
         payload.update(status="refused", reason=str(exc), layer=exc.layer, file=exc.file,
                        next_action="Correct the indicated file or command-line layer, then retry. Run aegis team config presets --json for preset and host choices; repository policy changes need aegis approve before merge.")
+        payload.update(landing_key_advice(str(exc), exc.path, team_profile.JSON_SCHEMA))
     except (OSError, ValueError, RuntimeError):
         payload.update(status="refused", reason="profile operation unavailable", layer="filesystem",
                        file=str(root.joinpath(*team_profile.REPO_PATH)),
@@ -384,15 +387,17 @@ def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue
         shown = [_project_diagnostic(key) for key in sorted(unknown)]
         return {"status": "FAIL", "error": _project_diagnostic(
             f"Unknown argument(s) for {_project_diagnostic(name)}: {shown}")}
+    if name == "aegis_report_outcome" and "scan_ref" in args and not scan_exposure.valid_ref(args["scan_ref"]):
+        return {"status": "FAIL", "error": "invalid_scan_ref"}
     invalid = _invalid_scalar(name, args)
     if invalid:
         return {"status": "FAIL", "error": invalid}
 
-    result = _TOOL_HANDLERS[name](args)  # handle_request answers an unknown name before dispatch
     view = args.get("view")
-    if view:
-        return project_response(result, view=view)
-    return result
+    if name == "aegis_scan":
+        return _TOOL_HANDLERS[name](args, project=lambda result: project_response(result, view=view) if view else result)
+    result = _TOOL_HANDLERS[name](args)  # handle_request answers an unknown name before dispatch
+    return project_response(result, view=view) if view else result
 
 
 __all__ = ["execute_tool", "is_known_tool"]

@@ -484,7 +484,7 @@ For digest E_LIMIT, follow `error.next_action` and any measured `error.retry` ra
 | Invalid limit | pass limit as an integer from 1 to 100 |
 | Invalid max_chars | pass max_chars as an integer from 0 to 60000 |
 | History limit | ask the owner to resolve the mailbox history limit |
-| Invalid selector (E_SELECTOR) | invalid selector or cursor; check grammar or re-read without since |
+| Invalid selector (E_SELECTOR) | invalid record view. Use up to 16 `fields` selectors of 1 to 1024 characters, at most 8 levels deep. Use dotted paths, indices, one-level * or row projection (findings.*.{id,severity,file,line}). Pass `outline` as a boolean. |
 
 A digest refusal does not join a multi-line cursor into one line and does not echo the message body.
 
@@ -593,7 +593,49 @@ active dispatches, open job requests, their briefs, lease refs and source witnes
 from the record. Its output is the request for `bind`. `hierarchy_handoff.py` drafts
 and binds each entry in `tools/hierarchy_templates/handoff-spec.json`, reports a failure
 on one without hiding or blocking the others, and leaves finished entries alone when
-run again. Each successor still acknowledges separately through its own connection.
+run again.
+
+With a governing host plan, the next checkpoint keeps briefs for open work, the
+last touching brief and `entries[].briefs`, so standing briefs must be relisted
+there or they silently leave the next checkpoint. The last inherited brief is
+kept when none qualifies. A standalone `draft-handoff` preview still lists every
+brief. When a governing host plan omits a brief, the preview and bound checkpoint
+have different SHA-256 digests. Without a plan, briefs carry forward unchanged.
+
+Inspect every row in `entries`, including after partial exit code `3`. Report each
+`ok: false` row with its `error` and resolve it before rerunning the batch. Skip
+rows with `ready: true`. The remaining successful rows describe bindings that
+were pending when the batch processed them.
+
+At each pending row's mailbox `root` and `endpoint`, read back the current
+binding. Set `ROOT` and `ENDPOINT` to the values from that row for the CLI command.
+
+```sh
+python3 /absolute/prototype/tools/hierarchy_mailbox.py --root "$ROOT" \
+  inbox --endpoint "$ENDPOINT" --binding-only
+```
+
+For MCP, call `mailbox_inbox` with `{"binding_only": true}` on the connection
+configured for that row's root, endpoint and successor binding. In either
+response, compare `binding.host` with the batch result's `host`. Compare
+`binding.endpoint`, `binding.session`, `binding.generation` and
+`binding.checkpoint_sha256` with the corresponding fields in the row's
+`acknowledge` object. Stop processing that request if any field differs or the
+readback cannot establish the current binding and its readiness. Skip it if
+`binding.ready` is already true.
+
+Group only verified pending rows with the same root, host, endpoint, session,
+generation and checkpoint digest. For each group, read the bound checkpoint
+and the inbox with briefs using `--include-briefs` or `include_briefs`. While
+`remaining` is nonzero, pass `next_after` as `--after` in the CLI or
+`after_message_id` in MCP. Stop if the checkpoint or any page cannot be
+verified against the matching binding.
+
+After reading, acknowledge each group once. For the CLI, submit the row's
+`acknowledge` object unchanged with `ack-handoff --request` at that row's root.
+For MCP, call `mailbox_ack_handoff` on the same connection with only the row's
+`checkpoint_sha256`. On a mixed retry, a matching ready binding keeps its
+original receipt. Only a matching pending binding gets a new acknowledgment.
 
 With `delivery_dir`, the draft includes every unread message ID, including messages
 that were woken but not read. The delivery status page's 100-ID display limit does
@@ -606,8 +648,9 @@ evidence that its assignment or job finished.
 Ordinary unread messages retain their hash-bound brief references in the inbox.
 The successor reads them with `include_briefs` and follows `next_after` while
 `remaining` is nonzero. Their contents stay pageable instead of accumulating in
-mandatory checkpoint metadata. Active/job, explicit and inherited checkpoint
-briefs retain their existing validation and response limits.
+mandatory checkpoint metadata. Active/job, explicit and still-carried inherited
+checkpoint briefs retain their existing validation and response limits. The
+brief-retention rule above determines which inherited briefs stay in the checkpoint.
 
 For a mailbox move, current carry briefs retain each open job's original full ID
 and the path and SHA-256 of its original request. Missing terminal receipts can
@@ -634,9 +677,12 @@ native enforcement.
 
 Publish a replacement binding request with the same endpoint, a new host/session,
 `expected_generation` equal to the current generation, and the checkpoint object.
-The new binding is immutable and initially not ready. Its returned
-`checkpoint_sha256` hashes canonical checkpoint JSON. The successor reads the
-checkpoint and inbox, then acknowledges it:
+The new binding is immutable and initially not ready. The successor reads its
+bound checkpoint and inbox, then uses the `checkpoint_sha256` returned by `bind`
+to acknowledge the checkpoint. This is the SHA-256 of the canonical checkpoint JSON.
+Through the successor's mailbox connection, pass the digest to `mailbox_ack_handoff`.
+For the CLI command below, fill the request file with the returned binding's
+`endpoint`, `generation`, `session` and `checkpoint_sha256`.
 
 ```sh
 python3 /absolute/prototype/tools/hierarchy_mailbox.py \
@@ -655,9 +701,8 @@ result, a review or a `completed` ack are not checked. The ack output adds
 dirty_state_sha256}` per checked worktree, in checkpoint order, or an empty list. The
 `.ack` file and the binding are unchanged.
 
-The acknowledgment JSON has exactly `endpoint`, `generation`, `session` and
-`checkpoint_sha256`. The old sender generation is rejected after replacement; the
-successor cannot publish or receive a new dispatch until this acknowledgment.
+The old sender generation is rejected after replacement. The successor cannot
+publish or receive a new dispatch until this acknowledgment.
 Historical messages retain their original provenance. Existing accepted assignments
 belong to the stable endpoint and survive the handoff. The protocol cannot prevent
 the old same-user process from editing directly. Rotate root after 90 active minutes
@@ -1049,6 +1094,17 @@ python3 tools/hierarchy_launcher.py --base /abs/base status
   launcher stops the start's process group and is recorded (`start_incomplete` once a session is known,
   else `failed_to_start`, error "the launcher was interrupted"); during the bind wait it ends the wait
   instead, and the session can still be bound with `add-role`. The start lock is released either way.
+  Other fixed start failure reasons are:
+
+  | Error | State | Operator action |
+  | --- | --- | --- |
+  | "the start reported an invalid session" | `failed_to_start` | Inspect the start logs and repair the host's session report before retrying; the reported value is not a usable binding. |
+  | "the start timed out" | `failed_to_start` without a session, `start_incomplete` with one | Inspect the start logs and host readiness, then retry when ready; adjust `start_timeout_seconds` if the start needs a longer limit. |
+  | "the start process exited unsuccessfully" | `failed_to_start` without a session, `start_incomplete` with one | Inspect the recorded `exit_code` and start logs, fix the host failure, then retry. |
+  | "the start exited without reporting a session" | `failed_to_start` | Inspect the start logs and repair session-event reporting before retrying, even though the process exited successfully. |
+
+  These outcomes leave the endpoint unbound. A session in `start_incomplete` is evidence of a partial
+  start, not a successful bind; inspect it before choosing a retry or an explicit `add-role` recovery.
 - `resume` runs `tools/hierarchy_wake.py` with the current binding's wake profile, unchanged, and
   leaves every timeout to it.
 - `stop` signals the processes whose arguments name the bound session: SIGTERM, then SIGKILL after

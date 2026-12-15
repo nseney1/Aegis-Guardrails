@@ -35,7 +35,7 @@ The manager `workspace` namespace requires `--config` and refuses `--workspace`.
 | --- | --- | --- |
 | `aegis doctor` | Setup & Environment | System health and governance audit |
 | `aegis init` | Setup & Environment | Set up governance for this project and register it with your agent hosts |
-| `aegis migrate` | Setup & Environment | Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply) |
+| `aegis migrate` | Setup & Environment | Maintain an existing Aegis workspace (dry run unless --apply) |
 | `aegis package` | Setup & Environment | Write an experimental Claude Code plugin directory (MCP server, hook, skills); nothing is published |
 | `aegis skills` | Setup & Environment | Copy the packaged skills into your hosts' project skills folders (sync) |
 | `aegis uninstall` | Setup & Environment | Remove Aegis from this workspace's hosts, AGENTS.md/CLAUDE.md and git hook (keeps .aegis/) |
@@ -91,9 +91,9 @@ Category: Setup & Environment.
 
 ### `aegis migrate`
 
-Convert a v3 or .soma workspace to the v4 layout (dry run unless --apply)
+Maintain an existing Aegis workspace (dry run unless --apply)
 
-Plan, then with --apply perform, the move to the v4 layout: the v3 ledger becomes .aegis/state/ledger.jsonl (v2 rows), aegis.conf/slots.yaml/config.yaml become .aegis/config.json, .soma cells move to .aegis/rules/<type>/, derived counters leave rule frontmatter and v3 runtime state is removed. Every changed file is backed up to .aegis/state/migrate-backup-<time>/ first; running it again changes nothing.
+Plan maintenance for an existing .aegis workspace. Use --apply to normalize rule types and directories, remove derived keys from rule frontmatter, merge local worktree ledgers into the shared ledger, and tighten shared state permissions. Maintenance backs up affected workspace files under .aegis/state/migrate-backup-<time>/. Archive unsupported state outside the workspace before running maintenance.
 
 Category: Setup & Environment.
 
@@ -221,7 +221,100 @@ Lease lane paths for parallel agents (claim, renew, transfer, release, gc, list,
 
 Leases under refs/aegis/lanes/<lane> declare which paths a lane works on. A lease is cooperative conflict input, not a lock, not an identity and not proof that an agent is alive: claims of different lanes can race, and owner and role are display labels. The backstops are the post-lane gate (aegis check --lane) and aegis team metrics.
 
-Category: Daily Workflow & Verification. Subcommands: `claim`, `config`, `doctor`, `gc`, `hosts`, `list`, `metrics`, `model`, `queue`, `release`, `renew`, `status`, `transfer`.
+Category: Daily Workflow & Verification. Subcommands: `board`, `claim`, `config`, `doctor`, `gc`, `hosts`, `isolation`, `list`, `mail`, `metrics`, `model`, `qualify`, `queue`, `release`, `renew`, `status`, `transfer`.
+
+### `aegis team board`
+
+Configure and inspect the team board
+
+Pipe a JSON request into aegis team board add-channel --board /absolute/board --request -
+
+Subcommands: `add-channel`, `digest`, `grant`, `init`, `read`, `revoke`, `status`, `tombstone`, `verify`.
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+
+### `aegis team board add-channel`
+
+Add a channel
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
+
+### `aegis team board digest`
+
+List open blockers and recent posts
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--channel` | `CHANNEL` |  | Configured channel name |
+| `--as-of` | `AS_OF` |  | UTC expiry observation time; defaults to now |
+
+### `aegis team board grant`
+
+Grant channel access
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
+
+### `aegis team board init`
+
+Initialize a board
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+
+### `aegis team board read`
+
+Read a channel page
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--channel` | `CHANNEL` |  | Configured channel name |
+| `--after-post` | `AFTER_POST` |  | Continue after this post identifier |
+| `--limit` | `LIMIT` | `20` | Page size: default 20, maximum 50 |
+
+### `aegis team board revoke`
+
+Revoke channel access
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
+
+### `aegis team board status`
+
+Show board status
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+
+### `aegis team board tombstone`
+
+Remove a post as owner
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
+| `--request` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
+
+### `aegis team board verify`
+
+Validate all events and content
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--board` | `BOARD` |  | Absolute board folder; required once before or after the verb |
 
 ### `aegis team claim`
 
@@ -276,7 +369,7 @@ Delete every expired lease by compare-and-swap; unreadable leases are kept. CLI 
 
 Read host capacity and per-host usage
 
-Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. Real usage readers are adapter extension points; credentials are never read.
+Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, extra-review, doc, research, a declared role or lens. check exits 0 go / 3 hold / 4 fallback / 5 skip; 1 refused / 2 usage. With route policy, check and status show live preferences with source and UTC epoch expiry, and headroom in percentage points to the role threshold or credits left. Unknown headroom is null. Config show lists live preferences without reading usage. A live preference can apply without usage evidence. Pins and measured holds still apply. Real usage readers are adapter extension points; credentials are never read.
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -284,11 +377,71 @@ Read capacity advice: status \| usage \| check HOST KIND. KIND: writer, review, 
 | `host` | `[HOST]` |  | Declared host alias (see status --json) |
 | `kind` | `[KIND]` |  | Job kind or declared role/lens |
 
+### `aegis team isolation`
+
+Plan or verify team container isolation
+
+Subcommands: `check`.
+
+### `aegis team isolation check`
+
+Read an isolation plan or check engine inspection data
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--config` | `CONFIG` |  | Absolute path to a bounded team-run.json |
+| `--inspect` | `INSPECT` |  | Absolute path to bounded container inspection JSON |
+
 ### `aegis team list`
 
 Show leases (conflict input, not liveness proof)
 
 A lease is conflict input, not liveness proof: it records which paths a lane declared and until when, not that its agent is still working. The backstops are the post-lane gate (aegis check --lane) and aegis team metrics.
+
+### `aegis team mail`
+
+Send, read and diagnose the team mailbox
+
+Subcommands: `doctor`, `read`, `send`.
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--root` | `ROOT` |  | Absolute mailbox root; required once before or after the verb |
+
+### `aegis team mail doctor`
+
+Inspect mailbox health without writes
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--root` | `ROOT` |  | Absolute mailbox root; required once before or after the verb |
+
+### `aegis team mail read`
+
+Read a bounded mailbox page
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--root` | `ROOT` |  | Absolute mailbox root; required once before or after the verb |
+| `--endpoint` | `ENDPOINT` |  | Configured recipient endpoint |
+| `--include-briefs` |  |  | Include hash-checked brief text |
+| `--binding-only` |  |  | Read only the binding and message count |
+| `--limit` | `LIMIT` |  | Page size: default 20, maximum 100 |
+| `--after` | `AFTER` |  | Continue after this received message identifier |
+| `--mark-read` |  |  | Root only: record this page after stdout flush |
+| `--delivery-dir` | `DELIVERY_DIR` |  | Existing owner-selected delivery directory for read receipts |
+| `--host` | `HOST` |  | The reading root's configured host |
+| `--session` | `SESSION` |  | The reading root's own session |
+| `--generation` | `GENERATION` |  | The reading root's binding generation |
+
+### `aegis team mail send`
+
+Publish a strict mailbox request
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--root` | `ROOT` |  | Absolute mailbox root; required once before or after the verb |
+| `--request`, `--request-file` | `REQUEST` |  | Absolute strict JSON request with no symlink components, or - for bounded stdin |
 
 ### `aegis team metrics`
 
@@ -320,6 +473,24 @@ Preview model selection as JSON; --record atomically selects and appends. Errors
 | `--lane-family` | `LANE_FAMILY` |  | Lane family required for T3; writer lanes must match team_family |
 | `--review-stage` | `REVIEW_STAGE` | `"primary"` | Review stage: primary, correctness, security, whole or second as allowed by the task |
 | `--record` |  |  | Atomically select and append under the history lock (60-second timeout); default preview |
+
+### `aegis team qualify`
+
+Inspect host report receipt status
+
+Subcommands: `host`.
+
+### `aegis team qualify host`
+
+Inspect receipt status or validate a submitted report
+
+Live version reading is deferred. Receipt operations requiring it return version_unavailable. Retain the report until live version reading is available. The report-producing host IDs are codex-cli.
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `kind` | `[KIND]` |  | Host id or surface alias |
+| `--report` | `REPORT` |  | Absolute path of the probe report to submit |
+| `--record` |  |  | Request recording of a passing report once a live version reader is available |
 
 ### `aegis team queue`
 
@@ -495,7 +666,7 @@ Append an audit outcome without fitness credit
 | `--config` | `CONFIG` |  | Explicit manager configuration path |
 | `--decision` | `DECISION` |  | Immutable decision reference returned by scan |
 | `--rules` | `[RULES ...]` | `[]` | Served manager rule IDs used in this decision |
-| `--outcome` | `OUTCOME` |  | Claimed outcome; acknowledgement grants no verified completion |
+| `--outcome` | `OUTCOME` |  | Claimed outcome. Accepted outcomes: fail, failure, fp, partial, pass, success, tp. Acknowledgement grants no verified completion |
 | `--evidence` | `EVIDENCE` | `"[]"` | Qualified evidence references as a JSON array |
 | `--idempotency-key` | `IDEMPOTENCY_KEY` |  | Stable key reused for identical outcome retries |
 
@@ -812,7 +983,6 @@ Each of these exits with status 2 and prints where to go instead.
 | `aegis drivers` | use aegis doctor |
 | `aegis handoff` | no replacement |
 | `aegis hook governance-monitor` | no replacement; remove it from your agent host's hook config |
-| `aegis hook immune-init` | no replacement; remove it from your agent host's hook config |
 | `aegis hook post-session` | no replacement; remove it from your agent host's hook config |
 | `aegis hook pre-commit` | use aegis check --hook |
 | `aegis hook pre-invocation` | no replacement; remove it from your agent host's hook config |
@@ -1044,13 +1214,14 @@ Input schema:
 
 **Report Outcome**
 
-After tests or `aegis check`, report rules from `aegis_scan`; corrections use `aegis_capture_insight`. A passing `aegis check --record --tests` row for this tree enables credit for scan-exposed rules matching the diff once CI passes on the landing commit; otherwise at most one uncredited claim per session/tree. Limit: 200 report rows per session and 5 calls per 60 seconds.
+Report aegis_scan evidence; use aegis_capture_insight for corrections. Matching tested changes earn credit once CI passes on the landing commit. Limit: one uncredited claim per session/tree, 200 report rows per session and 5 calls per 60 seconds.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `outcome` | string: one of `"success"`, `"partial"`, `"failure"`, `"tp"`, `"fp"`, `"pass"`, `"fail"` | yes | 'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive. |
 | `idempotency_key` | string | yes | Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails. |
-| `rules_used` | array of string | yes | Rule IDs from aegis_scan; credit comes from this session's scan exposure and the diff, not this list. |
+| `scan_ref` | string | no | Optional scan receipt from the same session. |
+| `rules_used` | array of string | yes | Rule IDs from aegis_scan. Exposure and the tested diff determine credit. |
 | `tests_passed` | boolean | no | Accepted for compatibility; ignored, never stored. |
 | `rework_count` | integer | no | Accepted for compatibility; ignored, never stored. |
 | `notes` | string | no | Accepted for compatibility; ignored, never stored. |
@@ -1081,13 +1252,20 @@ Input schema:
       "maxLength": 256,
       "description": "Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails."
     },
+    "scan_ref": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 32,
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "Optional scan receipt from the same session."
+    },
     "rules_used": {
       "type": "array",
       "items": {
         "type": "string"
       },
       "minItems": 1,
-      "description": "Rule IDs from aegis_scan; credit comes from this session's scan exposure and the diff, not this list."
+      "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit."
     },
     "tests_passed": {
       "type": "boolean",

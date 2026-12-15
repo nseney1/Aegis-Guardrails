@@ -164,23 +164,32 @@ def _fast_git_common_and_top(root: Path) -> Optional[Tuple[Path, Path]]:
         if not st:
             continue
         if stat.S_ISDIR(st.st_mode):
-            return dot_git, cand
-        if stat.S_ISREG(st.st_mode):
+            return Path(os.path.realpath(dot_git)), cand
+        linked = stat.S_ISLNK(st.st_mode)
+        if stat.S_ISREG(st.st_mode) or linked:
+            from aegis_core.git_path_codec import path_text, read_marker
+
             try:
-                raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
+                raw, parent = read_marker(dot_git, checkout=cand, missing_ok=linked)
+            except gitsafe.GitError as exc:
+                if exc.marker_alias:
+                    raise
                 break
-            if raw.startswith("gitdir:"):
-                g_raw = raw[7:].strip()
-                gitdir = (cand / g_raw).resolve() if not os.path.isabs(g_raw) else Path(g_raw).resolve()
-                cfile = gitdir / "commondir"
-                if cfile.is_file():
-                    try:
-                        common_rel = cfile.read_text(encoding="utf-8", errors="replace").strip()
-                        return (gitdir / common_rel).resolve(), cand
-                    except OSError:
-                        pass
-                return gitdir, cand
+            if raw is None:
+                continue  # A directory alias can still be discovered by Git.
+            if not raw.startswith(b"gitdir: "):
+                break  # Let Git's discovery decide whether this marker bounds identity.
+            g_raw = path_text(raw, gitfile=True)
+            gitdir = parent / g_raw
+            try:
+                common_raw, resolved_gitdir = read_marker(gitdir / "commondir", checkout=cand, missing_ok=True)
+            except gitsafe.GitError as exc:
+                if exc.marker_alias or not exc.marker_file_seen:
+                    raise
+                return exc.marker_parent, cand
+            if common_raw is not None:
+                return (resolved_gitdir / path_text(common_raw, record=True)).resolve(), cand
+            return resolved_gitdir, cand
     return None
 
 
@@ -190,7 +199,10 @@ def insight_workspace_id(workspace: Any) -> str:
     # running in a subdirectory and `review` at the root share one file.
     root = Path(os.fspath(workspace)).resolve()
     root = bounded_walk_up(root) or root
-    fast = _fast_git_common_and_top(root)
+    try:
+        fast = _fast_git_common_and_top(root)
+    except (OSError, RuntimeError, ValueError):
+        raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable") from None
     if fast is not None:
         common, top = fast
         norm_root, norm_top = real_key(root), real_key(top)
@@ -198,7 +210,7 @@ def insight_workspace_id(workspace: Any) -> str:
             rel = os.path.relpath(norm_root, norm_top).replace(os.sep, "/") if norm_root and norm_top else "."
         except ValueError:
             rel = "."
-        canon = f"{Path(os.path.realpath(common)).as_posix()}\x00{rel}"
+        canon = f"{common.as_posix()}\x00{rel}"
     else:
         # Explicit layouts bypass ceilings, retaining ancestor validation.
         top_fb = gitsafe.toplevel(root)

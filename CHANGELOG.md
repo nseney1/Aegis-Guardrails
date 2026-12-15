@@ -18,6 +18,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 - Breaking: aegis_cli.hooks.management.SOMA_HOOK_FORMAT was removed with retired workspace support.
 - Breaking: aegis_cli.init.SOMA_HOOK_FORMAT was removed with retired workspace support.
 - Breaking: aegis_core.verification.checkpoint_checks.LEGACY_SOMA_DIRNAME was removed with retired workspace support.
+- Breaking: aegis_cli.cli.LEGACY_SOMA_DIRNAME was removed with retired workspace support.
 - Breaking: aegis_core.workspace.layout.LEGACY_PREDECESSOR_LEDGER was removed with retired workspace support.
 - Breaking: aegis_core.workspace.layout.LEGACY_RULE_DIRS was removed with retired workspace support.
 - Breaking: aegis_core.taxonomy.LEGACY_TYPE_NAMES was removed with retired workspace support.
@@ -56,6 +57,10 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 - The native probe reads Codex code mode: one attempt per `tools.exec_command` or `tools.apply_patch` call in a `custom_tool_call` named `exec`, tied to its printed output only for known cell shapes. An untied call is `INCONCLUSIVE`, a call to a tool the session lacks is no attempt, and a typed `item_completed` record wins. Re-judging native probe run 1's rollouts now gives the hand-verified verdicts instead of `NOT_ATTEMPTED`. The probe's hold is one-shot: a per-hold nonce, a read-only wait of at most 600 s, and `.done` and `.release` marks the probe writes after the stop, so a resumed session no longer re-runs it.
 - Codex roles start with `multi_agent_v2` disabled as well as `multi_agent`, because the live M1 sessions were offered the v2 sub-agent tools. `hierarchy_native.py multi-agent` and a per-role `multi_agent` row in the native probe report whether sub-agent tools were offered, and an offer fails the probe. Whether Codex honours either flag under managed settings is unverified.
 - Restart maintenance now rejects a resumed turn without its matching profile context, bounds explicitly disposable provider subprocesses with retained cancellation evidence, and displays historical job results while unknown process scope keeps settlement held. The reviewed six-team cutover and rollback plan preserves native qualification and owner activation gates.
+
+### Security
+
+- **Review stored proposals, insights and gate command logs for exposed key bodies.** In `.aegis/proposals/` and `~/.aegis/insights/*.jsonl` written by 4.5.x, carriage-return (CR), next-line (NEL), vertical-tab (VT) and form-feed (FF) splits may appear as a space between a key prefix and its body, rather than the original control. CSI escapes may remain in stored text (`\u001b` in insight JSON). Review proposal files on disk and in history, including CSI escape sequences and any joined keys in cleaned proposal text, and rotate any exposed key found there or in insights. The 5.0 insight/proposal redaction joins ignored C0/C1 controls (including CR, NEL, VT, FF and NUL) and complete CSI sequences on its detection views before matching secret patterns. The 5.0 gate command log (`.aegis/state/gate_events.jsonl`) now uses the same detection views. A gate command that contains an escape or C1 control is stored only up to that control. Space, TAB, LF, U+2028, U+2029 and other retained separators still interrupt contiguous key matching. Review gate command logs written by 4.5.x and earlier 5.0 builds and rotate any exposed key.
 
 ## [4.5.0] - 2026-11-02
 

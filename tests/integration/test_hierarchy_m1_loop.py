@@ -92,10 +92,65 @@ print("%d passed, %d failed" % (len(cases) - failed, failed))
 sys.exit(1 if failed else 0)
 '''
 # Holds the mailbox writer lock once the job's started receipt is out, so its final receipt cannot be published.
-# It polls until a deadline and exits non-zero if the started receipt never appears, so a slow machine fails loudly.
-HOLD_MAILBOX = ("import glob, sys, time\ndeadline = time.monotonic() + 25\nwhile not glob.glob(%r):\n"
-                "    if time.monotonic() > deadline:\n        sys.exit('the started receipt never appeared')\n"
-                "    time.sleep(0.01)\nopen(%r, 'x').close()")
+# The receipt can be visible while the publisher still owns the lock. Both waits share one deadline.
+HOLD_MAILBOX = '''
+import glob, sys, time
+
+deadline = time.monotonic() + %r
+while not glob.glob(%r):
+    if time.monotonic() >= deadline:
+        sys.exit("the started receipt never appeared")
+    time.sleep(0.01)
+
+while time.monotonic() < deadline:
+    try:
+        lock = open(%r, "x")
+    except FileExistsError:
+        time.sleep(0.01)
+    else:
+        lock.close()
+        break
+else:
+    sys.exit("the mailbox writer lock was not released before the deadline")
+'''
+
+# In the recipe subprocess, signal only after a real exclusive open collided with the publisher's lock.
+REPORT_LOCK_CONTENTION = '''
+import builtins
+from pathlib import Path
+
+def open(path, mode):
+    try:
+        return builtins.open(path, mode)
+    except FileExistsError:
+        Path(%r).touch()
+        raise
+'''
+
+# Run the real CLI with its mailbox publisher paused after publishing the started receipt, inside the lock.
+PAUSE_STARTED_PUBLISHER = '''
+import sys
+import time
+from pathlib import Path
+
+jobs_path, contention = map(Path, sys.argv[1:3])
+sys.path.insert(0, str(jobs_path.parent))
+import hierarchy_jobs as jobs
+
+class PausedMailbox(jobs.Mailbox):
+    def publish(self, message):
+        published = super().publish(message)
+        if message.get("receipt", {}).get("state") == "started":
+            deadline = time.monotonic() + 25
+            while not contention.exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("the helper never contended with the started receipt publisher")
+                time.sleep(0.01)
+        return published
+
+jobs.Mailbox = PausedMailbox
+sys.exit(jobs.main(sys.argv[3:]))
+'''
 
 
 @pytest.fixture(autouse=True)
@@ -723,13 +778,18 @@ def test_failure_lost_deliveries_are_repaired_republished_and_rewoken_without_du
     assert not cleared["holds"], "the publish cleared silent_role, and the Implementer read the note"
 
     lock = s.root / ".write.lock"
-    published = str(s.root / "pilot" / "orchestrator" / "*-root-to-orchestrator-*.md")
-    s.recipes["recipes"]["hold-mailbox"] = Shop.command(["$python", "-c", HOLD_MAILBOX % (published, str(lock))])
+    job_digest = hashlib.sha256(b"job-1").hexdigest()[:24]
+    published = str(s.root / "pilot" / "orchestrator" / f"*-root-to-orchestrator-receipt-{job_digest}-started.md")
+    contention = tmp_path / "publisher-lock-contended"
+    helper = REPORT_LOCK_CONTENTION % str(contention) + HOLD_MAILBOX % (25, published, str(lock))
+    s.recipes["recipes"]["hold-mailbox"] = Shop.command(["$python", "-c", helper])
     s.save_recipes()
     s.request_job("job-1", "hold-mailbox", checkout=s.checkout)
-    run = subprocess.run([sys.executable, "-I", str(JOBS), "--store", str(s.workspace.store), "--recipes",
+    run = subprocess.run([sys.executable, "-IB", "-c", PAUSE_STARTED_PUBLISHER, str(JOBS), str(contention),
+                          "--store", str(s.workspace.store), "--recipes",
                           str(s.recipes_path), "--lock-wait", "0.2", "run-open"], capture_output=True, text=True,
                          timeout=60, env=s.env())
+    assert contention.is_file(), run.stdout + run.stderr
     assert run.returncode == 3, run.stdout + run.stderr
     assert json.loads(run.stdout)["rows"][0]["state"] == "settle_pending"
     assert [r["receipt"]["state"] for r in s.receipts("job-1")] == ["started"]
@@ -746,6 +806,17 @@ def test_failure_lost_deliveries_are_repaired_republished_and_rewoken_without_du
     assert "pilot/orchestrator" in next(row for row in rewoken["steps"] if row["step"] == "sweep")["woken"]
     assert len(s.woken()) == woken_before + 2, "one turn for the started receipt, one for the late one, no more"
     assert "pilot/orchestrator" not in next(row for row in again["steps"] if row["step"] == "sweep")["woken"]
+
+    # A publisher that never releases its lock must keep it, and missing mail has its own diagnostic.
+    busy = tmp_path / "stalled-publisher.lock"
+    busy.write_bytes(b"publisher owns this lock")
+    for receipt, error in ((published, "the mailbox writer lock was not released before the deadline"),
+                           (str(tmp_path / "missing-receipt.md"), "the started receipt never appeared")):
+        helper = HOLD_MAILBOX % (0.1, receipt, str(busy))
+        refused = subprocess.run([sys.executable, "-IB", "-c", helper], capture_output=True, text=True,
+                                 timeout=5, env=s.env())
+        assert (refused.returncode, refused.stderr) == (1, error + "\n")
+        assert busy.read_bytes() == b"publisher owns this lock"
 
 
 def test_failure_stale_and_revoked_sessions_are_refused_with_no_write(tmp_path):

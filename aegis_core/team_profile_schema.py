@@ -10,7 +10,13 @@ import os
 from pathlib import Path
 import re
 
-__all__ = ["SupervisorError", "validate_input"]
+from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
+
+__all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "SupervisorError", "landing_key_advice", "route_policy_schema",
+           "validate_input"]
+
+MAX_ROUTE_TIERS = 32
+MAX_ROUTE_TIMESTAMP = 253402300799  # Last second representable as an RFC3339 UTC date.
 
 _IDENT = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _NATIVE_PATH_TYPE = type(Path())
@@ -25,6 +31,55 @@ class SupervisorError(ValueError):
         self.path = path
 
 
+def _landing_line(value):
+    return type(value) is str and bool(value) and not any(char in value for char in "\n\r\x00")
+
+
+def _marker_component(part):
+    return (0 < len(part) <= 255 and part != "." and 0 < len(part.encode("utf-8")) <= 255
+            and 0 < len(os.fsencode(part)) <= 255)
+
+
+def _landing_path(value, kind):
+    """Check a schema-bounded string against its consuming path grammar."""
+    if not _landing_line(value) or ".." in value or value[0] in "/\\":
+        return False
+    if len(value) > 1 and value[1] == ":" and value[0].isalpha():
+        return False
+    try:
+        if kind == "marker":
+            # Confined storage allows 128 components including the attempt filename.
+            return "\\" not in value and value.count("/") < 127 and all(
+                _marker_component(part) for part in value.split("/"))
+        if len(value.encode("utf-8")) > MAX_PATH_BYTES:
+            return False
+        return tree_path_components(os.fsencode(value)) is not None
+    except UnicodeError:
+        return False
+
+
+def _check_landing_field(value, spec, path, layer, refusal):
+    if ("landing_path" in spec and not _landing_path(value, spec["landing_path"])
+            or spec.get("landing_line") and not _landing_line(value)):
+        raise refusal("invalid value: " + path, layer=layer, path=path)
+
+
+def _finish_landing(value, spec, path, layer, records, registry_fields):
+    refusal = spec.get("landing_refusal", SupervisorError)
+    # A copied value can start at a field of a landing record.
+    _check_landing_field(value, spec, path, layer, refusal)
+    # Stable order puts registry rows first and retains array and sorted map order.
+    for record, record_spec, at in sorted(records, key=lambda entry: entry[1]["landing_order"]):
+        # Landing records declare required fields in semantic refusal order.
+        for name, field in record_spec["properties"].items():
+            field_at = at + "." + name
+            if name not in record:
+                raise refusal("invalid value: " + field_at, layer=layer, path=field_at)
+            _check_landing_field(record[name], field, field_at, layer, refusal)
+            if registry_fields is not None and "registry_display" in field:
+                registry_fields.setdefault(id(record), {})[name] = field["registry_display"]
+
+
 _META_PATH = {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 17}
 _META_TEXT = {"type": "string", "maxLength": 4096}
 _PROVENANCE_META = {"type": "object", "additionalProperties": False, "required_first": True, "properties": {
@@ -36,18 +91,78 @@ _PROVENANCE_META = {"type": "object", "additionalProperties": False, "required_f
 
 
 def _field_schema(schema, path):
+    schema_path = []
     for part in path:
-        child = schema.get("properties", {}).get(part)
+        properties = schema.get("properties", {})
+        child = properties.get(part)
         if child is None:
             patterns = schema.get("patternProperties", {})
             child = next((patterns[key] for key in sorted(patterns) if re.fullmatch(key, part)), None)
         if child is None:
-            return None
+            return None, ()
+        schema_path.append(part if part in properties else "*")
         schema = child
-    return schema
+    return schema, tuple(schema_path)
 
 
-def _provenance_input(records, schema, layer):
+def landing_key_advice(reason, path, schema):
+    """Project a landing unknown-key refusal using the closed profile schema."""
+    if reason != "profile_unavailable" or type(path) is not str:
+        return {}
+    landing = schema["properties"]["policy"]["properties"]["landing"]
+    sections = landing["properties"]
+    if path == "policy.landing":
+        fields = sections
+    elif path == "policy.landing.publish":
+        fields = sections["publish"]["properties"]
+    elif path in ("policy.landing.jobs", "policy.landing.jobs.*"):
+        fields = next(iter(sections["jobs"]["patternProperties"].values()))["properties"]
+        if path == "policy.landing.jobs":
+            action = (f"In {path}, use job names starting with a letter and containing up to 64 ASCII letters, "
+                      "digits, dots, underscores or hyphens. Use only " + ", ".join(fields) + " in each job entry.")
+            return {"path": path, "next_action": action + " Correct the indicated file, then retry."}
+    else:
+        index = re.fullmatch(r"policy\.landing\.registries\.(0|[1-9][0-9]?)", path)
+        if index is None or int(index[1]) >= sections["registries"]["maxItems"]:
+            return {}
+        fields = sections["registries"]["items"]["properties"]
+    action = f"Use only {', '.join(fields)} in {path}. Correct the indicated file, then retry."
+    return {"path": path, "next_action": action}
+
+
+def route_policy_schema(object_schema, array, mapping, identifier, window, chain_limit):
+    """Bound and close the profile spelling before binding and route validation."""
+    model = {"type": "string", "maxLength": 128, "pattern": r"[A-Za-z0-9_.-]+"}
+    timestamp = {"type": "integer", "minimum": 0, "maximum": MAX_ROUTE_TIMESTAMP}
+    levels = {"type": ["string", "null"], "maxLength": 64, "pattern": identifier["pattern"]}
+    bindings = object_schema({
+        "schema": {"type": "string", "enum": ["aegis.model-bindings/v1"]},
+        "roles": array(object_schema({
+            "kind": identifier, "model_class": identifier,
+            "band": object_schema(dict.fromkeys(("floor", "default", "ceiling"), identifier)),
+        }), 5),
+        "hosts": array(object_schema({
+            "host": identifier, "class": identifier, "model": model,
+            "levels": mapping(levels, 6), "admission": mapping(identifier, 6),
+            "effort_encoding": identifier, "served_aliases": array(model, 64), "host_status": identifier,
+        }), 64),
+    })
+    return object_schema({
+        "bindings": bindings,
+        "aliases": mapping(identifier, MAX_ROUTE_TIERS),
+        "tiers": array(object_schema({
+            "name": identifier, "host": identifier, "class": identifier, "effort": identifier,
+            "window": {"type": "string", "maxLength": 10, "pattern": window},
+            "weight": {"type": "number", "minimum": 0, "maximum": 1000000},
+        }), MAX_ROUTE_TIERS),
+        "chains": mapping(array(identifier, chain_limit), MAX_ROUTE_TIERS),
+        "overrides": array(object_schema({
+            "role": identifier, "tier": identifier, "starts_at": timestamp, "expires_at": timestamp,
+        }), MAX_ROUTE_TIERS),
+    })
+
+
+def _provenance_input(records, schema, layer, registry_fields):
     """Check bounded metadata and each copied value under its actual field schema."""
     def invalid():
         raise SupervisorError("invalid value: profile provenance", layer=layer, path="values")
@@ -73,12 +188,13 @@ def _provenance_input(records, schema, layer):
         source_path = path[1:] if user else path
         if not source_path:
             invalid()
-        field = _field_schema(schema["user_schema"] if user else schema["schema"], source_path)
+        field, schema_path = _field_schema(schema["user_schema"] if user else schema["schema"], source_path)
         if field is None:
             invalid()
-        # A copied leaf belongs to one bounded input document. Its metadata and
+        # A copied value belongs to one bounded input document. Its metadata and
         # other copies do not consume that document's validation budget.
-        validate_input(record["value"], field, ".".join(source_path), layer, resolved=True)
+        validate_input(record["value"], field, ".".join(source_path), layer, resolved=True,
+                       landing=True, registry_fields=registry_fields, schema_path=schema_path)
 
 
 def _root_input(value, schema, path, layer):
@@ -140,30 +256,65 @@ def _display_input(value, profile_keys):
     return shown, snapshot
 
 
-def validate_input(value, schema, path="", layer="repo", *, required=None, resolved=False):
+def _after_input(item, spec, path, layer, records, registry_fields):
+    if records is not None and "landing_order" in spec:
+        records.append((item, spec, path))
+    if "landing_refusal" in spec:
+        _finish_landing(item, spec, path, layer, records, registry_fields)
+    if "after" in spec:
+        spec["after"](item)
+
+
+def _object_keys(item, spec, at, expected, refuse):
+    if len(item) > spec.get("maxProperties", 64):
+        refuse("profile object size limit exceeded", at)
+    if any(type(key) is not str for key in item):
+        refuse("profile keys must be strings", at)
+    if any(len(key) > 4096 for key in item):
+        refuse("profile string size limit exceeded", at)
+    priority = {key: index for index, key in enumerate(spec.get("validation_order", ()))}
+    return sorted(item.keys() | expected.keys(), key=lambda key: (priority.get(key, len(priority)), key))
+
+
+def _refuse_unknown_key(key, spec, at, schema_path, refuse):
+    reason = spec.get("unknown_key_refusal")
+    if reason == "profile_unavailable":
+        refuse(reason, ".".join(schema_path))
+    # Only identifier-shaped unknown keys can extend other refusal paths.
+    safe = _IDENT.fullmatch(key) is not None
+    child_at = (at + "." + key if at else key) if safe else (at or "profile")
+    refuse(spec.get("unknown_key_refusal", "unknown key: " + child_at), child_at)
+
+
+def validate_input(value, schema, path="", layer="repo", *, required=None, resolved=False,
+                   landing=False, registry_fields=None, schema_path=()):
     """The shared closed-schema gate for profile fragments, resolved values and roots.
 
     Required leaves use a trusted template; partial inputs omit it. Limits precede walks and allocation.
     Roots return a native Path; display returns a native copy. validation_order sets field priorities;
     remaining fields use identifier order, and error_path marks an embedded schema root.
+    schema_path omits mapping keys and can start at a copied provenance field.
+    An embedded schema with landing_refusal collects and checks its records before its after callback.
     """
     from aegis_core.team_profile_display import reject_terminal_hosts
     budget = [4096]
+    landing_records = [] if landing else None
 
     def refuse(reason, at):
         raise SupervisorError(reason, layer=layer, path=at)
 
-    def check(item, spec, at, template, depth, remaining):
+    def check(item, spec, at, template, depth, remaining, records, schema_at):
         if "error_path" in spec:
             remaining, depth = [spec.get("node_budget", 4096)], 0
-        at = spec.get("error_path", at)
+            at = spec["error_path"]
+            schema_at = tuple(at.split(".")) if at else ()
         remaining[0] -= 1
         if depth > 16 or remaining[0] < 0:
             refuse("profile nesting or node limit exceeded", at)
         if spec["type"] == "root":
             return _root_input(item, spec, at, layer)
         if spec["type"] == "provenance":
-            return _provenance_input(item, spec, layer)
+            return _provenance_input(item, spec, layer, registry_fields)
         if spec["type"] == "display":
             return _display_input(item, spec["profile_keys"])
         if at == "supervisor" and layer == "flags":
@@ -188,16 +339,10 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
         if type(item) in (int, float):
             if not spec.get("minimum", 0) <= item <= spec.get("maximum", 1000000):
                 refuse("value out of range: " + at, at)
+        records = [] if "landing_refusal" in spec else records
         if actual == "object":
-            if len(item) > spec.get("maxProperties", 64):
-                refuse("profile object size limit exceeded", at)
-            if any(type(key) is not str for key in item):
-                refuse("profile keys must be strings", at)
-            if any(len(key) > 4096 for key in item):
-                refuse("profile string size limit exceeded", at)
-            priority = {key: index for index, key in enumerate(spec.get("validation_order", ()))}
             expected = template if type(template) is dict else {}
-            keys = sorted(item.keys() | expected.keys(), key=lambda key: (priority.get(key, len(priority)), key))
+            keys = _object_keys(item, spec, at, expected, refuse)
             reject_terminal_hosts(keys, SupervisorError, at)
             if spec.get("required_first") and expected.keys() - item.keys():
                 refuse("invalid value: " + (at or "profile"), at)
@@ -208,6 +353,7 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
                     refuse("invalid value: " + (at or key), at or key)
                 child = item[key]
                 child_spec = spec.get("properties", {}).get(key)
+                schema_key = key if child_spec is not None else "*"
                 if child_spec is None and spec.get("additionalProperties") is True:
                     child_spec = {"type": ["object", "array", "string", "boolean", "integer", "number", "null"],
                                   "additionalProperties": True, "maxItems": 64}
@@ -217,25 +363,25 @@ def validate_input(value, schema, path="", layer="repo", *, required=None, resol
                     child_spec = next((patterns[pattern] for pattern in sorted(patterns)
                                        if re.fullmatch(pattern, key)), None)
                 if child_spec is None:
-                    # Only identifier-shaped unknown keys can extend a refusal path.
-                    safe = _IDENT.fullmatch(key) is not None
-                    child_at = (at + "." + key if at else key) if safe else (at or "profile")
-                    refuse("unknown key: " + child_at, child_at)
+                    _refuse_unknown_key(key, spec, at, schema_at, refuse)
                 child_at = at + "." + key if at else key
                 child_template = template.get(key) if type(template) is dict else None
-                check(child, child_spec, child_at, child_template, depth + 1, remaining)
+                check(child, child_spec, child_at, child_template, depth + 1, remaining, records, (*schema_at, schema_key))
         elif actual == "array":
             if len(item) > spec["maxItems"]:
                 refuse("profile array size limit exceeded: " + at, at)
             for index, child in enumerate(item):
-                check(child, spec["items"], at + "." + str(index), None, depth + 1, remaining)
+                check(child, spec["items"], at + "." + str(index), None, depth + 1, remaining, records,
+                      (*schema_at, str(index)))
             if at == "supervisor.pauses" and len(set(item)) != len(item):
                 refuse("invalid value: supervisor.pauses", at)
-        if "after" in spec:
-            spec["after"](item)
+        _after_input(item, spec, at, layer, records, registry_fields)
 
     try:
-        return check(value, schema, path, required, 0, budget)
+        result = check(value, schema, path, required, 0, budget, landing_records, schema_path)
+        if landing_records is not None:
+            _finish_landing(value, schema, path, layer, landing_records, registry_fields)
+        return result
     except SupervisorError as error:
         if error.layer is None:
             error.layer = layer

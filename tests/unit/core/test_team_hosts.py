@@ -2,6 +2,7 @@
 from collections import Counter, deque
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import importlib
 from pathlib import Path
@@ -16,6 +17,9 @@ from tools import hierarchy_hosts
 
 
 RESET = "2026-11-16T22:00:00Z"
+WEEK_RESET = "2026-11-19T22:00:00Z"
+BEFORE_RESET = datetime(2026, 11, 16, 21, tzinfo=timezone.utc)
+AT_RESET = datetime(2026, 11, 16, 22, tzinfo=timezone.utc)
 KINDS = ("writer", "review", "extra-review", "doc", "research")
 
 
@@ -675,6 +679,217 @@ def test_flexible_jobs_route_before_lane_votes():
     assert service.check("primary", "doc")["decision"] == "hold"
 
 
+def measured_windows(short=10, long=75):
+    return {"windows": {"5h": {"used_pct": short, "resets_at": RESET},
+                        "7d": {"used_pct": long, "resets_at": WEEK_RESET}}}
+
+
+def test_nested_capacity_views_cannot_change_later_decisions():
+    config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
+        "usage_source": "subscription-window", "window_thresholds": {
+            "5h": {}, "7d": {"hold_pct": 90}},
+    }}}})
+    cases = (
+        ({"window": {"used_pct": 100, "resets_at": RESET}}, "at_limit", "known", RESET),
+        ({"windows": {"5h": measured_windows(10)["windows"]["5h"]}}, "unknown", "unknown", None),
+        ({"windows": {"5h": measured_windows(100)["windows"]["5h"]}}, "at_limit", "unknown", RESET),
+        (measured_windows(100, 90), "at_limit", "known", WEEK_RESET),
+    )
+    for snapshot, state, usage_status, reset in cases:
+        reader = hosts.FakeUsageAdapter({"primary": snapshot})
+        service = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET)
+        views = {
+            "usage": lambda: service.usage()[0],
+            "check": lambda: service.check("primary", "writer")["usage"],
+            "writer_capacity": lambda: service.writer_capacity()[0][0],
+            "status": lambda: service.status()[0],
+        }
+        expected = {name: deepcopy(view()) for name, view in views.items()}
+        before = service.check("primary", "writer")
+        assert before["decision"] == ("hold" if reset else "go")
+        assert before["usage"]["usage_status"] == usage_status
+        if reset:
+            assert before["next_action"] == f"Wait for the window reset at {reset}; rerun this check."
+        for name, view in views.items():
+            edited = view()
+            edited["thresholds"]["hold_pct"] = 0 if reset is None else 100
+            windows = edited["usage"].get("windows", {"legacy": edited["usage"].get("window")})
+            for measurement in windows.values():
+                measurement.update(used_pct=0 if reset else 100, resets_at=WEEK_RESET)
+            if name == "status":
+                edited["decisions"][0]["usage"]["usage"].clear()
+                assert edited["usage"], "status row and its decisions must own independent usage"
+            assert before == service.check("primary", "writer"), name
+            assert service.writer_capacity()[0][1] == state, name
+            assert {key: read() for key, read in views.items()} == expected, name
+            assert snapshot == expected["usage"]["usage"]
+        assert reader.calls == [("primary", "subscription-window")]
+
+
+def test_concurrent_cold_capacity_views_share_one_measurement():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    reader = hosts.FakeUsageAdapter({"primary": measured_windows(100, 100)})
+    service = hosts.HostCapacity(resolved("writer"), adapter=reader, now=BEFORE_RESET)
+    start = Barrier(4)
+
+    def read(view):
+        start.wait(timeout=5)
+        row = view()
+        assert row["usage"]["windows"]["7d"]["used_pct"] == 100
+        row["usage"]["windows"]["7d"]["used_pct"] = 0
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        futures = [workers.submit(read, view) for view in (
+            lambda: service.usage()[0],
+            lambda: service.check("primary", "writer")["usage"],
+            lambda: service.writer_capacity()[0][0],
+            lambda: service.status()[0],
+        )]
+        for future in futures:
+            future.result(timeout=5)
+    assert reader.calls.count(("primary", "subscription-window")) == 1
+    assert service.check("primary", "writer")["decision"] == "hold"
+
+
+@pytest.mark.parametrize("long,holds", [
+    (60, {"doc"}), (75, {"doc", "review"}), (90, {"doc", "review", "writer"}),
+])
+def test_each_window_uses_its_own_role_thresholds(long, holds):
+    config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
+        "usage_source": "subscription-window", "window_thresholds": {
+            "7d": {"hold_pct": 90, "route_pct": 75, "flex_route_pct": 60}}}}}})
+    snapshot = measured_windows(long=long)
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    service = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET)
+    for role in ("writer", "review", "doc"):
+        decision = service.check("primary", role)
+        assert decision["exit_code"] == (3 if role in holds else 0)
+        if role in holds:
+            assert decision["next_action"] == f"Wait for the window reset at {WEEK_RESET}; rerun this check."
+    assert service.usage()[0]["usage"] == snapshot
+    assert reader.calls == [("primary", "subscription-window")]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_wait_names_the_last_blocking_reset(reverse):
+    snapshot = measured_windows(100, 100)
+    if reverse:
+        snapshot["windows"] = dict(reversed(tuple(snapshot["windows"].items())))
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    result = hosts.HostCapacity(resolved("writer"), adapter=reader, now=BEFORE_RESET).check("primary", "writer")
+    assert result["exit_code"] == 3
+    assert result["next_action"] == f"Wait for the window reset at {WEEK_RESET}; rerun this check."
+
+
+def test_window_expiry_and_concurrent_rechecks_use_independent_snapshots():
+    from concurrent.futures import ThreadPoolExecutor
+
+    snapshot = measured_windows(100, 10)
+    config = resolved("writer")
+
+    def check(now, value):
+        reader = hosts.FakeUsageAdapter({"primary": value})
+        service = hosts.HostCapacity(config, adapter=reader, now=now)
+        first = service.check("primary", "writer")
+        assert service.check("primary", "writer") == first
+        assert reader.calls == [("primary", "subscription-window")]
+        return first
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        before = workers.submit(check, BEFORE_RESET, snapshot)
+        after = workers.submit(check, AT_RESET, snapshot)
+        held, released = before.result(timeout=5), after.result(timeout=5)
+    assert held["exit_code"] == 3
+    assert released["exit_code"] == 0
+    assert released["reason"] == "usage below capacity threshold"
+    held["usage"]["usage"]["windows"]["7d"]["used_pct"] = 100
+    assert released["usage"]["usage"]["windows"]["7d"]["used_pct"] == 10
+    assert snapshot == measured_windows(100, 10)
+    renewed = measured_windows(100, 10)
+    renewed["windows"]["5h"]["resets_at"] = WEEK_RESET
+    assert check(AT_RESET, renewed)["exit_code"] == 3
+
+
+def test_all_expired_windows_are_unknown_but_legacy_decisions_are_unchanged():
+    now = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    multi_reader = hosts.FakeUsageAdapter({"primary": measured_windows(100, 100)})
+    multi = hosts.HostCapacity(resolved(), adapter=multi_reader, now=now).check("primary", "doc")
+    assert multi["exit_code"] == 0
+    assert multi["usage"]["usage_status"] == "unknown"
+    assert multi["reason"] == "unknown: no current usage windows"
+    legacy = hosts.HostCapacity(resolved(), adapter=adapter(100), now=now).check("primary", "doc")
+    assert legacy["exit_code"] == 3
+    assert legacy["usage"]["usage_status"] == "known"
+    assert legacy["usage"]["usage"] == {"window": {"used_pct": 100, "resets_at": RESET}}
+
+
+@pytest.mark.parametrize("short,code,reason", [
+    (10, 0, "unknown: configured usage window evidence missing or expired"),
+    (100, 3, "usage reaches capacity threshold; fallback chain exhausted or held"),
+])
+@pytest.mark.parametrize("missing", ["absent", "expired"])
+def test_missing_window_evidence_cannot_hide_a_known_hold(short, code, reason, missing):
+    config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
+        "usage_source": "subscription-window", "window_thresholds": {"7d": {"hold_pct": 90}}}}}})
+    snapshot = measured_windows(short, 100)
+    if missing == "absent":
+        del snapshot["windows"]["7d"]
+    else:
+        snapshot["windows"]["7d"]["resets_at"] = "2026-11-16T20:00:00Z"
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    result = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "writer")
+    assert result["exit_code"] == code
+    assert result["reason"] == reason
+    assert result["usage"]["usage_status"] == "unknown"
+
+
+@pytest.mark.parametrize("pinned,decision", [(False, "fallback:other"), (True, "hold")])
+def test_exhausted_writer_window_respects_pin(pinned, decision):
+    config = profile.resolve(preset="ci-only", repo={"model_settings": {
+        "hosts": {"primary": {"kind": "codex-cli"},
+                  "other": {"kind": "codex-cli" if pinned else "claude-code"}},
+        "roles": {"writer": {"hosts": ["primary", "other"], "pinned_family": pinned}},
+        "capacity": {name: {"usage_source": "subscription-window"} for name in ("primary", "other")},
+    }})
+    reader = hosts.FakeUsageAdapter({"primary": measured_windows(10, 100), "other": measured_windows(10, 10)})
+    result = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "writer")
+    assert result["decision"] == decision
+    assert result["exit_code"] == (3 if pinned else 4)
+    assert [name for name, _ in reader.calls] == (["primary"] if pinned else ["primary", "other"])
+
+
+@pytest.mark.parametrize("snapshot,refusal", [
+    ({"windows": []}, "invalid usage windows"),
+    ({"windows": {}}, "invalid usage windows"),
+    ({"windows": {str(i): None for i in range(9)}}, "invalid usage windows"),
+    ({"windows": {}, "window": {}}, "invalid usage fields"),
+    ({"windows": {"other\nprivate": None}}, "invalid usage window name"),
+    ({"windows": {"5h": {"used_pct": 100}}}, "invalid usage window"),
+    ({"windows": {"5h": {"used_pct": 100, "resets_at": "private\n" + "x" * 12}}}, "invalid usage reset"),
+])
+def test_invalid_windows_have_fixed_refusals_and_allow_a_fresh_retry(snapshot, refusal):
+    with pytest.raises(ValueError, match=f"^{refusal}$"):
+        hosts.normalize_usage(snapshot, "subscription-window")
+    config = resolved()
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    malformed = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "doc")
+    assert malformed["exit_code"] == 0
+    assert malformed["usage"]["usage"] == {}
+    assert malformed["reason"] == "unknown: usage adapter unavailable or invalid snapshot"
+    reader.snapshots["primary"] = {**measured_windows(85, 10), "tokens": 10, "runs": 2}
+    retry = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "doc")
+    assert retry["exit_code"] == 3
+    assert retry["usage"]["usage"] == reader.snapshots["primary"]
+
+
+@pytest.mark.parametrize("now", ["2026-11-16T21:00:00Z", datetime(2026, 11, 16, 21)])
+def test_capacity_clock_refuses_inputs_without_an_explicit_timezone(now):
+    with pytest.raises(ValueError, match="^capacity clock must be an aware datetime$"):
+        hosts.HostCapacity(resolved(), now=now)
+
+
 @pytest.mark.parametrize("kind", ("research", "reviewer.security", "security-audit"))
 def test_pinned_lens_holds_without_trying_fallback(kind):
     doc = {"model_settings": {"hosts": {"other": {"kind": "claude-code"}},
@@ -865,3 +1080,231 @@ def test_argon_valid_user_threshold_group_is_order_independent(fields):
     result = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"thresholds": {"route_pct": 85}}}}},
                              user={"model_settings": {"capacity": {"codex-cli": {"thresholds": dict(fields)}}}})
     assert result["profile"]["model_settings"]["capacity"]["primary"]["thresholds"] == dict(fields)
+
+
+def test_timed_override_capacity_rechecks_share_observations():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    preference = {"role": ROLE, "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}
+    doc["model_settings"]["route_policy"]["overrides"] = [preference]
+    config = profile.resolve(repo=doc)
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 30), "maple": OSError("unavailable")})
+    service = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(NOW, timezone.utc))
+    start = Barrier(2)
+
+    def read(view):
+        start.wait(timeout=5)
+        return view()
+
+    def status():
+        row = next(item for item in service.status() if item["host"] == "birch")
+        return next(item for item in row["decisions"] if item["kind"] == ROLE)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(read, view) for view in (lambda: service.check("birch", ROLE), status)]
+        direct, listed = (future.result(timeout=5) for future in futures)
+    assert direct == listed
+    assert (direct["decision"], direct["selected_host"], direct["headroom"]) == ("fallback:maple", "maple", None)
+    assert direct["override"] == {**preference, "host": "maple", "applied": True, "provenance": {
+        "layer": "repo", "path": ["model_settings", "route_policy", "overrides", "0", "tier"]}}
+    direct["override"]["provenance"]["path"].clear()
+    assert service.check("birch", ROLE) == listed
+    assert reader.calls.count(("maple", "subscription-window")) == 1
+
+    reader.snapshots["maple"] = usage("7d", 30)
+    retry = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(NOW + 9, timezone.utc))
+    fresh = retry.check("birch", ROLE)
+    assert fresh["override"] == listed["override"]
+    assert fresh["headroom"]["windows"]["7d"]["remaining_pct"] == 65
+
+    for boundary in (NOW - 1, NOW + 10):
+        ordinary = hosts.HostCapacity(config, adapter=reader, now=datetime.fromtimestamp(boundary, timezone.utc))
+        result = ordinary.check("birch", ROLE)
+        assert result["decision"] == "go" and "override" not in result
+        assert result["headroom"]["windows"]["5h"]["remaining_pct"] == 55
+
+
+@pytest.mark.parametrize("pinned", (False, True))
+def test_timed_override_does_not_relax_capacity_holds_or_pins(pinned):
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    settings = doc["model_settings"]
+    route = settings["route_policy"]
+    tier = "swift" if pinned else "spare"
+    if pinned:
+        settings["roles"][ROLE]["pinned_family"] = True
+        route["chains"][ROLE] = ["swift", "steady"]
+    route["overrides"] = [{"role": ROLE, "tier": tier, "starts_at": NOW, "expires_at": NOW + 10}]
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 95 if pinned else 30), "maple": usage("7d", 95)})
+    service = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader,
+                                 now=datetime.fromtimestamp(NOW, timezone.utc))
+    result = service.check("birch", ROLE)
+    assert result["selected_host"] == "birch"
+    if pinned:
+        assert result["decision"] == "hold" and "override" not in result
+        assert result["headroom"]["windows"]["5h"]["remaining_pct"] == 0
+        assert all(host != "maple" for host, _ in reader.calls)
+    else:
+        assert result["decision"] == "go" and result["override"]["applied"] is False
+
+
+@pytest.mark.parametrize("credits", (False, True), ids=("usage-unavailable", "positive-credits"))
+def test_timed_writer_override_reaches_earlier_admitted_host(credits):
+    from tests.unit.core.test_team_route_policy import NOW, document, usage
+
+    doc = document()
+    doc["policy"]["review"]["require_cross_family"] = False
+    settings = doc["model_settings"]
+    settings["roles"]["writer"]["hosts"] = ["birch", "maple"]
+    route = settings["route_policy"]
+    route["chains"]["writer"] = ["swift", "spare"]
+    route["overrides"] = [{"role": "writer", "tier": "swift", "starts_at": NOW, "expires_at": NOW + 10}]
+    if credits:
+        for host in ("birch", "maple"):
+            settings["capacity"][host] = {"usage_source": "credits"}
+        for tier in route["tiers"]:
+            del tier["window"]
+        readings = {"birch": {"credits_left": 7}, "maple": {"credits_left": 19}}
+        exhausted = {"credits_left": 0}
+    else:
+        readings = {"birch": usage("5h", 30), "maple": OSError("usage unavailable")}
+        exhausted = usage("5h", 100)
+    resolved = profile.resolve(repo=doc)
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    service = hosts.HostCapacity(resolved, adapter=hosts.FakeUsageAdapter(readings), now=now)
+
+    result = service.check("maple", "writer")
+    assert (result["decision"], result["selected_host"], result["exit_code"], result["override"]["applied"]) == (
+        "fallback:birch", "birch", 4, True)
+    later = next(row for row in service.status() if row["host"] == "maple")
+    assert next(item for item in later["decisions"] if item["kind"] == "writer") == result
+    with pytest.raises(profile.ProfileError, match="host is not bound to this job") as refusal:
+        service.check("cedar", "writer")
+    assert refusal.value.exit_code == 1
+
+    reader = hosts.FakeUsageAdapter({**readings, "birch": exhausted})
+    blocked = hosts.HostCapacity(resolved, adapter=reader, now=now).check("maple", "writer")
+    assert (blocked["decision"], blocked["selected_host"], blocked["exit_code"], blocked["override"]["applied"]) == (
+        "go", "maple", 0, False)
+
+    del settings["route_policy"]
+    ordinary = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader, now=now).check("maple", "writer")
+    assert (ordinary["decision"], ordinary["selected_host"], ordinary["exit_code"]) == ("go", "maple", 0)
+    assert "override" not in ordinary and "headroom" not in ordinary
+
+
+def test_timed_doc_override_stays_within_the_start_hosts_admitted_set():
+    from tests.unit.core.test_team_route_policy import NOW, document, usage
+
+    doc = document()
+    route = doc["model_settings"]["route_policy"]
+    route["chains"]["doc"] = ["swift"]
+    route["overrides"] = [{"role": "doc", "tier": "swift", "starts_at": NOW, "expires_at": NOW + 10}]
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 30), "maple": usage("7d", 30)})
+    service = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader,
+                                 now=datetime.fromtimestamp(NOW, timezone.utc))
+    result = service.check("maple", "doc")
+    assert (result["decision"], result["selected_host"], result["exit_code"], result["override"]["applied"]) == (
+        "go", "maple", 0, False)
+    assert reader.calls == [("maple", "subscription-window")]
+
+
+def queued_route_fixture():
+    from tests.unit.core.test_team_route_policy import NOW, attempt, document, usage
+
+    doc = document()
+    doc["policy"]["review"]["require_cross_family"] = False
+    settings = doc["model_settings"]
+    settings["hosts"]["maple"]["kind"] = "codex-cli"
+    settings["roles"]["writer"]["hosts"] = ["birch", "maple"]
+    registry = settings["route_policy"]
+    registry["chains"]["writer"] = ["swift", "spare"]
+    registry["overrides"] = [{"role": "writer", "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}]
+    return doc, {"swift": usage("5h", 20.5), "spare": usage("7d", 40)}, attempt(), NOW
+
+
+def test_queued_route_reevaluates_override_and_keeps_identity():
+    doc, measurements, attempt, now = queued_route_fixture()
+    resolved = profile.resolve(repo=doc)
+    during = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now)
+    after = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now + 10)
+    assert during["proposal"] == {"tier": "spare", "host": "maple", "model": "orchard-beta", "family": "codex"}
+    assert after["proposal"] == {"tier": "swift", "host": "birch", "model": "orchard-alpha", "family": "claude"}
+    for result in (during, after):
+        assert (result["role"], result["attempt"], result["session"]) == ("writer", attempt["id"], "active-17")
+        assert result["decision"] == "route"
+        assert result["execution"] == "unknown"
+    assert after["configured_weight"] == 0.25
+    assert after["measurement"] == measurements["swift"]
+    actual = {"model": "orchard-beta", "family": "codex"}
+    executed = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now + 10,
+                                  execution=actual)
+    assert executed == {**after, "execution": actual}
+
+
+def test_queued_route_pin_holds_despite_other_family_capacity():
+    doc, measurements, attempt, now = queued_route_fixture()
+    settings = doc["model_settings"]
+    settings["roles"]["writer"] = {"hosts": ["birch"], "pinned_family": True}
+    registry = settings["route_policy"]
+    registry["chains"]["writer"] = ["swift"]
+    registry.pop("overrides")
+    measurements["swift"]["windows"]["5h"]["used_pct"] = 100
+    held = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, session="active-17", now=now)
+    assert held["decision"] == "hold"
+    assert held["proposal"] is None
+    assert held["measurement"] == measurements["swift"]
+    assert held["execution"] == "unknown"
+
+
+@pytest.mark.parametrize(("reservation", "decision"), [
+    (None, "route"), ("reserved", "hold"), ("published", "hold"), ("acknowledged", "hold"),
+    ("failed", "historical"), ("released", "historical"),
+])
+def test_queued_route_uses_supplied_reservation_without_effects(reservation, decision):
+    doc, measurements, attempt, now = queued_route_fixture()
+    resolved = profile.resolve(repo=doc)
+    arguments = dict(session="active-17", now=now, reservation=reservation)
+    result = hosts.queued_route(resolved, "writer", measurements, attempt, **arguments)
+    assert result["decision"] == decision
+    assert result["reservation"] == reservation
+    assert result == hosts.queued_route(resolved, "writer", measurements, attempt, **arguments)
+    if reservation is not None:
+        assert result["measurement"] == result["execution"] == "unknown"
+        assert result["proposal"] is None
+
+
+@pytest.mark.parametrize(("measurements", "decision"), [
+    ({}, "unavailable"), ({"spare": {"windows": {"7d": {"used_pct": 101}}}}, "unavailable"),
+    ({"spare": {"windows": {"7d": {"used_pct": 100, "resets_at": "2026-11-16T22:00:00Z"}}}}, "hold"),
+])
+def test_queued_route_never_infers_missing_measurement(measurements, decision):
+    doc, _, attempt, now = queued_route_fixture()
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, session="active-17", now=now)
+    assert result["decision"] == decision
+    assert result["measurement"] == (measurements["spare"] if decision == "hold" else "unknown")
+    assert result["execution"] == "unknown"
+
+
+def test_queued_route_keeps_recorded_provider_stop_after_deadline():
+    doc, measurements, attempt, now = queued_route_fixture()
+    stop = {"type": "provider-policy", "disposition": "await-owner"}
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt,
+                                session="active-17", now=now + 60, stop=stop)
+    assert result["decision"] == "stopped"
+    assert result["stop"] == stop
+    assert result["proposal"] is None
+
+
+@pytest.mark.parametrize("fields", [{"session": "active\n17"}, {"reservation": {}},
+                                    {"stop": {"type": "provider-policy", "disposition": []}},
+                                    {"execution": {"model": "m" * 129, "family": "codex"}}])
+def test_queued_route_refuses_bad_evidence_without_echo(fields):
+    doc, measurements, attempt, now = queued_route_fixture()
+    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, now=now,
+                                **{"session": "active-17", **fields})
+    assert result == {"refused": True, "reason": "invalid_route_evidence"}
