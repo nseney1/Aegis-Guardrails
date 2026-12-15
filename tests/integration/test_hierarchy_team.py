@@ -13,9 +13,11 @@ record from tests/fixtures/hierarchy_native_multi_agent). Every other call runs 
 mode. These tests show the tool carries the run's steps together on fixtures, not that real sessions behave this way.
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -27,6 +29,7 @@ import venv
 
 import pytest
 
+from aegis_core.primitives import redact_display_secrets, sanitize_display
 from tests.integration.hierarchy_fake_wrapper import shell_exec
 from tests.integration.test_hierarchy_mailbox import ROOT, git
 
@@ -1622,3 +1625,417 @@ def test_down_never_signals_a_pid_that_is_not_this_runs_loop(run):
     finally:
         other.kill()
         other.wait()
+
+
+# -- No-plan compatibility ----------------------------------------------------------------------------------------------
+
+def no_plan_tool():
+    spec = importlib.util.spec_from_file_location("hierarchy_team_test_consumer", TEAM)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def no_plan_argv(run, *words):
+    return [sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), *words]
+
+
+def no_plan_cli(run, *words, **extra):
+    return subprocess.run(no_plan_argv(run, *words), env=run.env(**extra), capture_output=True, timeout=60)
+
+
+def no_plan_main(tool, run, capsys, *words):
+    capsys.readouterr()
+    code = tool.main(["--config", str(run.config_path), *words])
+    output = capsys.readouterr()
+    return code, output.out.encode("utf-8"), output.err.encode("utf-8")
+
+
+def historical_prefix(run, capsys, through="front-door"):
+    """Prepare a v1 prefix with the provisioner's historical request and no issued plan."""
+    tool = no_plan_tool()
+
+    def provision(owner, _state):
+        request = {"store": str(owner.store), "base": str(owner.base), "source": str(owner.source),
+                   "python": owner.python, "roles": owner.roles,
+                   "lanes": {lane.id: lane.kind for lane in owner.lanes},
+                   "initiative": tool.initiative_record(owner)}
+        result = tool.checked(owner, "provision init", "provision", "init", "--request",
+                              tool.request_file(owner, "provision-init.json", request))
+        tool.save(owner, "provision-init.json", result)
+
+    def interrupt(_owner, _state):
+        tool.fail("fixture: init interrupted")
+
+    steps = {**tool.STEPS, "provision": provision}
+    next_step = tool.INIT_STEPS[tool.INIT_STEPS.index(through) + 1]
+    tool.STEPS = {**steps, next_step: interrupt}
+    code, stdout, stderr = no_plan_main(tool, run, capsys, "init")
+    assert (code, stdout, stderr) == (3, cli_json({"error": "fixture: init interrupted", "step": next_step}), b"")
+    assert not (run.base_dir / "host-plan.json").exists()
+    tool.STEPS = steps
+    return tool
+
+
+def prepare_no_plan(run, capsys, *, ready=True):
+    historical_prefix(run, capsys)
+    assert run.team("init", "--continue")["init"] == "complete"
+    if ready:
+        run.team("root", "--session", "root-session")
+        expect_cli(no_plan_cli(run, "up", "--no-loop"), 0, expected_no_plan_up(run))
+    assert not (run.base_dir / "host-plan.json").exists()
+    assert not (run.run / ".owner-custody" / "plan-issued.json").exists()
+
+
+def cli_json(value):
+    return (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
+
+
+def expect_cli(process, code, value, *, prefix=b""):
+    assert (process.returncode, process.stdout, process.stderr) == (code, prefix + cli_json(value), b"")
+
+
+def expected_no_plan_up(run):
+    mailbox = run.mailbox()
+    endpoints = {"pilot/orchestrator", *("pilot/" + role for role in run.config["roles"]),
+                 *("pilot/lane/" + lane["id"] for lane in run.config["lanes"])}
+    roles = []
+    for endpoint in ROLE_ORDER:
+        if endpoint not in endpoints:
+            continue
+        session = mailbox.current_binding(endpoint)["session"]
+        [rollout] = run.codex_home.glob("sessions/*/*/*/rollout-*-" + session + ".jsonl")
+        tier = "ultrafast" if endpoint == "pilot/router" else "default"
+        effort = "high" if endpoint in (REVIEWER, IMPLEMENTER) else "medium"
+        roles.append({"agent_tools": [], "effort": effort, "endpoint": endpoint, "model": "gpt-6.1-sol",
+                      "rollout": str(rollout), "session": session, "state": "bound", "tier": tier, "tier_asked": tier})
+    note = "the Router runs at effort medium and tier ultrafast from the role registry; team.json cannot change it"
+    return {"loop": {"reason": "--no-loop", "state": "not_started"}, "roles": roles,
+            "router": note, "team_json": str(run.base_dir / "team.json")}
+
+
+def publish_no_plan_request(run):
+    value = run.request()
+    raw = json.dumps({"schema": "aegis.lifecycle-request/v1", **value}, sort_keys=True, separators=(",", ":"))
+    expected = {"event": str(run.run / "events/publish-feature-1.json"), "published": True,
+                "request_id": "feature-1", "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()}
+    result = no_plan_cli(run, "request", "feature-1", "--file", str(run.write("oracle-request.json", value)))
+    expect_cli(result, 0, expected)
+    return expected
+
+
+def no_plan_parent_environment(run):
+    return run.env(HTTPS_PROXY="http://fixture.invalid:8080", SSL_CERT_FILE="/fixture-ca.pem")
+
+
+def expected_no_plan_environment(run, parent):
+    return dict(parent, CODEX_HOME=str(run.codex_home), PYTHONDONTWRITEBYTECODE="1")
+
+
+def expect_child_environment(actual, expected):
+    # Keep environment values out of pytest's assertion rendering.
+    missing = expected.keys() - actual.keys()
+    extra = actual.keys() - expected.keys()
+    changed = {name for name in actual.keys() & expected.keys() if actual[name] != expected[name]}
+    names = (sanitize_display(name, max_len=None) for name in missing | extra | changed)
+    different = sorted(redact_display_secrets(name, limit=len(name))[:128] for name in names)
+    assert not different, "child environment differs for " + ", ".join(different)
+
+
+def expect_child_argv(actual, expected):
+    assert actual == expected
+
+
+def test_no_plan_environment_oracle_detects_filtered_proxy():
+    baseline = {"HTTPS_PROXY": "http://fixture.invalid:8080", "SSL_CERT_FILE": "/fixture-ca.pem"}
+    filtered = {name: value for name, value in baseline.items() if name != "HTTPS_PROXY"}
+    expect_child_environment(baseline, baseline)
+    with pytest.raises(AssertionError, match="child environment differs for HTTPS_PROXY"):
+        expect_child_environment(filtered, baseline)
+
+
+def test_no_plan_command_oracle_detects_extra_stdout_line():
+    output = {"published": True, "request_id": "feature-1"}
+    result = subprocess.CompletedProcess(["request"], 0, cli_json(output), b"")
+    noisy = subprocess.CompletedProcess(result.args, 0, b"extra diagnostic\n" + result.stdout, b"")
+    expect_cli(result, 0, output)
+    with pytest.raises(AssertionError):
+        expect_cli(noisy, 0, output)
+
+
+def test_no_plan_argv_oracle_detects_extra_resume_flag():
+    argv = ["codex", "exec", "resume", "fixture-session", "Check in."]
+    expect_child_argv(argv, argv)
+    with pytest.raises(AssertionError):
+        expect_child_argv([*argv[:2], "--color", "never", *argv[2:]], argv)
+
+
+def command_bytes(run):
+    return (run.run / "team-commands.jsonl").read_bytes()
+
+
+def expect_receipts(run, before, *commands):
+    after = command_bytes(run)
+    assert after.startswith(before)
+    expected = b"".join(cli_json({"at": "<TIME>", "command": command, "exit": code}) for command, code in commands)
+    actual = re.sub(rb'(?<="at": ")\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z(?=")',
+                    b"<TIME>", after[len(before):])
+    assert actual == expected
+
+
+def wake_profile(run, endpoint=REVIEWER):
+    return run.base_dir / "profiles" / (endpoint.replace("/", "%2F") + "-g1.wake.json")
+
+
+def role_turn_result(run, endpoint=REVIEWER, text="DONE"):
+    log = run.evidence / ("role-turns-%s.jsonl" % endpoint.replace("/", "%2F"))
+    items = [] if text is None else [{"type": "agent_message", "text": text}]
+    return {"endpoint": endpoint, "exit_code": 0, "items": items, "log": str(log)}
+
+
+def expected_no_plan_role_argv(run):
+    session = run.mailbox().current_binding(REVIEWER)["session"]
+    args = ["-I", "-B", str(run.base_dir / "runtime-source.py"), "--provision", str(run.base_dir / "provision.json"),
+            "--entry", str(run.source / "tools/hierarchy_mailbox.py"), "--", "--root", str(run.base_dir / "mailbox"),
+            "serve", "--endpoint", REVIEWER, "--host", "codex-cli", "--session", session, "--generation", "1",
+            "--delivery-dir", str(run.base_dir / "delivery"), "--workspace-store", str(run.run / "store"),
+            "--initiative", "pilot"]
+    settings = ('mailbox_inbox={output_token_limit=30000},mailbox_publish={approval_mode="approve"},'
+                'mailbox_ack_handoff={approval_mode="approve"}')
+    tools = ["mailbox_inbox", "mailbox_publish", "mailbox_ack_handoff", "mailbox_self"]
+    mcp = ("mcp_servers={aegis_mailbox={command=%s,args=%s,required=true,enabled_tools=%s,tools={%s}}}"
+           % (json.dumps(run.config["recipes"]["python"]), json.dumps(args), json.dumps(tools), settings))
+    disabled = [word for feature in DISABLED[:-2] for word in ("--disable", feature)]
+    return ["codex", *disabled, "exec", "--ignore-user-config", "--sandbox", "read-only",
+            "-c", 'approval_policy="never"', "-c", mcp, "--json", "-C", str(run.project),
+            "-c", 'model="gpt-6.1-sol"', "-c", 'model_reasoning_effort="high"', "resume", session]
+
+
+def expect_no_plan_approve_invocation(run, argv, options):
+    bound = json.loads((run.run / "team-state.json").read_bytes())["root"]
+    disabled = [word for name in DISABLED for word in ("--disable", name)]
+    expect_child_argv(argv, ["codex", *disabled, "exec", "--ignore-user-config", "--sandbox", "read-only",
+                            "-c", 'approval_policy="never"', "-c", bound["mcp_config"], "--json",
+                            "-C", str(run.project), "resume", "root-session",
+                            'Call team_pending, find request feature-1, then call root_decide once with that row\'s '
+                            'root_decide arguments, decision=approve, reason="owner: agreed". Do nothing else.'])
+    assert options["stdin"] == subprocess.DEVNULL and "input" not in options
+
+
+@pytest.mark.parametrize("case", ["profile", "marker", "unread", "nul", "whitespace", "literal-option"])
+def test_no_plan_turn_refusal_and_marker_bytes(run, capsys, case):
+    prepare_no_plan(run, capsys)
+    mailbox = run.mailbox()
+    profile, marker = wake_profile(run), mailbox.wake_marker(REVIEWER)
+    before = command_bytes(run)
+    words = ["turn", REVIEWER, "Check in."]
+    if case == "profile":
+        profile.unlink()
+        message = "%s has no wake profile for generation 1: %s" % (REVIEWER, profile)
+    elif case == "marker":
+        marker.write_bytes(b"fixture wake")
+        message = "a wake is running for %s (%s); try again after it ends" % (REVIEWER, marker)
+    elif case == "unread":
+        binding = mailbox.current_binding("pilot/orchestrator")
+        mailbox.publish({"message_id": "oracle-unread", "from": "pilot/orchestrator", "to": REVIEWER,
+                         "host": binding["host"], "session": binding["session"],
+                         "binding_generation": binding["generation"], "type": "info", "body": "A note."})
+        message = "%s has 1 unread message; the loop's wake reads it, so an owner turn now would race it" % REVIEWER
+    elif case == "nul":
+        tool = no_plan_tool()
+        code, out, err = no_plan_main(tool, run, capsys, "turn", REVIEWER, "fixture\0prompt")
+        assert (code, out, err) == (2, cli_json({"error": "embedded null byte"}), b"")
+        assert marker.is_file()
+        expect_receipts(run, before, ("turn", 2))
+        return
+    else:
+        words = ["turn", REVIEWER, " \t "] if case == "whitespace" else ["turn", REVIEWER, "--", "--reconcile"]
+        expect_cli(no_plan_cli(run, *words), 0, role_turn_result(run))
+        expect_receipts(run, before, ("turn", 0))
+        assert not marker.exists()
+        return
+    expect_cli(no_plan_cli(run, *words), 2, {"error": message})
+    expect_receipts(run, before, ("turn", 2))
+    if case == "marker":
+        assert marker.read_bytes() == b"fixture wake"
+    else:
+        assert not marker.exists()
+    assert not (run.evidence / "role-turns-pilot%2Flane%2Freview.jsonl").exists()
+
+
+def test_no_plan_approve_refusal_and_receipt_bytes(run, capsys):
+    prepare_no_plan(run, capsys, ready=False)
+    run.team("root", "--session", "root-session")
+    before = command_bytes(run)
+    for reason in ('"' + "x" * 512, "first\nsecond"):
+        expect_cli(no_plan_cli(run, "approve", "feature-1", "--reason", reason), 2,
+                   {"error": "the reason may not contain double quotes or line breaks"})
+    expect_receipts(run, before, ("approve", 2), ("approve", 2))
+    assert not run.calls("root")
+    assert not run.mailbox().wake_marker("pilot/root").exists()
+
+
+@pytest.mark.parametrize("via", ["argv", "stdin"])
+def test_no_plan_long_turn_preserves_exact_prompt_transport(run, capsys, via):
+    prepare_no_plan(run, capsys)
+    prompt = "long prompt\n…\n" + "x" * 8192
+    path = wake_profile(run)
+    profile = json.loads(path.read_bytes())
+    profile["prompt_via"] = via
+    path.write_bytes(cli_json(profile))
+    tool = no_plan_tool()
+    calls = []
+    marker = run.mailbox().wake_marker(REVIEWER)
+    raw = b'{"type":"item.completed","item":{"type":"agent_message","text":"DONE"}}\n'
+
+    def execute(argv, **kwargs):
+        expect_child_argv(argv, [*expected_no_plan_role_argv(run), *([prompt] if via == "argv" else [])])
+        calls.append((argv, kwargs["input"], kwargs["stdin"], kwargs["cwd"], marker.exists()))
+        return subprocess.CompletedProcess(argv, 0, raw, b"")
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    result = no_plan_main(tool, run, capsys, "turn", REVIEWER, prompt)
+    expected = role_turn_result(run)
+    assert result == (0, cli_json(expected), b"")
+    argv, stdin = ([*profile["argv"], prompt], None) if via == "argv" else (profile["argv"], prompt.encode("utf-8"))
+    assert calls == [(argv, stdin, subprocess.DEVNULL if via == "argv" else None, profile["cwd"], True)]
+    assert Path(expected["log"]).read_bytes() == raw
+    assert not marker.exists()
+    expect_receipts(run, before, ("turn", 0))
+
+
+@pytest.mark.parametrize("command", ["approve", "turn"])
+@pytest.mark.parametrize("kind", ["oversized", "malformed", "lost-reply", "oversized-rollout", "deadline"])
+def test_no_plan_synchronous_result_and_raw_evidence(run, capsys, command, kind):
+    approve = command == "approve"
+    prepare_no_plan(run, capsys, ready=not approve)
+    if approve:
+        run.team("root", "--session", "root-session")
+        request = publish_no_plan_request(run)
+    words = ("approve", "feature-1", "--reason", "agreed") if approve else ("turn", REVIEWER, "Check in.")
+    marker = run.mailbox().wake_marker("pilot/root" if approve else REVIEWER)
+    log = run.evidence / ("root-turns.jsonl" if approve else "role-turns-pilot%2Flane%2Freview.jsonl")
+    if kind == "oversized-rollout":
+        session = run.mailbox().current_binding("pilot/root" if approve else REVIEWER)["session"]
+        sessions = run.codex_home / "sessions"
+        sessions.mkdir(exist_ok=True)
+        rollouts = list(sessions.glob("**/rollout-*%s.jsonl" % session))
+        path = rollouts[0] if rollouts else sessions / ("rollout-oracle-%s.jsonl" % session)
+        with path.open("ab") as stream:
+            chunk = b"\n" * (1 << 20)
+            for _ in range(65):
+                stream.write(chunk)
+    tool = no_plan_tool()
+    for key, value in dict(no_plan_parent_environment(run), AEGIS_TEAM_TURN_TIMEOUT="0.05").items():
+        run.monkeypatch.setenv(key, value)
+    waits = []
+    raw_output = []
+    oversize = "x" * ((16 << 20) + 1) if kind == "oversized" else None
+
+    def execute(argv, **kwargs):
+        assert "timeout" not in kwargs
+        assert marker.exists() == (not approve)
+        expect_child_environment(kwargs["env"], expected_env)
+        if approve:
+            expect_no_plan_approve_invocation(run, argv, kwargs)
+        else:
+            expect_child_argv(argv, [*expected_no_plan_role_argv(run), words[-1]])
+            assert kwargs["input"] is None and kwargs["stdin"] == subprocess.DEVNULL
+        native = subprocess.run(argv, **kwargs, timeout=30)
+        waits.append(native.returncode)
+        if kind == "lost-reply":
+            raise OSError("fixture: supported native wait reply lost")
+        raw = native.stdout
+        if kind == "malformed":
+            raw = b'not-json\n[]\nnull\n{"type":"unknown","raw":"provider diagnostic"}\n'
+        elif oversize is not None:
+            raw = cli_json({"type": "item.completed", "item": {"type": "agent_message", "text": oversize}})
+        raw_output.append(raw)
+        return subprocess.CompletedProcess(argv, native.returncode, raw, native.stderr)
+
+    if kind == "deadline":
+        if approve:
+            wrapper = run.bin / "codex-wrapper.py"
+            source = wrapper.read_text(encoding="utf-8")
+            start = "def root(argv, server):\n"
+            assert source.count(start) == 1
+            wrapper.write_text(source.replace(start, start + "    __import__('time').sleep(0.4)\n"), encoding="utf-8")
+        else:
+            script = run.write("delayed-turn.json", {"turns": [{"match": words[-1], "context_delay": 0.4}]})
+            run.monkeypatch.setenv("FAKE_CODEX_SCRIPT", str(script))
+    expected_env = expected_no_plan_environment(run, os.environ)
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    observed = no_plan_main(tool, run, capsys, *words)
+    assert waits == [0]
+    if kind == "lost-reply":
+        assert observed == (3, cli_json({"error": "fixture: supported native wait reply lost"}), b"")
+        assert marker.exists() == (not approve)
+        assert not log.exists()
+        expect_receipts(run, before, (command, 3))
+    else:
+        message = "Recorded." if approve else "DONE"
+        if kind == "malformed":
+            message = None
+        elif oversize is not None:
+            message = oversize[:2000]
+        answer = ({"decision": "approve", "event_id": "root-feature-1-approve", "request_id": "feature-1",
+                   "request_sha256": request["sha256"], "root_last_message": message} if approve else
+                  role_turn_result(run, text=message))
+        assert observed == (0, cli_json(answer), b"")
+        assert log.read_bytes() == raw_output[0]
+        assert not marker.exists()
+        expect_receipts(run, before, (command, 0))
+    assert not (run.run / ".owner-custody").exists()
+    assert not list(run.evidence.glob("turn-*.accounting.json"))
+
+
+def test_no_plan_independent_endpoints_finish_while_first_waits(run, capsys):
+    prepare_no_plan(run, capsys)
+    ready, release = run.tmp / "dispatch-ready", run.tmp / "dispatch-release"
+    wrapper = run.bin / "codex-wrapper.py"
+    source = wrapper.read_text(encoding="utf-8")
+    start = "def role(argv):\n"
+    assert source.count(start) == 1
+    gate = (
+        "    if argv[-1] == 'First endpoint.':\n"
+        "        import time\n"
+        "        Path(%r).touch()\n"
+        "        deadline = time.monotonic() + 30\n"
+        "        while not Path(%r).exists():\n"
+        "            if time.monotonic() >= deadline:\n"
+        "                raise RuntimeError('fixture: release did not arrive')\n"
+        "            time.sleep(0.02)\n"
+    ) % (str(ready), str(release))
+    wrapper.write_text(source.replace(start, start + gate), encoding="utf-8")
+    before = command_bytes(run)
+    marker = run.mailbox().wake_marker(REVIEWER)
+    with subprocess.Popen(no_plan_argv(run, "turn", REVIEWER, "First endpoint."),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run.env()) as first:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists() and first.poll() is None
+            held = marker.read_bytes()
+            assert re.fullmatch(rb'\{"created_at":"\d{4}-\d\d-\d\dT[^"]+Z","pid":%d\}' % first.pid, held)
+            assert command_bytes(run) == before
+            expect_cli(no_plan_cli(run, "turn", REVIEWER, "Retry first."), 2,
+                       {"error": "a wake is running for %s (%s); try again after it ends" % (REVIEWER, marker)})
+            expect_cli(no_plan_cli(run, "turn", "pilot/router", "Second endpoint."), 0,
+                       role_turn_result(run, "pilot/router"))
+            assert first.poll() is None and marker.read_bytes() == held
+            assert not run.mailbox().wake_marker("pilot/router").exists()
+            expect_receipts(run, before, ("turn", 2), ("turn", 0))
+        finally:
+            release.touch()
+            try:
+                stdout, stderr = first.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                first.kill()
+                first.communicate(timeout=10)
+                raise
+    assert (first.returncode, stdout, stderr) == (0, cli_json(role_turn_result(run)), b"")
+    assert not marker.exists()
+    expect_receipts(run, before, ("turn", 2), ("turn", 0), ("turn", 0))

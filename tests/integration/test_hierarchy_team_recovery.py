@@ -1,11 +1,17 @@
 """Team teardown retains custody when job completion or configuration is uncertain."""
+import hashlib
 import json
+from pathlib import Path
 import subprocess
 import sys
+import types
 
 import pytest
 
-from tests.integration.test_hierarchy_team import REVIEWER, Run, git, in_process
+from tests.integration.test_hierarchy_team import (
+    REVIEWER, TEAM, Run, cli_json, command_bytes, expect_cli, expect_receipts, git, historical_prefix,
+    in_process, no_plan_cli, no_plan_main, no_plan_tool, prepare_no_plan,
+)
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the team runner reads /proc")
@@ -157,3 +163,390 @@ def test_owner_turn_retains_its_marker_after_a_lost_reply(run, monkeypatch, caps
     assert code == 2
     assert answer["error"] == "a wake is running for %s (%s); try again after it ends" % (REVIEWER, marker)
     assert len(executed) == 1
+
+
+def test_no_plan_parser_bytes(tmp_path):
+    config = tmp_path / "missing-team-run.json"
+    prefix = [sys.executable, "-I", "-B", str(TEAM), "--config", str(config)]
+    heading = b"optional arguments:" if sys.version_info < (3, 10) else b"options:"
+    # Measured at d63115c7. argparse spells the heading differently on Python 3.9.
+    approve_usage = b"usage: hierarchy_team.py approve [-h] [--deny] --reason REASON id\n"
+    turn_usage = b"usage: hierarchy_team.py turn [-h] endpoint prompt\n"
+    help_tail = b"show this help message and exit\n"
+    cases = (
+        (["approve", "feature-1"], approve_usage, b"approve", b"--reason"),
+        (["approve", "feature-1", "--reconcile"], approve_usage, b"approve", b"--reason"),
+        (["turn"], turn_usage, b"turn", b"endpoint, prompt"),
+        (["turn", REVIEWER], turn_usage, b"turn", b"prompt"),
+        (["turn", REVIEWER, "--reconcile"], turn_usage, b"turn", b"prompt"),
+    )
+    for words, usage, command, missing in cases:
+        result = subprocess.run([*prefix, *words], capture_output=True, timeout=30)
+        error = b"hierarchy_team.py " + command + b": error: the following arguments are required: " + missing
+        assert (result.returncode, result.stdout, result.stderr) == (2, b"", usage + error + b"\n")
+    help_cases = (
+        ("approve", approve_usage + b"\npositional arguments:\n  id\n\n" + heading
+         + b"\n  -h, --help       " + help_tail + b"  --deny\n  --reason REASON\n"),
+        ("turn", turn_usage + b"\npositional arguments:\n  endpoint\n  prompt\n\n" + heading
+         + b"\n  -h, --help  " + help_tail),
+    )
+    for command, expected in help_cases:
+        result = subprocess.run([*prefix, command, "--reconcile", "--help"], capture_output=True, timeout=30)
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected, b"")
+    assert not config.exists()
+
+
+@pytest.mark.parametrize("fault", ["malformed-pid", "missing-loop-state", "unknown-loop-state",
+                                  "missing-launcher", "failed-launcher"])
+def test_no_plan_status_observation_bytes(run, capsys, fault):
+    prepare_no_plan(run, capsys, ready=False)
+    tool = no_plan_tool()
+    before = command_bytes(run)
+    probe_hits = []
+    if fault == "malformed-pid":
+        (run.run / "loop.pid").write_bytes(b"garbage\n")
+    elif fault == "missing-launcher":
+        (run.base_dir / "provision.json").unlink()
+
+    def execute(argv, **kwargs):
+        if len(argv) > 3 and argv[-1] == "status":
+            executable = Path(argv[3]).name
+            if executable == "hierarchy_loop.py" and fault in ("missing-loop-state", "unknown-loop-state"):
+                probe_hits.append(executable)
+                value = {"state": "unexpected"} if fault == "unknown-loop-state" else {}
+                return subprocess.CompletedProcess(argv, 7, cli_json(value).decode(), "")
+            if executable == "hierarchy_launcher.py" and fault == "failed-launcher":
+                probe_hits.append(executable)
+                return subprocess.CompletedProcess(argv, 2, '{"error":"fixture launcher observation refused"}\n', "")
+        return subprocess.run(argv, **kwargs, timeout=30)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    state = "unexpected" if fault == "unknown-loop-state" else "not_running"
+    expected = ("team pilot at %s\ninit: complete\nloop: %s\npending ROOT decisions: none\n" % (run.run, state)).encode()
+    assert no_plan_main(tool, run, capsys, "status", "--text") == (0, expected, b"")
+    expect_receipts(run, before)
+    if fault in ("failed-launcher", "missing-loop-state", "unknown-loop-state"):
+        assert probe_hits == ["hierarchy_launcher.py" if fault == "failed-launcher" else "hierarchy_loop.py"]
+    assert (run.run / "worktrees" / "f2").is_dir()
+
+
+def test_no_plan_first_down_refusal_and_retry_receipts(run, capsys):
+    prepare_no_plan(run, capsys, ready=False)
+    tool = no_plan_tool()
+    seen = []
+
+    def execute(argv, **kwargs):
+        if len(argv) > 3 and Path(argv[3]).name == "hierarchy_launcher.py" and argv[-1] == "status":
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 3, '{"error":"fixture launcher observation failed"}\n', "")
+        return subprocess.run(argv, **kwargs, timeout=30)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    expected = (b'{"error": "launcher status: fixture launcher observation failed", '
+                b'"result": {"error": "fixture launcher observation failed"}}\n')
+    assert no_plan_main(tool, run, capsys, "down") == (3, expected, b"")
+    assert len(seen) == 2
+    saved = json.loads((run.run / "team-state.json").read_bytes())
+    assert saved["down"]["started_at"] and "evidence" not in saved["down"]["done"]
+    assert (run.run / "worktrees/f2").is_dir()
+    expect_receipts(run, before, ("down", 3))
+
+    first = run.team("down")
+    assert first["codex_home"] == "kept"
+    assert first["evidence"] == {"files": 30, "tokens": 0, "turns": 0}
+    assert first["sha256sums"] == 32
+    assert not (run.run / "worktrees/f2").exists()
+    # Repeated teardown uses the measured ordinary response and keeps all retained hashes.
+    manifest = (run.evidence / "SHA256SUMS").read_bytes()
+    expected_manifest = evidence_manifest_bytes(run.evidence)
+    expect_manifest_bytes(manifest, expected_manifest)
+    expected_retry = {
+        "loop": {"state": "already_stopped"}, "roles": [], "evidence": "already_collected",
+        "jobs": {"cleaned": 0, "not_finished": []}, "codex_home": "kept", "review_copies": [],
+        "leases": [{"lane": "pilot-f2", "state": "already_released"}],
+        "slots": [{"lane": "f2", "state": "already_released"}],
+        "worktrees": [{"lane": "f2", "path": str(run.run / "worktrees/f2"), "state": "already_removed"}],
+        "sha256sums": 32,
+    }
+    assert no_plan_main(tool, run, capsys, "down") == (0, cli_json(expected_retry), b"")
+    assert len(seen) == 3
+    assert (run.evidence / "SHA256SUMS").read_bytes() == manifest
+    expect_manifest_bytes((run.evidence / "SHA256SUMS").read_bytes(), expected_manifest)
+    expect_receipts(run, before, ("down", 3), ("down", 0), ("down", 0))
+
+
+def evidence_manifest_bytes(evidence):
+    """Render the measured line format independently from the retained fixture files."""
+    files = sorted(path for path in evidence.rglob("*") if path != evidence / "SHA256SUMS"
+                   and not path.is_symlink() and path.is_file())
+    return "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(evidence)}\n"
+                   for path in files).encode("utf-8")
+
+
+def expect_manifest_bytes(actual, expected):
+    assert actual == expected
+
+
+def test_no_plan_down_manifest_oracle_detects_reordered_lines(run, capsys):
+    # Stopped before provisioning. Fix the inputs and consumer clock so hashes can be pinned as bytes.
+    run.run.mkdir()
+    run.evidence.mkdir()
+    (run.run / "team-state.json").write_bytes(cli_json({"init": {"steps": {}, "done": {}}}))
+    (run.evidence / "b.txt").write_bytes(b"second\n")
+    nested = run.evidence / "a"
+    nested.mkdir()
+    (nested / "entry.txt").write_bytes(b"first\n")
+    tool = no_plan_tool()
+    tool.timestamp = lambda: "2026-01-02T03:04:05.000000Z"
+    expected = {
+        "codex_home": "kept", "evidence": {"files": 4, "tokens": 0, "turns": 0}, "leases": [],
+        "loop": {"state": "already_stopped"}, "review_copies": [], "roles": [], "sha256sums": 4,
+        "slots": [], "worktrees": [],
+    }
+    manifest = (
+        b"b640e840b19d378660b32fb51ae18d67dccb4a8596a29e7bd72c1b2ae5928f41  a/entry.txt\n"
+        b"480c2336b410f1ad5f8bf1b28944490255804b65350c527787e74ebdd511e3a4  b.txt\n"
+        b"e39e3223a23df96e06a166ba1e1b47e767ba1f506db21a6532a124e057a565cc  index.json\n"
+        b"7ecc155bee119d29cba45badcfcae8f41483ed5631011305fec9ec8743fa50f4  turn-ledger.json\n"
+    )
+    assert no_plan_main(tool, run, capsys, "down") == (0, cli_json(expected), b"")
+    path = run.evidence / "SHA256SUMS"
+    measured = path.read_bytes()
+    expect_manifest_bytes(measured, manifest)
+    first, second, *rest = measured.splitlines(keepends=True)
+    with pytest.raises(AssertionError):
+        expect_manifest_bytes(b"".join((second, first, *rest)), manifest)
+    expected["evidence"] = "already_collected"
+    assert no_plan_main(tool, run, capsys, "down") == (0, cli_json(expected), b"")
+    expect_manifest_bytes(path.read_bytes(), manifest)
+
+
+@pytest.mark.parametrize("fault", ["unowned-stop", "malformed-pid", "missing-loop-state"])
+def test_no_plan_down_preserves_ordinary_stop_and_manifest_bytes(run, capsys, fault):
+    prepare_no_plan(run, capsys)
+    tool = no_plan_tool()
+    stops = []
+    if fault == "malformed-pid":
+        (run.run / "loop.pid").write_bytes(b"garbage\n")
+
+    def execute(argv, **kwargs):
+        if len(argv) > 3 and Path(argv[3]).name == "hierarchy_launcher.py" and "stop" in argv:
+            stops.append(argv[-1])
+            if fault == "unowned-stop":
+                return subprocess.CompletedProcess(argv, 0,
+                    '{"state":"stopped","pids":[],"unowned_pids":[12345]}\n', "")
+        if len(argv) > 3 and Path(argv[3]).name == "hierarchy_loop.py" and argv[-1] == "status":
+            if fault == "missing-loop-state":
+                return subprocess.CompletedProcess(argv, 7, "{}\n", "")
+        return subprocess.run(argv, **kwargs, timeout=30)
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    before = command_bytes(run)
+    code, stdout, stderr = no_plan_main(tool, run, capsys, "down")
+    manifest = (run.evidence / "SHA256SUMS").read_bytes()
+    expect_manifest_bytes(manifest, evidence_manifest_bytes(run.evidence))
+    lease = json.loads((run.evidence / "lease-claim-f2.json").read_bytes())["lease"]
+    roles = ["pilot/router", "pilot/orchestrator", "pilot/decider", REVIEWER, "pilot/lane/f2"]
+    assert stops == roles
+    stopped = "stopped" if fault == "unowned-stop" else "not_running"
+    collected, final = {"unowned-stop": (60, 62), "malformed-pid": (66, 68), "missing-loop-state": (65, 67)}[fault]
+    expected = {
+        "loop": {"state": "already_stopped"}, "roles": [{"endpoint": role, "pids": [], "state": stopped} for role in roles],
+        "evidence": {"files": collected, "tokens": 0, "turns": 5}, "codex_home": "kept",
+        "jobs": {"cleaned": 0, "not_finished": []}, "review_copies": [],
+        "leases": [{"lane": "pilot-f2", "oid": lease["oid"], "state": "released"}],
+        "slots": [{"lane": "f2", "state": "released"}],
+        "worktrees": [{"lane": "f2", "path": str(run.run / "worktrees/f2"), "state": "removed"}],
+        "sha256sums": final,
+    }
+    assert (code, stdout, stderr) == (0, cli_json(expected), b"")
+    assert not (run.run / "worktrees/f2").exists()
+    assert run.leases() == {}
+    expect_receipts(run, before, ("down", 0))
+
+
+def test_no_plan_early_interpreter_refusal_receipt(run, capsys):
+    prepare_no_plan(run, capsys, ready=False)
+    run.config["recipes"].pop("python")
+    run.save()
+    path = run.run / "team-state.json"
+    saved = json.loads(path.read_bytes())
+    recorded = str(run.tmp / "previous-python")
+    saved["init"].update(complete_at=None, python=recorded)
+    path.write_bytes(cli_json(saved))
+    before = command_bytes(run)
+    current = sys.executable
+    message = ("the interpreter changed since init: recorded %s; current %s; re-run with the recorded "
+               "interpreter or set recipes.python to %s" % (recorded, current, recorded))
+    expect_cli(no_plan_cli(run, "turn", REVIEWER, "Check in."), 2, {"error": message})
+    assert path.read_bytes() == cli_json(saved)
+    expect_receipts(run, before, ("turn", 2))
+
+
+def malformed_record(raw, fault):
+    if fault == "duplicate":
+        return b'{"fixture":"old","fixture":"new",' + raw[1:]
+    if fault == "utf8":
+        return b'{"fixture":"\xff",' + raw[1:]
+    if fault == "utf16":
+        return raw.decode("utf-8").encode("utf-16")
+    return b'{"fixture":' + fault.encode("ascii") + b"," + raw[1:]
+
+
+@pytest.mark.parametrize("fault", ["syntax", "depth", "duplicate", "NaN", "Infinity", "-Infinity", "utf8", "utf16"])
+def test_no_plan_state_refuses_before_dispatch(run, capsys, fault):
+    prepare_no_plan(run, capsys, ready=False)
+    path = run.run / "team-state.json"
+    previous = path.read_bytes()
+    invalid = {"syntax": b"{", "depth": b"[" * 40 + b"0" + b"]" * 40}
+    raw = invalid[fault] if fault in invalid else malformed_record(previous, fault)
+    path.write_bytes(raw)
+    messages = {
+        "syntax": "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+        "depth": "list indices must be integers or slices, not str",
+        "duplicate": "duplicate JSON key: fixture",
+        "utf8": "'utf-8' codec can't decode byte 0xff in position 12: invalid start byte",
+        "utf16": "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+    }
+    before = command_bytes(run)
+    words = ("status",) if fault in invalid else ("turn", REVIEWER, "Check in.")
+    expect_cli(no_plan_cli(run, *words), 2, {"error": messages.get(fault, "non-finite JSON is not supported")})
+    expect_receipts(run, before, *([] if words[0] == "status" else [("turn", 2)]))
+    assert path.read_bytes() == raw and not run.log.exists()
+    assert not run.mailbox().wake_marker(REVIEWER).exists()
+    path.write_bytes(previous)
+    expect_cli(no_plan_cli(run, "turn", REVIEWER, "Check in."), 2,
+               {"error": "%s is not bound; start it with up first" % REVIEWER})
+
+
+ENCODINGS = ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be",
+             "utf-16-be-bom", "utf-32-be-bom")
+
+
+def fixture_encoding(text, encoding):
+    bom = {"utf-16-be-bom": b"\xfe\xff", "utf-32-be-bom": b"\x00\x00\xfe\xff"}.get(encoding, b"")
+    return bom + text.encode(encoding.removesuffix("-bom"))
+
+
+@pytest.mark.parametrize("site", ["config", "state", "evidence"])
+def test_no_plan_records_use_strict_utf8(run, capsys, site):
+    prepare_no_plan(run, capsys, ready=False)
+    path = {"config": run.config_path, "state": run.run / "team-state.json", "evidence": run.evidence / "index.json"}[site]
+    original = path.read_bytes()
+    expected_status = ("team pilot at %s\ninit: complete\nloop: not_running\npending ROOT decisions: none\n"
+                       % run.run).encode()
+    for encoding in ENCODINGS:
+        raw = fixture_encoding(original.decode("utf-8"), encoding)
+        path.write_bytes(raw)
+        before = command_bytes(run)
+        words = ("root", "--session", "root-session") if site == "evidence" else ("status", "--text")
+        result = no_plan_cli(run, *words)
+        if encoding == "utf-8":
+            if site == "evidence":
+                assert (result.returncode, result.stderr) == (0, b"")
+                assert json.loads(result.stdout)["session"] == "root-session"
+            else:
+                assert (result.returncode, result.stdout, result.stderr) == (0, expected_status, b"")
+        else:
+            # Compute the runtime's exact diagnostic for this fixture's byte order.
+            with pytest.raises(ValueError) as rejected:
+                json.loads(raw.decode("utf-8"))
+            expect_cli(result, 2, {"error": str(rejected.value)})
+            assert path.read_bytes() == raw
+        latest = [("root", result.returncode)] if site == "evidence" else []
+        expect_receipts(run, before, *latest)
+    path.write_bytes(original)
+
+
+def test_no_plan_large_recipe_template_retains_selected_recipe_bytes(run, capsys):
+    run.config["recipes"]["keep"] = ["targeted-tests"]
+    run.config["preflight"]["recipes"] = ["targeted-tests"]
+    run.config["preflight"]["expect"].pop("lint")
+    run.save()
+    tool = historical_prefix(run, capsys, through="codex-home")
+    template = json.loads(run.template.read_bytes())
+    template["recipes"]["lint"]["steps"] = [["$python", "-c", "#" + "x" * (256 << 10)]]
+    run.template.write_bytes(cli_json(template))
+    assert run.template.stat().st_size > 256 << 10
+    template["path"][0] = str(run.cargo)
+    template.update(python=run.config["recipes"]["python"], identity=run.config["recipes"]["commit_identity"])
+    template["recipes"] = {"targeted-tests": template["recipes"]["targeted-tests"]}
+    before = command_bytes(run)
+    code, stdout, stderr = no_plan_main(tool, run, capsys, "init", "--continue")
+    assert (code, stderr) == (0, b""), stdout
+    assert json.loads(stdout)["init"] == "complete"
+    assert (run.run / "recipes.json").read_bytes() == (json.dumps(template, indent=1, sort_keys=True) + "\n").encode()
+    assert not (run.base_dir / "host-plan.json").exists()
+    expect_receipts(run, before, ("init", 0))
+
+
+def test_no_plan_launch_ledger_ignores_non_strict_and_over_limit_records(run, capsys):
+    prepare_no_plan(run, capsys, ready=False)
+    sessions = run.codex_home / "sessions"
+    sessions.mkdir()
+    launches = run.base_dir / "launches" / REVIEWER.replace("/", "%2F")
+    launches.mkdir(parents=True, exist_ok=True)
+    faults = ("valid", "at-limit", "oversized", "duplicate", "NaN", "Infinity", "-Infinity", "utf8", "utf16")
+    for fault in faults:
+        transcript = sessions / (fault + ".jsonl")
+        transcript.write_bytes(cli_json({"type": "session_meta", "payload": {"id": fault}}))
+        record = {"session": fault, "endpoint": REVIEWER}
+        if fault in ("at-limit", "oversized"):
+            record["padding"] = ""
+            record["padding"] = "x" * ((256 << 10) - len(cli_json(record)) + (fault == "oversized"))
+        raw = cli_json(record)
+        if fault not in ("valid", "at-limit", "oversized"):
+            raw = malformed_record(raw, fault)
+        (launches / (fault + ".json")).write_bytes(raw)
+    run.team("down")
+    ledger = json.loads((run.evidence / "turn-ledger.json").read_bytes())
+    observed = {row["session"]: row["endpoint"] for row in ledger["roles"]}
+    assert observed == {fault: (REVIEWER if fault in ("valid", "at-limit") else fault + ".jsonl") for fault in faults}
+
+
+def test_no_plan_accounting_keeps_historical_totals(run, capsys):
+    prepare_no_plan(run, capsys)
+    binding = run.mailbox().current_binding(REVIEWER)
+    sessions = run.codex_home / "sessions"
+    [rollout] = sessions.glob("**/rollout-*%s.jsonl" % binding["session"])
+    totals = {"input_tokens": 97, "cached_input_tokens": 11, "output_tokens": 13}
+    event = {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": totals}},
+             "padding": "x" * ((4 << 20) + 1)}
+    with rollout.open("ab") as stream:
+        stream.write(cli_json(event))
+    with (run.run / "team-commands.jsonl").open("ab") as stream:
+        stream.write(cli_json({"command": "turn", "exit": 0, "padding": "x" * ((16 << 20) + 1)}))
+    run.team("down")
+    ledger = json.loads((run.evidence / "turn-ledger.json").read_bytes())
+    [role] = [row for row in ledger["roles"] if row["session"] == binding["session"]]
+    assert role["totals"] == totals
+    assert ledger["owner_actions"]["by_command"]["turn"] == 1
+    assert ledger["total"]["all_tokens"] == totals["input_tokens"] + totals["output_tokens"]
+    assert "incomplete" not in ledger["total"]
+    assert "ledger" not in ledger and "ledger" not in role
+
+
+def test_no_plan_purge_checks_historical_large_manifest(run, capsys):
+    prepare_no_plan(run, capsys, ready=False)
+    folder = run.evidence / "retained-archive"
+    for number in range(16):
+        folder /= "%02d-%s" % (number, "a" * 177)
+    folder.mkdir(parents=True)
+    for number in range(6000):
+        (folder / ("record-%04d" % number)).touch()
+    session = run.codex_home / "sessions" / "retained.txt"
+    session.parent.mkdir(exist_ok=True)
+    content = b"retained historical session\n"
+    session.write_bytes(content)
+    before = command_bytes(run)
+    answer = run.team("down", "--purge-codex-home")
+    assert answer["codex_home"] == "purged" and not run.codex_home.exists()
+    expect_receipts(run, before, ("down", 0))
+    manifest = run.evidence / "SHA256SUMS"
+    assert manifest.stat().st_size > 16 << 20
+    copied = run.evidence / "codex-sessions" / session.name
+    assert copied.read_bytes() == content
+    witness = hashlib.sha256(content).hexdigest() + "  codex-sessions/" + session.name + "\n"
+    with manifest.open(encoding="utf-8") as stream:
+        assert any(line == witness for line in stream)
