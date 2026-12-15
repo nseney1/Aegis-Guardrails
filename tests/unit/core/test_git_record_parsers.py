@@ -16,18 +16,22 @@ import pytest
 
 from aegis_core import git_path_codec, gitops_fds, gitsafe, gitsafe_run, pathlookup_fence, storage_confined, treeid
 from aegis_core.insights import keys
-from aegis_core.workspace import hooks
+from aegis_core.workspace import hooks, target
+from aegis_core.workspace.binding import WorkspaceBinding
 from tests.conftest import symlink_or_skip
 from tests.helpers_reviewed_sources import git as census_git
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 
-def _git(root, *args):
-    return subprocess.run(["git", "-c", "user.name=Writer", "-c", "user.email=writer@example.invalid",
+def _git(root, *args, help_output=False):
+    result = subprocess.run(["git", "-c", "user.name=Writer", "-c", "user.email=writer@example.invalid",
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull,
-        "-c", "core.fsmonitor=false", *args], cwd=root, check=True,
-        capture_output=True, timeout=15).stdout
+        "-c", "core.fsmonitor=false", *args], cwd=root, check=False,
+        capture_output=True, timeout=15)
+    if not help_output or result.returncode != 129:
+        result.check_returncode()
+    return result.stdout + result.stderr if help_output else result.stdout
 
 
 def _layout(tmp_path, record, *, absolute=False, spaces=False, sibling=False, external=False):
@@ -153,7 +157,18 @@ def test_bad_record_refuses_with_fixed_error_and_recovers(tmp_path, monkeypatch,
         # exercise the record parser and its public TreeError conversion.
         monkeypatch.setattr(treeid, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "toplevel": lambda *_: root}))
     prefix = b"gitdir: " if record == "gitdir" else b""
-    payload = {"undecodable": b"private-\xff", "nul": b"private\0record", "oversize": b"x" * 65537}[bad]
+    if bad == "undecodable":
+        encoding = sys.getfilesystemencoding()
+        for value in range(255, 127, -1):
+            payload = b"private-" + bytes([value])
+            try:
+                payload.decode(encoding, "strict")
+            except UnicodeDecodeError:
+                break
+        else:
+            pytest.skip(f"filesystem encoding {encoding} decodes every high-byte record candidate")
+    else:
+        payload = {"nul": b"private\0record", "oversize": b"x" * 65537}[bad]
     selected.write_bytes(prefix + payload + b"\n")
     error_type = treeid.TreeError if api == "treeid" else gitsafe.GitError
     for _ in range(2):
@@ -918,6 +933,53 @@ def _linked_worktree(tmp_path):
     admin = common / "worktrees" / "linked"
     assert (admin / "commondir").read_bytes() == b"../..\n"
     return root, admin, common, expected_tree
+
+
+@pytest.mark.skipif(os.name == "nt" or not storage_confined.descriptor_supported(),
+                    reason="requires CR/LF directory names and descriptor-confined target reads")
+@pytest.mark.parametrize("record", ["gitfile", "commondir", "gitdir"])
+@pytest.mark.parametrize("embedded", [b"\r", b"\n"], ids=["cr", "lf"])
+def test_target_refuses_each_embedded_record_break_and_recovers(tmp_path, record, embedded):
+    root, admin, common, _ = _linked_worktree(tmp_path.resolve())
+    expected_head = _git(root, "rev-parse", "HEAD").decode("ascii").removesuffix("\n")
+    marker, prefix, directory, suffix = {
+        "gitfile": (root / ".git", b"gitdir: ", admin, b""),
+        "commondir": (admin / "commondir", b"", common, b""),
+        "gitdir": (admin / "gitdir", b"", root, b"/.git"),
+    }[record]
+    original = marker.read_bytes()
+    sibling = os.fsencode(directory) + embedded
+    Path(os.fsdecode(sibling)).mkdir()
+    spelling = sibling + b"/../" + os.fsencode(directory.name)
+    marker.write_bytes(prefix + spelling + suffix + b"\r\n")
+    if record == "gitdir":
+        help_text = _git(common.parent, "worktree", "list", "-h", help_output=True)
+        options = {line.split()[0] for line in help_text.splitlines() if line.strip()}
+        assert options & {b"--porcelain", b"--[no-]porcelain"}
+        if b"-z" in options:
+            listed = _git(common.parent, "worktree", "list", "--porcelain", "-z").split(b"\0")
+            assert any(line.startswith(b"worktree ") and
+                       Path(os.fsdecode(line.removeprefix(b"worktree "))).resolve() == root for line in listed)
+    else:
+        flag = "--git-common-dir" if record == "commondir" else "--absolute-git-dir"
+        assert _git(root, "rev-parse", flag) == os.fsencode(directory) + b"\n"
+
+    binding = WorkspaceBinding("bound", root, "cli_workspace", "operator")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        observations = [pool.submit(target.observe_target, binding) for _ in range(2)]
+        for observation in observations:
+            doc = observation.result(timeout=15)
+            assert (doc["status"], doc["reason"]) == ("unknown", "unverified_git_link")
+            assert doc["repository"] == {"status": "unknown", "reason": "unverified_git_link",
+                                         "common_dir": None, "worktree_root": None}
+            assert doc["head"] == {"status": "unknown", "reason": "unverified_git_link", "oid": None}
+
+    marker.write_bytes(original)
+    doc = target.observe_target(binding)
+    assert doc["status"] == "observed"
+    assert doc["repository"]["common_dir"] == str(common)
+    assert doc["repository"]["worktree_root"] == str(root)
+    assert doc["head"]["oid"] == expected_head
 
 
 @pytest.mark.parametrize("api", ["treeid", "insights"])

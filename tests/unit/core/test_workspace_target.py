@@ -1,10 +1,13 @@
 """Target diagnostics use real repositories and isolated user directories."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -193,7 +196,7 @@ _EMBEDDED_RECORD_BREAKS = (
     pytest.param("worktree\n", "admin", marks=pytest.mark.skipif(
         os.name == "nt", reason="Windows forbids LF in ordinary path components")),
 ])
-def test_git_path_whitespace_is_data(target_home, tmp_path, root_name, admin_name):
+def test_git_path_whitespace_is_data(target_home, tmp_path, monkeypatch, root_name, admin_name):
     from aegis_core.workspace.target import observe_target
 
     main = hg.Repo(tmp_path / "main", hg.Home(target_home))
@@ -208,6 +211,14 @@ def test_git_path_whitespace_is_data(target_home, tmp_path, root_name, admin_nam
             result = gitsafe.run(["rev-parse", flag], repo.root)
             assert result.returncode == 0 and result.stdout == os.fsencode(expected) + b"\n"
     before = tree(tmp_path)
+    discovery_calls = []
+    real_run = gitsafe.run
+
+    def run(args, root, **kwargs):
+        discovery_calls.append(args)
+        return real_run(args, root, **kwargs)
+
+    monkeypatch.setattr(target, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "run": run}))
     doc = observe_target(WorkspaceBinding("bound", repo.root, "cli_workspace", "operator"))
     if (root_name, admin_name) in _EMBEDDED_RECORD_BREAKS:
         # Git still reports the path. The selecting record fails closed, so the
@@ -217,11 +228,13 @@ def test_git_path_whitespace_is_data(target_home, tmp_path, root_name, admin_nam
         assert doc["repository"] == {"status": "unknown", "reason": "unverified_git_link",
                                      "common_dir": None, "worktree_root": None}
         assert doc["head"] == {"status": "unknown", "reason": "unverified_git_link", "oid": None}
+        assert discovery_calls == []
     else:
         assert doc["status"] == "observed"
         assert doc["repository"] == {"status": "observed", "reason": None,
             "common_dir": str(admin.resolve(strict=True)), "worktree_root": str(repo.root.resolve(strict=True))}
         assert doc["head"]["oid"] == expected_head
+        assert discovery_calls
     # Negative control: the separate-git-dir checkout itself has no back-link.
     control = observe_target(WorkspaceBinding("bound", main.root.resolve(), "cli_workspace", "operator"))
     assert control["status"] == "unknown" and control["reason"] == "unverified_git_link"
@@ -706,10 +719,21 @@ def test_representable_non_ascii_text_is_kept(target_home):
     assert out["reason"] == "binding_error" and out["error"] == message
 
 
-def non_utf8_dir(parent: Path, name: bytes) -> Path:
+def _undecodable_value(prefix: bytes, suffix: bytes = b"") -> bytes:
+    encoding = sys.getfilesystemencoding()
+    for value in range(255, 127, -1):
+        candidate = prefix + bytes([value]) + suffix
+        try:
+            candidate.decode(encoding, "strict")
+        except UnicodeDecodeError:
+            return candidate
+    pytest.skip(f"filesystem encoding {encoding} decodes every high-byte path candidate")
+
+
+def non_utf8_dir(parent: Path, prefix: bytes) -> Path:
     if os.name == "nt":
         pytest.skip("Windows paths are UTF-16; undecodable byte names do not exist")
-    path = os.path.join(os.fsencode(parent), name)
+    path = os.path.join(os.fsencode(parent), _undecodable_value(prefix))
     try:
         os.mkdir(path)
     except OSError as exc:  # e.g. APFS rejects invalid UTF-8 names
@@ -720,7 +744,7 @@ def non_utf8_dir(parent: Path, name: bytes) -> Path:
 def test_real_non_utf8_bound_root_is_an_error(target_home, tmp_path):
     from aegis_core.workspace.target import encode_target, observe_target
 
-    root = workspace(non_utf8_dir(tmp_path, b"ws\xff"))
+    root = workspace(non_utf8_dir(tmp_path, b"ws"))
     hg.git(root, "init", "-q")
     wire = encode_target(observe_target(WorkspaceBinding("bound", root, "cli_workspace", "operator")))
     doc = strict_document(wire)
@@ -732,7 +756,7 @@ def test_real_non_utf8_common_dir_is_unknown(target_home, tmp_path):
     from aegis_core.workspace.target import encode_target, observe_target
 
     main = hg.Repo(tmp_path / "main", hg.Home(target_home))
-    admin = non_utf8_dir(tmp_path, b"admin\xff")
+    admin = non_utf8_dir(tmp_path, b"admin")
     admin.rmdir()
     main.git("init", "-q", "--separate-git-dir=" + str(admin))
     main.write("app.py", "x = 1\n")
@@ -746,6 +770,31 @@ def test_real_non_utf8_common_dir_is_unknown(target_home, tmp_path):
     assert doc["repository"] == {"status": "unknown", "reason": "path_unrepresentable",
                                  "common_dir": None, "worktree_root": None}
     assert doc["head"]["oid"] is None
+
+
+def test_record_encoding_refusal_precedes_embedded_break(target_repo, tmp_path, monkeypatch):
+    value = _undecodable_value(b"private-", b"\nrecord")
+    wt = linked(target_repo, tmp_path / "wt").root
+    marker = wt / ".git"
+    original = marker.read_bytes()
+    marker.write_bytes(b"gitdir: " + value + b"\r\n")
+    binding = WorkspaceBinding("bound", wt, "cli_workspace", "operator")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("an undecodable selecting record must refuse before Git discovery")
+
+    monkeypatch.setattr(target, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "run": unexpected}))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for doc in pool.map(target.observe_target, (binding, binding), timeout=15):
+            assert (doc["status"], doc["reason"]) == ("unknown", "path_unrepresentable")
+            assert doc["repository"] == {"status": "unknown", "reason": "path_unrepresentable",
+                                         "common_dir": None, "worktree_root": None}
+            assert doc["head"] == {"status": "unknown", "reason": "path_unrepresentable", "oid": None}
+            assert "private-" not in target.encode_target(doc)
+
+    monkeypatch.setattr(target, "gitsafe", gitsafe)
+    marker.write_bytes(original)
+    assert target.observe_target(binding)["head"]["oid"] == literal_head(wt)
 
 
 # ── round 2: literal HEAD, the selecting marker, no-follow reads, decoding ──
@@ -1129,18 +1178,25 @@ def test_real_git_capture_overflow_at_every_stage(target_repo, monkeypatch, stre
     from aegis_core.workspace.target import observe_target
 
     payload = "x" * 32768
-    target_repo.git("config", "target.payload", payload)
+    if stream == "stdout":
+        target_repo.git("config", "target.payload", payload)
+        command = ["config", "--get", "target.payload"]
+    else:
+        # Git reports each broken ref on stderr, including on Git 2.31.
+        broken = target_repo.root / ".git" / "refs" / "overflow"
+        broken.mkdir()
+        for index in range(200):
+            (broken / f"broken-{index}").write_bytes(b"invalid object id\n")
+        command = ["for-each-ref", "refs/overflow"]
     real_run, hits = gitsafe.run, []
 
     def run(args, root, **kwargs):
         if stage in args:
             hits.append(args)
-            command = (["config", "--get", "target.payload"] if stream == "stdout" else
-                       [*(["-c", "core.fsync=invalid"] * 200), "rev-parse", "--git-common-dir"])
             return real_run(command, root, **kwargs)
         return real_run(args, root, **kwargs)
 
-    monkeypatch.setattr(gitsafe, "run", run)
+    monkeypatch.setattr(target, "gitsafe", SimpleNamespace(**{**vars(gitsafe), "run": run}))
     doc = observe_target(WorkspaceBinding("bound", target_repo.root, "cli_workspace", "operator"))
     assert len(hits) == 1
     assert doc["status"] == "overflow" and doc["reason"] == "diagnostic_limit_exceeded"
