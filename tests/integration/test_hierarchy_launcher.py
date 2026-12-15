@@ -27,6 +27,7 @@ import pytest
 # Standalone captured entries load trusted test helpers before executing their target.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tests.integration.helpers_launch_journal import assert_launch_record_added
 from tests.integration.hierarchy_fake_wrapper import shell_exec
 from tests.conftest import symlink_or_skip
 from tests.integration.test_hierarchy_mailbox import ROOT, git, invoke
@@ -596,17 +597,6 @@ class Launch(Setup):
         return invoke(self.root, "publish", {"message_id": identifier, "from": "pilot/orchestrator", "to": endpoint,
                                              "host": sender["host"], "session": sender["session"],
                                              "binding_generation": sender["generation"], "type": "info", "body": "UNTRUSTED-BODY"})
-
-
-def assert_launch_record_added(folder, before, answer):
-    """Check the journal of a test-owned launch directory after one attempt."""
-    after = {path.name: path.read_bytes() for path in folder.glob("*.json")}
-    assert before.items() <= after.items(), "a retained launch record was removed, renamed or changed"
-    added = after.keys() - before.keys()
-    assert len(added) == 1
-    [name] = added
-    assert json.loads(after[name]) == {key: value for key, value in answer.items() if key != "log"}
-    return after
 
 
 @pytest.fixture
