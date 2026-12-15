@@ -25,6 +25,8 @@ only missing Git skips, with a reason. Git runs inside tests, never at collectio
 """
 import ast
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import copy
 import importlib
 from inspect import getattr_static
@@ -36,7 +38,8 @@ import stat
 import subprocess
 import symtable
 import tempfile
-from types import SimpleNamespace
+from threading import Barrier
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -551,6 +554,101 @@ def _runtime_violations(root):
     return (_violations(tree, INDEX, signature)
             + [message for name, raw in sorted(candidates.items())
                for message in _importer_violations(raw, name, signature)])
+
+
+PROTECTED_HOOKS = ("__class__", "__getattribute__", "__getattr__", "__init__", "__new__", "__bases__")
+_ABSENT_HOOK = object()
+_TYPE_NAMESPACE = getattr_static(type, "__dict__")
+_TYPE_BASES = getattr_static(type, "__bases__")
+_MODULE_NAMESPACE = getattr_static(ModuleType, "__dict__")
+
+
+def _hook_bindings(target):
+    kind = type(target)
+    bindings = [("__class__", kind)]
+    if issubclass(kind, type):
+        namespace = _TYPE_NAMESPACE.__get__(target)
+        bindings.append(("__bases__", _TYPE_BASES.__get__(target)))
+    elif issubclass(kind, ModuleType):
+        namespace = _MODULE_NAMESPACE.__get__(target)
+    else:
+        # The index's existing __dict__ property provides a read-only snapshot.
+        # Resolve that descriptor without calling the instance's lookup hooks.
+        state = getattr_static(kind, "__dict__", None)
+        namespace = {} if state is None else state.__get__(target)
+    bindings.extend((name, namespace.get(name, _ABSENT_HOOK)) for name in PROTECTED_HOOKS)
+    return bindings
+
+
+def _require_clean_mailbox_hooks(baseline):
+    changes = set()
+    for label, target, expected in baseline:
+        if type(target) is not expected[0][1]:
+            changes.add(f"{label}.__class__")
+            continue
+        observed = _hook_bindings(target)
+        changes.update(f"{label}.{name}" for (name, old), (_, new) in zip(expected, observed)
+                       if new is not old)
+    if changes:
+        raise AssertionError("MB_MODE_HOOK: " + ", ".join(sorted(changes))) from None
+
+
+@contextmanager
+def _guard_mailbox_hook_baseline(baseline):
+    _require_clean_mailbox_hooks(baseline)
+    try:
+        yield
+    finally:
+        _require_clean_mailbox_hooks(baseline)
+
+
+def _capture_mailbox_hooks(targets):
+    return tuple((label, target, tuple(_hook_bindings(target))) for label, target in targets)
+
+
+def mailbox_hook_scope(*targets):
+    """Compare changes against an explicit starting state in test-owned probes."""
+    return _guard_mailbox_hook_baseline(_capture_mailbox_hooks(targets))
+
+
+def _mailbox_hook_targets(load):
+    # Package and script imports can create distinct modules and classes.
+    targets = []
+    for path in sorted(ADMITTED_IMPORTERS):
+        stem = Path(path).stem
+        for name in ("tools." + stem, stem):
+            importer = load(name)
+            targets.append((name, importer))
+            if stem in SHADOW_READERS:
+                targets.append((name + "._MailboxReader", importer._MailboxReader))
+    for name in ("tools.hierarchy_mailbox_index", "hierarchy_mailbox_index"):
+        index = load(name)
+        targets.extend(((name, index), (name + ".MailboxIndex", index.MailboxIndex),
+                        (name + "._IndexStorage", index._IndexStorage)))
+    unique = {}
+    for label, target in targets:
+        unique.setdefault(id(target), (label, target))
+    return tuple(unique.values())
+
+
+# Capture trusted imports when this contract loads, before pytest fixtures run.
+_CLEAN_MAILBOX_HOOKS = _capture_mailbox_hooks(_mailbox_hook_targets(importlib.import_module))
+
+
+@contextmanager
+def watch_mailbox_index_instance(index_type, mailbox, mode):
+    # A clean index keeps the constructor's type and has no instance hooks.
+    expected = (("__class__", index_type),) + tuple((name, _ABSENT_HOOK) for name in PROTECTED_HOOKS)
+    index = index_type(mailbox, mode=mode)
+    with _guard_mailbox_hook_baseline((("mailbox index instance", index, expected),)):
+        yield index
+
+
+@pytest.fixture(autouse=True)
+def protect_mailbox_hook_runtime():
+    """Watch the shared index and importer targets in the two mailbox suites."""
+    with _guard_mailbox_hook_baseline(_CLEAN_MAILBOX_HOOKS):
+        yield
 
 
 @pytest.fixture
@@ -1682,6 +1780,194 @@ def _index_source(body="", initializer="self.mailbox = mailbox", decorator=""):
 
 def test_index_reviewed_runtime_guard_is_allowed(shadow_signature):
     assert _violations(ast.parse(_index_source()), INDEX, shadow_signature) == []
+
+
+def test_runtime_scope_refuses_index_and_importer_hooks():
+    index_module = importlib.import_module("tools.hierarchy_mailbox_index")
+
+    class Index(index_module.MailboxIndex):
+        pass
+
+    index = Index(object())
+    importer = ModuleType("mailbox_importer_probe")
+
+    def install_index():
+        Index.__getattr__ = lambda self, name: "installed"
+        assert index.probe == "installed"
+
+    def install_importer():
+        importer.__getattr__ = lambda name: "installed"
+        assert importer.probe == "installed"
+
+    results = []
+    for label, target, install in (("mailbox index", Index, install_index),
+                                   ("mailbox importer", importer, install_importer)):
+        try:
+            with mailbox_hook_scope((label, target)):
+                install()
+        except AssertionError as refused:
+            results.append(str(refused))
+        else:
+            results.append("no runtime refusal for " + label)
+    assert results == ["MB_MODE_HOOK: mailbox index.__getattr__",
+                       "MB_MODE_HOOK: mailbox importer.__getattr__"]
+    with pytest.raises(AssertionError, match=r"^MB_MODE_HOOK: mailbox index\.__getattr__$"):
+        with mailbox_hook_scope(("mailbox index", Index)):
+            del Index.__getattr__
+    with pytest.raises(AssertionError, match=r"^MB_MODE_HOOK: mailbox importer\.__getattr__$"):
+        with mailbox_hook_scope(("mailbox importer", importer)):
+            del importer.__getattr__
+    with mailbox_hook_scope(("mailbox index", Index), ("mailbox importer", importer)):
+        assert index.mode == "shadow" and importer.__name__ == "mailbox_importer_probe"
+
+
+@pytest.fixture(params=["mailbox index", "mailbox importer"])
+def owned_hook_target(request):
+    label = request.param
+    if label == "mailbox index":
+        root = importlib.import_module("tools.hierarchy_mailbox_index").MailboxIndex
+        argument = object()
+    else:
+        root = ModuleType
+        argument = "mailbox_importer_probe"
+
+    class Base(root):
+        pass
+
+    class AlternateBase(root):
+        pass
+
+    class Target(Base):
+        pass
+
+    class Alternate(Target):
+        pass
+
+    return label, Target, Target(argument), Alternate, AlternateBase
+
+
+def _install_with_set_name(target, name, value):
+    class Installer:
+        def __set_name__(self, owner, attribute):
+            setattr(target, name, value)
+
+    class Trigger:
+        install = Installer()
+
+
+@pytest.mark.parametrize("hook", ["__getattribute__", "__getattr__", "__init__", "__new__"])
+@pytest.mark.parametrize("write,erase,class_target", [
+    (setattr, delattr, False),
+    (setattr, delattr, True),
+    (object.__setattr__, object.__delattr__, False),
+    (type.__setattr__, type.__delattr__, True),
+    (_install_with_set_name, delattr, False),
+    (_install_with_set_name, delattr, True),
+], ids=["builtin-instance", "builtin-class", "object", "type", "set-name-instance", "set-name-class"])
+def test_runtime_scope_refuses_hook_setters_and_deleters(owned_hook_target, hook, write, erase, class_target):
+    label, cls, instance, alternate, alternate_base = owned_hook_target
+    target = cls if class_target else instance
+
+    def never_call(*args):
+        raise RuntimeError("protected hook was called by the observer")
+
+    expected = f"MB_MODE_HOOK: {label}.{hook}"
+    with pytest.raises(AssertionError) as refusal:
+        with mailbox_hook_scope((label, target)):
+            write(target, hook, never_call)
+    assert str(refusal.value) == expected
+    with pytest.raises(AssertionError) as refusal:
+        with mailbox_hook_scope((label, target)):
+            erase(target, hook)
+    assert str(refusal.value) == expected
+    with mailbox_hook_scope((label, target)):
+        pass
+    name, replacement = ("__bases__", (alternate_base,)) if class_target else ("__class__", alternate)
+    with pytest.raises(AssertionError) as refusal:
+        with mailbox_hook_scope((label, target)):
+            write(target, name, replacement)
+    assert str(refusal.value) == f"MB_MODE_HOOK: {label}.{name}"
+
+
+def test_runtime_scope_refuses_instance_class_and_class_bases(owned_hook_target):
+    label, cls, instance, alternate, alternate_base = owned_hook_target
+    with pytest.raises(AssertionError) as refusal:
+        with mailbox_hook_scope((label, instance)):
+            instance.__class__ = alternate
+    assert str(refusal.value) == f"MB_MODE_HOOK: {label}.__class__"
+    with pytest.raises(AssertionError) as refusal:
+        with mailbox_hook_scope((label, cls)):
+            cls.__bases__ = (alternate_base,)
+    assert str(refusal.value) == f"MB_MODE_HOOK: {label}.__bases__"
+
+
+def test_runtime_scope_checks_concurrent_scopes_when_the_test_body_raises():
+    barrier = Barrier(2, timeout=5)
+
+    def run(label):
+        importer = ModuleType("mailbox_importer_probe")
+        with pytest.raises(AssertionError) as refusal:
+            with mailbox_hook_scope((label, importer)):
+                barrier.wait()
+                importer.__getattr__ = lambda name: "installed"
+                raise ValueError("test body failed")
+        assert str(refusal.value) == f"MB_MODE_HOOK: {label}.__getattr__"
+        clean = ModuleType("mailbox_importer_retry")
+        with pytest.raises(ValueError, match="^test body failed$"):
+            with mailbox_hook_scope((label, clean)):
+                raise ValueError("test body failed")
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        tuple(workers.map(run, ("first importer", "second importer"), timeout=10))
+
+
+@pytest.fixture(scope="module")
+def module_fixture_hook():
+    class Index(importlib.import_module("tools.hierarchy_mailbox_index").MailboxIndex):
+        pass
+
+    clean = _capture_mailbox_hooks((("fixture index", Index),))
+    Index.__getattr__ = lambda self, name: "installed by module fixture"
+    return clean
+
+
+def test_runtime_scope_refuses_hook_installed_by_module_fixture(module_fixture_hook):
+    with pytest.raises(AssertionError, match=r"^MB_MODE_HOOK: fixture index\.__getattr__$"):
+        with _guard_mailbox_hook_baseline(module_fixture_hook):
+            pytest.fail("fixture hook was accepted at scope entry")
+
+
+def test_runtime_scope_refuses_standalone_reader_hook():
+    class Reader:
+        pass
+
+    standalone = ModuleType("hierarchy_jobs")
+    standalone._MailboxReader = Reader
+
+    def load(name):
+        return standalone if name == "hierarchy_jobs" else importlib.import_module(name)
+
+    clean = _capture_mailbox_hooks(_mailbox_hook_targets(load))
+    with pytest.raises(AssertionError, match=r"^MB_MODE_HOOK: hierarchy_jobs\._MailboxReader\.__getattr__$"):
+        with _guard_mailbox_hook_baseline(clean):
+            Reader.__getattr__ = lambda self, name: "installed on standalone reader"
+
+
+def test_runtime_scope_observes_identical_import_aliases_once():
+    class Reader:
+        pass
+
+    importer = ModuleType("tools.hierarchy_jobs")
+    importer._MailboxReader = Reader
+
+    def load(name):
+        if name in ("tools.hierarchy_jobs", "hierarchy_jobs"):
+            return importer
+        return importlib.import_module(name)
+
+    labels = [label for label, target in _mailbox_hook_targets(load)
+              if target is importer or target is Reader]
+    assert labels == ["tools.hierarchy_jobs", "tools.hierarchy_jobs._MailboxReader"]
 
 
 @pytest.mark.parametrize("hook", ["__getattribute__", "__getattr__"])

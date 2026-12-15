@@ -978,6 +978,12 @@ AST_DIGEST_PREFIX = "ast-sha256:"
 # Namespace rows store canonical AST fingerprints, not copies of another file's
 # source syntax. Other ban rows retain the existing source-syntax representation.
 BAN_REGISTRATIONS = {
+    ('tests/contract/test_mailbox_index_rollout.py', 'test_runtime_scope_refuses_instance_class_and_class_bases', 'namespace___class__', 'ast-sha256:62729c7fb8497e16fe4df80368e4f88db6cc38a3660e737cca099dd111db18e6', 0): 'Set the class of an owned mailbox probe to exercise runtime class replacement.',
+    ('tests/contract/test_mailbox_index_rollout.py', '_install_with_set_name.Installer.__set_name__', 'namespace_setattr', 'ast-sha256:1e67605710aded3ebfb1daa0579845414c0cb1e9a988a0e3af7944449dcbc6d7', 0): 'A descriptor installs the supplied test hook on an owned mailbox probe during class creation.',
+    ('tests/contract/test_mailbox_index_rollout.py', '<module>', 'namespace___setattr__', 'ast-sha256:79f681d3b05b12a58070248b25662c2285d694c96051bc6da7e2b233005999b2', 1): 'Install protected attributes on owned mailbox probes through the raw setter.',
+    ('tests/contract/test_mailbox_index_rollout.py', '<module>', 'namespace___setattr__', 'ast-sha256:79f681d3b05b12a58070248b25662c2285d694c96051bc6da7e2b233005999b2', 0): 'Install protected attributes on owned mailbox probes through the raw setter.',
+    ('tests/contract/test_mailbox_index_rollout.py', '<module>', 'namespace___delattr__', 'ast-sha256:79f681d3b05b12a58070248b25662c2285d694c96051bc6da7e2b233005999b2', 1): 'Remove installed hooks on owned mailbox probes to exercise runtime deletion.',
+    ('tests/contract/test_mailbox_index_rollout.py', '<module>', 'namespace___delattr__', 'ast-sha256:79f681d3b05b12a58070248b25662c2285d694c96051bc6da7e2b233005999b2', 0): 'Remove installed hooks on owned mailbox probes to exercise runtime deletion.',
     ('tests/support/hierarchy_foundation_acceptance.py', 'load_producers', 'namespace_sys_modules', 'ast-sha256:1818be3cc4f0e07825ac610c09d3b77e2c5f46c3c5866110aa52aadef8d84cb4', 0): 'Read-only producer cache lookup distinguishes an absent entry from a negative entry before consulting finders. Replay executes the pinned bytes in a private witness.',
     ('tests/helpers_pathlookup.py', '_ModuleSnapshot.__init__', 'namespace_vars', 'ast-sha256:2d9e05cb700ccabc6070835ca14fa0ec7233b76ff26e9e9961fc8af32ce492f5', 0):
         'Read only namespace copy retains every original binding of pathlookup, gitsafe and primitives before a test; values are held by reference for identity comparison and no module dictionary is changed.',
@@ -1848,7 +1854,7 @@ BAN_REGISTRATIONS = {
     ('tests/conftest.py', '_PatchGuard._callback_site', 'namespace___getattribute__', 'ast-sha256:88cfe19d49e4b5c80d7ce18b41d52eb09c6758213ee10ab1fd03a213dd503020', 0):
         'RF-11c round 35: authenticate bootstrap displacement and nested patch attribution.',
 }
-BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 3, 'namespace___delattr__': 2, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 13, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 13, 'namespace_sys_modules': 60, 'namespace_vars': 67}
+BAN_LIMITS = {'constructor': 0, 'constructor_reference': 15, 'declaration': 20, 'import': 3, 'module_write': 43, 'namespace___class__': 4, 'namespace___delattr__': 4, 'namespace___dict__': 27, 'namespace___getattribute__': 15, 'namespace___setattr__': 15, 'namespace_builtin_import': 14, 'namespace_delattr': 1, 'namespace_generated_builtin_import': 5, 'namespace_getattr': 123, 'namespace_globals': 6, 'namespace_importlib': 5, 'namespace_locals': 0, 'namespace_setattr': 14, 'namespace_sys_modules': 60, 'namespace_vars': 67}
 
 # Formal 0715 example disposition (dynamic examples intentionally unasserted):
 # security 1 / correctness 2: global/nonlocal import/from-import rebindings,
