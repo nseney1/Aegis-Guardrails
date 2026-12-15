@@ -23,6 +23,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.contract.test_mailbox_index_rollout import (
+    protect_mailbox_hook_runtime,
+    watch_mailbox_index_instance,
+)
 from tools import hierarchy_mailbox as hm
 
 
@@ -889,10 +893,27 @@ MODE_OPERATIONS = ["assignment", "setattr", "imported-setattr", "captured-setatt
 BACKING_OPERATIONS = ["slot-assignment", "slot-setattr", "slot-deletion", "slot-delattr", "slot-delete-reinit"]
 
 
+@pytest.fixture
+def watched_index(mailbox, mode):
+    with watch_mailbox_index_instance(index_module().MailboxIndex, mailbox, mode) as index:
+        yield index
+
+
+def test_runtime_scope_refuses_hook_installed_during_index_construction():
+    class Index(index_module().MailboxIndex):
+        def _clear(self):
+            super()._clear()
+            self.__getattr__ = lambda name: "installed during construction"
+
+    with pytest.raises(AssertionError, match=r"^MB_MODE_HOOK: mailbox index instance\.__getattr__$"):
+        with watch_mailbox_index_instance(Index, object(), "shadow"):
+            pytest.fail("constructor hook was accepted at scope entry")
+
+
 @pytest.mark.parametrize("mode", ["indexed", "shadow"])
 @pytest.mark.parametrize("operation", MODE_OPERATIONS)
-def test_mode_guard_refuses_existing_instance_changes(mailbox, mode, operation):
-    index = index_module().MailboxIndex(mailbox, mode=mode)
+def test_mode_guard_refuses_existing_instance_changes(mailbox, mode, operation, watched_index):
+    index = watched_index
     expected = index.messages()
     # Reinitialization must refuse before replacing the mailbox or clearing memo.
     entries = index._entries
@@ -908,9 +929,8 @@ def test_mode_guard_refuses_existing_instance_changes(mailbox, mode, operation):
 
 
 @pytest.mark.parametrize("mode", ["indexed", "shadow"])
-def test_mode_guard_concurrent_refusals_keep_dispatch(mailbox, mode):
-    module = index_module()
-    index = module.MailboxIndex(mailbox, mode=mode)
+def test_mode_guard_concurrent_refusals_keep_dispatch(mailbox, mode, watched_index):
+    index = watched_index
     expected = mailbox.messages()
 
     def attempt(operation):
@@ -956,8 +976,8 @@ def test_mode_guard_invalid_initialization_can_retry(mailbox):
 
 @pytest.mark.parametrize("mode", ["indexed", "shadow"])
 @pytest.mark.parametrize("operation", BACKING_OPERATIONS)
-def test_mode_backing_slot_refuses_mutation_and_reinitialization(mailbox, mode, operation):
-    index = index_module().MailboxIndex(mailbox, mode=mode)
+def test_mode_backing_slot_refuses_mutation_and_reinitialization(mailbox, mode, operation, watched_index):
+    index = watched_index
     expected = index.messages()
     entries = index._entries
     for _ in range(2):
