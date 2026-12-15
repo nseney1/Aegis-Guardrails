@@ -1,5 +1,5 @@
 """Mailbox adapter public entry point, legacy parity and refusal atomicity."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import io
 import hashlib
@@ -659,7 +659,8 @@ def test_profile_shape_refuses_before_ports(mailbox, capsys, monkeypatch):
     assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
 
 
-def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monkeypatch):
+@pytest.fixture
+def lane_acceptance(mailbox, capsys):
     manifest = json.loads((mailbox / "manifest.json").read_text(encoding="utf-8"))
     manifest["endpoints"]["a/lane/work"] = {"kind": "implementer"}
     (mailbox / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -685,6 +686,11 @@ def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monke
     acceptance = request(**{"message_id": "accepted", "from": "a/lane/work", "to": "a/orchestrator",
                             "session": "a/lane/work", "type": "ack", "acknowledgment": "accepted",
                             "in_reply_to": "dispatch", "readiness": readiness})
+    return path, acceptance
+
+
+def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monkeypatch, lane_acceptance):
+    path, acceptance = lane_acceptance
 
     def observe(*args, **kwargs):
         pytest.fail("CLI acceptance reached host observation")
@@ -695,6 +701,79 @@ def test_writing_lane_acceptance_refuses_host_unavailable(mailbox, capsys, monke
     code, result = invoke(mailbox, capsys, "send", "--request", str(path))
     assert code == 1 and result["reason"] == "host_unavailable" and result["next_action"]
     assert "SECRET" not in json.dumps(result) and snapshot(mailbox) == before
+
+
+def test_writing_lane_acceptance_checks_expiry_around_git(mailbox, capsys, monkeypatch, lane_acceptance):
+    if not host_ports.descriptor_supported():
+        pytest.skip("descriptor-relative no-follow observation required")
+    path, acceptance = lane_acceptance
+    readiness = acceptance["readiness"]
+    expiry = NOW + timedelta(seconds=1)
+    readiness["lease_expires_at"] = expiry.isoformat().replace("+00:00", "Z")
+    path.write_text(json.dumps(acceptance), encoding="utf-8")
+    before = snapshot(mailbox)
+    clock = SimpleNamespace(now=NOW)
+    ancestry_exit = 1
+    expire_during_git = False
+    calls = []
+    revision = "b" * 40
+    ancestry = ("merge-base", "--is-ancestor", readiness["base_revision"], revision)
+    observations = {("rev-parse", "HEAD"): revision.encode("ascii") + b"\n",
+                    ("rev-parse", "--show-toplevel"): os.fsencode(readiness["worktree"]) + b"\n",
+                    ("branch", "--show-current"): b"lane\n"}
+
+    def run_observation(arguments, cwd, timeout, limit, *, invocation_root):
+        calls.append(arguments)
+        if arguments == ancestry:
+            if expire_during_git:
+                clock.now = expiry
+            return ancestry_exit, b""
+        return 0, observations[arguments]
+
+    options = team_mail.options
+    port = host_ports.HostPorts(invocation_root=mailbox.parent)
+
+    def with_host(args):
+        return {**options(args), "hosts": {"primary": port}}
+
+    monkeypatch.setattr(team_mail, "options", with_host)
+    monkeypatch.setattr(team_mail, "now_utc", lambda: clock.now)
+    monkeypatch.setattr(host_ports, "run_observation", run_observation)
+
+    def assert_refusal(reason, advice):
+        code, result = invoke(mailbox, capsys, "send", "--request", str(path))
+        assert code == 1
+        assert result == {"code": 1, "status": "refused", "reason": reason, "next_action": advice}
+        assert snapshot(mailbox) == before
+
+    invalid_record_advice = "Reconcile the input and stored history against the mailbox schema."
+    assert_refusal("host_unavailable", "Provide a qualified host observation port, then retry.")
+    assert calls[-1] == ancestry
+
+    calls.clear()
+    ancestry_exit = 0
+    expire_during_git = True
+    assert_refusal("invalid_record", invalid_record_advice)
+    assert ancestry in calls and calls[-1] == ("rev-parse", "HEAD")
+
+    calls.clear()
+    ancestry_exit = 1
+    expire_during_git = False
+    assert_refusal("invalid_record", invalid_record_advice)
+    assert calls == []
+
+    ancestry_exit = 0
+    readiness["lease_expires_at"] = (expiry + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    path.write_text(json.dumps(acceptance), encoding="utf-8")
+    code, sent = invoke(mailbox, capsys, "send", "--request", str(path))
+    assert code == 0 and sent["message"]["verification"]["git_identity"] == "observed"
+    assert ancestry in calls
+
+    clock.now = expiry + timedelta(seconds=2)
+    calls.clear()
+    code, page = invoke(mailbox, capsys, "read", "--endpoint", "a/orchestrator")
+    assert code == 0 and [row["message"]["message_id"] for row in page["messages"]] == ["accepted"]
+    assert calls == []
 
 
 def legacy_outcome(function, capsys, argv):
