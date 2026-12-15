@@ -204,8 +204,6 @@ class ManagerStore:
             return [(path, info[:2]) for path, info in zip(paths, observations)]
 
         def missing(parent, part, observations):
-            if not create:
-                raise ConfinedFileError("missing")
             self._anchor_check(chain_for(observations))
             try:
                 os.mkdir(part, mode=0o700, dir_fd=parent)
@@ -228,7 +226,7 @@ class ManagerStore:
         except ConfinedFileError as exc:
             if exc.directory_anchor is not held:
                 raise
-            if exc.reason == "missing" and not create and exc.directory_stage in ("open", "create"):
+            if not create and exc.directory_stage == "open" and exc.reason == "missing":
                 yield None
                 return
             if exc.os_error is not None and exc.directory_stage not in ("open", "verify"):
