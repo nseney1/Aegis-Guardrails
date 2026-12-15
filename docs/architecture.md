@@ -87,10 +87,17 @@ map and retention details are in [how Aegis works](how-it-works.md) and
 For an outcome report to use a local test witness, a passing
 `aegis check --record --tests` row must cover the exact Git tree. A report without
 that witness is an unwitnessed claim and earns no rule credit. A `--record` check
-without tests is not a test witness. Rules eligible for report credit come from
-the session's scans and matching diff, not an agent-supplied list of rule IDs.
-Confirmation from the landing commit's CI is a further step; local success alone
-does not establish it. Reviewed adjudications are a separate evidence path.
+without tests is not a test witness. The server joins the served scan projection
+to the checked diff and rule revision. A qualifying repository scan returns an
+opt-in `aegis/scanRef` in response metadata. The report takes that value as
+`scan_ref` or resolves an unambiguous session projection implicitly. Confirmation
+requires landing and the configured CI evidence. See [repository scan receipts](rule-exposure.md#repository-scans).
+
+The [registered manager surface](manager-workspaces.md#separate-manager-registration)
+binds an action and enrolled subject to `decision_ref`. Compact serving changes
+the response form while preserving the full rule decision in the audit. The
+report acknowledgement is a zero-credit claim. Reviewed manager adjudication is
+a separate evidence path. See [manager decisions](rule-exposure.md#manager-decisions).
 
 ### Tree-bound Teams qualification
 
@@ -155,6 +162,13 @@ capability checks, and GitStore still requires descriptor procfs and native Git.
 
 The `CORE_LAYERS` table in `tests/contract/test_import_boundary.py` puts `team_git`, `team_gitops`, `team_qualify`, `team_jobs_recipes` and the message codec in layer 0. It puts `team_mailbox`, `team_session_wake` and `model_select` in layer 1, and `team_queue`, `team_publish`, `proposals`, `rule_lint` and `merge_queue` in layer 2. It also puts `team_native_wire`, `team_workspace_store` and `team_workspace_display` in layer 0, and `team_mailbox_doctor`, `team_board`, `team_session_census`, `team_session_custody`, `team_session_stop` and `model_served` in layer 1.
 
+### Committed review and job source
+
+| Operation | Code owner and availability | Contract |
+|---|---|---|
+| Prepare, verify or remove a committed review copy | [`team_review_copy`](../aegis_core/team_review_copy.py) is a library with descriptor support requirements. Preparation takes owner-supplied Git ports and a private preparation directory. The source-checkout [`hierarchy_review.py`](../tools/hierarchy_review.py) owns its separate `prepare`, `verify` and `remove` commands. | The copy uses two exact commits. Symlinks become plain files holding their targets, and submodules are listed without traversal. Verify with the independently retained `manifest_sha256` from preparation. Library removal requires the private preparation record. |
+| Witness job source or export a commit | [`team_jobs_source.JobSource`](../aegis_core/team_jobs_source.py) uses owner-supplied Git policy and checks descriptor support for worktree witnesses and exports. The pinned [manager runtime](manager-runtime.md) uses its export. The source-checkout [`hierarchy_jobs.py`](../tools/hierarchy_jobs.py) owns the job commands and their source operations. | The witness can record dirty content. The export verifies the pinned commit and tree, reads local Git objects without fetching or following replacements, and validates exported symlinks for confinement. A recipe path outside the commit is a typed refusal. |
+
 ### Where to read next
 
 - [Agent teams](teams.md#on-this-branch) indexes lanes, the queue and the other surfaces.
@@ -164,14 +178,14 @@ The `CORE_LAYERS` table in `tests/contract/test_import_boundary.py` puts `team_g
 - [Mailbox index](hierarchy-mailbox-index.md) covers the source-checkout index. The product mailbox is `aegis_core.team_mailbox`. Its `initialize` validates a manifest before `initialize_store`. `Mailbox` does not import `tools` or launch a process. `aegis team mail` provides send, read and doctor commands, and `aegis team board` provides board configuration, reads and inspection. See [mail and board](teams.md#mail-and-board) for platform requirements and refusal codes. A record read or digest in `aegis_core.team_mailbox_records` returns the received message ids a read receipt uses, and the library writes no receipt. A pinned refusal keeps `E_AUTH`, `E_REF` or `E_LIMIT`.
 - Normal mailbox reads and indexing skip recognized staging entries in the directories they scan. The classifier accepts `.pending-` followed by 32 lowercase hex digits. It also recognizes `.pending-stub` in message folders, `.pending-grants` in the sibling `mailbox-records` directory and `.pending-root-id` at the mailbox root. When an inspection completes, the mailbox doctor reports `MD_PENDING` for each tracked path under the mailbox root with a name that starts with `.pending-`.
 - `aegis_core.team_session_wake` handles bound wakes and `aegis_core.team_jobs_recipes` validates recipes and packets. The source-checkout hierarchy runner still uses the legacy wake and job paths.
-- `aegis_core.team_native_wire.ProtocolClient` is the product-core Codex stdio client. It launches no process. The caller owns and reaps the process and transfers both pipe streams to the client, which closes them on `close()` or a terminal protocol error; cancel through `client.close()` and never close or reuse the streams directly. A completed frame authenticates neither a host principal nor a role. Non-POSIX hosts refuse `UNSUPPORTED_HOST` before any stream use.
+- `aegis_core.team_native_wire.ProtocolClient` is the product-core Codex stdio client. The caller supplies the process and transfers both pipe streams to the client, which closes them on `close()` or a terminal protocol error. Treat those streams as client-owned after transfer. The [ownership contract](hierarchy-host-authority.md#public-source-interface) covers transport cancellation, process reaping and quiescence. A completed frame authenticates neither a host principal nor a role. Non-POSIX hosts refuse `UNSUPPORTED_HOST` before any stream use.
 - `aegis_core.team_native_session.HostSession` is a process-local live host session. `AppserverIO` is that binding's `ProtocolClient`. Neither launches a process.
 - `aegis_core.team_source.SourceViews` serves pinned object pages from an owner-selected absolute root. Refusals are fixed envelopes. Grep output over 4194304 bytes is refused instead of a partial prefix.
 - `aegis_core.team_lifecycle.reduce_event` checks policy, state, the envelope and the time string once at the public boundary, then reduces a copy of the state.
 - `aegis_core.team_workspace_store` is the product-core workspace ledger, with display in `aegis_core.team_workspace_display`. It refuses `unsupported_platform` unless `team_mailbox_store.descriptor_supported` is true. Schema, sequence and time are checked before a transition is applied. A refusal does not apply it. The source-checkout controller remains `tools/hierarchy_workspace.py`.
 - `aegis_core.team_session_stop` signals a process only after `team_session_census` and `team_session_custody` prove it belongs to the recorded session. Unproven argv boundaries do not signal. The source-checkout command remains `tools/hierarchy_launcher.py`.
 - `aegis_core.model_served.observe_served` appends the host, model, level and family that served an existing decision, with a fallback reason when any of those four fields differ from the choice. It adds no CLI. The contract is [model selection](model-selection.md).
-- The job runner calls `check_settlement_processes` on settlement and recovery before it treats a stopped job as finished, and refuses while the recorded process group still has members. The small-change dispatcher calls `check_stopped` before it accepts a completed retained job.
+- The job runner calls `check_settlement_processes` during settlement and recovery and refuses while the recorded process group has members. The small-change dispatcher calls `check_stopped` before it accepts a completed retained job. The [resource recovery guide](hierarchy-recovery.md) describes which states block settlement, which require more evidence, and when the existing result can be settled without rerunning the job.
 - [Delivery over MCP](how-it-works.md#delivery-over-mcp) names `aegis msg` and the message tools. The codec module defers Windows support. The command refuses unless directory descriptors support `open`, `mkdir`, `stat`, `link` and `unlink`, `stat` supports `follow_symlinks`, and `O_DIRECTORY`, `O_NOFOLLOW` and `geteuid` exist.
 - [Proposals and rule lint](how-it-works.md#proposals-and-rule-lint): `aegis rule lint` reports and exits 0. Proposal merge can record source `mine` and does not install a rule.
 - [Absorption](teams-absorption.md) describes the template boundary. `tools/hierarchy_templates/` is outside the wheel. `aegis_core/team_templates/` packages `job-recipes.json` and `role-registry.json`, and `team_roles.registry` reads the role registry.
