@@ -6,15 +6,18 @@ directory that changes between the observation and its use is a typed refusal.
 Nothing is fabricated. This module does not import tools or subprocess; git
 runs only through gitsafe custody.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import contextvars
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
+import time
 
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, pathlookup, pathlookup_fence, team_git
+from aegis_core.git_path_codec import path_text
 from aegis_core.primitives import real_key
 from aegis_core.team_mailbox_primitives import (
     GIT_ID, MAX_BYTES, MAX_STATUS_EVIDENCE_BYTES, MailboxRefusal, require, safe_path, status_entries,
@@ -33,6 +36,8 @@ _HEAD = ("rev-parse", "HEAD")
 _TOPLEVEL = ("rev-parse", "--show-toplevel")
 _BRANCH = ("branch", "--show-current")
 _FD_CWD = "/proc/self/fd/"
+_STATUS_CONFIG_BYTES = 65536
+_STATUS_CONFIG_NAME = re.compile(rb"[a-z][a-z0-9-]*\Z", re.IGNORECASE)
 # The captured identity chain for one held observation. Reset with the observation.
 _ENCLOSING_ROOT = contextvars.ContextVar("aegis_mailbox_enclosing_root", default=None)
 _CAPTURED = contextvars.ContextVar("aegis_mailbox_captured_chain", default=None)
@@ -578,7 +583,7 @@ def _fenced_environment(cwd, invocation_root):
     # A closed fence from discovery carries the volume spelling and stays in the fence set.
     fence = str(pathlookup.git_fence(observed))
     _reestablish(proof, cwd)
-    _ENCLOSING_ROOT.set(proof)
+    _ENCLOSING_ROOT.set((proof, (proof[0], *roots)))
     _reestablish(proof, cwd)
     return gitsafe_policy.request_environment(
         source, profile="strict/effect", root=proof[0], roots=(fence, *roots), error=gitsafe.GitError)
@@ -587,7 +592,7 @@ def _fenced_environment(cwd, invocation_root):
 def _git_program(cwd, invocation_root):
     """The one Git program gitsafe resolves outside the invocation workspace and the worktree."""
     environ = _fenced_environment(cwd, invocation_root)
-    proof = _ENCLOSING_ROOT.get()
+    proof, _ = _ENCLOSING_ROOT.get() or (None, ())
     if proof is None:
         raise MailboxRefusal("host_unavailable")
     _reestablish(proof, cwd)
@@ -612,10 +617,246 @@ def _observation_env(program):
     return env
 
 
-def _status_arguments(cwd, arguments):
-    """Apply gitsafe's filter refusal before either status form, including submodules."""
+def _status_fd_path(fd):
+    return Path("/proc", str(os.getpid()), "fd", str(fd))
+
+
+def _own_status_fd(stack, fd):
     try:
-        overrides = gitsafe.filter_overrides(cwd)
+        stack.callback(_close, fd)
+    except BaseException:
+        _close(fd)
+        raise
+    return fd
+
+
+def _status_leaf(stack, parent, name):
+    try:
+        fd = _own_status_fd(stack, pathlookup_fence.open_leaf(parent, name))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise MailboxRefusal("host_unavailable")
+    return fd
+
+
+def _status_record(parent, name, limit):
+    with ExitStack() as stack:
+        fd = _status_leaf(stack, parent, name)
+        if fd is None:
+            return None
+        before = os.fstat(fd)
+        if before.st_size > limit:
+            raise MailboxRefusal("host_unavailable")
+        raw = os.pread(fd, before.st_size + 1, 0)
+        after = os.fstat(fd)
+        if len(raw) != before.st_size or (before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_mtime_ns, after.st_ctime_ns):
+            raise MailboxRefusal("host_unavailable")
+        return raw
+
+
+def _status_directory(stack, parent, name):
+    return _own_status_fd(stack, pathlookup_fence.open_directory(parent, name))
+
+
+def _status_pointer(stack, parent, raw, *, gitfile=False):
+    pointer = Path(path_text(raw, gitfile=gitfile, record=True))
+    parts = pointer.parts
+    if len(parts) > 128 or pointer.anchor not in ("", "/"):
+        raise MailboxRefusal("host_unavailable")
+    fd = parent
+    if pointer.is_absolute():
+        fd = _status_directory(stack, None, "/")
+        parts = parts[1:]
+    for part in parts:
+        fd = _status_directory(stack, fd, part)
+    return fd
+
+
+def _status_git_dirs(stack, checkout):
+    marker = os.stat(".git", dir_fd=checkout, follow_symlinks=False)
+    if stat.S_ISDIR(marker.st_mode):
+        admin = _status_directory(stack, checkout, ".git")
+    else:
+        pointer = _status_record(checkout, ".git", 4096)
+        if pointer is None:
+            raise MailboxRefusal("host_unavailable")
+        admin = _status_pointer(stack, checkout, pointer, gitfile=True)
+    pointer = _status_record(admin, "commondir", 4096)
+    common = admin if pointer is None else _status_pointer(stack, admin, pointer)
+    return admin, common
+
+
+def _status_common_links(stack, common, snapshot):
+    """Give Git its existing data stores through held descriptors."""
+    for name in ("objects", "refs", "info", "logs", "reftable"):
+        try:
+            fd = _status_directory(stack, common, name)
+        except FileNotFoundError:
+            continue
+        os.symlink(_status_fd_path(fd), name, target_is_directory=True, dir_fd=snapshot)
+    for name in ("packed-refs", "shallow"):
+        fd = _status_leaf(stack, common, name)
+        if fd is not None:
+            os.symlink(_status_fd_path(fd), name, dir_fd=snapshot)
+
+
+def _status_config_rows(raw, *, scoped):
+    if type(raw) is not bytes or len(raw) > _STATUS_CONFIG_BYTES or (raw and not raw.endswith(b"\0")):
+        raise MailboxRefusal("host_unavailable")
+    fields = raw[:-1].split(b"\0") if raw else []
+    if scoped and len(fields) % 2:
+        raise MailboxRefusal("host_unavailable")
+    records = zip(fields[::2], fields[1::2]) if scoped else ((b"local", field) for field in fields)
+    for scope, record in records:
+        key, separator, value = record.partition(b"\n")
+        if scope in (b"system", b"global") and key.startswith((b"include.", b"includeif.")):
+            continue  # Git has already expanded these owner directives.
+        if (not key or len(key) > 256 or key.startswith((b"include.", b"includeif."))
+                or scope not in (b"system", b"global", b"local", b"worktree", b"command")):
+            raise MailboxRefusal("host_unavailable")
+        yield scope, key, value if separator else None
+
+
+def _status_config_file(rows):
+    """Render the bounded Git records without interpolating executable syntax."""
+    def quoted(value, *, subsection=False):
+        escaped = value.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+        if not subsection:
+            escaped = escaped.replace(b"\n", b"\\n").replace(b"\t", b"\\t").replace(b"\b", b"\\b")
+        return b'"' + escaped + b'"'
+
+    raw = bytearray()
+    for key, value in rows:
+        section, _, name = key.partition(b".")
+        subsection, dot, option = name.rpartition(b".")
+        if not _STATUS_CONFIG_NAME.fullmatch(section) or not _STATUS_CONFIG_NAME.fullmatch(option):
+            raise MailboxRefusal("host_unavailable")
+        if b"\r" in subsection:
+            raise MailboxRefusal("host_unavailable")
+        header = section + (b" " + quoted(subsection, subsection=True) if dot else b"")
+        line = b"[" + header + b"]\n\t" + option
+        if value is not None:
+            line += b" = " + quoted(value)
+        if len(raw) + len(line) + 1 > _STATUS_CONFIG_BYTES:
+            raise MailboxRefusal("host_unavailable")
+        raw.extend(line + b"\n")
+    return bytes(raw)
+
+
+def _status_config_query(options, cwd, deadline, arguments, *, stdin=None):
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise MailboxRefusal("host_unavailable")
+    with gitsafe.custody(**dict(options, stdout_limit=_STATUS_CONFIG_BYTES, stderr_limit=_STATUS_CONFIG_BYTES)):
+        result = gitsafe.run(arguments, cwd, timeout=timeout, stdin=stdin)
+    if result.returncode != 0:
+        raise MailboxRefusal("host_unavailable")
+    return result.stdout
+
+
+def _status_local_config(options, cwd, deadline, admin, common):
+    def config(parent, name):
+        raw = _status_record(parent, name, _STATUS_CONFIG_BYTES)
+        if raw is None:
+            return ()
+        if b"\0" in raw:
+            raise MailboxRefusal("host_unavailable")
+        result = _status_config_query(options, cwd, deadline,
+            ("config", "--no-includes", "--file", "-", "--null", "--list"), stdin=raw)
+        return tuple((key, value) for _, key, value in _status_config_rows(result, scoped=False))
+
+    local = config(common, "config")
+    modes = {b"true": True, b"yes": True, b"on": True, b"1": True, None: True,
+             b"false": False, b"no": False, b"off": False, b"0": False, b"": False}
+    mode = dict(local).get(b"extensions.worktreeconfig", b"false")
+    mode = mode.lower() if mode is not None else None
+    if mode not in modes:
+        raise MailboxRefusal("host_unavailable")
+    if modes[mode]:
+        local += (*config(admin, "config.worktree"), (b"extensions.worktreeconfig", b"false"))
+    return _status_config_file(local)
+
+
+def _status_snapshot_supported():
+    return (descriptor_supported() and hasattr(os, "pread") and hasattr(os, "memfd_create")
+            and hasattr(os, "MFD_CLOEXEC") and hasattr(os, "MFD_ALLOW_SEALING"))
+
+
+def _sealed_status_config(stack, raw):
+    try:
+        import fcntl
+
+        add_seals = fcntl.F_ADD_SEALS
+        seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+    except (ImportError, AttributeError):
+        raise MailboxRefusal("host_unavailable") from None
+
+    fd = _own_status_fd(stack, os.memfd_create("aegis-mailbox-config", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING))
+    if os.write(fd, raw) != len(raw):
+        raise MailboxRefusal("host_unavailable")
+    fcntl.fcntl(fd, add_seals, seals)
+    return _status_fd_path(fd)
+
+
+@contextmanager
+def _status_snapshot(options, cwd, deadline, roots):
+    """Bind configuration inputs before status can read working-tree content."""
+    checkout = _descriptor_cwd(cwd)
+    if checkout is None or not _status_snapshot_supported():
+        raise MailboxRefusal("host_unavailable")
+    with ExitStack() as stack:
+        admin, common = _status_git_dirs(stack, checkout)
+        candidate = options["scratch"]
+        protected = [stack.enter_context(_held(Path(root)))[1:] for root in roots]
+        opened = _walk_record(candidate.anchor, candidate.parts[1:])
+        if opened is None:
+            raise MailboxRefusal("host_unavailable")
+        scratch, ancestry = opened
+        _own_status_fd(stack, scratch)
+        if any(identity in ancestry for identity in protected):
+            raise MailboxRefusal("host_unavailable")
+        info = os.fstat(scratch)
+        if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise MailboxRefusal("host_unavailable")
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=_status_fd_path(scratch))))
+        snapshot = _status_directory(stack, scratch, directory.name)
+        view = _status_fd_path(snapshot)
+        _status_common_links(stack, common, snapshot)
+        env = dict(options["env"], GIT_DIR=str(_status_fd_path(admin)), GIT_COMMON_DIR=str(view),
+                   GIT_WORK_TREE=str(_status_fd_path(checkout)))
+        projected = dict(options, env=env, scratch=view)
+        private_home = dict(HOME=str(view), XDG_CONFIG_HOME=str(view))
+        no_owner = dict(projected, env=dict(env, **private_home, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull))
+        local = _status_local_config(no_owner, cwd, deadline, admin, common)
+        os.symlink(_sealed_status_config(stack, local), "config", dir_fd=snapshot)
+        raw = _status_config_query(projected, cwd, deadline,
+            ("config", "--includes", "--show-scope", "--null", "--list"))
+        owner = [(key, value) for scope, key, value in _status_config_rows(raw, scoped=True)
+                 if scope in (b"system", b"global")]
+        owner.append((b"aegis.mailboxsnapshot", b"true"))
+        os.symlink(_sealed_status_config(stack, _status_config_file(owner)), ".gitconfig", dir_fd=snapshot)
+        owner_file = view / ".gitconfig"
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(owner_file))
+        for home in ({}, private_home):
+            effective = dict(projected, env=dict(env, **home))
+            fields = _status_config_query(effective, cwd, deadline,
+                ("config", "--no-includes", "--show-origin", "--show-scope", "--null", "--list")).split(b"\0")
+            origins = {origin for scope, origin in zip(fields[::3], fields[1::3]) if scope in (b"global", b"system")}
+            if origins == {b"file:" + os.fsencode(owner_file)}:
+                yield effective
+                return
+        raise MailboxRefusal("host_unavailable")
+
+
+def _status_arguments(cwd, arguments, deadline):
+    """Apply gitsafe's filter refusal before either status form, including submodules."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise MailboxRefusal("host_unavailable")
+    try:
+        overrides = gitsafe.filter_overrides(cwd, timeout=min(remaining, gitsafe.GIT_TIMEOUT_SECONDS))
     except gitsafe.GitError:
         raise MailboxRefusal("host_unavailable") from None
     if overrides is None or type(overrides) is not tuple or len(overrides) > 512:
@@ -640,19 +881,24 @@ def run_observation(arguments, cwd, timeout, limit, *, invocation_root=None):
         try:
             program = _git_program(cwd, invocation_root)
             env = _observation_env(program)
-            scratch = Path(tempfile.gettempdir())
-            proof = _ENCLOSING_ROOT.get()
+            proof, roots = _ENCLOSING_ROOT.get() or (None, ())
             options = {
-                "scratch": scratch, "stdout_limit": _CUSTODY_CAPTURE_MAX, "stderr_limit": _CUSTODY_CAPTURE_MAX,
-                "replace_env": True, "program": program, "env": env,
+                "scratch": Path(tempfile.gettempdir()), "stdout_limit": _CUSTODY_CAPTURE_MAX,
+                "stderr_limit": _CUSTODY_CAPTURE_MAX, "replace_env": True, "program": program, "env": env,
             }
             if proof is not None:
                 options["worktree_root"] = proof[0]
-            with gitsafe.custody(**options):
+            status = arguments[0] == "status"
+            deadline = time.monotonic() + timeout
+            scope = _status_snapshot(options, cwd, deadline, roots) if status else nullcontext(options)
+            with scope as effective, gitsafe.custody(**effective):
                 if proof is not None:
                     _reestablish(proof, cwd)
-                if arguments[0] == "status":
-                    arguments = _status_arguments(cwd, arguments)
+                if status:
+                    arguments = _status_arguments(cwd, arguments, deadline)
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise MailboxRefusal("host_unavailable")
                 if proof is not None:
                     _reestablish(proof, cwd)
                 completed = gitsafe.run(team_git.object_read_argv(*arguments), cwd, timeout=timeout)

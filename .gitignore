@@ -1,19 +1,20 @@
-# User-local configuration (copy from soma.conf.example)
-soma.conf
+# User-local configuration
 aegis.conf
+[s]oma.conf
 
 # Generated hook configs (produced by install.sh)
 hooks.json
 
-# MCP server config (machine-specific paths, produced by soma init / install.sh)
+# MCP server config (machine-specific paths)
 .mcp.json
 
 docs/snapshots/
 
-# Legacy governance dir (pre-rename)
-governance/*.lock
-governance/*.log
-governance/mulch_queue.jsonl
+# Private state left by older releases
+/.[s]oma/
+/governance/*.lock
+/governance/*.log
+/governance/[m]ulch_queue.jsonl
 
 # Raw session logs & postmortem data (masked exports live in docs/, not here)
 agent-session-postmortem/
@@ -50,23 +51,7 @@ Thumbs.db
 coverage_baseline.txt
 docs/postmortem-work-sessions.md
 
-# Cell fitness tracking (private telemetry)
-.soma/cells/fitness.jsonl
-.soma/cells/.archive/
-.soma/credentials.conf
-.soma/backup/
-.soma/enforcement/
-.soma/governance/
-.soma/metrics/
-.soma/keys/
-.soma/locks/
-.soma/human_insights.jsonl
-.soma/evidence/.signals.lock
-.soma/evidence/.evidence.lock
-.soma/evidence/.cycle_counter
-.soma/evidence/signals.jsonl
-.soma/evidence/fitness.jsonl
-.soma/evidence/sessions_processed.jsonl
+# Private Aegis workspace state
 .aegis/rules/fitness.jsonl
 .aegis/rules/archived/
 .aegis/credentials.conf
