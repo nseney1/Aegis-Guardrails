@@ -79,7 +79,7 @@ LIFETIME_PHASES = {
     "manager": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close",
                 "open_close", "stat_close", "open_close_errno", "stat_close_errno", "reopen"),
     "codec": ("open_root", "open", "walk_close", "close", "stat", "body",
-              "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify"),
+              "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify", "ancestor_stat"),
     "clock": ("open_root", "open", "walk_close", "close", "stat", "body",
               "open_close", "stat_close", "open_close_errno", "stat_close_errno"),
     "memo": ("open_root", "open", "walk_close", "close", "stat", "body",
@@ -148,6 +148,8 @@ class LifetimeFault(ModuleOS):
         target = self.file if self.caller in ("clock", "memo", "config") else self.root
         if self.caller == "confined":
             target = self.root / "made"
+        if self.phase == "ancestor_stat" and not self.matches(fd, self.root):
+            self.fail()
         if not self.fired and self.phase in ("stat", "stat_close") and self.matches(fd, target):
             self.fail()
         return os.fstat(fd)
@@ -192,10 +194,8 @@ class LifetimeFault(ModuleOS):
         return os.lstat(path, *args, **kwargs)
 
     def directory(self, opener, root, **kwargs):
-        return self.delegate(self.open, root, policy=kwargs.get("policy"),
-                             on_missing=kwargs.get("on_missing"), retain_ancestors=kwargs.get("retain_ancestors", False),
-                             close_fd=self.close, stat_fd=self.fstat, stat_entry=self.stat,
-                             cleanup_fd=kwargs.get("cleanup_fd"))
+        kwargs.update(close_fd=self.close, stat_fd=self.fstat, stat_entry=self.stat)
+        return self.delegate(self.open, root, **kwargs)
 
 
 class ManagerParentCloseFault(LifetimeFault):
@@ -520,6 +520,7 @@ LIFETIME_CASES = (
     ("confined", "stat_close_errno", CONFINED_REFUSALS),
     ("manager", "reopen", OS_FAULTS),
     ("codec", "verify", CODEC_REFUSALS),
+    ("codec", "ancestor_stat", lifetime_uniform(LIFETIME_OK)),
     ("decisions", "verify", DECISIONS_REFUSALS),
     ("memo", "recheck", MEMO_REFUSALS),
 )
@@ -617,7 +618,10 @@ def test_directory_lifetime_matches_tip(tmp_path, monkeypatch, caller, phase, in
         monkeypatch.setattr("aegis_core.storage_confined.os", fault)
     try:
         assert lifetime_surface(fault, modules) == expected
-        assert fault.fired
+        if phase == "ancestor_stat":
+            assert not fault.fired
+        else:
+            assert fault.fired
         if phase in ("open_close", "stat_close", "open_close_errno", "stat_close_errno"):
             assert fault.cleanup_fired
         lifetime_assert_closed(fault)
@@ -869,6 +873,69 @@ def test_directory_walk_unsupported_refuses_before_open(tmp_path, monkeypatch):
     with pytest.raises(storage_confined.ConfinedFileError) as refused:
         storage_confined.open_directory(opened, tmp_path)
     assert refused.value.reason == "unsupported"
+
+
+def test_leaf_only_refuses_without_anchored_stat(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened without anchored stat")
+
+    install_confined_os(monkeypatch, present=("open", "stat"), follow=False, open_impl=opened)
+    with pytest.raises(storage_confined.ConfinedFileError) as refused:
+        storage_confined.open_directory(opened, tmp_path, leaf_only=True)
+    assert refused.value.code == "CONFINED_UNSUPPORTED"
+    assert refused.value.directory_stage == "prepare"
+
+
+def test_leaf_only_rejects_ancestry_consumers_before_open(tmp_path):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("incompatible observation mode reached I/O or creation")
+
+    for options in ({"retain_ancestors": True}, {"on_missing": unexpected}):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(unexpected, root, leaf_only=True, **options)
+        assert refused.value.code == "CONFINED_INVALID_MODE"
+
+
+def test_leaf_only_checks_named_identity_and_closes_on_replacement(tmp_path):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+    target, moved = root / "bound", root / "moved"
+    target.mkdir(mode=0o700)
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+
+    def replace_leaf(name, *, dir_fd, follow_symlinks):
+        assert name == target.name
+        assert follow_symlinks is False
+        parent = os.fstat(dir_fd)
+        assert (parent.st_dev, parent.st_ino) == (root.stat().st_dev, root.stat().st_ino)
+        target.rename(moved)
+        target.mkdir(mode=0o700)
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+    with pytest.raises(storage_confined.ConfinedFileError) as refused:
+        storage_confined.open_directory(opened, target, leaf_only=True, close_fd=closed, stat_entry=replace_leaf)
+    assert refused.value.code == "CONFINED_UNSAFE"
+    assert refused.value.directory_stage == "verify"
+    assert not live
+
+    for leaf in (target, Path(root.anchor)):
+        info = leaf.stat()
+        with storage_confined.open_directory(opened, leaf, leaf_only=True, close_fd=closed) as held:
+            assert held.observations == ((info.st_dev, info.st_ino, info.st_uid, info.st_mode),)
+            assert live == {held.fd}
+            if leaf == target:
+                with pytest.raises(storage_confined.ConfinedFileError) as unavailable:
+                    held.check()
+                assert unavailable.value.code == "CONFINED_INVALID_DATA"
+        assert not live
 
 
 _WALK_PRESENT = ("open", "mkdir", "link", "rename", "unlink", "stat")
@@ -1252,19 +1319,79 @@ def test_manager_read_of_missing_store_without_dir_fd_mkdir_stays_empty(tmp_path
     assert not missing.exists() and mkdir_calls == [] and not live
 
 
-def test_manager_missing_read_stays_empty_and_append_creates_with_dir_fd_mkdir(tmp_path):
-    """With descriptor-relative mkdir, a missing read stays empty and append creates."""
-    from aegis_core.manager_store import ManagerStore
+def test_manager_missing_read_stays_empty_and_append_creates_with_dir_fd_mkdir(tmp_path, monkeypatch):
+    """Only the read's own missing open is empty; append can create after refusal."""
+    from aegis_core import manager_store, storage_confined
+    from aegis_core.manager_policy import ManagerError
     root = make_store(tmp_path)
-    store_dir = root / "audit"
-    store = ManagerStore(store_dir)
+    parent = root / "parent"
+    parent.mkdir()
+    store_dir = parent / "audit"
+    store = manager_store.ManagerStore(store_dir)
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+    directory_io = ModuleOS(open=opened, close=closed)
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     for _ in range(2):
         assert store.read() == []
-        assert not store_dir.exists()
+        assert not store_dir.exists() and not live
+
+    def refuse_open(name, flags, **kwargs):
+        if name == store_dir.name and kwargs["dir_fd"] is not None:
+            raise refusal
+        return opened(name, flags, **kwargs)
+
+    with storage_confined.open_directory(os.open, root) as foreign_anchor:
+        foreign = storage_confined.ConfinedFileError("missing")
+        foreign.directory_stage = "open"
+        foreign.directory_anchor = foreign_anchor
+        creation = storage_confined.ConfinedFileError("missing")
+        creation.directory_stage = "create"
+        monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=refuse_open, close=closed))
+        refusal = foreign
+        with pytest.raises(storage_confined.ConfinedFileError, match="^confined file path missing$") as exc:
+            store.read()
+        assert exc.value is foreign and not live
+        refusal = creation
+        with pytest.raises(ManagerError, match="^unsafe_store$") as exc:
+            store.read()
+        assert exc.value.__cause__ is creation and not live
+
+    mkdir_error = FileNotFoundError(errno.ENOENT, "mkdir fault")
+
+    def fail_mkdir(name, mode, *, dir_fd):
+        assert name == store_dir.name and mode == 0o700
+        assert os.path.samestat(os.fstat(dir_fd), parent.stat())
+        raise mkdir_error
+
+    monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=opened, close=closed, mkdir=fail_mkdir))
+    with pytest.raises(FileNotFoundError, match="mkdir fault") as exc:
+        store.append({"kind": "scan"})
+    assert exc.value is mkdir_error
+    assert not store_dir.exists() and not live
+
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     row = store.append({"kind": "scan"})
-    assert store_dir.is_dir()
-    assert (store_dir.stat().st_mode & 0o777) == 0o700
+    original = store_dir.stat()
+    assert stat.S_ISDIR(original.st_mode) and stat.S_IMODE(original.st_mode) == 0o700
+    moved = root / "moved"
+
+    def replace_parent(name, flags, **kwargs):
+        if name == store_dir.name and kwargs["dir_fd"] is not None:
+            parent.rename(moved)
+            parent.mkdir()
+        return opened(name, flags, **kwargs)
+
+    monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=replace_parent, close=closed))
+    with pytest.raises(ManagerError, match="^unsafe_store$"):
+        store.read()
+    assert not store_dir.exists() and not live
+    assert os.path.samestat((moved / store_dir.name).stat(), original)
+    parent.rmdir()
+    moved.rename(parent)
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     assert store.read() == [row]
+    assert os.path.samestat(store_dir.stat(), original) and not live
 
 
 def test_unsupported_walk_refusal_is_stable_across_threads(tmp_path, monkeypatch):

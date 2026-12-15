@@ -165,6 +165,8 @@ AUDIT_WRITERS = {
     ("aegis_core/team_landing_runs.py", "_withdrawal_record"): "BL-16-L10 persists an immutable 0o600 disposition bound to the exact landing reservation before issued withdrawal, using descriptor-relative confined storage in the private owner namespace.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
+    ("aegis_core/team_mailbox_host_ports.py", "_status_common_links"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create fixed-name links to held read-only Git data descriptors in the private status projection.",
+    ("aegis_core/team_mailbox_host_ports.py", "_status_snapshot"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create and remove the private projection beneath held scratch and link its sealed configuration by descriptor.",
     ("aegis_core/team_mailbox_records.py", "_publication_lock"): "TA-1c: exclusive private reservation under held directory; BusyError on collision, unlink on clean release",
     ("aegis_core/team_mailbox_store.py", "Store.directory"): "TA-1a / MAILBOX-INIT-ONE-WALK: create private directories under held descriptors and roll back only owned entries. The selected-parent board root claim refuses a competing mkdir.",
     ("aegis_core/team_mailbox_store.py", "Store.lock"): "TA-1a: exclusive private lock creation and cleanup under a held directory; typed BusyError",
@@ -503,7 +505,7 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/credit_memo.py", "_snapshot", "os.open"): "O_RDONLY ancestor walk and regular-file snapshot",
     ("aegis_core/insights/keys.py", "read_link_key", "os.open"): "read-only link key inspection; this approved call requests read-only inspection",
     ("aegis_core/language_runtime.py", "read_runtime_report", "os.open"): "read-only bounded runtime report inspection; this approved call requests read-only inspection",
-    ("aegis_core/manager_config.py", "public_file", "os.open"): "read-only public manager config inspection; this approved call requests read-only inspection",
+    ("aegis_core/manager_config.py", "public_file", "os.open"): "read-only parent walk callback and one bounded config or signer leaf open; Windows uses that leaf open without a directory descriptor; this approved call requests read-only inspection",
     ("aegis_core/manager_store.py", "_sync_directory", "os.open"): "read-only directory descriptor for audit durability; this approved call requests read-only inspection",
     ("aegis_core/message_codec_store.py", "Store.__init__", "os.open"): "read-only directory walk binding the message store root; this approved call requests read-only inspection",
     ("aegis_core/model_select.py", "_decision_directory", "os.open"): "read-only directory walk binding the caller's decision log directory; this approved call requests read-only inspection",
@@ -600,6 +602,7 @@ _CAPABILITY_PROBE = ast.dump(ast.parse(
     mode="eval",
 ).body)
 CALLBACK_EXCEPTIONS = {
+    ('aegis_core/manager_config.py', 'public_file', 'os.open', 'open_directory'): (1, 'trusted opener receives fixed read-only no-follow directory flags while the bounded leaf open stays in public_file'),
     ("aegis_core/credit_memo.py", "_snapshot", "os.open", "open_directory"): (
         1, "RF-32: trusted opener receives fixed read-only no-follow directory flags from storage_confined",
     ),
@@ -836,7 +839,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/insights/keys.py", "read_link_key", "os.open"): (1, "read-only link key inspection"),
     ("aegis_core/language_runtime.py", "read_runtime_report", "os.open"): (1, "read-only bounded runtime report inspection"),
     ("aegis_core/lifecycle/selection.py", "_park", "os.replace"): (1, "existing rule archival moves a rule into its archive; no new content is authored"),
-    ("aegis_core/manager_config.py", "public_file", "os.open"): (1, "read-only public manager config inspection"),
+    ("aegis_core/manager_config.py", "public_file", "os.open"): (2, "one read-only directory-opener callback and one bounded leaf open; Windows uses that leaf open as the portable pathname read"),
     ("aegis_core/manager_runtime.py", "_directory", "os.open"): (1, "Read-only no-follow anchored directory open for runtime roots and installed package traversal"),
     ("aegis_core/manager_runtime.py", "_open_python", "os.open"): (1, "Open a regular executable read-only beneath a held physical parent with no-follow and nonblocking flags for identity checks and descriptor execution."),
     ("aegis_core/manager_runtime.py", "_place_packages", "os.rename"): (1, "Move the private pip staging directory to the candidate site through held source and destination parents."),

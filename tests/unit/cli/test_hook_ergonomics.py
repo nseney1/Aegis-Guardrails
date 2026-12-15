@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from aegis_cli import cli
 from aegis_cli.hooks import (
     _AEGIS_HOOK_END,
     _AEGIS_HOOK_START,
@@ -34,7 +35,13 @@ from aegis_cli.hooks import (
     run_hook_uninstall,
     run_hook,
 )
+from aegis_core import gitsafe
+from aegis_core.git_path_codec import MAX_PATH_BYTES, path_text
+from aegis_core.workspace import hooks as workspace_hooks
 from aegis_core.workspace.base import Workspace
+from aegis_core.workspace.layout import UserLayout
+from tests.conftest import symlink_or_skip
+from tests.helpers_checkmodes import git
 
 
 def _setup_git_repo(tmp_path: Path) -> Path:
@@ -311,6 +318,131 @@ class TestGenesisHookIntegration:
         rc = run_init(args)
         assert rc == 0
         assert not (repo / ".git" / "hooks" / "pre-commit").exists()
+
+
+@pytest.mark.parametrize("source, advice", [
+    ("query", "Git path query refused. Check the selected checkout and retry."),
+    ("gitfile", "Git gitfile refused. Restore the worktree's .git file and retry."),
+    ("commondir", "Git commondir refused. Restore the worktree's commondir file and retry."),
+], ids=["query", "gitfile", "commondir"])
+def test_init_git_path_refusal_and_repair(tmp_path, fake_home, monkeypatch, capsys, source, advice):
+    repo, admin = tmp_path / "repo", tmp_path / "admin"
+    repo.mkdir()
+    monkeypatch.setattr(UserLayout, "current", classmethod(lambda cls: cls(fake_home)))
+    git(repo, "init", "-q", "--separate-git-dir", str(admin))
+    argv = ["--workspace", str(repo), "init", "--dry-run", "--json"]
+    marker = admin / "commondir" if source == "commondir" else repo / ".git"
+    repaired = None if source == "commondir" else marker.read_bytes()
+    if source in ("query", "commondir"):
+        # Exercise the pathname backend on Linux as well. Its fallback decodes
+        # commondir directly, while the Linux backend delegates it to Git.
+        monkeypatch.setattr(workspace_hooks, "_uses_pathname_metadata", lambda: True)
+
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+    if source == "query":
+        original = gitsafe._out
+
+        def malformed_output(args, *positional, **kwargs):
+            if args == ["rev-parse", "--git-path", "hooks"]:
+                return b"private-checkout-path\0\n"
+            return original(args, *positional, **kwargs)
+
+        monkeypatch.setattr(gitsafe, "_out", malformed_output)
+    else:
+        prefix = b"gitdir: " if source == "gitfile" else b""
+        marker.write_bytes(prefix + b"private-metadata-path\nprivate-payload\n")
+
+    for _ in range(2):
+        assert cli.main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        result = json.loads(captured.out)
+        assert result["status"] == "refused"
+        assert result["errors"] == [advice, "Nothing was written."]
+        assert result["actions"] == []
+        assert "private-" not in captured.out
+    assert not (repo / ".aegis").exists()
+
+    if source == "query":
+        monkeypatch.setattr(gitsafe, "_out", original)
+    elif repaired is None:
+        marker.unlink()
+    else:
+        marker.write_bytes(repaired)
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+
+def test_team_model_path_error_keeps_model_policy(monkeypatch, capsys):
+    def fail_workspace(_args):
+        path_text(b"private-model-payload\0")
+
+    monkeypatch.setattr(cli, "_attach_workspace", fail_workspace)
+    argv = ["team", "model", "--bindings", "bindings.json", "--policy", "policy.json",
+            "--history", "history.jsonl", "--task-kind", "T9", "--role-kind", "implementer",
+            "--subject", "lane-one", "--host-kind", "codex-cli", "--json"]
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {"error": "model_io_unavailable"}
+
+
+@pytest.mark.parametrize("case", ["oversize-gitfile", "gitfile-loop", "commondir-loop"])
+def test_init_recovers_from_git_metadata_transport_refusals(tmp_path, fake_home, monkeypatch, capsys, case):
+    if case == "oversize-gitfile" and (
+        sys.platform != "linux" or not workspace_hooks.descriptor_supported() or not Path("/proc/self/fd").is_dir()
+    ):
+        pytest.skip("requires Linux descriptor metadata discovery")
+
+    repo, admin = tmp_path / "repo", tmp_path / "admin"
+    repo.mkdir()
+    monkeypatch.setattr(UserLayout, "current", classmethod(lambda cls: cls(fake_home)))
+    git(repo, "init", "-q", "--separate-git-dir", str(admin))
+    argv = ["--workspace", str(repo), "init", "--dry-run", "--json"]
+    source = "commondir" if case == "commondir-loop" else "gitfile"
+    marker = admin / "commondir" if source == "commondir" else repo / ".git"
+    original = marker.read_bytes() if source == "gitfile" else None
+    prefix = b"gitdir: " if source == "gitfile" else b""
+    if case == "oversize-gitfile":
+        marker.write_bytes(prefix + b"p" * (MAX_PATH_BYTES - len(prefix)) + b"\n")
+        code, message = "git_path_limit", "Git path output exceeds its byte limit."
+    else:
+        monkeypatch.setattr(workspace_hooks, "_uses_pathname_metadata", lambda: True)
+        loop = marker.parent / "private-target"
+        symlink_or_skip(loop.name, loop, target_is_directory=True)
+        try:
+            loop.resolve()
+        except RuntimeError:
+            marker.write_bytes(prefix + b"private-target\n")
+        except OSError:
+            pytest.skip("this pathlib reports an OS error for the link loop")
+        else:
+            pytest.skip("this pathlib does not raise on non-strict resolution of the link loop")
+        code, message = "git_path_unavailable", "Git metadata path is unavailable."
+
+    with pytest.raises(gitsafe.GitError) as caught:
+        workspace_hooks.resolve_git_hooks_dir(repo)
+    assert (caught.value.code, str(caught.value)) == (code, message)
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    result = json.loads(captured.out)
+    assert result["status"] == "refused"
+    advice = {
+        "gitfile": "Git gitfile refused. Restore the worktree's .git file and retry.",
+        "commondir": "Git commondir refused. Restore the worktree's commondir file and retry.",
+    }
+    assert result["errors"] == [advice[source], "Nothing was written."]
+    assert caught.value.git_path_source == source
+    assert not (repo / ".aegis").exists()
+
+    if original is None:
+        marker.unlink()
+    else:
+        marker.write_bytes(original)
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
 
 
 class TestHookSecurityAndSymlinkHardening:

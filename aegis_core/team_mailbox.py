@@ -611,6 +611,7 @@ class Mailbox(MailboxDelivery):
                 "invalid enforcement tier")
         if not observe:
             return
+        require(expiry > self.now(), "readiness lease has expired")
         require(self.host_call("observe_readiness", readiness) is True, reason="host_unavailable")
         require(expiry > self.now(), "readiness lease has expired")
 

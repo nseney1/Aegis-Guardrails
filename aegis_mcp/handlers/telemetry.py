@@ -188,6 +188,7 @@ def _record_edit(workspace, args: dict, idempotency_key: str, files: List[str]) 
 
 
 def handle_capture_insight(args: dict) -> dict:
+    from aegis_core.git_path_codec import git_path_recovery
     from aegis_core.insights import CaptureLimitReached, capture_suggestion
 
     try:
@@ -218,6 +219,9 @@ def handle_capture_insight(args: dict) -> dict:
     except (PathTraversalError, CaptureLimitReached) as exc:
         return _fail(str(exc))
     except Exception as exc:
+        advice = git_path_recovery(exc)
+        if advice is not None:
+            return _fail(f"Failed to capture insight: {advice}")
         return _fail(f"Failed to capture insight: {exc}")
 
     return {

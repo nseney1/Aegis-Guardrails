@@ -1,10 +1,14 @@
 include README.md
 include LICENSE
 include Makefile
-prune .soma
 prune .aegis
 recursive-include rules *
 recursive-include skills *
 recursive-include aegis_core *
 global-exclude __pycache__
 global-exclude *.py[cod]
+
+# Keep private upgrade leftovers out even when a file finder includes them.
+prune .[s]oma
+global-exclude [s]oma.conf
+exclude governance/*.lock governance/*.log governance/[m]ulch_queue.jsonl

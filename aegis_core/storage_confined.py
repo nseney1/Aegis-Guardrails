@@ -183,14 +183,16 @@ def _walk_directory(given, components=(), create=False, inspect=None, on_missing
     """
     close_fd = os.close if close_fd is None else close_fd
     cleanup_fd = close_fd if cleanup_fd is None else cleanup_fd
+    root_parts = given.parts
+    steps = (*root_parts[1:], *components)
     descriptors = []
     try:
         descriptors.append(_directory_fd(given.anchor, None, opener))
         if inspect is not None:
-            inspect(descriptors[-1], None, None)
-        for index, component in enumerate((*given.parts[1:], *components)):
+            inspect(descriptors[-1], None, None, not steps)
+        for index, component in enumerate(steps):
             parent = descriptors[-1]
-            if create and index >= len(given.parts) - 1:
+            if create and index >= len(root_parts) - 1:
                 _require_descriptor_mkdir()
                 try:
                     os.mkdir(component, 0o700, dir_fd=parent)
@@ -207,7 +209,7 @@ def _walk_directory(given, components=(), create=False, inspect=None, on_missing
                 child = _directory_fd(component, parent, opener)
             descriptors.append(child)
             if inspect is not None:
-                inspect(child, parent, component)
+                inspect(child, parent, component, index == len(steps) - 1)
             if not retain:
                 close_fd(descriptors.pop(0))
         result, descriptors = descriptors, []
@@ -217,7 +219,7 @@ def _walk_directory(given, components=(), create=False, inspect=None, on_missing
 
 
 class DirectoryAnchor:
-    """Owned directory descriptor, identity and root-to-leaf (dev, ino, uid, mode).
+    """Owned directory descriptor, identity and observed (dev, ino, uid, mode) tuples.
 
     Use as a context manager or call close/detach. With retained ancestors, check()
     verifies each entry through its held parent; observations grant no authority.
@@ -267,7 +269,7 @@ class DirectoryAnchor:
         """Refuse renamed ancestors; requires retain_ancestors=True at opening."""
         if self.fd is None:
             raise ConfinedFileError("closed")
-        if len(self._descriptors) != len(self.observations):
+        if not len(self._descriptors) == len(self.observations) == len(self._names) + 1:
             raise ConfinedFileError("invalid_data")
         with _refusals("check"):
             for parent, name, expected in zip(self._descriptors, self._names, self.observations[1:]):
@@ -277,7 +279,7 @@ class DirectoryAnchor:
 
 
 def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancestors=False,
-                   close_fd=None, stat_fd=None, stat_entry=None, cleanup_fd=None):
+                   leaf_only=False, close_fd=None, stat_fd=None, stat_entry=None, cleanup_fd=None):
     """Walk an absolute root without following any component; no path fallback.
 
     Refuse before any filesystem operation unless descriptor-relative open and
@@ -290,7 +292,10 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
     name, observations) may create a missing directory under the held parent;
     creation policy and durability belong to that caller. Refusals use this
     module's fixed reasons; exceptions raised by policy callbacks pass through.
-    By default only the leaf stays open. Retain ancestors for check() when needed.
+    By default only the leaf stays open and observations cover the full walk.
+    Descriptor-only callers may request leaf_only=True to observe just the leaf.
+    Combining it with retained ancestors or a creation callback refuses with invalid_mode.
+    Retain ancestors for check() when needed.
     opener is the caller's trusted os.open boundary; close_fd, stat_fd and
     stat_entry default to this module's os.close, os.fstat and os.stat. Passing
     the caller's boundaries preserves its descriptor ownership instrumentation.
@@ -303,6 +308,8 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
         given = _directory_path(root)
         if not _walk_supported():
             raise ConfinedFileError("unsupported")
+        if leaf_only and (retain_ancestors or on_missing is not None):
+            raise ConfinedFileError("invalid_mode")
     close_fd = os.close if close_fd is None else close_fd
     cleanup_fd = close_fd if cleanup_fd is None else cleanup_fd
     stat_fd = os.fstat if stat_fd is None else stat_fd
@@ -323,11 +330,13 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
         with _refusals("walk_close"):
             close_fd(fd)
 
-    def inspect(fd, parent, component):
+    def inspect(fd, parent, component, leaf):
+        if leaf_only and not leaf:
+            return
         with _refusals("stat"):
             info = stat_fd(fd)
         observations.append((info.st_dev, info.st_ino, info.st_uid, info.st_mode))
-        if len(observations) == len(given.parts):
+        if leaf:
             with _refusals("policy"):
                 if policy is not None:
                     policy(info)
