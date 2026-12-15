@@ -353,8 +353,19 @@ A report without a matching passing test receipt is `claimed` and earns no rule 
 
 1. In a registered MCP session, use `aegis_scan` on the paths you will change.
 2. Run `aegis check --record --tests --base <base-ref>` for the intended diff. Ensure the receipt records a passing test run.
-3. When the guidance calls for a report, call `aegis_report_outcome` from the session that served the matching rules before switching sessions or changing the checked tree. Keep the same idempotency key if you retry the report.
+3. When the guidance calls for a report, call `aegis_report_outcome` from the session that served the matching rules before switching sessions or changing the checked tree. To select a specific serving scan, set `params._meta["aegis/returnScanRef"]` to `true` on the scan request and pass the qualifying response's `result._meta["aegis/scanRef"]` as the report argument `scan_ref`. Omit `scan_ref` when the session has a single unambiguous projection. Keep the report's idempotency key on retry. See [repository scan receipts](rule-exposure.md#repository-scans) for eligibility, retention and refusals.
 4. Obtain any required governance approval and land the checked tree on the protected branch. Run the configured required workflow on the landing commit, then run `aegis sync` to verify CI.
+
+The [registered manager session](manager-workspaces.md#use-the-manager-session-at-decision-time)
+uses `decision_ref` for each management action. Its scan shows full rules by
+default. Request `serve.why: false` for the rule sentence without its rationale,
+or supply `serve.known_policy_digest` to receive IDs and revisions when that
+digest matches the active policy. The audit retains the full decision and the
+selected response form. Report with the same `decision_ref` and the rule IDs
+served for that action. Retry with the identical request and idempotency key.
+An outcome acknowledgement records a claim with zero fitness credit. Execution,
+approval, delegation authority and native enforcement each require their own
+evidence or authority. See [manager decisions](rule-exposure.md#manager-decisions).
 
 Recorded check output and `aegis status` show the available next operation. Their JSON
 views include `qualification.code` and `qualification.next_action` when a check or
@@ -516,6 +527,18 @@ merge-queue admission, candidate preparation, issued checks, landing observation
 and reconciliation.
 Processes sharing the trusted owner UID can access owner records despite file
 modes. See [Teams platform capabilities](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/architecture.md#teams-platform-capabilities).
+
+Use the [committed-source contracts](architecture.md#committed-review-and-job-source)
+to choose a review copy or a job export. For a review copy, retain the manifest
+digest from preparation independently of the folder and give it to the reviewer
+for verification. A job export uses a pinned commit and tree. To recover a
+retained job, start with the [read-only recovery status](hierarchy-recovery.md)
+and follow the blocker for the current state. For [`settle_pending`](hierarchy-recovery.md#job-admission-blockers),
+repair the reported per-job claim, mailbox, storage or settlement error, then
+run `run-open` again. The runner rechecks existing claims and never executes one
+twice. If you observe a terminal result, validate the terminal evidence and
+reconcile any retained receipt with the result before settling it without
+rerunning the job.
 
 ## Cheat sheet
 
