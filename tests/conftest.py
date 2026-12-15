@@ -1,7 +1,7 @@
-"""Shared fixtures for the Soma regression suite.
+"""Shared fixtures for the Aegis regression suite.
 
 The suite deliberately avoids requiring pyyaml: several invariants under test
-exist precisely because `soma_mcp/` must work on a bare interpreter.
+exist precisely because `aegis_mcp/` must work on a bare interpreter.
 
 The temporary-directory guard refuses before initialization if any spelling it
 can derive contains the path separator. This deliberately includes false refusals
@@ -4315,7 +4315,7 @@ def _tmp_path_git_ceiling(tmp_path_factory):
 
 def require_bash():
     """Path to bash, or skip. Prefers /bin/bash: on macOS that is 3.2, the
-    oldest supported shell and the one that surfaced SOMA-C03. Windows has
+    oldest supported shell. Windows has
     no /bin/bash for native processes; Git Bash is found on PATH or Git installation."""
     if os.name == "nt":
         for git_bash in (r"C:\Program Files\Git\usr\bin\bash.exe", r"C:\Program Files (x86)\Git\usr\bin\bash.exe"):
