@@ -145,6 +145,17 @@ def test_unsupported_platform_is_a_fixed_refusal_before_open(tmp_path, monkeypat
     assert_closed(before)
 
 
+def test_unavailable_status_snapshot_refuses_before_metadata_open(monkeypatch):
+    monkeypatch.setattr(host_ports, "_git_program", lambda cwd, root: os.path.abspath("git"))
+    monkeypatch.setattr(host_ports, "_status_snapshot_supported", lambda: False)
+    monkeypatch.setattr(host_ports, "_status_git_dirs",
+                        lambda *args: pytest.fail("unsupported status opened Git metadata"))
+    for extra in ((), ("-z",)):
+        with refusal("host_unavailable"):
+            host_ports.run_observation(("status", "--porcelain=v1", *extra, "--untracked-files=all"),
+                                       "/proc/self/fd/0", 60, MAX_BYTES)
+
+
 def test_missing_directory_file_and_symlink_refuse_without_a_runner(tmp_path, monkeypatch):
     require_bind()
     calls = install_runner(monkeypatch, lambda *args: pytest.fail("runner must not start"))
@@ -789,6 +800,8 @@ def test_observation_fences_the_enclosing_checkout_and_explicit_workspace(
 
 
 def test_status_applies_filter_overrides_and_refuses_an_unsafe_driver(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
     worktree = directory(tmp_path)
     seen = {}
 
@@ -812,7 +825,8 @@ def test_status_applies_filter_overrides_and_refuses_an_unsafe_driver(tmp_path, 
 
     monkeypatch.setattr(host_ports.gitsafe, "custody", custody)
     monkeypatch.setattr(host_ports.gitsafe, "run", run)
-    monkeypatch.setattr(host_ports.gitsafe, "filter_overrides", lambda cwd: (
+    monkeypatch.setattr(host_ports, "_status_snapshot", lambda options, cwd, deadline, roots: nullcontext(options))
+    monkeypatch.setattr(host_ports.gitsafe, "filter_overrides", lambda cwd, *, timeout: (
         "-c", "filter.evil.clean=", "-c", "filter.evil.smudge=",
         "-c", "filter.evil.process=", "-c", "filter.evil.required=false"))
     if hasattr(host_ports, "_git_program"):
@@ -826,7 +840,7 @@ def test_status_applies_filter_overrides_and_refuses_an_unsafe_driver(tmp_path, 
     assert "filter.evil.clean=" in seen["args"]
     assert seen["args"].index("status") < seen["args"].index("--ignore-submodules=dirty")
 
-    def refuse_driver(cwd):
+    def refuse_driver(cwd, *, timeout):
         seen["status_ran"] = False
         return None
 
@@ -989,6 +1003,215 @@ def test_real_git_ports_observe_revision_ancestor_witness_and_readiness(tmp_path
         assert port.git(repo, "merge-base", "--is-ancestor", readiness["base_revision"], "HEAD") == ""
 
 
+def test_status_uses_inspected_configuration_for_both_formats(tmp_path, monkeypatch):
+    require_bind()
+    if os.name != "posix" or not host_ports._status_snapshot_supported():
+        pytest.skip("the fixture needs sealed POSIX status snapshots")
+    import subprocess
+
+    program = _git_or_skip()
+    observation_env = host_ports._observation_env
+
+    def isolated_environment(git):
+        return dict(observation_env(git), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+    monkeypatch.setattr(host_ports, "_observation_env", isolated_environment)
+    repo = tmp_path / "repo"
+    _init_repo(repo, program)
+    tracked = repo / "a.txt"
+    tracked.chmod(tracked.stat().st_mode | stat.S_IXUSR)
+    config = repo / ".git" / "config"
+    original = config.read_bytes() + b"\n[core]\n\tfilemode = true\n"
+    original += b'\n[fixture "sub\tsection"]\n\tflag = "left\\tright"\n'
+    changed = original + b"\n[core]\n\tfilemode = false\n[filter \"late\"]\n\trequired = false\n"
+    real = host_ports.gitsafe
+    run = real.run
+    replace_on_status = False
+    visible_filter = []
+
+    def switch_config(args, cwd, **kwargs):
+        if "status" in args:
+            if replace_on_status:
+                replacement = config.with_suffix(".replacement")
+                replacement.write_bytes(changed)
+                replacement.replace(config)
+            observed = run(("config", "--get", "filter.late.required"), cwd, **kwargs)
+            visible_filter.append(observed.returncode)
+            setting = run(("config", "--get", "fixture.sub\tsection.flag"), cwd, **kwargs)
+            assert setting.stdout == b"left\tright\n"
+        return run(args, cwd, **kwargs)
+
+    monkeypatch.setattr(host_ports, "gitsafe", SimpleNamespace(
+        run=switch_config, custody=real.custody, custody_program=real.custody_program,
+        GitError=real.GitError, filter_overrides=real.filter_overrides, GIT_TIMEOUT_SECONDS=real.GIT_TIMEOUT_SECONDS))
+    port = host_ports.HostPorts(invocation_root=str(tmp_path))
+    commands = (
+        (("status", "--porcelain=v1", "--untracked-files=all"), " M a.txt"),
+        (("status", "--porcelain=v1", "-z", "--untracked-files=all"), " M a.txt\x00"),
+    )
+    before = descriptors()
+    for arguments, expected in commands:
+        config.write_bytes(original)
+        replace_on_status = False
+        if "-z" in arguments:
+            observe = lambda: port.source_witness(repo)["dirty_state_sha256"]
+            dirty = hashlib.sha256(expected.encode("ascii")).hexdigest()
+            clean = hashlib.sha256(b"").hexdigest()
+        else:
+            observe = lambda: port.git(repo, *arguments)
+            dirty, clean = expected, ""
+        assert observe() == dirty
+        replace_on_status = True
+        assert observe() == dirty
+        replace_on_status = False
+        assert observe() == clean
+        config.write_bytes(original + b"#" * 65537)
+        with refusal("host_unavailable"):
+            observe()
+        config.write_bytes(original + b"\n[include]\n\tpath = absent\n")
+        with refusal("host_unavailable"):
+            observe()
+        config.write_bytes(original)
+        alternate = config.with_suffix(".alternate")
+        config.replace(alternate)
+        symlink_or_skip(alternate, config)
+        with refusal("host_unavailable"):
+            observe()
+        config.unlink()
+        alternate.replace(config)
+        assert observe() == dirty
+    assert visible_filter == [1, 1, 0, 1] * 2
+
+    linked = tmp_path / "linked"
+    subprocess.run([program, "-C", str(repo), "worktree", "add", "--detach", str(linked)],
+                   check=True, capture_output=True)
+    subprocess.run([program, "-C", str(repo), "config", "extensions.worktreeConfig", "true"],
+                   check=True, capture_output=True)
+    linked_file = linked / "a.txt"
+    linked_file.chmod(linked_file.stat().st_mode | stat.S_IXUSR)
+    for setting, expected, count in (("false", "", 0), ("true", " M a.txt", 1)):
+        subprocess.run([program, "-C", str(linked), "config", "--worktree", "core.filemode", setting],
+                       check=True, capture_output=True)
+        assert port.git(linked, *commands[0][0]) == expected
+        assert port.source_witness(linked)["dirty_entries"] == count
+    admin = subprocess.run([program, "-C", str(linked), "rev-parse", "--absolute-git-dir"],
+                           check=True, capture_output=True).stdout
+    config = Path(os.fsdecode(admin.rstrip(b"\n"))) / "config.worktree"
+    original = config.read_bytes()
+    changed = original + b"\n[core]\n\tfilemode = false\n"
+    replace_on_status = True
+    assert port.git(linked, *commands[0][0]) == " M a.txt"
+    config.write_bytes(original)
+    assert port.source_witness(linked)["dirty_entries"] == 1
+    replace_on_status = False
+    assert port.source_witness(linked)["dirty_entries"] == 0
+    assert_closed(before)
+
+
+def _status_review_repo(tmp_path):
+    require_bind()
+    if not host_ports._status_snapshot_supported():
+        pytest.skip("sealed Git configuration requires descriptor support")
+    workspace = directory(tmp_path, "workspace")
+    repo = workspace / "repo"
+    _init_repo(repo, _git_or_skip())
+    return repo, host_ports.HostPorts(invocation_root=str(workspace))
+
+
+def test_status_refuses_scratch_inside_a_worker_root(tmp_path, monkeypatch):
+    import tempfile
+
+    repo, port = _status_review_repo(tmp_path)
+    inside = repo / "scratch"
+    inside.mkdir()
+    chosen, created = [], []
+
+    def temporary_directory(**options):
+        created.append(Path(options["dir"]).resolve())
+        return tempfile.TemporaryDirectory(**options)
+
+    monkeypatch.setattr(host_ports, "tempfile", SimpleNamespace(
+        gettempdir=lambda: str(chosen[-1]), TemporaryDirectory=temporary_directory))
+    before = descriptors()
+    for scratch in (inside, repo.parent / "sibling-scratch"):
+        scratch.mkdir(exist_ok=True)
+        chosen.append(scratch)
+        for observe in (lambda: port.git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
+                        lambda: port.source_witness(repo)):
+            try:
+                observe()
+            except MailboxRefusal as exc:
+                assert str(exc) == "mailbox refused: host_unavailable"
+        assert not list(scratch.iterdir())
+    assert not set(chosen).intersection(created)
+    chosen.append(tmp_path)
+    assert port.source_witness(repo)["dirty_entries"] == 0
+    assert created[-1] == tmp_path
+    assert_closed(before)
+
+
+def test_status_seals_included_owner_configuration(tmp_path, monkeypatch):
+    repo, port = _status_review_repo(tmp_path)
+    home = directory(tmp_path, "owner")
+    included = home / "included.gitconfig"
+    included.write_bytes(b"[fixture]\n\towner = captured\n")
+    (home / ".gitconfig").write_bytes(b"[include]\n\tpath = included.gitconfig\n")
+    source = host_ports._observation_env
+    monkeypatch.setattr(host_ports, "_observation_env", lambda program: dict(
+        source(program), HOME=str(home), GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), GIT_CONFIG_NOSYSTEM="1"))
+    real = host_ports.gitsafe
+    seen = []
+
+    def run(args, cwd, **kwargs):
+        if "status" in args:
+            included.write_bytes(b"[fixture]\n\towner = changed\n")
+            setting = real.run(("config", "--global", "--get", "fixture.owner"), cwd, **kwargs)
+            seen.append(setting.stdout)
+        return real.run(args, cwd, **kwargs)
+
+    monkeypatch.setattr(host_ports, "gitsafe", SimpleNamespace(
+        run=run, custody=real.custody, custody_program=real.custody_program,
+        GitError=real.GitError, filter_overrides=real.filter_overrides, GIT_TIMEOUT_SECONDS=real.GIT_TIMEOUT_SECONDS))
+    before = descriptors()
+    assert port.git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert port.source_witness(repo)["dirty_entries"] == 0
+    assert seen == [b"captured\n", b"changed\n"]
+    assert_closed(before)
+
+
+def test_status_uses_owner_snapshot_when_git_ignores_global_override(tmp_path, monkeypatch):
+    repo, port = _status_review_repo(tmp_path)
+    home = directory(tmp_path, "owner")
+    config = home / ".gitconfig"
+    config.write_bytes(b"[fixture]\n\towner = captured\n")
+    source = host_ports._observation_env
+    monkeypatch.setattr(host_ports, "_observation_env", lambda program: dict(
+        source(program), HOME=str(home), GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1"))
+    real = host_ports.gitsafe
+    seen = []
+
+    def custody(**options):
+        env = dict(options["env"])
+        env.pop("GIT_CONFIG_GLOBAL", None)
+        return real.custody(**dict(options, env=env))
+
+    def run(args, cwd, **kwargs):
+        if "status" in args:
+            config.write_bytes(b"[fixture]\n\towner = changed\n")
+            setting = real.run(("config", "--global", "--get", "fixture.owner"), cwd, **kwargs)
+            seen.append(setting.stdout)
+        return real.run(args, cwd, **kwargs)
+
+    monkeypatch.setattr(host_ports, "gitsafe", SimpleNamespace(
+        run=run, custody=custody, custody_program=real.custody_program,
+        GitError=real.GitError, filter_overrides=real.filter_overrides, GIT_TIMEOUT_SECONDS=real.GIT_TIMEOUT_SECONDS))
+    before = descriptors()
+    assert port.git(repo, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert port.source_witness(repo)["dirty_entries"] == 0
+    assert seen == [b"captured\n", b"changed\n"]
+    assert_closed(before)
+
+
 def test_real_git_status_does_not_run_a_repository_clean_filter(tmp_path):
     require_bind()
     if os.name != "posix":
@@ -1089,7 +1312,8 @@ def _mock_ports(monkeypatch, child):
     monkeypatch.setattr(host_ports.gitsafe, "custody_program", custody_program)
     monkeypatch.setattr(host_ports.gitsafe, "custody", lambda **kwargs: nullcontext())
     monkeypatch.setattr(host_ports.gitsafe, "run", run)
-    monkeypatch.setattr(host_ports.gitsafe, "filter_overrides", lambda cwd: ())
+    monkeypatch.setattr(host_ports.gitsafe, "filter_overrides", lambda cwd, *, timeout: ())
+    monkeypatch.setattr(host_ports, "_status_snapshot", lambda options, cwd, deadline, roots: nullcontext(options))
     return paths
 
 
@@ -1307,7 +1531,7 @@ def _marker_image(tmp_path):
     import subprocess
     source = tmp_path / "marker.c"
     source.write_text(
-        "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
         "static void record(void) {\n"
         "    char exe[4096];\n"
         "    ssize_t size = readlink(\"/proc/self/exe\", exe, sizeof exe - 1);\n"
@@ -1334,7 +1558,8 @@ def _marker_image(tmp_path):
         "    record();\n"
         "    for (i = 1; i < argc; i++) {\n"
         "        if (strcmp(argv[i], \"rev-parse\") && strcmp(argv[i], \"branch\")\n"
-        "                && strcmp(argv[i], \"merge-base\") && strcmp(argv[i], \"status\")) continue;\n"
+        "                && strcmp(argv[i], \"merge-base\") && strcmp(argv[i], \"status\")\n"
+        "                && strcmp(argv[i], \"config\")) continue;\n"
         "        cmd = argv[i];\n"
         "        if (i + 1 < argc) arg = argv[i + 1];\n"
         "        if (!strcmp(cmd, \"rev-parse\")) {\n"
@@ -1342,6 +1567,12 @@ def _marker_image(tmp_path):
         "            for (j = i + 1; j < argc; j++) if (argv[j][0] != '-') { arg = argv[j]; break; }\n"
         "        }\n"
         "        break;\n"
+        "    }\n"
+        "    if (!strcmp(cmd, \"config\")) {\n"
+        "        const char *origin = getenv(\"GIT_CONFIG_GLOBAL\");\n"
+        "        if (origin && i + 2 < argc && !strcmp(argv[i + 2], \"--show-origin\"))\n"
+        "            printf(\"global%cfile:%s%caegis.mailboxsnapshot\\ntrue%c\", 0, origin, 0, 0);\n"
+        "        return 0;\n"
         "    }\n"
         "    if (!strcmp(cmd, \"status\") || !strcmp(cmd, \"merge-base\")) return 0;\n"
         "    if (!strcmp(cmd, \"branch\")) { fputs(\"lane\\n\", stdout); return 0; }\n"
@@ -1395,6 +1626,8 @@ def _sound_retry(tmp_path, port):
     image = _marker_image(tmp_path)
     root = directory(tmp_path, "sound-" + port)
     repo = directory(root, "repo")
+    if port == "source_witness":
+        (repo / ".git").mkdir()
     trusted = directory(tmp_path, "trusted-" + port)
     _plant_marker_git(trusted / "bin" / "git", image)
     saved = _use_path((trusted / "bin",))
@@ -1459,6 +1692,8 @@ def test_empty_gap_carries_a_proof_or_refuses(tmp_path, monkeypatch, isolated_gi
     image = _marker_image(tmp_path)
     manager = directory(tmp_path, "manager")
     repo = directory(manager, "repo")
+    if port == "source_witness":
+        (repo / ".git").mkdir()
     trusted = directory(tmp_path, "trusted")
     _plant_marker_git(repo / "bin" / "git", image)
     _plant_marker_git(trusted / "bin" / "git", image)
@@ -1596,7 +1831,7 @@ def _arm_reparent_at_launch(monkeypatch, lane, child, moved):
 
     monkeypatch.setattr(host_ports, "gitsafe", SimpleNamespace(
         run=run, custody=real.custody, custody_program=real.custody_program,
-        GitError=real.GitError, filter_overrides=real.filter_overrides))
+        GitError=real.GitError, filter_overrides=real.filter_overrides, GIT_TIMEOUT_SECONDS=real.GIT_TIMEOUT_SECONDS))
 
 
 def _reparent_case(tmp_path, monkeypatch, port, when):
