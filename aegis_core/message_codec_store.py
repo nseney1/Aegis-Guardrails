@@ -204,7 +204,7 @@ class Store:
                 raise CodecError("E_AUTH", detail="path")
             parent_path, leaf = given.parent.resolve(strict=True), given.name or "."
             self.root = parent_path / leaf
-            with open_directory(os.open, self.root, policy=_private, close_fd=os.close,
+            with open_directory(os.open, self.root, policy=_private, leaf_only=True, close_fd=os.close,
                                 stat_fd=os.fstat, stat_entry=os.stat, cleanup_fd=_release) as held:
                 # Check the layout once when binding the owner-controlled root.
                 with os.scandir(held.fd) as entries:

@@ -79,7 +79,7 @@ LIFETIME_PHASES = {
     "manager": ("open_root", "open", "walk_close", "close", "mkdir", "fsync", "stat", "body", "body_close",
                 "open_close", "stat_close", "open_close_errno", "stat_close_errno", "reopen"),
     "codec": ("open_root", "open", "walk_close", "close", "stat", "body",
-              "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify"),
+              "open_close", "stat_close", "open_close_errno", "stat_close_errno", "verify", "ancestor_stat"),
     "clock": ("open_root", "open", "walk_close", "close", "stat", "body",
               "open_close", "stat_close", "open_close_errno", "stat_close_errno"),
     "memo": ("open_root", "open", "walk_close", "close", "stat", "body",
@@ -148,6 +148,8 @@ class LifetimeFault(ModuleOS):
         target = self.file if self.caller in ("clock", "memo", "config") else self.root
         if self.caller == "confined":
             target = self.root / "made"
+        if self.phase == "ancestor_stat" and not self.matches(fd, self.root):
+            self.fail()
         if not self.fired and self.phase in ("stat", "stat_close") and self.matches(fd, target):
             self.fail()
         return os.fstat(fd)
@@ -192,10 +194,8 @@ class LifetimeFault(ModuleOS):
         return os.lstat(path, *args, **kwargs)
 
     def directory(self, opener, root, **kwargs):
-        return self.delegate(self.open, root, policy=kwargs.get("policy"),
-                             on_missing=kwargs.get("on_missing"), retain_ancestors=kwargs.get("retain_ancestors", False),
-                             close_fd=self.close, stat_fd=self.fstat, stat_entry=self.stat,
-                             cleanup_fd=kwargs.get("cleanup_fd"))
+        kwargs.update(close_fd=self.close, stat_fd=self.fstat, stat_entry=self.stat)
+        return self.delegate(self.open, root, **kwargs)
 
 
 class ManagerParentCloseFault(LifetimeFault):
@@ -520,6 +520,7 @@ LIFETIME_CASES = (
     ("confined", "stat_close_errno", CONFINED_REFUSALS),
     ("manager", "reopen", OS_FAULTS),
     ("codec", "verify", CODEC_REFUSALS),
+    ("codec", "ancestor_stat", lifetime_uniform(LIFETIME_OK)),
     ("decisions", "verify", DECISIONS_REFUSALS),
     ("memo", "recheck", MEMO_REFUSALS),
 )
@@ -617,7 +618,10 @@ def test_directory_lifetime_matches_tip(tmp_path, monkeypatch, caller, phase, in
         monkeypatch.setattr("aegis_core.storage_confined.os", fault)
     try:
         assert lifetime_surface(fault, modules) == expected
-        assert fault.fired
+        if phase == "ancestor_stat":
+            assert not fault.fired
+        else:
+            assert fault.fired
         if phase in ("open_close", "stat_close", "open_close_errno", "stat_close_errno"):
             assert fault.cleanup_fired
         lifetime_assert_closed(fault)
@@ -869,6 +873,69 @@ def test_directory_walk_unsupported_refuses_before_open(tmp_path, monkeypatch):
     with pytest.raises(storage_confined.ConfinedFileError) as refused:
         storage_confined.open_directory(opened, tmp_path)
     assert refused.value.reason == "unsupported"
+
+
+def test_leaf_only_refuses_without_anchored_stat(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+
+    def opened(*args, **kwargs):
+        pytest.fail("opened without anchored stat")
+
+    install_confined_os(monkeypatch, present=("open", "stat"), follow=False, open_impl=opened)
+    with pytest.raises(storage_confined.ConfinedFileError) as refused:
+        storage_confined.open_directory(opened, tmp_path, leaf_only=True)
+    assert refused.value.code == "CONFINED_UNSUPPORTED"
+    assert refused.value.directory_stage == "prepare"
+
+
+def test_leaf_only_rejects_ancestry_consumers_before_open(tmp_path):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("incompatible observation mode reached I/O or creation")
+
+    for options in ({"retain_ancestors": True}, {"on_missing": unexpected}):
+        with pytest.raises(storage_confined.ConfinedFileError) as refused:
+            storage_confined.open_directory(unexpected, root, leaf_only=True, **options)
+        assert refused.value.code == "CONFINED_INVALID_MODE"
+
+
+def test_leaf_only_checks_named_identity_and_closes_on_replacement(tmp_path):
+    from aegis_core import storage_confined
+
+    root = make_store(tmp_path)
+    target, moved = root / "bound", root / "moved"
+    target.mkdir(mode=0o700)
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+
+    def replace_leaf(name, *, dir_fd, follow_symlinks):
+        assert name == target.name
+        assert follow_symlinks is False
+        parent = os.fstat(dir_fd)
+        assert (parent.st_dev, parent.st_ino) == (root.stat().st_dev, root.stat().st_ino)
+        target.rename(moved)
+        target.mkdir(mode=0o700)
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+    with pytest.raises(storage_confined.ConfinedFileError) as refused:
+        storage_confined.open_directory(opened, target, leaf_only=True, close_fd=closed, stat_entry=replace_leaf)
+    assert refused.value.code == "CONFINED_UNSAFE"
+    assert refused.value.directory_stage == "verify"
+    assert not live
+
+    for leaf in (target, Path(root.anchor)):
+        info = leaf.stat()
+        with storage_confined.open_directory(opened, leaf, leaf_only=True, close_fd=closed) as held:
+            assert held.observations == ((info.st_dev, info.st_ino, info.st_uid, info.st_mode),)
+            assert live == {held.fd}
+            if leaf == target:
+                with pytest.raises(storage_confined.ConfinedFileError) as unavailable:
+                    held.check()
+                assert unavailable.value.code == "CONFINED_INVALID_DATA"
+        assert not live
 
 
 _WALK_PRESENT = ("open", "mkdir", "link", "rename", "unlink", "stat")
