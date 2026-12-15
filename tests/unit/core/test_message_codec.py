@@ -1661,7 +1661,7 @@ def test_md_fences_entire_role_authored_data():
     assert output.splitlines()[-1] == fence
 
 
-def test_tsv_opt_in_escapes_cells_and_view_is_bounded():
+def test_tsv_opt_in_escapes_fields_and_view_is_bounded():
     value = record("log", {"rows": [{"text": "a\tb\nc\rd\\e\u202e\u200b"}]})
     output = codec.read_view(value, selectors=["rows"], format="tsv")
     assert "a\\tb\\nc\\rd\\\\e\\u202e\\u200b" in output
@@ -3238,10 +3238,10 @@ def test_r8_class_a_md_has_only_closed_tokens_outside_one_json_fence(hostile, si
 def test_r8_class_b_tsv_preserves_value_types_and_absence():
     rows = [{"x": None}, {"x": "null"}, {"x": ""}, {}, {"x": True}, {"x": "true"}, {"x": 1}, {"x": "1"}, {"x": "a\tb\nc\rd\\e\u202e"}]
     output = codec.read_view(record("record", {"value": rows}), selectors=["value"], format="tsv")
-    cells = [line.split("\t")[1] for line in output.splitlines() if line.startswith("@row\t")]
-    assert len(set(cells)) == len(rows)
-    assert cells[3] == ""
-    assert [json.loads(cell) for i, cell in enumerate(cells) if i != 3] == [row["x"] for row in rows if "x" in row]
+    fields = [line.split("\t")[1] for line in output.splitlines() if line.startswith("@row\t")]
+    assert len(set(fields)) == len(rows)
+    assert fields[3] == ""
+    assert [json.loads(field) for i, field in enumerate(fields) if i != 3] == [row["x"] for row in rows if "x" in row]
     assert '\trows=9\n' in output
 
 
