@@ -634,7 +634,16 @@ def _steps(ctx: _Context, dry_run: bool, actions: Optional[List[Step]] = None) -
     actions.append(_ci_step(root, ctx.ci, dry_run, ci_workflow(go_enabled="go" in drivers)))
 
     if not ctx.no_hooks:
-        _hook_steps(root, dry_run, actions)
+        from aegis_core.git_path_codec import git_path_recovery
+        from aegis_core.gitsafe_policy import GitError
+
+        try:
+            _hook_steps(root, dry_run, actions)
+        except GitError as exc:
+            advice = git_path_recovery(exc)
+            if advice is None:
+                raise
+            raise InstallError(advice) from None
 
     actions.append(Step(REGISTRY_LABEL, register_workspace(ctx.home, root, ctx.selected, dry_run=dry_run)))
     actions.append(_link_key_step(ctx.home, dry_run))

@@ -53,7 +53,7 @@ def _sealed_gitfile(marker_fd, marker, checkout, fd_root, stack):
     if os.pread(marker_fd, len(prefix), 0) != prefix:
         raise _metadata_unavailable()
     if marker.st_size > MAX_PATH_BYTES:
-        raise GitError("Git path output exceeds its byte limit.", code="git_path_limit")
+        raise GitError("Git path output exceeds its byte limit.", code="git_path_limit", git_path_source="gitfile")
     raw = os.pread(marker_fd, marker.st_size + 1, 0)
     if len(raw) != marker.st_size or _metadata_stamp(os.fstat(marker_fd)) != _metadata_stamp(marker):
         raise _metadata_unavailable()
@@ -465,6 +465,13 @@ def _read_pathname_record(path):
         return record.read(MAX_PATH_BYTES + 1)
 
 
+def _resolve_pathname_target(path, source):
+    try:
+        return path.resolve()
+    except RuntimeError:
+        raise _metadata_unavailable(git_path_source=source) from None
+
+
 def _pathname_dirs(checkout):
     marker = checkout / ".git"
     if marker.is_dir():
@@ -479,10 +486,11 @@ def _pathname_dirs(checkout):
 
         git_dir = Path(path_text(raw, gitfile=True))
         if not git_dir.is_absolute():
-            git_dir = (checkout / git_dir).resolve()
+            git_dir = _resolve_pathname_target(checkout / git_dir, "gitfile")
         common = git_dir / "commondir"
         if common.is_file():
-            return git_dir, (git_dir / path_text(_read_pathname_record(common), record=True)).resolve()
+            target = git_dir / path_text(_read_pathname_record(common), record=True)
+            return git_dir, _resolve_pathname_target(target, "commondir")
         if git_dir.parent.name == "worktrees" and git_dir.parent.parent.is_dir():
             return git_dir, git_dir.parent.parent
         return git_dir, git_dir

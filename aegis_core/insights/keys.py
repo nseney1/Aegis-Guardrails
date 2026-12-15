@@ -185,10 +185,18 @@ def _fast_git_common_and_top(root: Path) -> Optional[Tuple[Path, Path]]:
                 common_raw, resolved_gitdir = read_marker(gitdir / "commondir", checkout=cand, missing_ok=True)
             except gitsafe.GitError as exc:
                 if exc.marker_alias or not exc.marker_file_seen:
+                    if exc.marker_parent is None:
+                        # The walk could not reach the admin directory named by the gitfile.
+                        exc.git_path_source = "gitfile"
                     raise
                 return exc.marker_parent, cand
             if common_raw is not None:
-                return (resolved_gitdir / path_text(common_raw, record=True)).resolve(), cand
+                common_path = resolved_gitdir / path_text(common_raw, record=True)
+                try:
+                    return common_path.resolve(), cand
+                except (OSError, RuntimeError, ValueError):
+                    raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
+                                           git_path_source="commondir") from None
             return resolved_gitdir, cand
     return None
 
@@ -202,7 +210,8 @@ def insight_workspace_id(workspace: Any) -> str:
     try:
         fast = _fast_git_common_and_top(root)
     except (OSError, RuntimeError, ValueError):
-        raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable") from None
+        raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
+                               git_path_source="query") from None
     if fast is not None:
         common, top = fast
         norm_root, norm_top = real_key(root), real_key(top)

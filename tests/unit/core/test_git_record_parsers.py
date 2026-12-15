@@ -565,6 +565,7 @@ def test_marker_directory_required_link_refuses_regular_file(tmp_path):
     symlink_or_skip(spelling, marker, target_is_directory=True)
     with pytest.raises(gitsafe.GitError) as caught:
         git_path_codec.read_marker(marker, checkout=parent, missing_ok=True)
+    assert caught.value.git_path_source == "commondir"
     assert (caught.value.code, str(caught.value)) == (
         "git_path_unavailable", "Git metadata path is unavailable.")
     marker.unlink()
@@ -806,6 +807,8 @@ def test_record_value_refuses_before_path_selection(tmp_path, monkeypatch, api, 
         with pytest.raises(error) as caught:
             _observe(api, root, admin, common, expected)
         assert (caught.value.code, str(caught.value)) == refusal
+        if api in ("hooks", "insights"):
+            assert caught.value.git_path_source == ("gitfile" if record == "gitdir" else "commondir")
         if api == "effect":
             assert caught.value.process_started is False
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1018,6 +1021,7 @@ if sys.argv[2] != "directory":
 """
     child_env = {"HOME": str(home), "USERPROFILE": str(home),
         "PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "GIT_CEILING_DIRECTORIES": str(base),
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(home / ".gitconfig")}
     proc = subprocess.run([sys.executable, "-c", script, str(base), record],
         capture_output=True, env=child_env, timeout=30, check=False)

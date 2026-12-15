@@ -10,10 +10,28 @@ import sys
 
 from aegis_core.gitsafe_policy import GitError
 
-__all__ = ["MAX_MARKER_LINK_HOPS", "MAX_PATH_BYTES", "descriptor_supported", "path_text", "read_marker"]
+__all__ = ["MAX_MARKER_LINK_HOPS", "MAX_PATH_BYTES", "descriptor_supported", "git_path_recovery", "path_text",
+           "read_marker"]
 
 MAX_PATH_BYTES = 65536
 MAX_MARKER_LINK_HOPS = 32
+
+_RECOVERY = {
+    "query": "Git path query refused. Check the selected checkout and retry.",
+    "gitfile": "Git gitfile refused. Restore the worktree's .git file and retry.",
+    "commondir": "Git commondir refused. Restore the worktree's commondir file and retry.",
+}
+_PATH_REFUSALS = frozenset({
+    "git_path_unavailable", "git_path_limit", "git_path_invalid", "git_path_encoding", "git_path_record_invalid",
+})
+
+
+def git_path_recovery(error: BaseException) -> str | None:
+    """Select fixed recovery advice for Git path refusals."""
+    if not isinstance(error, GitError) or error.code not in _PATH_REFUSALS:
+        return None
+    source = getattr(error, "git_path_source", "query")
+    return _RECOVERY.get(source, _RECOVERY["query"])
 
 
 def descriptor_supported():
@@ -418,7 +436,8 @@ def read_marker(path: Path, *, checkout: Path, missing_ok: bool = False) -> tupl
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
         raise GitError("Git metadata path is unavailable.", code="git_path_unavailable",
                        marker_alias=walk.leaf_alias or walk.verification_failed, marker_file_seen=walk.file_seen,
-                       marker_parent=walk.parent) from None
+                       marker_parent=walk.parent,
+                       git_path_source={".git": "gitfile", "commondir": "commondir"}.get(path.name, "query")) from None
 
 
 def path_text(out, *, gitfile=False, record=False):
@@ -430,8 +449,9 @@ def path_text(out, *, gitfile=False, record=False):
     """
     if out is None:
         return None
+    source = "gitfile" if gitfile else "commondir" if record else "query"
     if len(out) > MAX_PATH_BYTES:
-        raise GitError("Git path output exceeds its byte limit.", code="git_path_limit")
+        raise GitError("Git path output exceeds its byte limit.", code="git_path_limit", git_path_source=source)
     record = record or gitfile
     if record:
         out = out.rstrip(b"\r\n")
@@ -439,14 +459,15 @@ def path_text(out, *, gitfile=False, record=False):
         out = out[:-1]
     if gitfile:
         if not out.startswith(b"gitdir: "):
-            raise GitError("Git path framing is invalid.", code="git_path_invalid")
+            raise GitError("Git path framing is invalid.", code="git_path_invalid", git_path_source=source)
         out = out[8:]
     if not record and b"\0" in out:
-        raise GitError("Git path framing is invalid.", code="git_path_invalid")
+        raise GitError("Git path framing is invalid.", code="git_path_invalid", git_path_source=source)
     try:
         value = out.decode(sys.getfilesystemencoding(), "strict")
     except UnicodeError:
-        raise GitError("Git path is not decodable.", code="git_path_encoding") from None
+        raise GitError("Git path is not decodable.", code="git_path_encoding", git_path_source=source) from None
     if record and (not value or any(char in value for char in "\0\n\r")):
-        raise GitError("Git path record must contain one nonempty line.", code="git_path_record_invalid")
+        raise GitError("Git path record must contain one nonempty line.", code="git_path_record_invalid",
+                       git_path_source=source)
     return value

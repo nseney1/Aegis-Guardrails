@@ -623,8 +623,9 @@ def _check_record(seen, current) -> None:
         raise OSError
 
 
-def _path_limit():
-    raise GitError("Git path output exceeds its byte limit.", code="git_path_limit")
+def _path_limit(name):
+    raise GitError("Git path output exceeds its byte limit.", code="git_path_limit",
+                   git_path_source="gitfile" if name == ".git" else "commondir")
 
 
 @contextmanager
@@ -665,7 +666,7 @@ def _read_git_record(chain: _Chain, name: str, seen, check_state, *, expected_pr
             from aegis_core.git_path_codec import MAX_PATH_BYTES
 
             if opened.st_size > MAX_PATH_BYTES:
-                _path_limit()
+                _path_limit(name)
             data = bytearray(prefix)
             while len(data) <= MAX_PATH_BYTES:
                 chunk = os.read(fd, min(8192, MAX_PATH_BYTES + 1 - len(data)))
@@ -673,7 +674,7 @@ def _read_git_record(chain: _Chain, name: str, seen, check_state, *, expected_pr
                     break
                 data.extend(chunk)
             if len(data) > MAX_PATH_BYTES:
-                _path_limit()
+                _path_limit(name)
             if len(data) != opened.st_size:
                 raise OSError
             raw = bytes(data)
