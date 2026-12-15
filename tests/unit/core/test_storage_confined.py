@@ -1319,19 +1319,79 @@ def test_manager_read_of_missing_store_without_dir_fd_mkdir_stays_empty(tmp_path
     assert not missing.exists() and mkdir_calls == [] and not live
 
 
-def test_manager_missing_read_stays_empty_and_append_creates_with_dir_fd_mkdir(tmp_path):
-    """With descriptor-relative mkdir, a missing read stays empty and append creates."""
-    from aegis_core.manager_store import ManagerStore
+def test_manager_missing_read_stays_empty_and_append_creates_with_dir_fd_mkdir(tmp_path, monkeypatch):
+    """Only the read's own missing open is empty; append can create after refusal."""
+    from aegis_core import manager_store, storage_confined
+    from aegis_core.manager_policy import ManagerError
     root = make_store(tmp_path)
-    store_dir = root / "audit"
-    store = ManagerStore(store_dir)
+    parent = root / "parent"
+    parent.mkdir()
+    store_dir = parent / "audit"
+    store = manager_store.ManagerStore(store_dir)
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+    directory_io = ModuleOS(open=opened, close=closed)
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     for _ in range(2):
         assert store.read() == []
-        assert not store_dir.exists()
+        assert not store_dir.exists() and not live
+
+    def refuse_open(name, flags, **kwargs):
+        if name == store_dir.name and kwargs["dir_fd"] is not None:
+            raise refusal
+        return opened(name, flags, **kwargs)
+
+    with storage_confined.open_directory(os.open, root) as foreign_anchor:
+        foreign = storage_confined.ConfinedFileError("missing")
+        foreign.directory_stage = "open"
+        foreign.directory_anchor = foreign_anchor
+        creation = storage_confined.ConfinedFileError("missing")
+        creation.directory_stage = "create"
+        monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=refuse_open, close=closed))
+        refusal = foreign
+        with pytest.raises(storage_confined.ConfinedFileError, match="^confined file path missing$") as exc:
+            store.read()
+        assert exc.value is foreign and not live
+        refusal = creation
+        with pytest.raises(ManagerError, match="^unsafe_store$") as exc:
+            store.read()
+        assert exc.value.__cause__ is creation and not live
+
+    mkdir_error = FileNotFoundError(errno.ENOENT, "mkdir fault")
+
+    def fail_mkdir(name, mode, *, dir_fd):
+        assert name == store_dir.name and mode == 0o700
+        assert os.path.samestat(os.fstat(dir_fd), parent.stat())
+        raise mkdir_error
+
+    monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=opened, close=closed, mkdir=fail_mkdir))
+    with pytest.raises(FileNotFoundError, match="mkdir fault") as exc:
+        store.append({"kind": "scan"})
+    assert exc.value is mkdir_error
+    assert not store_dir.exists() and not live
+
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     row = store.append({"kind": "scan"})
-    assert store_dir.is_dir()
-    assert (store_dir.stat().st_mode & 0o777) == 0o700
+    original = store_dir.stat()
+    assert stat.S_ISDIR(original.st_mode) and stat.S_IMODE(original.st_mode) == 0o700
+    moved = root / "moved"
+
+    def replace_parent(name, flags, **kwargs):
+        if name == store_dir.name and kwargs["dir_fd"] is not None:
+            parent.rename(moved)
+            parent.mkdir()
+        return opened(name, flags, **kwargs)
+
+    monkeypatch.setattr("aegis_core.manager_store.os", ModuleOS(open=replace_parent, close=closed))
+    with pytest.raises(ManagerError, match="^unsafe_store$"):
+        store.read()
+    assert not store_dir.exists() and not live
+    assert os.path.samestat((moved / store_dir.name).stat(), original)
+    parent.rmdir()
+    moved.rename(parent)
+    monkeypatch.setattr("aegis_core.manager_store.os", directory_io)
     assert store.read() == [row]
+    assert os.path.samestat(store_dir.stat(), original) and not live
 
 
 def test_unsupported_walk_refusal_is_stable_across_threads(tmp_path, monkeypatch):
