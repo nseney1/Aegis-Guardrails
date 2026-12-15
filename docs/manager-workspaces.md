@@ -291,3 +291,19 @@ POSIX directory-descriptor confinement is covered by the local store tests. Wind
 ancestor-swap races remain unsupported and unverified by this prototype; passing
 Linux tests provides no Windows security guarantee. Native Windows acceptance
 requires separate platform evidence.
+
+A POSIX configuration or public signer read selects its existing parent directory
+once, keeps the caller's original spelling, and holds that parent through the
+bounded read. The same parent is selected when the leaf is absent, and that
+binding is the only path used for the worktree check, the read, creation and the
+exported registration value. An existing leaf symlink is refused before any
+worktree check, so the link target cannot choose a repository refusal. The leaf
+named by that spelling must be a single-link regular file with the identity
+captured for the read. On Windows, manager configuration and
+public signer reads keep the bounded portable read: the file must be a regular
+file with a single link and at most 64 KiB, and the descriptor is closed on
+every path. That read does not hold the parent directory, so a swap of an
+ancestor directory between the check and the open is not detected. Native
+Windows confinement of these reads is planned separately. A platform other than
+Windows that cannot walk directories by descriptor refuses the read before
+opening a file.
