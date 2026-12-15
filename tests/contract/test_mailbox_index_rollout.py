@@ -28,6 +28,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
+from functools import cache
 import importlib
 from inspect import getattr_static
 import json
@@ -658,6 +659,11 @@ def shadow_signature():
     ))
 
 
+def _pipeline_git(root, *args):
+    subprocess.run(["git", *args], cwd=root, env=_git_environment(),
+                   check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 @pytest.fixture
 def pipeline_repo(tmp_path):
     if shutil.which("git") is None:
@@ -667,8 +673,7 @@ def pipeline_repo(tmp_path):
     (tmp_path / "tools/probe.py").write_text("# tracked probe\n", encoding="utf-8")
     (tmp_path / "tools/irrelevant.py").write_text("invalid syntax (", encoding="utf-8")
     for args in [("init", "--quiet"), ("add", "--", "tools")]:
-        subprocess.run(["git", *args], cwd=tmp_path, env=_git_environment(),
-                       check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _pipeline_git(tmp_path, *args)
     (tmp_path / "tools/untracked.py").write_text("MailboxIndex(", encoding="utf-8")
     return tmp_path
 
@@ -908,13 +913,16 @@ def _reader_import_references(node, name, graph):
 
 def _check_reader_references(tree, name, names):
     """Count the origin reference even when the resulting value is passed or stored."""
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    @cache
+    def parent_map():
+        return {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
     expected = _REFERENCE_SITES.get(name, {})
     found = Counter()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for symbol, origin, alias in _reader_import_references(node, name, names.import_graph):
-                key = (_reference_scope(node, parents), symbol, origin, alias)
+            for symbol, origin, alias in _reader_import_references(node, names.rel, names.import_graph):
+                key = (_reference_scope(node, parent_map()), symbol, origin, alias)
                 found[key] += 1
                 if found[key] > expected.get(key, 0):
                     raise AssertionError(_message(name, node.lineno, "RF24_READER_OWNER",
@@ -925,6 +933,7 @@ def _check_reader_references(tree, name, names):
         direct = node.id if isinstance(node, ast.Name) else node.attr
         targets = {target.rpartition(".")[2] for target in names.resolve(node)}
         for symbol in sorted((targets | {direct}) & _READER_NAMES):
+            parents = parent_map()
             key = (_reference_scope(node, parents), symbol)
             found[key] += 1
             parent = parents.get(node)
@@ -935,17 +944,22 @@ def _check_reader_references(tree, name, names):
     _require(found == expected, name, "RF24_READER_OWNER")
 
 
-def test_reader_reference_inventory():
-    trees, remaining, count = {}, MAX_TOTAL, 0
-    for package in ("tools", "aegis_core"):
-        for path in (REPO / package).rglob("*.py"):
-            count += 1
-            _require(count <= MAX_FILES, None, "RF24_SIZE")
-            name = path.relative_to(REPO).as_posix()
-            raw = _read_source(REPO, name, min(remaining, MAX_SOURCE))
-            remaining -= len(raw)
-            trees[name] = _parse(raw, name)
-    _require(_REFERENCE_SITES.keys() <= trees.keys(), None, "RF24_READER_OWNER")
+def _reader_reference_inventory(root):
+    trees, module_paths, remaining = {}, {}, MAX_TOTAL
+    for name in _tracked_names(root):
+        stem, _, suffix = name.rpartition(".")
+        if suffix.lower() not in ("py", "pyw"):
+            continue
+        # Apply Windows source suffix rules on every host. ImportGraph expects .py paths.
+        module_path = stem + ".py"
+        if module_path in trees:
+            raise AssertionError(_message(name, code="RF24_PATH",
+                                          action="give each tracked Python source a distinct module path"))
+        raw = _read_source(root, name, min(remaining, MAX_SOURCE))
+        remaining -= len(raw)
+        trees[module_path] = _parse(raw, name)
+        module_paths[name] = module_path
+    _require(_REFERENCE_SITES.keys() <= module_paths.keys(), None, "RF24_READER_OWNER")
     try:
         graph = ImportGraph(trees)
         # Standalone tool entry points can import siblings by their short name.
@@ -954,11 +968,74 @@ def test_reader_reference_inventory():
                 graph.namespaces[name.removeprefix("tools.")] = scopes
     except (RecursionError, MemoryError, ValueError):
         raise AssertionError(_message(code="RF24_PARSE")) from None
-    for name, tree in trees.items():
+    for name, module_path in module_paths.items():
         try:
-            _check_reader_references(tree, name, graph.names[name])
+            _check_reader_references(trees[module_path], name, graph.names[module_path])
         except (RecursionError, MemoryError, ValueError):
             raise AssertionError(_message(name, code="RF24_PARSE")) from None
+
+
+def test_reader_reference_inventory():
+    _reader_reference_inventory(REPO)
+
+
+@pytest.mark.parametrize("suffix", [".py", ".PY", ".pyw"], ids=["py", "uppercase-py", "pyw"])
+def test_reader_reference_inventory_uses_tracked_transport_reexports(tmp_path, suffix):
+    if shutil.which("git") is None:
+        pytest.skip("RF24_GIT: git is unavailable; install git and rerun")
+    for package in ("tools", "aegis_cli", "aegis_mcp"):
+        (tmp_path / package).mkdir()
+    for name in (*_REFERENCE_SITES, INDEX):
+        shutil.copyfile(REPO / name, tmp_path / name)
+
+    consumer = "aegis_cli/consumer.py"
+    consumer_source = "import aegis_mcp.relay as relay\nDEFAULT = relay.factory\n"
+    (tmp_path / consumer).write_text(consumer_source, encoding="utf-8")
+    _pipeline_git(tmp_path, "init", "--quiet")
+    _pipeline_git(tmp_path, "add", "--", "tools", consumer)
+
+    relay = "aegis_mcp/relay" + suffix
+    reexport = "from hierarchy_jobs import mailbox_reader as factory\n"
+    (tmp_path / relay).write_text(reexport, encoding="utf-8")
+    _reader_reference_inventory(tmp_path)
+
+    _pipeline_git(tmp_path, "add", "--", relay)
+    with pytest.raises(AssertionError) as refusal:
+        _reader_reference_inventory(tmp_path)
+    assert str(refusal.value) == _message(consumer, 2, "RF24_READER_OWNER",
+                                          action="unreviewed mailbox_reader reference")
+
+    # The relay's own refusal keeps the exact spelling from the index.
+    (tmp_path / consumer).write_text("# repaired consumer\n", encoding="utf-8")
+    with pytest.raises(AssertionError) as refusal:
+        _reader_reference_inventory(tmp_path)
+    assert str(refusal.value) == _message(relay, 1, "RF24_READER_OWNER",
+                                          action="unreviewed mailbox_reader import binding")
+
+    (tmp_path / relay).write_text("factory = None\n", encoding="utf-8")
+    (tmp_path / consumer).write_text(consumer_source, encoding="utf-8")
+    (tmp_path / ("tools/untracked" + suffix)).write_text(reexport, encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_reader_reference_inventory, tmp_path)
+        second = pool.submit(_reader_reference_inventory, tmp_path)
+        first.result(timeout=10)
+        second.result(timeout=10)
+
+
+def test_reader_reference_inventory_refuses_colliding_source_suffixes(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("RF24_GIT: git is unavailable; install git and rerun")
+    (tmp_path / "aegis_mcp").mkdir()
+    original, collision = "aegis_mcp/relay.py", "aegis_mcp/relay.pyw"
+    (tmp_path / original).write_text("# relay\n", encoding="utf-8")
+    (tmp_path / collision).write_text("# other relay\n", encoding="utf-8")
+    _pipeline_git(tmp_path, "init", "--quiet")
+    _pipeline_git(tmp_path, "add", "--", original, collision)
+
+    with pytest.raises(AssertionError) as refusal:
+        _reader_reference_inventory(tmp_path)
+    assert str(refusal.value) == _message(collision, code="RF24_PATH",
+                                          action="give each tracked Python source a distinct module path")
 
 
 def _plant_reader_reference(raw, name, suffix):
