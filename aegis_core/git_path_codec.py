@@ -443,9 +443,10 @@ def read_marker(path: Path, *, checkout: Path, missing_ok: bool = False) -> tupl
 def path_text(out, *, gitfile=False, record=False):
     """Decode a Git path using the framing for its source.
 
-    Strip trailing CR/LF from gitfiles and commondir records and require one
-    nonempty path line. Command output loses only one final LF and can contain
-    newlines or be empty. None retains the query's unavailable answer.
+    Strip trailing CR/LF from selecting records and require one nonempty path
+    line, even on Git versions that accept embedded breaks as path bytes.
+    Command output loses only one final LF and can contain newlines or be
+    empty. None retains the query's unavailable answer.
     """
     if out is None:
         return None

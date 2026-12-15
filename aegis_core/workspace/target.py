@@ -41,6 +41,7 @@ _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 # A .git file, commondir, or admin gitdir file is one path record.
 _LINK_BYTES = 8192
 _UNREPRESENTABLE = "Target diagnostic text is not valid Unicode and is not shown."
+_UNVERIFIED_LINK = "unverified_git_link"
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _REF = re.compile(rb"refs/[^\x00-\x20\x7f~^:?*\[\\]+\n\Z")
 _fsdecode = os.fsdecode  # the one decoder of Git and filesystem bytes (tests inject faults here)
@@ -336,11 +337,11 @@ def _git_path(root: Path, flag: str, unavailable: str, deadline: float) -> Tuple
             return None, "unsafe_repository"
         return None, unavailable
     raw = result.stdout
-    if not raw.endswith(b"\n") or not raw[:-1] or b"\0" in raw:
-        return None, "invalid_git_identity"
-    value = _decode(raw[:-1])
+    value = _decode(raw.removesuffix(b"\n"))
     if value is None:
         return None, "path_unrepresentable"
+    if not raw.endswith(b"\n") or not value or b"\0" in raw:
+        return None, "invalid_git_identity"
     if not _text(value, 4096, nullable=False):
         return None, "diagnostic_limit_exceeded"
     try:
@@ -386,41 +387,25 @@ def _read_metadata(path: Path) -> Optional[bytes]:
         return None
 
 
-def _link_value(raw: Optional[bytes], prefix: bytes = b"") -> Optional[str]:
-    """Decode one gitfile or admin path record, or None when the shared codec refuses it.
-
-    Git strips a trailing CR/LF run and then accepts a remaining CR or LF as
-    part of the name. This decoder strips that same run, then refuses a
-    remaining CR or LF. gitfile framing applies only to the ``gitdir: ``
-    prefix. commondir and the admin gitdir back-pointer are records. The
-    bounded reader stays outside.
-    """
+def _link_value(raw: Optional[bytes], *, gitfile: bool = False) -> Optional[str]:
+    """Decode a bounded selecting record and preserve the codec's refusal."""
     if raw is None:
         return None
     from aegis_core.git_path_codec import path_text
 
-    gitfile = prefix == b"gitdir: "
-    if prefix and not gitfile:
+    return path_text(raw, gitfile=gitfile, record=True)
+
+
+def _read_link(path: Path, *, gitfile: bool = False) -> Optional[str]:
+    """Recheck a decoded link for diagnostic identity after Git observation."""
+    text = _link_value(_read_metadata(path), gitfile=gitfile)
+    if text is None:
         return None
-    try:
-        text = path_text(raw, gitfile=True) if gitfile else path_text(raw, record=True)
-    except gitsafe.GitError:
-        return None
-    if not isinstance(text, str) or not text:
-        return None
-    # The codec accepted the line. The module seam still refuses an injected
-    # undecodable value of those same bytes.
     try:
         encoded = os.fsencode(text)
     except UnicodeEncodeError:
         return None
-    decoded = _decode(encoded)
-    return decoded if decoded == text else None
-
-
-def _read_link(path: Path, prefix: bytes = b"") -> Optional[str]:
-    """A bounded no-follow path record, decoded by the shared Git path codec."""
-    return _link_value(_read_metadata(path), prefix)
+    return text if _decode(encoded) == text else None
 
 
 def _valid_head(admin: Path) -> bool:
@@ -450,33 +435,41 @@ def _marker(root: Path) -> Optional[Path]:
     return None
 
 
-def _unsafe_marker(top: Optional[Path]) -> bool:
+def _record_refusal(exc: gitsafe.GitError) -> str:
+    return "path_unrepresentable" if exc.code == "git_path_encoding" else _UNVERIFIED_LINK
+
+
+def _marker_refusal(top: Optional[Path]) -> Optional[str]:
     """Reject unsafe selecting metadata even when Git itself refuses discovery.
 
-    Malformed markers still reach Git for not_a_repository/nearest-marker
-    classification. Original path traversals must exist and be descriptor safe.
+    A regular file without the gitfile prefix still reaches Git for repository
+    classification. A selecting record must pass the shared codec first.
     """
     if top is None:
-        return False
+        return None
     try:
         dotgit = top / ".git"
         seen = _lstat(dotgit)
         if getattr(seen, "st_file_attributes", 0) & _REPARSE_POINT:
-            return True
+            return _UNVERIFIED_LINK
         if stat.S_ISDIR(seen.st_mode):
             admin = dotgit
         elif stat.S_ISREG(seen.st_mode):
-            pointer = _read_link(dotgit, b"gitdir: ")
+            try:
+                pointer = _link_value(_read_metadata(dotgit), gitfile=True)
+            except gitsafe.GitError as exc:
+                # With gitfile framing this code means the prefix is absent.
+                return None if exc.code == "git_path_invalid" else _record_refusal(exc)
             if pointer is None:
-                return False
+                return _UNVERIFIED_LINK
             admin = _canonical(_joined(top, pointer))
         else:
-            return True
+            return _UNVERIFIED_LINK
         try:
             if not _directory(admin):
-                return True
+                return _UNVERIFIED_LINK
         except FileNotFoundError:
-            return True
+            return _UNVERIFIED_LINK
         for name in ("HEAD", "commondir", "gitdir"):
             try:
                 _lstat(admin / name)
@@ -484,55 +477,60 @@ def _unsafe_marker(top: Optional[Path]) -> bool:
                 continue
             raw = _read_metadata(admin / name)
             if raw is None:
-                return True
+                return _UNVERIFIED_LINK
             if name in ("commondir", "gitdir"):
                 value = _link_value(raw)
                 if value is None:
-                    return True
+                    return _UNVERIFIED_LINK
                 if name == "commondir":
                     _canonical(_joined(admin, value))
                 elif stat.S_ISREG(seen.st_mode) and not _same_file(_joined(admin, value), dotgit):
-                    return True
-        return not _directory(admin)
+                    return _UNVERIFIED_LINK
+        return None if _directory(admin) else _UNVERIFIED_LINK
+    except gitsafe.GitError as exc:
+        return _record_refusal(exc)
     except (OSError, RuntimeError, ValueError):
-        return True
+        return _UNVERIFIED_LINK
 
 
-def _linked(top: Optional[Path], common: Path) -> bool:
+def _link_refusal(marker: Optional[Path], top: Optional[Path], common: Path) -> Optional[str]:
     """Validate every selecting admin record, including HEAD and commondir."""
-    if top is None:
-        return False
-    dotgit = top / ".git"
+    # The nearest .git entry must be the one at Git's toplevel.
+    if marker is None or (top is not None and marker != top):
+        return _UNVERIFIED_LINK
+    dotgit = marker / ".git"
     try:
         seen = _lstat(dotgit)
         if getattr(seen, "st_file_attributes", 0) & _REPARSE_POINT:
-            return False
+            return _UNVERIFIED_LINK
         if stat.S_ISDIR(seen.st_mode):
             if not _directory(dotgit) or _canonical(dotgit) != common:
-                return False
+                return _UNVERIFIED_LINK
             # A common directory must not redirect Git to another common dir.
             try:
                 _lstat(dotgit / "commondir")
             except FileNotFoundError:
-                return _valid_head(dotgit)
-            return False
+                return None if _valid_head(dotgit) else _UNVERIFIED_LINK
+            return _UNVERIFIED_LINK
         if not stat.S_ISREG(seen.st_mode):
-            return False
-        pointer = _read_link(dotgit, b"gitdir: ")
+            return _UNVERIFIED_LINK
+        pointer = _read_link(dotgit, gitfile=True)
         if pointer is None:
-            return False
-        admin = _canonical(_joined(top, pointer))
+            return _UNVERIFIED_LINK
+        admin = _canonical(_joined(marker, pointer))
         if admin.parent != common / "worktrees" or not _directory(admin):
-            return False
+            return _UNVERIFIED_LINK
         shared = _read_link(admin / "commondir")
         if shared is None or _canonical(_joined(admin, shared)) != common:
-            return False
+            return _UNVERIFIED_LINK
         if not _directory(common) or not _valid_head(admin):
-            return False
+            return _UNVERIFIED_LINK
         back = _read_link(admin / "gitdir")
-        return back is not None and _same_file(_joined(admin, back), dotgit)
+        return None if back is not None and _same_file(_joined(admin, back), dotgit) else _UNVERIFIED_LINK
+    except gitsafe.GitError as exc:
+        return _record_refusal(exc)
     except (OSError, RuntimeError, ValueError):
-        return False
+        return _UNVERIFIED_LINK
 
 
 def _head(root: Path, deadline: float) -> Tuple[Optional[str], Optional[str]]:
@@ -603,8 +601,9 @@ def observe_target(binding: Optional[WorkspaceBinding]) -> Dict[str, Any]:
         return document
     deadline = monotonic() + _DEADLINE_SECONDS
     marker = _marker(binding.root)  # filesystem only, before any Git answer
-    if _unsafe_marker(marker):
-        repository["reason"] = head["reason"] = document["reason"] = "unverified_git_link"
+    refusal = _marker_refusal(marker)
+    if refusal is not None:
+        repository["reason"] = head["reason"] = document["reason"] = refusal
         return document
     with gitsafe.scrubbed(), gitsafe.memo(), gitsafe.custody(
             scratch=Path(binding.root.anchor), env={"GIT_NAMESPACE": ""},
@@ -620,9 +619,8 @@ def observe_target(binding: Optional[WorkspaceBinding]) -> Dict[str, Any]:
             repository["reason"] = head["reason"] = reason
         elif top is not None and top != binding.root and top not in binding.root.parents:
             repository["reason"] = head["reason"] = "root_mismatch"
-        elif marker is None or (top is not None and marker != top) or not _linked(marker, common):
-            # The .git that selects this root must be the one at Git's toplevel, verified.
-            repository["reason"] = head["reason"] = "unverified_git_link"
+        elif (refusal := _link_refusal(marker, top, common)) is not None:
+            repository["reason"] = head["reason"] = refusal
         else:
             repository.update(common_dir=str(common), worktree_root=str(top) if top is not None else None)
             repository["status"] = "observed" if top is not None else "unknown"
