@@ -126,7 +126,7 @@ class Records:
         mailbox = self.mailbox
         mailbox.roles.authorize(mailbox.caller_role, "publish")
         # Acquire the owner reservation once before polling the mailbox reservation.
-        with mailbox.store.evidence_transaction(), self._wait(lambda: mailbox.store.lock(mailbox.root)):
+        with mailbox.store.evidence_transaction(), self._wait(mailbox.store.lock_reservation(mailbox.root)):
             mailbox.refresh()
             mailbox.fence(self.sender)
             result = publish(_RecordCodec, mailbox, self.sender, arguments, wait=self._wait)

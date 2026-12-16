@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
+import json
 import multiprocessing
 import os
 import stat
@@ -12,9 +13,12 @@ from unittest import mock
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_core import team_mailbox_records as records_module
+from aegis_core import team_mailbox_refusals as refusals
 from aegis_core import team_mailbox_store as storage
-from aegis_core.team_mailbox_primitives import MailboxRefusal, OWNER_EVIDENCE_LOCK
+from aegis_core.team_mailbox_primitives import BusyError, LockReleaseWarning, MailboxRefusal, OWNER_EVIDENCE_LOCK
 from tests.unit.core.test_team_mailbox import owner_plane
+from tests.unit.core.test_team_mailbox_records import WaitClock, request, service
 
 
 @pytest.fixture
@@ -1332,3 +1336,166 @@ def test_publish_counts_data_and_directory_syncs_separately(parent, monkeypatch,
     assert counts["data"] >= 1
     assert counts["directory"] >= 1
     assert not list(owner_plane.iterdir())
+
+
+def test_record_lock_wait_renders_path_once_per_reservation(parent, monkeypatch, owner_plane):
+    attempts, renders, counts = [], [], []
+    clock = WaitClock()
+    with service(parent, monotonic=clock.monotonic, sleep=clock.sleep) as (root, _, records):
+        lock = root / ".write.lock"
+        expected = LockReleaseWarning(lock).as_dict()
+        guidance_value = refusals.guidance_value
+
+        def render(value, **kwargs):
+            if value == str(root):
+                renders.append(clock.milliseconds)
+            return guidance_value(value, **kwargs)
+
+        def opened(name, flags, *args, **kwargs):
+            if name in (lock.name, OWNER_EVIDENCE_LOCK) and flags & os.O_EXCL:
+                attempts.append((name, clock.milliseconds))
+            return os.open(name, flags, *args, **kwargs)
+
+        def unlink(name, *args, **kwargs):
+            if name == lock.name:
+                raise OSError(errno.EIO, "injected lock release failure")
+            return os.unlink(name, *args, **kwargs)
+
+        monkeypatch.setattr(refusals, "guidance_value", render)
+        monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": opened, "unlink": unlink}))
+
+        def release_peer(elapsed):
+            assert elapsed <= 20
+            assert (owner_plane / OWNER_EVIDENCE_LOCK).is_file()
+            assert lock.read_bytes() == b"peer lock"
+            if elapsed == 20:
+                lock.unlink()
+
+        clock.on_sleep = release_peer
+        for message_id in ("first", "second"):
+            clock.milliseconds = 0
+            attempts.clear()
+            renders.clear()
+            lock.write_bytes(b"peer lock")
+            result = records.call("mailbox_publish_record", request(message_id))
+            assert result["message_id"] == message_id
+            assert result["warnings"] == [expected]
+            assert json.dumps(result["warnings"]) == json.dumps([expected])
+            assert attempts == [(OWNER_EVIDENCE_LOCK, 0), (lock.name, 0), (lock.name, 10), (lock.name, 20)]
+            assert not (owner_plane / OWNER_EVIDENCE_LOCK).exists()
+            assert lock.is_file()
+            lock.unlink()
+            counts.append(len(renders))
+    assert counts == [1, 1]
+
+
+def test_record_lock_wait_preserves_busy_bytes_and_rejects_changed_advice(parent, monkeypatch):
+    anchor = parent / "endpoint-192.0.2.20"
+    anchor.mkdir(mode=0o700)
+    clock = WaitClock()
+    renders = []
+    with service(anchor, monotonic=clock.monotonic, sleep=clock.sleep) as (root, _, records):
+        lock = root / ".write.lock"
+        lock.write_bytes(b"peer lock")
+        expected = BusyError(lock).as_dict()
+        assert "192.0.2.20" not in expected["next_action"]
+        assert lock.name in expected["next_action"]
+        guidance_value = refusals.guidance_value
+
+        def render(value, **kwargs):
+            if value == str(root):
+                renders.append(clock.milliseconds)
+            return guidance_value(value, **kwargs)
+
+        def exhaust_wait(elapsed):
+            assert elapsed == 10
+            clock.milliseconds = 5000
+
+        clock.on_sleep = exhaust_wait
+        monkeypatch.setattr(refusals, "guidance_value", render)
+        with pytest.raises(BusyError, match="^mailbox refused: busy$") as caught:
+            records.call("mailbox_publish_record", request())
+        error = caught.value
+        assert type(error) is BusyError
+        assert json.dumps(error.as_dict()) == json.dumps(expected)
+        assert json.dumps(refusals.render_mailbox_refusal(error)) == json.dumps(expected)
+        assert renders == [0]
+        assert lock.read_bytes() == b"peer lock"
+        error.next_action = BusyError().next_action
+        with pytest.raises(refusals.MailboxReasonError, match="^mailbox refusal advice does not match reason: busy$"):
+            refusals.render_mailbox_refusal(error)
+        assert renders == [0]
+
+
+@pytest.mark.parametrize("fault,reason", [("symlink", "unsafe_path"), ("capacity", "too_large"),
+                                           ("acquire", "io"), ("body", "busy")])
+def test_record_lock_wait_rechecks_failures_and_recovers(parent, monkeypatch, owner_plane, fault, reason):
+    clock = WaitClock()
+    attempts, stats, body_attempts, sink = [], [], [], []
+    with service(parent, monotonic=clock.monotonic, sleep=clock.sleep) as (root, box, records):
+        lock = root / ".write.lock"
+        lock.write_bytes(b"peer lock")
+        sentinel = parent / "sentinel"
+        sentinel.write_bytes(b"outside the mailbox")
+        route = box.route("alpha/front-door", "alpha/orchestrator").stat()
+        inject = True
+
+        def opened(name, flags, *args, dir_fd=None, **kwargs):
+            if flags & os.O_EXCL:
+                if name in (lock.name, OWNER_EVIDENCE_LOCK):
+                    attempts.append((name, clock.milliseconds))
+                if inject and fault == "acquire" and name == lock.name and clock.milliseconds == 10:
+                    raise OSError(errno.EIO, "injected acquisition failure")
+                if (inject and fault == "body" and name.startswith(".pending-") and dir_fd is not None
+                        and os.path.samestat(os.fstat(dir_fd), route)):
+                    body_attempts.append(clock.milliseconds)
+                    raise BusyError()
+            return os.open(name, flags, *args, dir_fd=dir_fd, **kwargs)
+
+        def stat_entry(name, *args, **kwargs):
+            if name == lock.name:
+                assert kwargs["dir_fd"] is not None
+                assert kwargs["follow_symlinks"] is False
+                stats.append(clock.milliseconds)
+            return os.stat(name, *args, **kwargs)
+
+        def change_peer(elapsed):
+            assert elapsed == 10
+            assert (owner_plane / OWNER_EVIDENCE_LOCK).is_file()
+            if fault in ("symlink", "body"):
+                lock.unlink()
+            if fault == "symlink":
+                symlink_or_skip(sentinel, lock)
+            if fault == "capacity":
+                sink.append(LockReleaseWarning(lock).as_dict())
+
+        clock.on_sleep = change_peer
+        if fault == "capacity":
+            monkeypatch.setattr(storage, "MAX_RELEASE_WARNINGS", 2)
+        monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": opened, "stat": stat_entry}))
+        if fault == "body":
+            monkeypatch.setattr(records_module, "os", SimpleNamespace(**{**vars(os), "open": opened}))
+        expected = BusyError() if fault == "body" else MailboxRefusal(reason)
+        with box.store.evidence_transaction(sink):
+            with pytest.raises(type(expected)) as caught:
+                records.call("mailbox_publish_record", request())
+            assert caught.value.as_dict() == expected.as_dict()
+        assert stats == ([0, 10] if fault == "symlink" else [0])
+        assert attempts == [(OWNER_EVIDENCE_LOCK, 0), (lock.name, 0)] + ([] if fault == "capacity" else [(lock.name, 10)])
+        assert body_attempts == ([10] if fault == "body" else [])
+        assert not (owner_plane / OWNER_EVIDENCE_LOCK).exists()
+        assert box.messages() == {}
+        assert box.store.drain_warnings() == []
+        assert sink == ([LockReleaseWarning(lock).as_dict()] if fault == "capacity" else [])
+        if fault == "symlink":
+            assert lock.is_symlink() and lock.readlink() == sentinel
+        if fault in ("capacity", "acquire"):
+            assert lock.read_bytes() == b"peer lock"
+        assert sentinel.read_bytes() == b"outside the mailbox"
+        if fault == "body":
+            assert not lock.exists()
+        else:
+            lock.unlink()
+        inject = False
+        assert records.call("mailbox_publish_record", request())["message_id"] == "record"
+        assert not lock.exists()
