@@ -18,7 +18,7 @@ from conftest import symlink_or_skip
 from tests.unit.core.test_team_mailbox import (
     bind, handoff_ack, mailbox, make_store, owner_plane, replacement_request, snapshot,
 )
-from aegis_core.team_mailbox_primitives import BusyError, MailboxRefusal, OWNER_EVIDENCE_LOCK
+from aegis_core.team_mailbox_primitives import BusyError, LockReleaseWarning, MailboxRefusal, OWNER_EVIDENCE_LOCK
 from aegis_core import message_codec as codec
 from aegis_core import message_codec_store as codec_store
 from tools import hierarchy_mailbox as legacy_mailbox
@@ -844,6 +844,145 @@ def test_records_reservations_get_independent_wait_windows(tmp_path):
         assert "id" in records.call(PUBLISH_RECORD, request("second"))
         assert clock.milliseconds == 14700
         assert all(not path.exists() for path in locks)
+
+
+def _check_records_poll(tmp_path, monkeypatch, owner_plane, lock_name, outcome):
+    with service(tmp_path) as (root, box, writer):
+        writer.call(PUBLISH_RECORD, request("seed"))
+        record_store = root.parent / "mailbox-records"
+        parent = {".write.lock": root, ".records-store.lock": root.parent, ".publish.lock": record_store}[lock_name]
+        lock = parent / lock_name
+        owner_lock = owner_plane / OWNER_EVIDENCE_LOCK
+        target = root.parent / "sentinel"
+        target.write_bytes(b"outside reservation")
+        route = box.route("alpha/front-door", "alpha/orchestrator").stat()
+        before = snapshot(root.parent)
+        lock.write_bytes(b"held by peer")
+        release_at = 4990 if outcome.startswith("early") else 5000
+        attempts, owner_attempts, body_entries = [], [], []
+
+        def on_sleep(elapsed):
+            assert elapsed <= release_at, "reservation slept past its final wake"
+            assert lock.read_bytes() == b"held by peer"
+            assert owner_lock.is_file()
+            if elapsed == 10:
+                clock.milliseconds = 4980  # Simulate a delayed wake near the deadline.
+            if elapsed == release_at and outcome != "persistent":
+                lock.unlink()
+                if outcome == "unsafe":
+                    symlink_or_skip(target, lock)
+
+        clock = WaitClock(on_sleep)
+
+        def opened(name, flags, *args, dir_fd=None, **kwargs):
+            if flags & os.O_EXCL:
+                if name == lock_name:
+                    attempts.append(clock.milliseconds)
+                if name == owner_lock.name:
+                    owner_attempts.append(clock.milliseconds)
+                if name.startswith(".pending-") and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), route):
+                    body_entries.append(clock.milliseconds)
+                    if outcome.endswith("body-busy"):
+                        raise BusyError()
+            return os.open(name, flags, *args, dir_fd=dir_fd, **kwargs)
+
+        records = records_module.Records(box, sender(), monotonic=clock.monotonic, sleep=clock.sleep)
+        arguments = request("contender")
+        monkeypatch.setattr(store_module, "os", SimpleNamespace(**{**vars(os), "open": opened}))
+        monkeypatch.setattr(records_module, "os", SimpleNamespace(**{**vars(os), "open": opened}))
+        try:
+            if outcome in {"early-release", "deadline-release"}:
+                assert records.call(PUBLISH_RECORD, arguments)["message_id"] == "contender"
+            else:
+                unsafe_mailbox_lock = outcome == "unsafe" and lock_name == ".write.lock"
+                with pytest.raises(MailboxRefusal if unsafe_mailbox_lock else BusyError) as caught:
+                    records.call(PUBLISH_RECORD, arguments)
+                expected = MailboxRefusal("unsafe_path") if unsafe_mailbox_lock else BusyError(
+                    lock if lock_name == ".write.lock" and outcome == "persistent" else None)
+                assert type(caught.value) is type(expected)
+                assert caught.value.as_dict() == expected.as_dict()
+        finally:
+            monkeypatch.setattr(records_module, "os", os)
+            monkeypatch.setattr(store_module, "os", os)
+
+        assert attempts == [0, *range(4980, release_at + 1, 10)]
+        assert clock.milliseconds == release_at
+        assert owner_attempts == [0] and not owner_lock.exists()
+        assert body_entries == ([] if outcome in {"unsafe", "persistent"} else [release_at])
+        if outcome == "persistent":
+            assert lock.read_bytes() == b"held by peer"
+            lock.unlink()
+        if outcome == "unsafe":
+            assert lock.is_symlink() and lock.readlink() == target
+            lock.unlink()
+        if not outcome.endswith("release"):
+            assert snapshot(root.parent) == before
+        assert not lock.exists()
+        result = records.call(PUBLISH_RECORD, arguments)
+        assert result["message_id"] == "contender"
+        assert records.call(PUBLISH_RECORD, arguments) == result
+        assert set(box.messages()) == {"seed", "contender"}
+
+
+def _check_overlapping_records_writers(tmp_path, monkeypatch, owner_plane, winner, contender):
+    clock = WaitClock()
+    with service(tmp_path, monotonic=clock.monotonic, sleep=clock.sleep) as (root, box, records):
+        entered, release = Event(), Event()
+        other = records_module.Records(box, sender("alpha/orchestrator"),
+                                       monotonic=clock.monotonic, sleep=clock.sleep)
+        calls = {"first": (records, request("first")),
+                 "second": (other, request("second", to="alpha/front-door"))}
+        first, first_request = calls[winner]
+        second, second_request = calls[contender]
+
+        def linked(source, target, *args, **kwargs):
+            if target.endswith(".md"):
+                entered.set()
+                assert release.wait(5), "winning publisher did not receive release"
+            return os.link(source, target, *args, **kwargs)
+
+        def unlink(name, *args, **kwargs):
+            if name == ".write.lock":
+                raise OSError("injected lock cleanup failure")
+            return os.unlink(name, *args, **kwargs)
+
+        lock = root / ".write.lock"
+        monkeypatch.setattr(records_module, "os", SimpleNamespace(**{**vars(os), "link": linked}))
+        monkeypatch.setattr(store_module, "os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(first.call, PUBLISH_RECORD, first_request)
+                try:
+                    assert entered.wait(5), "winning publisher did not reach commit"
+                    assert lock.is_file()
+                    with pytest.raises(BusyError) as caught:
+                        second.call(PUBLISH_RECORD, second_request)
+                    assert caught.value.as_dict() == BusyError(owner_plane / OWNER_EVIDENCE_LOCK).as_dict()
+                    assert clock.milliseconds == 0
+                finally:
+                    release.set()
+                result = pending.result(timeout=5)
+                assert result["message_id"] == winner
+                assert json.dumps(result["warnings"]) == json.dumps([LockReleaseWarning(lock).as_dict()])
+        finally:
+            monkeypatch.setattr(store_module, "os", os)
+            monkeypatch.setattr(records_module, "os", os)
+        lock.unlink()
+        assert second.call(PUBLISH_RECORD, second_request)["message_id"] == contender
+        assert set(box.messages()) == {winner, contender}
+
+
+def test_records_final_wake_acquires_once(tmp_path, monkeypatch, owner_plane):
+    for lock_name in (".write.lock", ".records-store.lock", ".publish.lock"):
+        for outcome in ("deadline-release", "early-release", "persistent", "unsafe",
+                        "deadline-body-busy", "early-body-busy"):
+            case = tmp_path / (lock_name + "-" + outcome)
+            case.mkdir()
+            _check_records_poll(case, monkeypatch, owner_plane, lock_name, outcome)
+    for winner, contender in (("first", "second"), ("second", "first")):
+        case = tmp_path / winner
+        case.mkdir()
+        _check_overlapping_records_writers(case, monkeypatch, owner_plane, winner, contender)
 
 
 def test_records_waits_before_initializing_root_identity(tmp_path):

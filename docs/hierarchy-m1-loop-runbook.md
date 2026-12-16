@@ -330,8 +330,15 @@ Registry discovery lets the existing store select its descriptor or portable rea
 it does not require O_PATH. An unavailable registry produces `NUDGE_IO`; portable
 polling itself has no descriptor requirement. Subscription
 publication still requires descriptor operations and fails closed with
-`SUBSCRIPTIONS_UNSUPPORTED` where unavailable. Option names must be exact;
-abbreviations are refused with fixed diagnostics for subscription/nudge options.
+`SUBSCRIPTIONS_UNSUPPORTED` where unavailable.
+
+Use exact option names when supplying subscription or nudge options. Syntax
+errors in these invocations exit 2 and print a JSON `SUBSCRIPTIONS_USAGE`
+diagnostic on stdout without echoing the supplied arguments. Check usage with
+`python tools/hierarchy_loop.py --help` or `python tools/hierarchy_loop.py run --help`.
+`SUBSCRIPTIONS_INVALID` identifies invalid configuration, including an invalid
+parsed nudge value. Durable state failures still appear as notify holds.
+
 The existing loop's process/lock support remains platform-dependent. Cross-platform
 native timing acceptance must be recorded separately from these fixture tests.
 

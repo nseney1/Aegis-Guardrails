@@ -8,6 +8,7 @@ import sys
 from sys import getsizeof
 import unicodedata
 
+from aegis_cli.base import ParserActionError
 from aegis_core import team_mailbox as core
 from aegis_core import team_mailbox_doctor as doctor
 from aegis_core import team_mailbox_store as storage
@@ -124,9 +125,8 @@ class MailBoardErrorPolicy:
 
     guards_usage = True
 
-    def __init__(self, fallback, parser_errors):
+    def __init__(self, fallback):
         self.fallback = fallback
-        self.parser_errors = parser_errors
 
     def __getattr__(self, name):
         return getattr(self.fallback, name)
@@ -148,7 +148,7 @@ class MailBoardErrorPolicy:
     def parse_cli_args(self, parse, args, namespace):
         try:
             return parse(args=args, namespace=namespace)
-        except self.parser_errors:
+        except ParserActionError:
             raise _MailBoardParseRefusal() from None
 
 
