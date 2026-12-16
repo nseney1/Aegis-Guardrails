@@ -11,6 +11,7 @@ from threading import Event
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_cli.base import ParserActionError
 from aegis_cli.cli import main
 from aegis_cli import team_mail
 from aegis_core import team_mailbox_host_ports as host_ports
@@ -193,6 +194,77 @@ def test_mail_board_invocation_usage_owns_overlapping_parse_failures(capsys, sco
         assert captured == ("", ROOT_REFUSAL)
     else:
         assert_mail_board_usage(captured)
+
+
+def test_parser_action_refusals_keep_invocation_output_local(capsys, tmp_path):
+    class OtherParserActionError(ParserActionError):
+        pass
+
+    class PausedOperand(str):
+        def __bool__(self):
+            # Let argparse classify the operand before the action measures it.
+            return True
+
+        def __len__(self):
+            entered.set()
+            assert resume.wait(10)
+            if inject:
+                raise OtherParserActionError("PRIVATE_SENTINEL")
+            return super().__len__()
+
+    (tmp_path / ".aegis" / "rules").mkdir(parents=True)
+    ordinary = ["--workspace", str(tmp_path), "team", "config", "presets", "--json"]
+
+    def presets():
+        assert main(ordinary) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload.pop("checked_at")
+        assert payload["schema"] == "aegis.team.config.presets/v1"
+        return payload
+
+    ordinary_output = presets()
+
+    fixed = ('{"exit_code": 2, "next_action": "Use aegis team --help and supply the required options.", '
+             '"reason": "invalid_arguments", "status": "refused"}\n', "")
+    mixed = ["mail", "board", "msg", "model", "queue"]
+    cases = (([], False), (["mail"], False), (["board"], False), (mixed, False), (mixed, True))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for action, flag, limit in ((["model"], "--host-kind", 128), (["queue", "list"], "--capability", 64)):
+            for scopes, inject in cases:
+                entered, resume = Event(), Event()
+                argv = ["team", *action]
+                for scope in scopes:
+                    argv += ["--workspace", scope]
+                argv += [flag, PausedOperand("x" * (limit + 1))]
+                pending = pool.submit(main, argv)
+                try:
+                    assert entered.wait(10)
+                    assert presets() == ordinary_output
+                finally:
+                    resume.set()
+
+                if scopes:
+                    with pytest.raises(SystemExit) as caught:
+                        pending.result(timeout=10)
+                    assert caught.value.code == 2
+                    assert capsys.readouterr() == fixed
+                else:
+                    assert pending.result(timeout=10) == 2
+                    captured = capsys.readouterr()
+                    if action == ["model"]:
+                        assert captured == ('{\n  "error": "invalid_model_arguments"\n}\n', "")
+                    else:
+                        assert captured.err == "" and "x" * (limit + 1) not in captured.out
+                        payload = json.loads(captured.out)
+                        assert payload["reason"] == "invalid_arguments"
+                        assert payload["argument_error"] == {
+                            "category": "limit_exceeded", "arguments": ["--capability"],
+                            "help_command": "aegis team queue list --help",
+                        }
+
+    assert presets() == ordinary_output
 
 
 @pytest.mark.parametrize("scope", ["mail", "board"])
