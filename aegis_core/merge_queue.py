@@ -24,7 +24,7 @@ from functools import wraps
 from threading import RLock
 import time
 
-from aegis_core import gitsafe, merge_queue_model as model, team_git, team_qualify
+from aegis_core import gitsafe, merge_queue_model as model, team_git, team_landing_registry, team_qualify
 from aegis_core.errors import AegisError
 from aegis_core.merge_queue_model import (
     MAX_ENTRIES,
@@ -61,6 +61,42 @@ def _tree(store, commit):
         raise QueueRefused("git_failed")
     store.object(tree, "tree")
     return tree
+
+
+def _check_reviews(store, item, entry_legs):
+    tree = _tree(store, item.head)
+    equivalent = {item.head}
+    for review in item.reviews:
+        if review.tree != tree:
+            raise QueueRefused("not_reviewed")
+        if review.commit not in equivalent:
+            if not team_qualify.approval_equivalent(store, review.commit, item.head, entry_legs):
+                raise QueueRefused("not_reviewed")
+            equivalent.add(review.commit)
+    return tree
+
+
+def _validate_proof(proof, landing, target, required_legs, recorded_attempts):
+    if type(landing) is not dict or len(landing) > 32:
+        raise QueueRefused("invalid_request")
+    branch, legs = landing.get("target_branch"), landing.get("required_legs", ())
+    if (type(branch) is not str or branch != target
+            or type(legs) not in (list, tuple) or len(legs) > len(required_legs)
+            or any(type(leg) is not str or leg not in required_legs for leg in legs)):
+        raise QueueRefused("invalid_request")
+    if (type(proof) is not team_landing_registry.LandingProof
+            or type(proof.operation) is not str or proof.operation not in ("build_candidate", "authenticate_delivery")
+            or type(proof.target_ref) is not str or proof.target_ref != "refs/heads/" + target
+            or type(proof.rows) is not tuple
+            or type(proof.parents) is not tuple or len(proof.parents) != 2
+            or any(not model.valid_oid(oid) for oid in (
+                proof.target_oid, proof.reviewed_base, proof.reviewed_head, proof.commit, proof.tree, *proof.parents,
+            ))
+            or len(proof.target_oid) != len(proof.commit) or len(proof.commit) != len(proof.tree)):
+        raise QueueRefused("proof_mismatch")
+    repeat_limit = landing.get("requalify_repeats")
+    model.validate_proof_attempts(proof.attempt_id, recorded_attempts, repeat_limit)
+    return repeat_limit
 
 
 def _ancestor(store, tip, head):
@@ -255,15 +291,7 @@ class MergeQueue:
         if len(entries) >= self.capacity:
             raise QueueRefused("queue_full")
         model.check_acyclic(item, entries)
-        tree = _tree(store, item.head)
-        equivalent = {item.head}
-        for review in item.reviews:
-            if review.tree != tree:
-                raise QueueRefused("not_reviewed")
-            if review.commit not in equivalent:
-                if not team_qualify.approval_equivalent(store, review.commit, item.head, self.entry_legs):
-                    raise QueueRefused("not_reviewed")
-                equivalent.add(review.commit)
+        tree = _check_reviews(store, item, self.entry_legs)
         if not team_qualify.qualified(store, tree, self.entry_legs):
             raise QueueRefused("not_qualified")
         entries[item.lane] = item
@@ -437,18 +465,117 @@ class MergeQueue:
         fresh = self.prepare(store, read_target=read_target, read_mode=read_mode, identity=identity, now=now)
         if fresh != candidate:
             raise QueueRefused("stale_candidate")
+        return self._issue(store, self._entries()[candidate.lane], candidate)
+
+    def _proved_head(self, proof, now):
+        state = self._state
+        checkpoint = model.validate_state(
+            _storage_call(self._storage.load, self.target), self.target,
+            self.required_legs, self.entry_legs, self.capacity)
+        if (checkpoint != state or state.issued is not None or state.cleanup is not None
+                or state.results or state.reconciliation_required):
+            raise QueueRefused("issued_unresolved")
+        item = self._head()
+        if item is None and state.red:
+            raise QueueRefused("target_red")
+        if item is None or item.head != proof.reviewed_head:
+            raise QueueRefused("stale_candidate")
+        if type(now) not in (int, float) or not 0 <= now <= 2**63 - 1:
+            raise QueueRefused("invalid_request")
+        if item.deadline is not None and now >= item.deadline:
+            raise QueueRefused("deadline_passed")
+        model.validate_entry(replace(item, reviews=proof.reviews))
+        if item.reviews != proof.reviews:
+            raise QueueRefused("not_reviewed")
+        return item
+
+    @_operation
+    def admit_proved(self, store, proof, *, landing, rows, read_target, read_mode,
+                     recorded_attempts, now=None):
+        """Issue a single L8 proof against the authenticated queue head.
+
+        The landing owner supplies resolved policy, original row declarations,
+        and the ordered operation IDs from its authenticated receipt history for
+        this chain, including the current proof. The same inputs are required
+        after restart. The queue returns the last proof ID when the limit is met.
+        Observation callbacks must be read-only and must not reenter the queue.
+        """
+        repeat_limit = _validate_proof(proof, landing, self.target, self.required_legs, recorded_attempts)
+        state = self._state
+        item = self._proved_head(proof, time.time() if now is None else now)
+        tip = proof.target_oid
+
+        def moved(latest):
+            if not model.valid_oid(latest):
+                raise QueueRefused("observation_failed") from None
+            if latest != tip and len(recorded_attempts) == repeat_limit + 1:
+                raise QueueRefused.requalify_exhausted(item.lane, latest, proof.attempt_id) from None
+            raise QueueRefused("tip_moved") from None
+
+        observed = self._tip(read_target)
+        if observed != tip:
+            moved(observed)
+        if not self._target_checked or self._state.health_commit != tip:
+            raise QueueRefused("observation_failed")
+        _check_reviews(store, item, self.entry_legs)
+        try:
+            verified = team_landing_registry.recompute_proof(
+                store, proof, landing=landing, rows=rows, reviews=item.reviews)
+        except team_git.GitRefusal as refusal:
+            if refusal.code == "tip_moved":
+                moved(team_git.ref_oid(store, proof.target_ref))
+            if refusal.code in ("wrong_parent", "extra_commit", "head_moved", "unrecorded_diff", "unresolved_conflict",
+                                "disputed_registry_key", "object_missing", "not_reviewed",
+                                "unsupported_platform", "proof_mismatch"):
+                raise QueueRefused(refusal.code) from None
+            if refusal.code in ("invalid_registry_profile", "invalid_registry_row", "invalid_registry_encoding"):
+                raise QueueRefused("invalid_request") from None
+            if refusal.code in ("invalid_review_base", "invalid_object", "invalid_oid"):
+                raise QueueRefused("proof_mismatch") from None
+            raise QueueRefused("git_failed") from None
+        done = self._commit_done(verified.commit)
+        if done is not None:
+            raise QueueRefused("archived_completion", item)
+        result = self._retained(verified.commit)
+        if result is not None and not result.passed:
+            raise QueueRefused("target_red")
+        if not team_qualify.qualified(store, verified.tree, self.required_legs):
+            raise QueueRefused("not_qualified")
+        if self._mode(read_mode, tip, verified.commit) != "none":
+            raise QueueRefused("policy_refused")
+
+        def verify_target():
+            observed = self._tip(read_target)
+            if observed != tip:
+                moved(observed)
+            observed = team_git.ref_oid(store, verified.target_ref)
+            if observed != tip:
+                moved(observed)
+            self._available()
+            if self._state is not state:
+                raise QueueRefused("stale_candidate")
+
+        candidate = Landing("ready", item.lane, tip, verified.commit, verified.tree)
+        return self._issue(store, item, candidate, verify_target=verify_target)
+
+    def _issue(self, store, item, candidate, *, verify_target=None):
         if self._state.serial >= 2**63 - 1 or self._state.generation >= 2**63 - 2:
             raise QueueRefused("state_capacity")
         issued = replace(candidate, issuance=self._state.serial + 1)
-        item = self._entries()[candidate.lane]
         record = IssuedRecord(item, issued, resolution="issuing",
                               ref=model.pin_ref(self.target, issued), expected=issued.commit)
-        self._save(replace(self._state, cleanup=record, serial=issued.issuance))
+        intent = replace(self._state, cleanup=record, serial=issued.issuance)
+        final = replace(intent, cleanup=None, issued=replace(record, resolution=None))
+        for checkpoint in (intent, final):
+            model.validate_state(checkpoint, self.target, self.required_legs, self.entry_legs, self.capacity)
+        if verify_target is not None:
+            verify_target()
+        self._save(intent)
         self._begin()
         team_git.cas_fast_forward(store, record.ref, None, record.expected)
         if team_git.ref_oid(store, record.ref) != record.expected:
             raise QueueRefused("state_conflict")
-        self._save(replace(self._state, cleanup=None, issued=replace(record, resolution=None)))
+        self._save(final)
         return issued
 
     @_operation
