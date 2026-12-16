@@ -172,6 +172,8 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_native_codemode": 0,
     "aegis_core.team_native_events": 0,
     "aegis_core.team_native_keys": 0,
+    "aegis_core.team_native_probe": 1,
+    "aegis_core.team_native_probe_runner": 1,
     "aegis_core.team_native_rollout": 0,
     "aegis_core.team_native_session": 1,
     "aegis_core.team_native_wire": 0,
