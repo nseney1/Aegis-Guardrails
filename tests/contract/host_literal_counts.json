@@ -83,6 +83,13 @@
     "CLAUDE_CONFIG_DIR": 0,
     "CODEX_HOME": 0
   },
+  "aegis_core/team_native_probe.py": {
+    ".claude": 0,
+    ".codex": 1,
+    "/usr/bin/python3": 0,
+    "CLAUDE_CONFIG_DIR": 0,
+    "CODEX_HOME": 4
+  },
   "tools/hierarchy_container_verify.py": {
     ".claude": 1,
     ".codex": 1,
