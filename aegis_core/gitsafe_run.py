@@ -25,8 +25,13 @@ from aegis_core.redaction import redact_insight_text
 from aegis_core import gitsafe_policy, pathlookup
 from aegis_core.gitsafe_policy import (
     BASE_ENV,
+    DEFAULT_HARDENING,
+    HARDENING_KEEP_HOOKS_PATH,
+    LANE_OPTIONS as _LANE_OPTIONS,
     LOCAL_ENV,
     GitError,
+    build_argv as _argv,
+    validate_command as _command,
     outside_roots,
     OID,
     READ_SHAPES,
@@ -36,7 +41,6 @@ from aegis_core.gitsafe_policy import (
     strict_environment,
     full_oid,
     ref_name,
-    read_shape,
     IDENTITY_ENV,
     ENVIRON_TYPE,
     classify_ambient,
@@ -53,43 +57,8 @@ from aegis_core.gitsafe_policy import (
 )
 # Existing ChangingEnvironment tests patch the facade's ambient-type boundary.
 _ENVIRON_TYPE = ENVIRON_TYPE
-HARDENING_KEEP_HOOKS_PATH = (
-    "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
-    "-c", "core.sshCommand=false", "-c", "credential.helper=",
-    "-c", "log.showSignature=false", "-c", f"gpg.program={os.devnull}",
-    "-c", f"gpg.openpgp.program={os.devnull}", "-c", f"gpg.x509.program={os.devnull}",
-)
-DEFAULT_HARDENING = ("-c", f"core.hooksPath={os.devnull}", *HARDENING_KEEP_HOOKS_PATH)
-_LANE_OPTIONS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.splitIndex=false",
-                 "-c", "core.untrackedCache=false", "-c", "core.sparseCheckout=false",
-                 "-c", "merge.renormalize=false", "-c", "commit.gpgsign=false")
-_FIXED_CONFIG = frozenset((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2], "core.safecrlf=false", "core.attributesFile="))
-def _command(argv, cwd, stdin, grant=None):
-    """Prove the closed command grammar before repository discovery can spawn."""
-    position, pairs = 1, set()
-    while position + 1 < len(argv) and argv[position] == "-c":
-        pair = argv[position + 1]
-        if pair not in _FIXED_CONFIG and not re.fullmatch(r"filter\.[A-Za-z0-9_.-]+\.(?:(?:clean|smudge|process)=|required=false)", pair): strict_refuse()
-        pairs.add(pair)
-        position += 2
-    if not set((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2])) <= pairs: strict_refuse()
-    args = tuple(argv[position:])
-    if args == ("update-ref", "--no-deref", "-z", "--stdin"):
-        if grant != (tuple(argv), str(cwd), stdin): strict_refuse()
-    elif not read_shape(args): strict_refuse()
-    if (args[:len(gitsafe_policy.SNAPSHOT_SOURCE_PREFIX)] == gitsafe_policy.SNAPSHOT_SOURCE_PREFIX) != ("core.attributesFile=" in pairs): strict_refuse()
-    return args, pairs
-def _argv(args, program, hardening, policy):
-    argv = [program, *hardening, *args]
-    if policy is not None:
-        position = len(hardening) + 1
-        while position + 1 < len(argv) and argv[position] == "-c":
-            position += 2
-        extra = _LANE_OPTIONS if policy.strict_lane else ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
-        if policy.strict_lane and tuple(argv[position:position + len(gitsafe_policy.SNAPSHOT_SOURCE_PREFIX)]) == gitsafe_policy.SNAPSHOT_SOURCE_PREFIX:
-            extra = (*extra, "-c", "core.attributesFile=")
-        argv[position:position] = ["-c", f"core.hooksPath={os.devnull}", *extra]
-    return argv
+
+
 def request_environment(source=None, *, profile="ordinary", scope=None, overrides=None, base=None,
                         roots=(), root=None, repository=None, bindings=None, error=GitError, scrub=False, allowed=None, kind=None):
     """Snapshot the facade's ambient source; all request rules live below transport."""
