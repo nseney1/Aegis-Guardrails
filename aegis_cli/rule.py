@@ -851,6 +851,24 @@ def _print_added_insight(row: Dict[str, Any]) -> None:
         print(_INSIGHT_APPROVAL_ACTIONS[code][0])
 
 
+def _insight_approval_trailer(text: str) -> str:
+    from aegis_core.human_gate import INSIGHT_APPROVE_TRAILER, insight_text_hash
+    from aegis_core.insights.capture import CaptureRefusal
+
+    try:
+        return f"{INSIGHT_APPROVE_TRAILER}: {insight_text_hash(text)}"
+    except UnicodeError:
+        raise CaptureRefusal("invalid", "text") from None
+
+
+def _emit_insight_capture_error(args: argparse.Namespace, exc: Exception) -> int:
+    from aegis_core.git_path_codec import git_path_recovery
+    from aegis_core.insights.capture import capture_refusal_message
+
+    message = capture_refusal_message(exc) or git_path_recovery(exc)
+    return _emit_error(args, message or "capture_unavailable. Check insight storage and retry.")
+
+
 def _run_insight(args: argparse.Namespace) -> int:
     from aegis_core.insights import (
         add_insight, measure_recurrence, record_decision, review_insights, write_proposal,
@@ -878,17 +896,17 @@ def _run_insight(args: argparse.Namespace) -> int:
 
     if sub_action == "add":
         root = _resolve_workspace_root(args)
+        text = getattr(args, "text", "")
         try:
+            trailer = _insight_approval_trailer(text)
             row = add_insight(
-                root, getattr(args, "text", ""), paths=getattr(args, "paths", None),
+                root, text, paths=getattr(args, "paths", None),
                 kind=getattr(args, "kind", None), commit=getattr(args, "commit", None),
                 base_ref=getattr(args, "base_ref", None),
             )
         except Exception as exc:
-            return _emit_error(args, str(exc))
-        from aegis_core.human_gate import INSIGHT_APPROVE_TRAILER, insight_text_hash
+            return _emit_insight_capture_error(args, exc)
 
-        trailer = f"{INSIGHT_APPROVE_TRAILER}: {insight_text_hash(getattr(args, 'text', ''))}"
         if use_json:
             print(json.dumps({**row, "approval_trailer": trailer}, indent=2))
         else:
