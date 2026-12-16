@@ -2341,6 +2341,93 @@ def test_core_lease_liveness_contract_stays_ttl_and_cas(repo, worktree):
     assert _ref(repo, "docs") == renewed.oid and _ref(repo, "api") is None
 
 
+def test_lease_liveness_extraction_preserves_public_observations(repo, lease_cli, lease_now, monkeypatch):
+    branch = "refs/heads/topic/docs"
+    old = team.claim(repo, "docs", ["docs/**"], branch=branch, owner="o@h", ttl_s=60, now=lease_now - 100)
+    args = ("renew", "docs", "--expect", old.oid)
+
+    def observes(present, attached):
+        for _ in range(2):
+            assert team.lease_branch_evidence(repo, "docs", old.oid) == {old.oid: present}
+            assert team.lease_branch_evidence(repo, now=lease_now, worktrees=True) == {old.oid: attached}
+
+    observes(False, False)
+    code, payload, err = lease_cli(*args)
+    assert (code, payload["reason"], err) == (1, "lease_branch_missing", "")
+    assert _ref(repo, "docs") == old.oid
+
+    _git(repo, "checkout", "-qb", "topic/docs")
+    observes(True, True)
+    assert team.normalize_branch(branch) == "topic/docs"
+    assert team.branch_tip(repo, branch) == _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "--detach")
+    _git(repo, "symbolic-ref", branch, "refs/heads/main")
+    observes(True, False)
+    with pytest.raises(gitsafe.GitError, match="^branch evidence unavailable$") as caught:
+        team.branch_tip(repo, branch)
+    assert caught.value.code == "git_failed"
+
+    run = gitsafe.run
+
+    def malformed_worktree(args, cwd, **kwargs):
+        if args[0] == "worktree":
+            return subprocess.CompletedProcess(args, 0, b"invalid-worktree-record\0\0", b"")
+        return run(args, cwd, **kwargs)
+
+    def unavailable_object(cwd, oid, limit):
+        raise gitsafe.GitError("private-transport-marker", code="git_timeout")
+
+    before = _events(repo, "lease_claimed")
+    monkeypatch.setattr(gitsafe, "run", malformed_worktree)
+    for _ in range(2):
+        code, payload, err = lease_cli("gc")
+        assert (code, payload["reason"], err) == (1, "liveness_unknown", "")
+        assert "invalid-worktree-record" not in json.dumps(payload)
+    monkeypatch.setattr(gitsafe, "run", run)
+
+    read_object = gitsafe.read_object
+    monkeypatch.setattr(gitsafe, "read_object", unavailable_object)
+    for request in (args, ("gc",)) * 2:
+        code, payload, err = lease_cli(*request)
+        assert (code, payload["reason"], err) == (1, "liveness_unknown", "")
+        assert "private-transport-marker" not in json.dumps(payload)
+    monkeypatch.setattr(gitsafe, "read_object", read_object)
+    assert _ref(repo, "docs") == old.oid
+    assert _events(repo, "lease_claimed") == before
+
+    replacement = []
+
+    def renew_during_probe(git_args, cwd, **kwargs):
+        if git_args[0] == "for-each-ref" and branch in git_args and not replacement:
+            replacement.append(team.renew(repo, "docs", old.oid, now=lease_now).oid)
+        return run(git_args, cwd, **kwargs)
+
+    monkeypatch.setattr(gitsafe, "run", renew_during_probe)
+    code, payload, err = lease_cli(*args)
+    assert (code, payload["reason"], payload["current"], err) == (1, "stale", replacement[0], "")
+    assert _ref(repo, "docs") == replacement[0]
+    monkeypatch.setattr(gitsafe, "run", run)
+    code, payload, err = lease_cli("renew", "docs", "--expect", replacement[0], "--ttl", "3600")
+    assert (code, payload["status"], err) == (0, "renewed", "")
+    assert _ref(repo, "docs") == payload["oid"] != replacement[0]
+
+    _git(repo, "checkout", "-q", "main")
+    attached = team.claim(repo, "cleanup", ["src/**"], branch="main", owner="o@h", ttl_s=60, now=lease_now - 100)
+    bad_oid = _plant(repo, team.lane_ref("unreadable"), b"invalid-lease-record")
+    code, payload, err = lease_cli("renew", "unreadable", "--expect", bad_oid)
+    assert (code, payload["reason"], err) == (1, "unreadable", "")
+    assert "invalid-lease-record" not in json.dumps(payload)
+    code, payload, err = lease_cli("gc")
+    assert (code, payload["kept"], err) == (0, [{"lane": "unreadable", "reason": "unreadable"}], "")
+    assert [(row["lane"], row["previous"]) for row in payload["collected"]] == [("cleanup", attached.oid)]
+    assert payload["lane_warnings"] == [{"lane": "cleanup", "reason": "expired_with_worktree"}]
+    assert _ref(repo, "cleanup") is None and _ref(repo, "unreadable") == bad_oid
+
+    # The observations above also run against the baseline before this extraction check.
+    core = Path(__file__).resolve().parents[3] / "aegis_core"
+    assert (core / "team_lease_liveness.py").is_file(), "lease liveness must have a separate module"
+
+
 @pytest.mark.parametrize("report", [
     b"", b"worktree /private\0HEAD abc\0branch refs/heads/main\0",
     b"worktree /private\0\0", b"worktree /private\0garbage\0\0",
