@@ -23,6 +23,7 @@ __all__ = [
     "MAX_RESULTS", "MAX_STATE_BYTES", "MAX_REPLAY_RESULTS", "MAX_REVIEWS", "MAX_PARENTS",
     "CLEANUP_RESOLUTIONS", "cleanup_handler",
     "valid_oid", "valid_lane", "ready_landing", "validate_configuration", "validate_entry",
+    "validate_proof_attempts",
     "check_acyclic", "valid_result", "merge_result", "retained_result", "check_result_capacity",
     "validate_completion", "pin_ref", "validate_state", "apply_result", "apply_observed_health",
 ]
@@ -63,6 +64,15 @@ REFUSALS = {
     "observation_failed": "trusted target or policy observation is unavailable or invalid",
     "git_failed": "merge queue Git operation failed",
     "tip_moved": "target moved during planning; rebuild and requalify the landing tree",
+    "requalify_exhausted": "target moved after the last permitted requalification; inspect the retained proof",
+    "proof_mismatch": "landing proof differs from the authenticated queue inputs or rendered result",
+    "wrong_parent": "landing commit does not have the required ordered parents",
+    "extra_commit": "delivery HEAD is a successor of the proved commit",
+    "head_moved": "delivery HEAD moved while its proof was being checked",
+    "unrecorded_diff": "landing tree contains a difference absent from the original review and recorded rows",
+    "unresolved_conflict": "landing tree has an unresolved conflict; retain the previous proof",
+    "disputed_registry_key": "landing rows disagree on registry ownership",
+    "object_missing": "landing commit object is missing; resume planning for the retained attempt",
     "stale_candidate": "candidate no longer matches the serial queue head and target",
     "landing_unconfirmed": "exact candidate landing is unconfirmed; observe without retrying the effect",
     "already_integrated": "lane head is already an ancestor of the target; use a fresh pick lane to re-land reverted work",
@@ -71,6 +81,8 @@ REFUSALS = {
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LANE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
+# Same operand grammar as the owner landing receipt operation ID.
+_PROOF_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./@+-]{0,127}\Z")
 
 
 def _pending_withdrawal(entry):
@@ -115,6 +127,16 @@ class QueueRefused(ValueError):
             action["expected_head"] = withdrawal.head
         self.next_action = action
 
+    @classmethod
+    def requalify_exhausted(cls, lane, target_oid, proof_id):
+        if not valid_lane(lane) or not valid_oid(target_oid) or not _text(proof_id, _PROOF_ID, 128):
+            raise cls("invalid_request")
+        refusal = cls("requalify_exhausted")
+        refusal.latest_target_oid = target_oid
+        refusal.retained_proof_id = proof_id
+        refusal.resume_argv = ("aegis", "team", "land", "status", "--lane", lane, "--proof", proof_id)
+        return refusal
+
 
 def cleanup_handler(resolution):
     """Return the action for an exact durable cleanup label."""
@@ -139,6 +161,17 @@ def _text(value, pattern, limit):
 
 def valid_lane(value):
     return _text(value, _LANE, 63)
+
+
+def validate_proof_attempts(proof_id, recorded_attempts, repeat_limit):
+    if (type(repeat_limit) is not int or not 1 <= repeat_limit <= 8
+            or type(recorded_attempts) is not tuple or not 1 <= len(recorded_attempts) <= repeat_limit + 1
+            or not _text(proof_id, _PROOF_ID, 128)
+            or any(not _text(attempt, _PROOF_ID, 128) for attempt in recorded_attempts)
+            or len(set(recorded_attempts)) != len(recorded_attempts)):
+        raise QueueRefused("invalid_request")
+    if proof_id != recorded_attempts[-1]:
+        raise QueueRefused("proof_mismatch")
 
 
 def ready_landing(value):
