@@ -227,7 +227,51 @@ def test_nudge_large_positive_integer_never_overflows(world):
                                     ("run", "--nudge-seconds", "-secret=never-echo")])
 def test_subscription_option_syntax_errors_have_fixed_diagnostics(world, flags):
     result = json.loads(world.loop(*flags, expect=2))
-    assert result == {"code": "SUBSCRIPTIONS_INVALID", "error": "invalid subscriptions configuration"}
+    assert result == {
+        "code": "SUBSCRIPTIONS_USAGE",
+        "error": "Invalid loop arguments. See hierarchy_loop.py --help or hierarchy_loop.py run --help.",
+    }
+
+
+def test_status_text_syntax_refusal_uses_json_when_subscriptions_opt_in(tmp_path):
+    marker = "SYNTHETIC_LOOP_ARGUMENT"
+    result = refuse_before_pass(tmp_path, "--subscriptions", str(tmp_path / "subscriptions.json"),
+                                "status", "--text", marker)
+    assert result == {
+        "code": "SUBSCRIPTIONS_USAGE",
+        "error": "Invalid loop arguments. See hierarchy_loop.py --help or hierarchy_loop.py run --help.",
+    }
+    legacy = subprocess.run([sys.executable, "-I", "-B", str(LOOP), "status", "--text"],
+                            capture_output=True, text=True, timeout=20)
+    assert legacy.returncode == 2
+    assert legacy.stdout == ""
+    assert legacy.stderr.startswith("usage:")
+
+
+def test_subscription_state_refusal_in_json_and_text_status(world):
+    from tools.hierarchy_subscriptions import supported
+
+    if not supported():
+        pytest.skip("anchored subscriptions operations unavailable")
+    config = subscription_file(world)
+    digest = hashlib.sha256(config.read_bytes()).hexdigest()
+    state = world.root.parent / "subscriptions"
+    state.mkdir(mode=0o700)
+    snapshot = state / ("configuration-" + digest + ".json")
+    marker = b"SYNTHETIC_SUBSCRIPTION_STATE"
+    snapshot.write_bytes(marker)
+    raw = world.loop("--subscriptions", str(config), "once", expect=3)
+    assert marker.decode("ascii") not in raw
+    held = holds(json.loads(raw))[("notify", "SUBSCRIPTIONS_STATE", None)]
+    assert held["detail"] == "invalid subscription cursor"
+    assert snapshot.read_bytes() == marker
+
+    status = world.status(expect=3)
+    assert held in status["last"]["holds"]
+    text = world.status("--text", expect=3)
+    assert "SUBSCRIPTIONS_STATE" in text
+    assert "invalid subscription cursor" in text
+    assert marker.decode("ascii") not in text
 
 
 def test_notify_precedes_sweep_retries_without_duplicates_and_reports_budget(world):
@@ -504,7 +548,9 @@ def test_r2_state_equal_to_mailbox_refuses_before_snapshot_write(world):
 ])
 def test_r2_abbreviations_refuse_without_echo(world, flags):
     assert json.loads(world.loop(*flags, expect=2)) == {
-        "code": "SUBSCRIPTIONS_INVALID", "error": "invalid subscriptions configuration"}
+        "code": "SUBSCRIPTIONS_USAGE",
+        "error": "Invalid loop arguments. See hierarchy_loop.py --help or hierarchy_loop.py run --help.",
+    }
 
 
 def test_r2_child_descriptor_pressure_holds_then_continues_and_recovers(world):
