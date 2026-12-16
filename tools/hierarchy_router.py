@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """Route ROOT-approved canonical requests from the lifecycle journal to the team's orchestrator.
 
-The workspace ledger supplies the team's mailbox. The router checks live approval
-and previews journal acceptance before publication through its configured binding.
-Delivery and journal IDs derive from the request hash, so a later pass can record
-a delivery whose journal write was lost, even after revocation. Mutation requires
---evidence-only because actor and binding identities are configured.
+Request-derived IDs let a later pass record a delivery even after revocation.
+Publication checks live approval and journal acceptance and requires --evidence-only for configured identities.
 """
 from __future__ import annotations
 
@@ -22,7 +19,6 @@ import time
 from pathlib import Path, PurePath, PureWindowsPath
 
 sys.dont_write_bytecode = True
-# With -I the script directory is absent from sys.path. Add only this reviewed directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hierarchy_lifecycle import MAX_EVENTS, Lifecycle, reduce_event  # noqa: E402
 from hierarchy_mailbox_index import MailboxIndex  # noqa: E402
@@ -37,10 +33,14 @@ RUN = "aegis.router-run/v1"
 ROUTED = "aegis.routed-request/v1"
 MAX_BODY = 65536
 EVIDENCE_ONLY = "routing requires --evidence-only; the router is configuration-bound and unauthenticated"
+MAILBOX_BUSY = "mailbox writer is busy; inspect an abandoned lock before retrying"
+
+
+class BusyError(ValueError):
+    """Contention detected by a tool's lock acquisition."""
 
 
 def _path_context():
-    # The canonical reader owns the context, including when this file is a CLI __main__.
     from hierarchy_fresh_brief import _PATH_GUARD
     return _PATH_GUARD
 
@@ -249,11 +249,8 @@ def _preflight_private_paths(*paths, _guard=None):
     invalid = next((index for index, path in enumerate(paths)
                     if not path.is_absolute() or ".." in path.parts), len(paths))
     if invalid < len(paths):
-        # Preflight is a privacy check, not the caller's argument validator.
-        # Leave malformed paths to its existing flag-specific refusal. Never
-        # probe them, even for case sensitivity; retain lexical privacy
-        # refusals across the batch, then check the valid prefix the
-        # caller can inspect before it reaches the malformed argument.
+        # Leave malformed paths to the caller's flag-specific refusal without probing them.
+        # Keep lexical privacy refusals across the batch and inspect only the valid prefix.
         for path in paths:
             if path.is_absolute() and ".." not in path.parts:
                 guard.refuse(path)
@@ -352,16 +349,24 @@ def route_body(request_id, raw):
                     "request": {"raw": raw["raw"], "sha256": raw["sha256"]}}).decode("utf-8")
 
 
+def lock_contention(exc):
+    core_module = sys.modules.get("aegis_core.team_mailbox_refusals")
+    core_busy = getattr(core_module, "BusyError", None)
+    busy_types = (BusyError, core_busy) if isinstance(core_busy, type) else (BusyError,)
+    return (isinstance(exc, busy_types) or isinstance(exc.__cause__, busy_types)
+            or (type(exc) is ValueError and exc.args == (MAILBOX_BUSY,)))
+
+
 def patient(action, wait):
-    """Both writer locks fail fast by design. A moment's contention should not hold a request."""
     deadline = time.monotonic() + wait
     while True:
         try:
             return action()
         except ValueError as exc:
-            if "busy" not in str(exc) or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if not lock_contention(exc) or not 0 < remaining < float("inf"):
                 raise
-            time.sleep(0.05)
+            time.sleep(min(0.05, remaining))
 
 
 def locked_load(lifecycle, wait):
@@ -369,9 +374,8 @@ def locked_load(lifecycle, wait):
     guard = lifecycle.operation.path_guard if hasattr(lifecycle, "operation") else _operation_guard()
     def attempt():
         guard.check(lifecycle.root)
-        with guard.active():
-            with writer_lock(lifecycle.root):
-                return lifecycle.load()
+        with guard.active(), writer_lock(lifecycle.root):
+            return lifecycle.load()
     return patient(attempt, wait)
 
 
@@ -392,8 +396,8 @@ def writer_lock(root):
         try:
             descriptor = os.open(".write.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                  0o600, dir_fd=directory)
-        except FileExistsError as exc:
-            raise ValueError("mailbox writer is busy; inspect an abandoned lock before retrying") from exc
+        except FileExistsError:
+            raise ValueError(MAILBOX_BUSY) from BusyError()
         except OSError as exc:
             _walk_error(exc, lock, seam="lock")
         created = True
@@ -449,7 +453,6 @@ def decision_state(state, row, at):
     if decision == "deny":
         return "denied", None
     if value["operation"] == "delegate-merge":
-        # An approved delegation is the team Decider's scope, not work for the orchestrator.
         return "delegation", None
     if parse_time(at) >= parse_time(value["continuation"]["expires_at"]):
         return "held", "approval_expired"
@@ -517,7 +520,6 @@ class _MailboxReader:
         self._diagnostics = ([], None, [])
 
     def _observe(self, history, read_index):
-        # _read holds _reader_lock throughout this comparison.
         try:
             operation = getattr(self._mailbox, "operation", None)
             guard = operation.path_guard if operation is not None else _operation_guard()
@@ -599,7 +601,6 @@ def row_view(state, key, row, ledger, at):
     if stage == "routed":
         view.update(state="routed", to=row["routed"]["to"], routed=row["routed"], revoked_after_route=revoked)
         return view
-    # A delivery whose journal write was lost is still a delivery, whatever ROOT decided since.
     initiative = ledger.initiatives.get(team)
     mailbox = None
     if initiative is not None and "mailbox_root" in initiative:
@@ -725,8 +726,7 @@ def status(lifecycle, store, wait, recipes=None, *, _operation=None):
         return _CapturedStore(store.path, operation).load()
     ledger = blamed("store", load_store)
     operation.verify()
-    # The current router comes from journal custody, so a caller that routes as it follows a succession without
-    # its own record of who the router is.
+    # Read journal custody so the caller follows a router succession.
     result = {"schema": STATUS, "execution_enabled": False, "identity": "configured", "authenticated": False,
             "router": state["current"]["router"], "requests": request_rows(state, ledger, references=captured.refusals_for),
             "escalations": escalations(state)}

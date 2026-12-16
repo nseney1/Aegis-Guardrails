@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import gitsafe_run, merge_queue as mq, merge_queue_types, team_gitops, team_qualify as qual
+from aegis_core import team_git, team_landing_registry as registry, team_profile
 from tests import helpers_team_git
 from tests.helpers_reviewed_sources import git_environment, run_isolated_test
 from tests.helpers_team_git import (
@@ -2326,6 +2327,178 @@ def test_merge_requires_both_legs_on_exact_combined_tree_and_replans_on_tip_move
     assert prepare(q, rig, new_tip) == newer
 
 
+def _proved_queue(rig):
+    path, target = "lookup.tsv", "integration"
+    git(rig.repo, "checkout", "-qb", target, rig.base)
+    base = commit(rig.repo, path, b"m|base\n")
+    tip = commit(rig.repo, path, b"m|base\nz|target\n")
+    git(rig.repo, "checkout", "-qb", "reviewed", base)
+    rig.head = commit(rig.repo, path, b"a|reviewed\nm|base\n")
+    rig.tree = git(rig.repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    legs = (*mq.REQUIRED_LEGS, "audit")
+    q = fresh_queue(rig, required_legs=legs)
+    passing(rig, legs=q.entry_legs)
+    assert q.enqueue(rig.store, entry(rig)) == "queued"
+    landing = team_profile.resolve(repo={"policy": {"landing": {
+        "target_branch": target, "requalify_repeats": 2, "required_legs": list(legs),
+        "registries": [{"path": path, "encoding": "whole_file", "key": "lookup", "separator": "|"}],
+    }}})["profile"]["policy"]["landing"]
+    rows = (registry.RegistryRow(path, "work", "source-one", "set", "a", "reviewed"),)
+    return q, base, tip, landing, rows
+
+
+def _prove(rig, landing, rows, base, tip, attempt):
+    return registry.build_candidate(rig.store, landing=landing, rows=rows, reviews=entry(rig).reviews,
+                                    target_oid=tip, reviewed_base=base, reviewed_head=rig.head,
+                                    attempt_id=attempt, identity=IDENTITY)
+
+
+def _restore_proved_tip(q, rig, tip):
+    assert q.restore_target(rig.store, mq.HostedResult(tip, True), read_target=lambda _: tip) == "green"
+
+
+def _prove_refusals(q, rig, proof, issue_proof, landing, rows):
+    replaced_row = replace(rows[0], source_revision="unrecorded")
+    wrong_parent = team_git.commit_tested(rig.store, proof.tree, proof.parents[::-1], "Reverse\n", IDENTITY)
+    git(rig.repo, "checkout", "-qb", "other-tree", proof.target_oid)
+    commit(rig.repo, "extra.txt", b"non-registry delta\n")
+    # Start with the correct rendered registry bytes and add a non-registry path.
+    data = rig.store.read_blob(proof.tree, rows[0].path)
+    commit(rig.repo, rows[0].path, data)
+    changed_tree = git(rig.repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    changed = team_git.commit_tested(rig.store, changed_tree, proof.parents, "Extra path\n", IDENTITY)
+    git(rig.repo, "checkout", "-qb", "extra-row", proof.target_oid)
+    commit(rig.repo, rows[0].path, data + b"zz|unrecorded\n")
+    unrecorded_tree = git(rig.repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    unrecorded = team_git.commit_tested(rig.store, unrecorded_tree, proof.parents, "Extra row\n", IDENTITY)
+    delivery_ref = "refs/heads/lane/proof-delivery"
+    delivery_commit = team_git.commit_tested(
+        rig.store, proof.tree, proof.parents[::-1], "Original delivery\n", IDENTITY)
+    team_git.cas_fast_forward(rig.store, delivery_ref, None, delivery_commit)
+    git(rig.repo, "checkout", "lane/proof-delivery")
+    delivery = registry.authenticate_delivery(
+        rig.store, landing=landing, target_oid=proof.target_oid, reviewed_base=proof.reviewed_base,
+        reviewed_head=proof.reviewed_head, rows=rows, reviews=proof.reviews,
+        attempt_id="delivered", delivery_id="delivery",
+    )
+    extra = team_git.commit_tested(rig.store, proof.tree, (delivery.commit,), "Extra commit\n", IDENTITY)
+    team_git.cas_fast_forward(rig.store, delivery_ref, delivery.commit, extra)
+    for candidate, code in (
+        (replace(proof, commit=wrong_parent), "wrong_parent"),
+        (replace(delivery, commit=extra), "extra_commit"),
+        (replace(proof, rows=(replaced_row,)), "proof_mismatch"),
+        (replace(proof, commit=changed, tree=changed_tree), "unrecorded_diff"),
+        (replace(proof, commit=unrecorded, tree=unrecorded_tree), "unrecorded_diff"),
+        (replace(proof, reviews=proof.reviews[:1]), "not_reviewed"),
+        (replace(proof, tree=["invalid"]), "proof_mismatch"),
+    ):
+        before = shared_bytes(rig.repo)
+        checkpoint = rig.backends[q].state
+        refused(code, lambda: issue_proof(q, candidate))
+        assert q.issued is None and rig.backends[q].state == checkpoint
+        assert shared_bytes(rig.repo) == before
+
+
+def test_proved_admission_issues_only_the_latest_qualified_tree(rig):
+    q, base, tip, landing, rows = _proved_queue(rig)
+    ref = "refs/heads/" + landing["target_branch"]
+    read_target = lambda _: team_git.ref_oid(rig.store, ref)
+    read_mode = lambda *_: "none"
+
+    def admit(queue, proof, *, previous_attempts=(), observe=read_target):
+        return queue.admit_proved(rig.store, proof, landing=landing, rows=rows, read_target=observe,
+                                  read_mode=read_mode, recorded_attempts=(*previous_attempts, proof.attempt_id),
+                                  now=100)
+
+    _restore_proved_tip(q, rig, tip)
+    initial = _prove(rig, landing, rows, base, tip, "landing/initial@one")
+    before = shared_bytes(rig.repo)
+    checkpoint = rig.backends[q].state
+    refused("not_qualified", lambda: admit(q, initial))
+    assert q.issued is None and rig.backends[q].state == checkpoint
+    assert shared_bytes(rig.repo) == before
+    _prove_refusals(q, rig, initial, admit, landing, rows)
+    passing(rig, initial.tree, initial.commit, legs=("linux-3.12",))
+    refused("not_qualified", lambda: admit(q, initial))
+    passing(rig, initial.tree, initial.commit)
+    refused("not_qualified", lambda: admit(q, initial))
+    passing(rig, initial.tree, initial.commit, legs=q.required_legs)
+
+    proofs = [initial]
+    for index in (1, 2):
+        old = proofs[-1]
+        git(rig.repo, "checkout", landing["target_branch"])
+        new_tip = commit(rig.repo, "target-%d" % index, b"new target bytes\n")
+        previous = tuple(proof.attempt_id for proof in proofs[:-1])
+        before = shared_bytes(rig.repo)
+        refused("tip_moved", lambda: admit(q, old, previous_attempts=previous))
+        assert q.issued is None and shared_bytes(rig.repo) == before
+        _restore_proved_tip(q, rig, new_tip)
+        proof = _prove(rig, landing, rows, base, new_tip, "landing/repeat@%d" % index)
+        refused("not_qualified", lambda: admit(q, proof, previous_attempts=(*previous, old.attempt_id)))
+        passing(rig, proof.tree, proof.commit, legs=q.required_legs)
+        proofs.append(proof)
+
+    latest = proofs[-1]
+    previous = tuple(proof.attempt_id for proof in proofs[:-1])
+    backend = rig.backends[q]
+    q = fresh_queue(rig, backend=backend, initialize=False, required_legs=q.required_legs)
+    refused("observation_failed", lambda: admit(q, latest, previous_attempts=previous))
+    _restore_proved_tip(q, rig, latest.target_oid)
+    checkpoint = backend.state
+    refused("invalid_request", lambda: admit(q, latest, previous_attempts=(*previous, "over-limit")))
+    refused("invalid_request", lambda: admit(q, latest, previous_attempts=(latest.attempt_id,)))
+    refused("proof_mismatch", lambda: q.admit_proved(
+        rig.store, latest, landing=landing, rows=rows, read_target=read_target, read_mode=read_mode,
+        recorded_attempts=(*previous, "other-attempt"), now=100,
+    ))
+
+    target_tree = git(rig.repo, "rev-parse", ref + "^{tree}").decode().strip()
+    moved_tip = git(rig.repo, "commit-tree", target_tree, "-p", latest.target_oid,
+                    data=b"Move during final observation\n").decode().strip()
+    observations = iter((False, True))
+    moved_bytes = []
+
+    def move_during_reread(_):
+        if next(observations):
+            git(rig.repo, "update-ref", ref, moved_tip, latest.target_oid)
+            moved_bytes.append(shared_bytes(rig.repo))
+        return latest.target_oid
+
+    refusal = refusal_of("requalify_exhausted", lambda: admit(
+        q, latest, previous_attempts=previous, observe=move_during_reread,
+    ))
+    assert read_target(None) == moved_tip
+    assert refusal.latest_target_oid == moved_tip and refusal.retained_proof_id == latest.attempt_id
+    assert refusal.resume_argv == ("aegis", "team", "land", "status", "--lane", "a", "--proof", latest.attempt_id)
+    assert backend.state == checkpoint and q.issued is None
+    assert moved_bytes == [shared_bytes(rig.repo)]
+    git(rig.repo, "update-ref", ref, latest.target_oid, moved_tip)
+    start = Barrier(2)
+
+    def attempt(_):
+        start.wait(timeout=5)
+        try:
+            return admit(q, latest, previous_attempts=previous)
+        except mq.QueueRefused as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = list(pool.map(attempt, range(2)))
+    issued = q.issued
+    assert attempts.count("issued_unresolved") == 1 and attempts.count(issued) == 1
+    assert issued.issuance > 0 and (issued.commit, issued.tree, issued.tip) == (
+        latest.commit, latest.tree, latest.target_oid,
+    )
+    assert backend.state.issued.entry.reviews == initial.reviews
+    assert q.check_issued(rig.store, issued, read_target=read_target, read_mode=read_mode, now=100)
+    git(rig.repo, "update-ref", ref, issued.commit, issued.tip)
+    assert read_target(None) == latest.commit
+    refused("tip_moved", lambda: q.check_issued(
+        rig.store, issued, read_target=read_target, read_mode=read_mode, now=100,
+    ))
+
+
 @pytest.mark.parametrize("change", ["same_session", "author", "helpers", "wrong_head", "wrong_tree", "reject", "missing"])
 def test_review_admission_is_exact_independent_and_helpers_off(rig, change):
     passing(rig)
@@ -2426,6 +2599,9 @@ def test_unsupported_platform_probe_precedes_store_access(monkeypatch):
     q = mq.MergeQueue("integration")
     refused("unsupported_platform", lambda: q.enqueue(None, None))
     refused("unsupported_platform", lambda: q.prepare(None, read_target=None, read_mode=None, identity=None))
+    refused("unsupported_platform", lambda: q.admit_proved(
+        None, None, landing=None, rows=None, read_target=None, read_mode=None, recorded_attempts=(),
+    ))
 
 
 @pytest.mark.parametrize("phase", ["target", "mode"])

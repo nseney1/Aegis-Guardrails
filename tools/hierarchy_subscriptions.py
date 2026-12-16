@@ -37,6 +37,8 @@ MAX_ENTRIES = 256
 MAX_FILTERS = 64
 MAX_BUDGET = 3600
 REFUSALS = {
+    "USAGE": ("Invalid subscription arguments. See hierarchy_subscriptions.py --help "
+              "or hierarchy_subscriptions.py notify --help."),
     "INVALID": "invalid subscriptions configuration",
     "STATE": "invalid subscription cursor",
     "LIMIT": "subscription size limit exceeded",
@@ -606,7 +608,7 @@ def notify(root, state_dir, subscriptions, *, now=None, mailbox=None):
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise SubscriptionError("INVALID")
+        raise SubscriptionError("USAGE")
 
 
 def main(argv=None):

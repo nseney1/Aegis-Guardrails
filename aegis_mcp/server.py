@@ -103,7 +103,7 @@ def fresh_state() -> Dict[str, Any]:
         "_client_version": "",
         "_session_id": None,
         "_workspace_error": None,
-        "_workspace_pin": None,
+        "_workspace_pin": None, "_isolation_report_workspace": None,
         "_server_cwd": None,
         "_claude_project_dir": None,
         "_roots_capable": False,
@@ -749,7 +749,7 @@ def _manager_call(req_id, params):
 def _start(environ: Optional[Dict[str, str]] = None, *, queue_registration=None) -> None:
     """Reset the connection state and read what the process was started with."""
     global _canonical_workspace, _workspace_error, _workspace_pin, _server_cwd, _claude_project_dir
-    global _manager_config, _manager_digest, _manager_error
+    global _manager_config, _manager_digest, _manager_error, _isolation_report_workspace
     _retire_session()
     for attr, value in fresh_state().items():
         globals()[attr] = value
@@ -791,7 +791,7 @@ def _start(environ: Optional[Dict[str, str]] = None, *, queue_registration=None)
             _workspace_error = checked
             print(f"aegis-mcp: {_unbound_result(checked)['error']}", file=sys.stderr)
         else:
-            _canonical_workspace = pin
+            _canonical_workspace, _isolation_report_workspace = pin, str(checked.root) if checked.bound else None
 
 
 def harden_process() -> bool:
@@ -903,3 +903,13 @@ def _tool_failure_message(name, exc):
     message = project(str(exc))
     print(f"aegis-mcp: {message}", file=sys.stderr)
     return message
+
+
+_isolation_report_workspace: Optional[str] = None
+
+
+def _isolation_report_call(req_id, params):
+    """Developer-only repository dispatch until the tool is publicly registered."""
+    args = params.get("arguments") if type(params) is dict else None
+    result = execute_tool("aegis_team_isolation_report", args, isolation_workspace=_isolation_report_workspace)
+    return _json_tool_result(req_id, result, result["status"] == "refused")

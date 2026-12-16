@@ -101,6 +101,7 @@ from hierarchy_mailbox import (GIT_ID, GIT_STATUS_TIMEOUT_SECONDS, MAX_BYTES, SH
                                Mailbox, encoded, fields, integer, matching, parse_time, publish_file, read_bytes,
                                read_json, require, safe_path, status_entries, strict_json, strings, text, timestamp,
                                writer_lock)
+from hierarchy_router import BusyError, lock_contention, patient  # noqa: E402
 from hierarchy_wake import stop_group  # noqa: E402
 from hierarchy_workspace import (KINDS as LEDGER_KINDS, MAX_HEAVY, MAX_HEAVY_TESTS, Store, absolute, capacity_view,  # noqa: E402
                                  check_initiative_paths,
@@ -1337,7 +1338,7 @@ def pending_dependency(store, job, exc, wait, recipes_sha256, *, outside_policy=
             # A foreign actor cannot end this job. Withdraw its own queue entries before any grant pass can
             # charge capacity for work that cannot start. Grants still require terminal evidence to settle.
             def withdraw_queued():
-                with store.lock():
+                with store_writer_lock(store.lock(), store.path):
                     ledger = store.load()
                     own = holder_requests(ledger.requests.values(), job.holder, kind=ANY_KIND,
                                           initiative=job.initiative["id"], states=OPEN_STATES)
@@ -1500,16 +1501,18 @@ def admit(ledger, initiative, message, mailbox, recipes, store=None, job=None):
     return admitted, raw
 
 
-def patient(action, wait):
-    """Locks fail fast by design, but a finished job should not lose its receipt to a moment's contention."""
-    deadline = time.monotonic() + wait
-    while True:
+@contextmanager
+def store_writer_lock(lock, path):
+    """Mark a legacy workspace lock collision while retaining its public refusal."""
+    with ExitStack() as acquired:
         try:
-            return action()
+            acquired.enter_context(lock)
         except ValueError as exc:
-            if "busy" not in str(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(0.05)
+            cause = exc.__cause__
+            if isinstance(cause, FileExistsError) and cause.filename == str(path / ".write.lock"):
+                raise exc from BusyError()
+            raise
+        yield
 
 
 def process_scope():
@@ -2026,8 +2029,8 @@ class Job:
                 require(stat.S_ISREG(os.fstat(descriptor).st_mode), "invalid disposition lock")
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ValueError("job disposition is busy: " + self.id) from exc
+            except BlockingIOError:
+                raise ValueError("job disposition is busy: " + self.id) from BusyError()
             try:
                 yield
             finally:
@@ -2711,7 +2714,7 @@ def settle(store, job, wait):
     reference = {"path": str(job.result_path), "sha256": file_sha256(job.result_path)}
 
     def release():
-        with store.lock():
+        with store_writer_lock(store.lock(), store.path):
             ledger = store.load()
             # Deliberately kind-independent, bound to the initiative: the job's terminal result is the correlated
             # evidence for every row its own initiative holds under its one-use holder (a retained kind would be
@@ -3760,7 +3763,7 @@ def enqueue(store, job, kind, wait):
 
     def attempt():
         outcome.clear()
-        with store.lock():
+        with store_writer_lock(store.lock(), store.path):
             ledger = store.load()
             if prevents_job_enqueue(job):
                 outcome.append(("job_withdrawal_requested", None))
@@ -4289,7 +4292,7 @@ class GrantAdmission:
         return record["publication"]
 
     def reason(self, exc):
-        if isinstance(exc, ValueError) and str(exc).startswith("workspace store is busy;"):
+        if lock_contention(exc):
             return "post_grant_store_busy"
         return self.stage
 
@@ -4439,6 +4442,9 @@ class GrantAdmissionStore(Store):
         self.last = None
         self.exact_job = exact_job
 
+    def lock(self):
+        return store_writer_lock(super().lock(), self.path)
+
     def append(self, ledger, kind, data):
         if kind == "grant" and self.exact_job is not None:
             request = ledger.request(data["request_id"])
@@ -4494,7 +4500,7 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
         return grants, blocked
 
     def snapshot():
-        with store.lock():
+        with store_writer_lock(store.lock(), store.path):
             ledger = store.load()
             grants, blocked = reconcile(ledger)
             return ledger, grants, blocked
@@ -4618,7 +4624,7 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
         except ValueError as exc:
             if any(not record["handled"] for record in admission.records):
                 raise PostGrantFailure(admission.reason(exc)) from exc
-            if "busy" not in str(exc):
+            if not lock_contention(exc):
                 raise
             held_reason, store_busy = "store_busy", True
             break
@@ -4729,7 +4735,7 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
                 outcome = enqueue(store, job, job_kind(recipe), wait)
             except ValueError as exc:
                 # Nothing has started, so this job just waits. Other work still gets done and reported.
-                if "busy" not in str(exc):
+                if not lock_contention(exc):
                     raise
                 store_busy = True
                 continue
@@ -4925,7 +4931,7 @@ def apply_job_withdrawal(store, job, withdrawal, is_open, started, wait):
             raise JobControlRefused("job_finished")
 
         def claim_queued():
-            with store.lock():
+            with store_writer_lock(store.lock(), store.path):
                 ledger = store.load()
                 if started or holder_requests(ledger.requests.values(), job.holder, kind=ANY_KIND,
                                               initiative=job.initiative["id"], states=("granted", "released")):

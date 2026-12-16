@@ -40,13 +40,12 @@ import time
 import types
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from aegis_core import events, gitsafe, team_lease_lock, team_paths
+from aegis_core import events, gitsafe, team_lease_liveness, team_lease_lock, team_paths
 from aegis_core.config import MAX_CONFIG_BYTES, ConfigError, read_capped
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.errors import AegisError, AegisValidationError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
-from aegis_core.team_lease_branch_read import read_branch_ref
 from aegis_core.team_lease_cas import compare_and_swap as _cas
 from aegis_core.team_metrics import TeamUsageError, event_counts, merge_metrics, repository_root
 from aegis_core.team_paths import glob_problem
@@ -874,70 +873,15 @@ def lease_next_action(reason: str) -> str:
     return next_action(reason)
 
 
-def _worktree_branches(root: Path) -> Set[bytes]:
-    """Read Git's NUL-delimited administrative evidence, never open reported paths."""
+def _worktree_listing(root: Path) -> bytes:
+    """Run the allowlisted read-only worktree command under the narrower capture cap."""
     with lease_custody(root, limit=MAX_LEASE_BYTES):
-        data = gitsafe.run_checked(["worktree", "list", "--porcelain", "-z"], root).stdout
-    if len(data) > MAX_LEASE_BYTES or not data.endswith(b"\0\0"):
-        raise gitsafe.GitError("liveness_unknown", code="git_failed")
-    branches: Set[bytes] = set()
-    for record in data[:-2].split(b"\0\0"):
-        fields = record.split(b"\0")
-        if not fields[0].startswith(b"worktree ") or len(fields[0]) == len(b"worktree "):
-            raise gitsafe.GitError("liveness_unknown", code="git_failed")
-        recorded = [field[7:] for field in fields[1:] if field.startswith(b"branch ")]
-        if len(recorded) > 1 or any(not ref.startswith(b"refs/heads/") for ref in recorded):
-            raise gitsafe.GitError("liveness_unknown", code="git_failed")
-        heads = [field[5:] for field in fields[1:] if field.startswith(b"HEAD ")]
-        if b"bare" in fields[1:]:
-            if any(field not in (b"bare", b"locked") and not field.startswith((b"locked ", b"prunable "))
-                   for field in fields[1:]):
-                raise gitsafe.GitError("liveness_unknown", code="git_failed")
-        elif (len(heads) != 1 or re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", heads[0]) is None or
-              len(recorded) + fields[1:].count(b"detached") != 1):
-            raise gitsafe.GitError("liveness_unknown", code="git_failed")
-        branches.update(recorded)
-    return branches
-
-
-def _lease_branch_ref(branch: str) -> Optional[str]:
-    ref = branch if branch.startswith("refs/") else "refs/heads/" + branch
-    return ref if ref.startswith(("refs/heads/", "refs/remotes/")) else None
+        return gitsafe.run_checked(["worktree", "list", "--porcelain", "-z"], root).stdout
 
 
 def branch_tip(root: Any, branch: Optional[str]) -> Optional[str]:
     """Read the bounded exact ref of a recorded branch. Legacy labels have no tip."""
-    ref = _lease_branch_ref(branch) if _check_branch(branch) is not None else None
-    if ref is None:
-        return None
-    return read_branch_ref(root, ref, limit=MAX_LEASE_BYTES)
-
-
-def _liveness_lease(root: Path, lane: str, oid: str) -> Lease:
-    try:
-        return _read_one(root, lane, oid)
-    except (gitsafe.GitError, ValueError) as error:
-        if isinstance(error, gitsafe.GitError) and error.code in (
-                "git_failed", "git_timeout", "git_output_limit", "git_cleanup_failed"):
-            raise
-        raise LeaseFormatError("unreadable lease object") from None
-
-
-def _liveness_branch_present(root: Path, branch: str) -> bool:
-    checked = gitsafe.run(["check-ref-format", branch], root)
-    if checked.returncode == 1:
-        return False
-    if checked.returncode != 0 or checked.stdout:
-        raise gitsafe.GitError("liveness_unknown", code="git_failed")
-    data = gitsafe.run_checked(["for-each-ref", "--format=%(refname)", branch], root).stdout
-    if len(data) > 2 * MAX_LEASE_BYTES:
-        raise gitsafe.GitError("liveness_unknown", code="git_output_limit")
-    if branch.encode("utf-8") in data.splitlines():
-        return True  # One observation admits direct and symbolic refs without a type race.
-    symbolic = gitsafe.run(["symbolic-ref", "-q", branch], root)
-    if symbolic.returncode not in (0, 1):
-        raise gitsafe.GitError("liveness_unknown", code="git_failed")
-    return symbolic.returncode == 0  # A dangling symbolic declaration still exists.
+    return team_lease_liveness.branch_tip(root, _check_branch(branch), limit=MAX_LEASE_BYTES)
 
 
 def lease_branch_evidence(root: Any, lane: Optional[str] = None, expect: Optional[str] = None,
@@ -958,43 +902,28 @@ def lease_branch_evidence(root: Any, lane: Optional[str] = None, expect: Optiona
         if ttl_s is not None:
             _ttl(ttl_s)
     with lease_custody(repo):
-        leases: List[Lease] = []
+        branches: List[Tuple[str, str]] = []
         if worktrees:
             moment = _now(now)
             for ref, oid in gitsafe.list_refs(repo, LANES_REF):
                 name = ref[len(LANES_REF) + 1:]
                 if not valid_lane(name):
                     continue
-                try:
-                    lease = _liveness_lease(repo, name, oid)
-                except LeaseFormatError:
-                    continue  # unreadable expiry remains the shared gc service's decision
-                if lease.expired(moment) and lease.branch is not None:
-                    leases.append(lease)
+                lease = team_lease_liveness.read_lease(repo, name, oid, _read_one)
+                # Unreadable expiry remains the shared gc service's decision.
+                if lease is not None and lease.expired(moment) and lease.branch is not None:
+                    branches.append((lease.oid, lease.branch))
         else:
             oid = gitsafe.read_ref(repo, ref)
             if oid != expect:
                 raise _stale(repo, lane, oid, expect)
-            try:
-                current = _liveness_lease(repo, lane, oid)
-            except LeaseFormatError:
+            current = team_lease_liveness.read_lease(repo, lane, oid, _read_one)
+            if current is None:
                 raise LeaseRefused(
                     f"unreadable: lane {lane} holds {oid}, which is no readable lease; release it with --expect {oid}",
                     "unreadable", lane, current=oid) from None
             current = _expected(repo, LeaseSet((current,)), lane, expect)
             if current.branch is not None:
-                leases.append(current)
-        if not leases:
-            return {}
-        attached = _worktree_branches(repo) if worktrees else set()
-        evidence: Dict[str, bool] = {}
-        for lease in leases:
-            branch = _lease_branch_ref(lease.branch)
-            try:
-                if branch is None or worktrees:
-                    evidence[lease.oid] = branch is not None and branch.encode("utf-8") in attached
-                else:
-                    evidence[lease.oid] = _liveness_branch_present(repo, branch)
-            except gitsafe.RefNameError:
-                evidence[lease.oid] = False  # legacy display labels need not be Git branch names
-        return evidence
+                branches.append((current.oid, current.branch))
+        return team_lease_liveness.branch_evidence(repo, branches, limit=MAX_LEASE_BYTES,
+                                                   worktree_listing=_worktree_listing if worktrees else None)
