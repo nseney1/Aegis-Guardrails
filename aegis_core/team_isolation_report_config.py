@@ -12,7 +12,7 @@ from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.primitives import DuplicateKeyError, json_preflight, strict_loads
 from aegis_core.storage_confined import ConfinedFile, descriptor_supported, open_directory
 
-__all__ = ["ReportConfig", "ReportConfigRefusal", "load_report_config"]
+__all__ = ["ReportConfig", "ReportConfigRefusal", "load_report_config", "load_resolved_report"]
 
 _FILE = "team-isolation.json"
 _MAX_BYTES = 131072
@@ -300,6 +300,20 @@ def load_report_config(workspace, role, host):
     The pin is a string lookup key. A missing, unsafe, or invalid declaration
     raises ReportConfigRefusal. Every successful call owns its returned tables.
     """
+    config, _ = _load_report(workspace, role, host)
+    return config
+
+
+def load_resolved_report(workspace, role, host):
+    """Return the resolved capability report after checking public labels.
+
+    Uses the same owner binding, validation and typed refusals as load_report_config.
+    """
+    _, report = _load_report(workspace, role, host)
+    return report
+
+
+def _load_report(workspace, role, host):
     if not descriptor_supported():
         raise ReportConfigRefusal("unsupported_platform")
     if type(workspace) is not str or not 0 < len(workspace) <= 4096 or "\x00" in workspace:
@@ -320,4 +334,4 @@ def load_report_config(workspace, role, host):
             raise ReportConfigRefusal(code, boundary=boundary, stage=stage)
         raise ReportConfigRefusal(code)
     _check_public_labels(profile)
-    return ReportConfig(document, vocabulary, hosts)
+    return ReportConfig(document, vocabulary, hosts), report

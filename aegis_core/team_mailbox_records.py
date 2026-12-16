@@ -160,9 +160,8 @@ def _wait_for_lock(lock, *, monotonic=time.monotonic, sleep=time.sleep):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise
+                # Retry acquisition after the final sleep, even at the deadline.
                 sleep(min(LOCK_POLL_SECONDS, remaining))
-                if monotonic() >= deadline:
-                    raise
             else:
                 break
         yield lease

@@ -52,8 +52,10 @@ class SubscriptionParser(argparse.ArgumentParser):
     """Syntax errors in opted-in invocations never display supplied arguments."""
 
     def error(self, message):
-        error = SubscriptionError("INVALID")
-        print(json.dumps({"code": error.code, "error": str(error)}, sort_keys=True))
+        print(json.dumps({
+            "code": "SUBSCRIPTIONS_USAGE",
+            "error": "Invalid loop arguments. See hierarchy_loop.py --help or hierarchy_loop.py run --help.",
+        }, sort_keys=True))
         self.exit(2)
 
 
