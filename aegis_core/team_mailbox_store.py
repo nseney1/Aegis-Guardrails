@@ -6,6 +6,7 @@ readable, and exact staging names vanishing before first stat are ignored.
 """
 from contextlib import contextmanager, nullcontext
 import errno
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -20,12 +21,22 @@ except ImportError:
 
 from aegis_core.workspace.layout import UserLayout
 from aegis_core.team_mailbox_primitives import (
-    BusyError, LockReleaseWarning, MAX_BYTES, MAX_RECORDS, MAX_RELEASE_WARNINGS, MAX_STATUS_EVIDENCE_BYTES,
+    BusyError, LockAdvice, LockReleaseWarning, MAX_BYTES, MAX_RECORDS, MAX_RELEASE_WARNINGS, MAX_STATUS_EVIDENCE_BYTES,
     MailboxRefusal, SHA256, SLUG, lock_path, matching, render_mailbox_refusal, require, safe_path, strict_json,
     validate_warnings,
 )
 
 __all__ = ["Store", "descriptor_supported", "initialize_store"]
+
+
+class _LockReservation:
+    def __init__(self):
+        self.advice = None
+
+    def prepare(self, path):
+        if self.advice is None:
+            self.advice = LockAdvice(path)
+        return self.advice
 
 
 def descriptor_supported():
@@ -353,9 +364,9 @@ class Store:
             self.warnings.clear()
             return result
     @contextmanager
-    def _release_slot(self, path):
+    def _release_slot(self, path, reservation=None):
         current = getattr(self._local, "release_slot", None)
-        if current is not None and current["path"] == path:
+        if current is not None and current["advice"].path == path:
             yield current
             return
         with self._warnings_guard:
@@ -365,7 +376,8 @@ class Store:
             self._warning_reservations += 1
         slot = None
         try:
-            slot = {"path": path, "warning": LockReleaseWarning(path).as_dict(), "recorded": False}
+            advice = LockAdvice(path) if reservation is None else reservation.prepare(path)
+            slot = {"advice": advice, "warning": LockReleaseWarning(path).as_dict(advice=advice), "recorded": False}
             self._local.release_slot = slot
             yield slot
         finally:
@@ -679,12 +691,17 @@ class Store:
             else:
                 self.publish(path, raw, limit=MAX_STATUS_EVIDENCE_BYTES, parent=parent, undo=undo)
         return str(path)
+    def lock_reservation(self, directory):
+        """Return an attempt factory with display advice scoped to this wait."""
+        return partial(self.lock, directory, _reservation=_LockReservation())
+
     @contextmanager
-    def lock(self, directory, create=False, *, destination=None, parent=None, owner=False):
+    def lock(self, directory, create=False, *, destination=None, parent=None, owner=False, _reservation=None):
+        require(_reservation is None or type(_reservation) is _LockReservation)
         directory = safe_path(directory)
         if not owner and getattr(self._local, "evidence", None) is None:
             with self.evidence_transaction():
-                with self.lock(directory, create=create, destination=destination, parent=parent):
+                with self.lock(directory, create=create, destination=destination, parent=parent, _reservation=_reservation):
                     yield
             return
         require(not owner or getattr(self._local, "owner", None) == (directory, parent))
@@ -695,7 +712,7 @@ class Store:
         if key in held:
             yield
             return
-        with self._release_slot(path) as slot:
+        with self._release_slot(path, _reservation) as slot:
             with self.directory(directory, create=create) if parent is None else nullcontext(parent) as parent, refusals():
                 try:
                     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
@@ -704,7 +721,7 @@ class Store:
                         _regular(os.stat(name, dir_fd=parent, follow_symlinks=False))
                     except FileNotFoundError:
                         pass
-                    raise BusyError(path) from None
+                    raise BusyError(slot["advice"]) from None
                 completed = False
                 try:
                     os.close(fd)
