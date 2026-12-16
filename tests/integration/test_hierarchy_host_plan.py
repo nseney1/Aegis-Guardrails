@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import sys
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -17,7 +18,9 @@ import pytest
 from tests.integration.test_hierarchy_handoff import handoff
 from tests.integration.test_hierarchy_mailbox import ROOT, invoke
 from tests.integration.test_hierarchy_provision import Setup, provision
-from tests.integration.test_hierarchy_team import Run as TeamRun, in_process, sha
+from tests.integration.test_hierarchy_team import (
+    REVIEWER, Run as TeamRun, historical_prefix, in_process, no_plan_main, no_plan_tool, prepare_no_plan, sha,
+)
 
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -714,4 +717,280 @@ def test_init_continue_resumes_after_the_plan_write_fails_without_running_provis
     answer = team.team("init", "--continue")
     assert answer["init"] == "complete" and answer["ran"][0] == "provision"
     assert json.loads((team.base_dir / "host-plan.json").read_text(encoding="utf-8"))["hierarchy"] == "pilot"
+
+
+@pytest.fixture
+def owner_team(team):
+    team.config.update(lanes=[{"id": "review", "kind": "reviewer"}], preflight={"recipes": [], "expect": {}})
+    team.save()
+    return team
+
+
+def owner_files(team):
+    paths = [*team.run.rglob("*"), team.log, team.host_log]
+    return {p.relative_to(team.tmp): sha(p) for p in paths if p.is_file() and not p.is_symlink()}
+
+
+MISSING_ISSUED_PLAN = {"error": "this run's issued host plan is missing; restore host-plan.json before continuing"}
+
+
+@linux
+@pytest.mark.parametrize("history", ["planned", "historical"])
+@pytest.mark.parametrize("checkpoint", ["provision", "front-door", "policy", "lifecycle", "slots",
+                                        "worktrees", "leases", "checkouts", "preflight"])
+def test_continue_requires_an_issued_plan_after_each_provision_checkpoint(owner_team, capsys, checkpoint, history):
+    team, tool = owner_team, no_plan_tool()
+    args = ("init",)
+    if history == "historical":
+        tool = historical_prefix(team, capsys, through="provision")
+        args = ("init", "--continue")
+    save_state = tool.save_state
+
+    def interrupted(run, state):
+        save_state(run, state)
+        if checkpoint in state["init"]["steps"]:
+            raise InterruptedError("fixture interruption after " + checkpoint)
+
+    if history == "planned" or checkpoint != "provision":
+        tool.save_state = interrupted
+        code, out, _ = no_plan_main(tool, team, capsys, *args)
+        assert (code, json.loads(out)["error"]) == (3, "fixture interruption after " + checkpoint)
+    wake = team.base_dir / "profiles" / "pilot%2Ffront-door-g1.wake.json"
+    tool.save_state = save_state
+    plan = team.base_dir / "host-plan.json"
+    if history == "historical":
+        code, out, err = no_plan_main(tool, team, capsys, "init", "--continue")
+        ran = list(tool.INIT_STEPS[tool.INIT_STEPS.index(checkpoint) + 1:])
+        expected = {"init": "complete", "ran": ran, "run": str(team.run), "evidence": str(team.evidence),
+                    "next": "login, then root --session <your ROOT session>, then up"}
+        assert (code, out, err) == (0, (json.dumps(expected, sort_keys=True) + "\n").encode(), b"")
+        assert wake.is_file() and not plan.exists()
+        return
+    assert not wake.exists()
+    original = plan.read_bytes()
+    plan.unlink()
+    before = owner_files(team)
+    code, out, err = no_plan_main(tool, team, capsys, "init", "--continue")
+    door = team.mailbox().status()["bindings"]["pilot/front-door"]
+    assert (code, json.loads(out), err, door is None, wake.exists()) == (
+        2, MISSING_ISSUED_PLAN, b"", checkpoint == "provision", False)
+    assert owner_files(team) == before
+    plan.write_bytes(original)
+    assert team.team("init", "--continue")["init"] == "complete"
+    assert not wake.exists()
+
+
+@linux
+@pytest.mark.parametrize("command", ["turn", "approve"])
+def test_a_session_record_establishes_history_after_evidence_rollback(owner_team, capsys, command):
+    team, tool = owner_team, no_plan_tool()
+    index = team.evidence / "index.json"
+    earlier_index = []
+    provision_step = tool.STEPS["provision"]
+
+    def provision(run, state):
+        earlier_index.append(index.read_bytes())
+        return provision_step(run, state)
+
+    tool.STEPS = {**tool.STEPS, "provision": provision}
+    assert no_plan_main(tool, team, capsys, "init")[0] == 0
+    team.team("root", "--session", ROOT_SESSION)
+    if command == "turn":
+        team.team("up", "--no-loop")
+        args = ("turn", REVIEWER, "Check in.")
+    else:
+        value = team.request(paths=[str(team.project / "src")])
+        team.team("request", "feature-1", "--file", team.write("request.json", value))
+        args = ("approve", "feature-1", "--reason", "agreed")
+    state_path = team.run / "team-state.json"
+    state = json.loads(state_path.read_bytes())
+    state.pop("host_plan_issued")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    plan = team.base_dir / "host-plan.json"
+    original = plan.read_bytes()
+    plan.unlink()
+    (team.evidence / plan.name).unlink()
+    index.write_bytes(earlier_index[0])
+    assert record(SimpleNamespace(base=team.base_dir), "pilot/front-door")["stand_in"] is True
+    before = owner_files(team)
+    assert team.team(*args, expect=2) == MISSING_ISSUED_PLAN
+    assert owner_files(team) == before
+    plan.write_bytes(original)
+    team.team(*args)
+
+
+@linux
+@pytest.mark.parametrize("dispatch", ["early", "delegated"])
+@pytest.mark.parametrize("command", ["root", "up"])
+def test_plan_requirement_survives_dispatch(owner_team, capsys, command, dispatch):
+    team, tool = owner_team, no_plan_tool()
+    team.team("init")
+    tool.child_env = lambda run: {**team.env(), "CODEX_HOME": str(run.codex_home)}
+    plan = team.base_dir / "host-plan.json"
+    original = plan.read_bytes()
+    args = ("root", "--session", ROOT_SESSION) if command == "root" else ("up", "--no-loop")
+    endpoint = "pilot/root" if command == "root" else "pilot/router"
+
+    if dispatch == "early":
+        boundary = tool.current_actor if command == "root" else tool.loop_state
+
+        def remove_plan(*args):
+            value = boundary(*args)
+            plan.unlink()
+            return value
+
+        if command == "root":
+            tool.current_actor = remove_plan
+        else:
+            tool.loop_state = remove_plan
+    else:
+        def run_child(argv, *args, **kwargs):
+            action = "add-role" if command == "root" else "start"
+            if action in argv and plan.exists():
+                plan.unlink()
+            return tool_run(argv, *args, **kwargs)
+
+        tool_run = tool.subprocess.run
+        tool.subprocess = SimpleNamespace(**{**vars(tool.subprocess), "run": run_child})
+    before = owner_files(team)
+    code, out, err = no_plan_main(tool, team, capsys, *args)
+    assert not plan.exists()
+    bound = team.mailbox().status()["bindings"][endpoint]
+    assert (code, json.loads(out), err, bound) == (2, MISSING_ISSUED_PLAN, b"", None)
+    plan.write_bytes(original)
+    assert owner_files(team) == before
+    team.team(*args)
+
+
+@linux
+@pytest.mark.parametrize("change", ["missing", "assignment"])
+def test_fix6_v2_requires_main_host_plan(owner_team, change):
+    team = owner_team
+    team.config.update(schema="aegis.team-run/v2", hosts={"root": CODEX, "team": CODEX})
+    team.save()
+    team.team("init")
+    team.team("root", "--session", ROOT_SESSION)
+    request = team.request(paths=[str(team.project / "src")])
+    team.team("request", "feature-1", "--file", str(team.write("request.json", request)))
+    path = team.base_dir / "host-plan.json"
+    original = path.read_bytes()
+    if change == "missing":
+        path.unlink()
+    else:
+        plan = json.loads(original)
+        path.write_text(json.dumps(dict(plan, team=CLAUDE)), encoding="utf-8")
+    before = owner_files(team)
+    assert team.team("approve", "feature-1", "--reason", "agreed", expect=2) == {
+        "error": "v2 MAIN host plan is missing or differs from team-run.json"}
+    assert owner_files(team) == before
+    path.write_bytes(original)
+    assert team.team("approve", "feature-1", "--reason", "agreed")["decision"] == "approve"
+
+
+@linux
+def test_fix8_v1_issued_plan_cannot_be_deleted_to_inherit_secrets(owner_team):
+    team = owner_team
+    team.ready("--no-loop")
+    plan = team.base_dir / "host-plan.json"
+    original = plan.read_bytes()
+    plan.unlink()
+    state_path = team.run / "team-state.json"
+    for transitional in (False, True):
+        if transitional:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state.pop("host_plan_issued", None)
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+        before = owner_files(team)
+        assert team.team("turn", REVIEWER, "Check in.", expect=2, SSH_AUTH_SOCK="fixture-secret-agent") == {
+            "error": "this run's issued host plan is missing; restore host-plan.json before continuing"}
+        assert owner_files(team) == before
+    plan.write_bytes(original)
+    assert team.team("turn", REVIEWER, "Check in.")["exit_code"] == 0
+
+
+@linux
+@pytest.mark.parametrize("fault", ["index", "plan", "unsupported"])
+def test_plan_discovery_refuses_indeterminate_history(owner_team, capsys, monkeypatch, fault):
+    from aegis_core import storage_confined
+
+    if not storage_confined.descriptor_supported():
+        pytest.skip("requires descriptor-relative plan reads")
+    team = owner_team
+    team.ready("--no-loop")
+    plan = team.base_dir / "host-plan.json"
+    if fault == "index":
+        plan.unlink()
+        (team.evidence / "index.json").write_bytes(b'{"untrusted":')
+    elif fault == "plan":
+        plan.write_bytes(b'{"untrusted":')
+    else:
+        monkeypatch.setattr("aegis_core.storage_confined.descriptor_supported", lambda: False)
+    before = owner_files(team)
+    assert in_process(team, "turn", REVIEWER, "Check in.", capsys=capsys) == (
+        2, {"error": "cannot verify this run's host plan history"})
+    assert owner_files(team) == before
+
+
+@linux
+def test_owner_dispatch_rechecks_plan_after_binding_observation(owner_team, capsys):
+    team = owner_team
+    team.ready("--no-loop")
+    tool = no_plan_tool()
+    plan = team.base_dir / "host-plan.json"
+    original = plan.read_bytes()
+
+    class Mailbox(tool.Mailbox):
+        def current_binding(self, endpoint):
+            binding = super().current_binding(endpoint)
+            plan.unlink()
+            return binding
+
+    tool.Mailbox = Mailbox
+    before = owner_files(team)
+    expected = {"error": "this run's issued host plan is missing; restore host-plan.json before continuing"}
+    code, out, err = no_plan_main(tool, team, capsys, "turn", REVIEWER, "Check in.")
+    assert (code, json.loads(out), err) == (2, expected, b"")
+    assert not plan.exists()
+    plan.write_bytes(original)
+    assert owner_files(team) == before
+
+
+@linux
+@pytest.mark.parametrize("command", ["status", "down"])
+def test_snapshot4x_historical_custody_named_home_remains_legal(owner_team, capsys, command):
+    team = owner_team
+    prepare_no_plan(team, capsys, ready=False)
+    # Model a persisted pre-plan layout. Fresh init now reserves this name.
+    team.codex_home = team.codex_home.rename(team.run / ".owner-custody")
+    team.config["codex_home"] = str(team.codex_home)
+    team.save()
+    state_path = team.run / "team-state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["custody"]["codex_home"] = str(team.codex_home)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    assert team.codex_home.is_dir()
+    assert "error" not in team.team(command)
+    assert not (team.base_dir / "host-plan.json").exists()
+    assert not (team.codex_home / "plan-issued.json").exists()
+
+
+@linux
+@pytest.mark.parametrize("schema", ["aegis.team-run/v1", "aegis.team-run/v2"])
+def test_snapshot4x_new_governed_init_reserves_custody_home_before_launch(team, capsys, schema):
+    team.config["schema"] = schema
+    if schema.endswith("/v2"):
+        team.config["hosts"] = {"root": CODEX, "team": CODEX}
+    team.codex_home = team.run / ".owner-custody"
+    team.config["codex_home"] = str(team.codex_home)
+    team.save()
+    tool = no_plan_tool()
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("new initialization launched with a custody home collision")
+
+    tool.subprocess = SimpleNamespace(**{**vars(tool.subprocess), "run": forbid})
+    code, out, err = no_plan_main(tool, team, capsys, "init")
+    assert (code, json.loads(out), err) == (
+        2, {"error": "unsafe codex_home: it overlaps %s" % team.codex_home}, b"")
+    assert not team.run.exists()
 

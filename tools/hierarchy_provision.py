@@ -23,14 +23,17 @@ Binding grants no authority, and a generated profile is not proof that a host wi
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from threading import Lock
@@ -38,6 +41,53 @@ import uuid
 
 JSON_LIMIT_BYTES = 262144
 JSON_FAILURES = (ValueError, TypeError, OverflowError, OSError, RecursionError)
+REQUIRED_HOST_PLAN_CHANGED = "the required MAIN host plan disappeared or changed"
+
+
+class RequiredHostPlanError(ValueError):
+    def __init__(self):
+        super().__init__(REQUIRED_HOST_PLAN_CHANGED)
+
+
+def required_host_plan_bytes(base, expected):
+    """Read exactly the MAIN plan admitted by the team command."""
+    base = Path(base)
+    if (not base.is_absolute() or ".." in base.parts or len(base.parts) > 256 or
+            not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")) or
+            not {os.open, os.stat} <= os.supports_dir_fd or os.stat not in os.supports_follow_symlinks):
+        raise RequiredHostPlanError()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as stack:
+            parent = os.open(base.anchor, flags)
+            stack.callback(os.close, parent)
+            edges = []
+            for part in base.parts[1:]:
+                child = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, child)
+                edges.append((parent, part, os.fstat(child)))
+                parent = child
+            name = "host-plan.json"
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, descriptor)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > JSON_LIMIT_BYTES:
+                raise RequiredHostPlanError()
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                raw = stream.read(JSON_LIMIT_BYTES + 1)
+            if len(raw) > JSON_LIMIT_BYTES or hashlib.sha256(raw).hexdigest() != expected:
+                raise RequiredHostPlanError()
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if any(getattr(info, key) != getattr(other, key) for other in (os.fstat(descriptor), named)
+                   for key in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")):
+                raise RequiredHostPlanError()
+            for parent, part, opened in edges:
+                named = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+                    raise RequiredHostPlanError()
+            return raw
+    except (OSError, ValueError):
+        raise RequiredHostPlanError() from None
 
 
 def safe_value(value):
@@ -152,10 +202,18 @@ if __name__ == "__main__" and getattr(sys, "_aegis_verified_runtime_entry", None
     try:
         early.add_argument("command", nargs="?")
         early.add_argument("--request")
+        early.add_argument("--required-host-plan")
         parsed, _ = early.parse_known_args()
         if parsed.command in ("add-role", "codex-start") and parsed.request:
-            request = bootstrap_json(parsed.request)
+            if parsed.request == "-" and parsed.required_host_plan is not None:
+                raw = sys.stdin.buffer.read(JSON_LIMIT_BYTES + 1)
+                request = parse_json_bytes(raw)
+                sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
+            else:
+                request = bootstrap_json(parsed.request)
             base = Path(request["base"])
+            if parsed.required_host_plan is not None:
+                required_host_plan_bytes(base, parsed.required_host_plan)
             guarded = True
         if guarded:
             provision = base / "provision.json"
@@ -868,7 +926,7 @@ def governing_setup(mailbox_root, plan):
     return governing, home
 
 
-def team_settings(base, host, request, kind=None, plan=PLAN_UNSET, mailbox_root=None):
+def team_settings(base, host, request, kind=None, plan=PLAN_UNSET, mailbox_root=None, team_config=PLAN_UNSET):
     """Resolve argv options and provenance; planned settings belong to the governing mailbox, not a copied base."""
     # Direct callers (including team up's preflight) must get the same checks as actual starts. Entry points
     # also validate before applying registry-fixed effort, so invalid request intents keep their own diagnostic.
@@ -928,7 +986,10 @@ def team_settings(base, host, request, kind=None, plan=PLAN_UNSET, mailbox_root=
             # obtain that same input from the provision record, including a record copied to another folder.
             if mailbox_root is None:
                 mailbox_root = read_json(base / "provision.json")["mailbox_root"]
-            path, raw = canonical_team_file(base, mailbox_root)
+            if team_config is PLAN_UNSET:
+                path, raw = canonical_team_file(base, mailbox_root)
+            else:
+                path, raw = base / "team.json", encoded(team_config)
             if raw is not None:
                 team = json_document(raw, path)
                 model, by_kind = team_config_values(team)
@@ -1250,7 +1311,23 @@ def first_selection_provenance(profile, path):
     return {**profile, **{key: previous[key] for key in sources}}
 
 
-def add_role(request):
+def required_host_plan(base, expected):
+    try:
+        return hierarchy_hosts.validate_plan(parse_json_bytes(required_host_plan_bytes(base, expected)))
+    except ValueError:
+        raise RequiredHostPlanError() from None
+
+
+def dispatch_plan(base, setup, expected):
+    if expected is not None:
+        plan = required_host_plan(base, expected)
+        if plan["hierarchy"] != setup["initiative"] or Path(setup["mailbox_root"]).parent != base:
+            raise RequiredHostPlanError()
+        return plan
+    return delegated_read("host-plan.json", hierarchy_hosts.governing_plan, base, setup["mailbox_root"], setup["initiative"])
+
+
+def add_role(request, *, required_plan=None, team_config=PLAN_UNSET):
     base = safe_path(text(request.get("base"), "base"))
     setup = read_json(base / "provision.json")
     check_governing_pin(setup, base)
@@ -1259,7 +1336,7 @@ def add_role(request):
     mailbox = delegated_read("mailbox manifest", Mailbox, setup["mailbox_root"])
     endpoint = request.get("endpoint")
     mailbox.endpoint(endpoint)
-    plan = delegated_read("host-plan.json", hierarchy_hosts.governing_plan, base, setup["mailbox_root"], setup["initiative"])
+    plan = dispatch_plan(base, setup, required_plan)
     cwd, timeout, assistants = check_role_request(request, setup, planned=plan is not None)
     host = request["host"]
     scope, stand_in = check_host_plan(plan, request, mailbox, endpoint, cwd) if plan is not None else (None, False)
@@ -1272,7 +1349,7 @@ def add_role(request):
         request, fixed = fixed_profile(request, mailbox, endpoint, host)
         # Before binding, so a bad team.json leaves the endpoint unbound.
         request, team = team_settings(base, host, request, role_kind(mailbox, endpoint), plan=plan,
-                                     mailbox_root=setup["mailbox_root"])
+                                     mailbox_root=setup["mailbox_root"], team_config=team_config)
     session = request.get("session") or str(uuid.uuid4())
     tools, writer = role_tools(endpoint, mailbox, request.get("tools"))
     profile_options = dict(setup=setup, base=base, mailbox=mailbox, endpoint=endpoint, host=host, session=session,
@@ -1288,12 +1365,13 @@ def add_role(request):
         if history:
             require(history[-1]["session"] == session and history[-1]["host"] == host,
                     "endpoint is bound to another session; hand it off first")
+        if required_plan is not None:
+            required_host_plan_bytes(base, required_plan)
         staged = None
         if scope is not None:
-            # A new binding is generation 1 (expected_generation 0). Everything is checked and the record staged before
-            # binding, so a sessions folder that is not real or not writable, or a conflicting record, leaves a new
-            # endpoint unbound. A handed-off successor is recorded here too, by the add-role that builds its connection
-            # and profile. Beside the mailbox, whichever base names it, so each generation has one record.
+            # Stage generation 1 for a new binding, or the existing generation for a handed-off successor.
+            # A bad sessions folder or a conflicting record refuses before binding.
+            # The records belong beside the mailbox, whichever base names it.
             home = root.parent
             session_folder(home)
             record = hierarchy_hosts.session_record(
@@ -1442,7 +1520,7 @@ def root_connection(setup, connection, answer, request, emit=write_role_file):
     return answer
 
 
-def codex_start(request):
+def codex_start(request, *, required_plan=None, team_config=PLAN_UNSET):
     fields(request, {"base", "endpoint"}, {"cwd", "reader_shell", "writable_roots", "tmpdir", "add_dirs", "model", "effort", "skip_git_repo_check"})
     base = safe_path(text(request["base"], "base"))
     setup = read_json(base / "provision.json")
@@ -1453,9 +1531,9 @@ def codex_start(request):
     check_codex_options(request, mailbox, request["endpoint"], CODEX)
     check_model_request(request)
     request, fixed = fixed_profile(request, mailbox, request["endpoint"], CODEX)
-    plan = delegated_read("host-plan.json", hierarchy_hosts.governing_plan, base, setup["mailbox_root"], setup["initiative"])
+    plan = dispatch_plan(base, setup, required_plan)
     options, team = team_settings(base, CODEX, request, role_kind(mailbox, request["endpoint"]), plan=plan,
-                                  mailbox_root=setup["mailbox_root"])
+                                  mailbox_root=setup["mailbox_root"], team_config=team_config)
     writer = hierarchy_roles.writer(registry_role(mailbox, request["endpoint"]))
     cwd = safe_path(text(request.get("cwd", setup["source"]), "cwd"))
     if not request.get("skip_git_repo_check"):
@@ -1475,7 +1553,7 @@ def codex_start(request):
     return {**answer, "team": team} if team is not None else answer
 
 
-def claude_start(request):
+def claude_start(request, *, required_plan=None, team_config=PLAN_UNSET):
     """A claude-code team role's start argv: print mode under the session the caller chose, no MCP servers, and the
     prompt on stdin. Like codex_start it binds nothing: the caller confirms the session started, then runs add-role."""
     # Codex-only options are named here so that they are refused with check_codex_options' reasons, not as unknown keys.
@@ -1496,9 +1574,9 @@ def claude_start(request):
     require("add_dirs" not in request, "%s: a claude-code start takes no add_dirs" % endpoint)
     check_model_request(request)
     request, fixed = fixed_profile(request, mailbox, endpoint, CLAUDE)
-    plan = delegated_read("host-plan.json", hierarchy_hosts.governing_plan, base, setup["mailbox_root"], setup["initiative"])
+    plan = dispatch_plan(base, setup, required_plan)
     options, team = team_settings(base, CLAUDE, request, role_kind(mailbox, endpoint), plan=plan,
-                                  mailbox_root=setup["mailbox_root"])
+                                  mailbox_root=setup["mailbox_root"], team_config=team_config)
     tools, _ = role_tools(endpoint, mailbox, None)
     cwd = safe_path(text(request.get("cwd", setup["source"]), "cwd"))
     # Codex's requirement, kept so both hosts start a role in the same kind of folder.
@@ -1856,9 +1934,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=sorted(COMMANDS))
     parser.add_argument("--request", required=True, help="Absolute path to a strict JSON request")
+    parser.add_argument("--required-host-plan", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
-        result = COMMANDS[args.command](read_json(args.request))
+        request = (parse_json_bytes(sys.stdin.buffer.read(JSON_LIMIT_BYTES + 1))
+                   if args.request == "-" and args.required_host_plan is not None else read_json(args.request))
+        if args.required_host_plan is None:
+            result = COMMANDS[args.command](request)
+        else:
+            require(args.command in ("add-role", "codex-start"), "this command takes no host plan requirement")
+            result = COMMANDS[args.command](request, required_plan=args.required_host_plan)
     except (ValueError, OSError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 2

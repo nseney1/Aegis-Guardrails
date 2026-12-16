@@ -1464,7 +1464,7 @@ def refresh_pin(run):
     return state(run)["logins"][CLAUDE]["credentials_sha256"]
 
 
-def test_fix13_owned_claude_refresh_repins_but_external_change_refuses(refresh_run, make, tmp_path):
+def test_fix13_owned_claude_refresh_repins_but_external_change_refuses(refresh_run, make, tmp_path, capsys):
     run = refresh_run
     credentials = run.claude_home / ".credentials.json"
     old = refresh_pin(run)
@@ -1485,8 +1485,7 @@ def test_fix13_owned_claude_refresh_repins_but_external_change_refuses(refresh_r
     control.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
     control.config["preflight"] = {"recipes": [], "expect": {}}
     control.save()
-    control.ready("--no-loop")
-    (control.base_dir / "host-plan.json").unlink()
+    prepare_no_plan(control, capsys)
     assert team_module().hierarchy_hosts.governing_plan(control.base_dir, control.mailbox().root, "pilot") is None
     answer = control.team(*REFRESH_TURN, FAKE_CLAUDE_REFRESH="1", AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT="invalid")
     assert answer["endpoint"] == REFRESH_ENDPOINT and answer["exit_code"] == 0
@@ -2099,11 +2098,18 @@ def test_no_plan_historical_home_names(make, capsys, name):
     run = make(v1=True)
     homes = {"custody": run.run / ".owner-custody", "claude-tree": run.home / ".claude" / "legacy-codex",
              "passwd-tree": run.tmp / "passwd-home" / ".codex" / "legacy-codex"}
-    if name in homes:
+    if name in homes and name != "custody":
         run.codex_home = homes[name]
         run.config["codex_home"] = str(run.codex_home)
         run.save()
     prepare_no_plan(run, capsys, ready=False)
+    if name == "custody":
+        run.codex_home = run.codex_home.rename(homes[name])
+        run.config["codex_home"] = str(run.codex_home)
+        run.save()
+        saved = state(run)
+        saved["custody"]["codex_home"] = str(run.codex_home)
+        (run.run / "team-state.json").write_bytes(cli_json(saved))
     tool = no_plan_tool()
     if name == "missing-passwd":
         tool.os = types.SimpleNamespace(**{**vars(os), "getuid": lambda: 2147483646})

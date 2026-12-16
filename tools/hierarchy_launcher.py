@@ -48,6 +48,7 @@ import uuid
 # Bootstrap stays stdlib-only: importing the selected provisioner here would be too late to fence
 # an older runtime. Keep the governing-pin rule aligned with hierarchy_provision.check_governing_pin.
 BOOTSTRAP_PIN_CHECK_ERROR = "governing source pin check failed; use the governing base or reprovision"
+BOOTSTRAP_PLAN_CHECK_ERROR = "the required MAIN host plan disappeared or changed"
 BOOTSTRAP_JSON_LIMIT = 262144
 BOOTSTRAP_DESCRIPTOR_CAPS = (all(hasattr(os, key) for key in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")) and
                              os.open in getattr(os, "supports_dir_fd", ()) and
@@ -94,9 +95,9 @@ def bootstrap_directory(path):
             os.close(descriptor)
 
 
-def bootstrap_json(directory):
-    """Bound before allocation/parsing, reject duplicate keys, and never format untrusted input."""
-    descriptor = os.open("provision.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+def bootstrap_bytes(directory, name):
+    """Read one bounded regular file from an anchored directory."""
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_size > BOOTSTRAP_JSON_LIMIT:
@@ -108,14 +109,19 @@ def bootstrap_json(directory):
                 break
             raw.extend(block)
         after = os.fstat(descriptor)
-        named = os.stat("provision.json", dir_fd=directory, follow_symlinks=False)
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
         def mark(info):
             return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if len(raw) > BOOTSTRAP_JSON_LIMIT or mark(before) != mark(after) or mark(after) != mark(named):
             raise ValueError(BOOTSTRAP_PIN_CHECK_ERROR)
     finally:
         os.close(descriptor)
+    return raw
 
+
+def bootstrap_json(directory):
+    """Reject duplicate keys and keep untrusted values out of diagnostics."""
+    raw = bootstrap_bytes(directory, "provision.json")
     def pairs(items):
         result = {}
         for key, value in items:
@@ -230,12 +236,23 @@ def bootstrap_runtime(arguments):
     early = argparse.ArgumentParser(add_help=False)
     early.add_argument("--base")
     early.add_argument("command", nargs="?")
+    early.add_argument("--required-host-plan")
     parsed, _ = early.parse_known_args(arguments)
     if parsed.command not in ("start", "resume", "_resume-wake") or not parsed.base:
         return False
     base = Path(parsed.base)
     provision = base / "provision.json"
-    setup = bootstrap_setup(base)
+    if parsed.required_host_plan is None:
+        setup = bootstrap_setup(base)
+    else:
+        try:
+            with bootstrap_directory(base) as (directory, _check):
+                raw = bootstrap_bytes(directory, "host-plan.json")
+                if hashlib.sha256(raw).hexdigest() != parsed.required_host_plan:
+                    raise ValueError(BOOTSTRAP_PLAN_CHECK_ERROR)
+        except (ValueError, OSError):
+            raise ValueError(BOOTSTRAP_PLAN_CHECK_ERROR) from None
+        setup = bootstrap_planned_setup(base)
     verifier = base / "runtime-source.py"
     if not verifier.is_file():
         raise ValueError("runtime source verifier is missing; reprovision into a new base through the existing handoff flow")
@@ -260,6 +277,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hierarchy_mailbox import (Mailbox, endpoint_parts, fields, integer, read_json, require, safe_path, strict_json, text,  # noqa: E402
                                timestamp)
 from hierarchy_provision import CLAUDE, CODEX, NATIVE, SESSION, add_role, claude_start, codex_start  # noqa: E402
+from hierarchy_provision import (PLAN_UNSET, RequiredHostPlanError, dispatch_plan, parse_json_bytes,  # noqa: E402
+                                 required_host_plan_bytes)
 import hierarchy_hosts  # noqa: E402
 import hierarchy_roles  # noqa: E402
 from hierarchy_roles import role_name  # noqa: E402
@@ -613,6 +632,8 @@ def run_start(argv, cwd, logs, timeout, deferred, stdin_path=None, read_session=
         stop_group(process)
     except Interrupted:
         error = INTERRUPTED
+    except RequiredHostPlanError:
+        raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         error = str(exc)
     finally:
@@ -739,13 +760,14 @@ def start_prompt(launches, endpoint, family=START_HOST):
     return prompt, contracts
 
 
-def start(launches, request_path):
+def start(launches, request_path, *, required_plan=None):
     hierarchy_runtime_source.verify(launches.setup, launches.base)
-    request = read_json(safe_path(text(request_path, "request")))
+    request = (parse_json_bytes(sys.stdin.buffer.read(BOOTSTRAP_JSON_LIMIT + 1))
+               if request_path == "-" and required_plan is not None else read_json(safe_path(text(request_path, "request"))))
     require(isinstance(request, dict), "expected a JSON object")
     endpoint = launches.resolve(request.get("endpoint"))
     identifier = launches.new_id()
-    plan, host, stand_in = start_host(launches, endpoint, identifier)
+    plan, host, stand_in = start_host(launches, endpoint, identifier, required_plan=required_plan)
     known = binding_identity(launches.binding(endpoint)) or {"host": host}
     # Installed before the lock is taken and kept until the outcome is recorded: a signal with its default
     # action would skip start_lock's finally and leave the endpoint refusing every later start.
@@ -757,23 +779,27 @@ def start(launches, request_path):
             recorded_custody_check(launches, endpoint, identifier, "start", known)
             fence.check()
             with start_lock(launches, endpoint, identifier, host):
-                return locked_start(launches, request, endpoint, identifier, plan, host, stand_in, fence)
+                return locked_start(launches, request, endpoint, identifier, plan, host, stand_in, fence,
+                                    required_plan=required_plan)
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
 
 
-def start_host(launches, endpoint, identifier):
+def start_host(launches, endpoint, identifier, *, required_plan=None):
     """(plan, host, stand-in) for the endpoint: the plan's host, or codex-cli where no plan covers it.
 
     Read before the start lock, so that even a lock refusal names the host; a plan that cannot be read is refused
     here, before anything runs, rather than after a start already paid for meets the same refusal in add-role.
     """
-    try:
-        plan = hierarchy_hosts.read_plan(launches.base)
-    # RecursionError: a deeply nested file defeats the JSON parser, and its refusal must be recorded like any other.
-    except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
-        launches.refuse(endpoint, identifier, "start", str(exc))
+    if required_plan is not None:
+        plan = dispatch_plan(launches.base, launches.setup, required_plan)
+    else:
+        try:
+            plan = hierarchy_hosts.read_plan(launches.base)
+        # RecursionError: a deeply nested file defeats the JSON parser, and its refusal must be recorded like any other.
+        except (ValueError, OSError, TypeError, KeyError, RecursionError) as exc:
+            launches.refuse(endpoint, identifier, "start", str(exc))
     host, stand_in = hierarchy_hosts.plan_host(plan, endpoint)
     return plan, CODEX if host is None else host, stand_in
 
@@ -840,8 +866,16 @@ def confirmed(reported, chosen, home, error):
     return None, problem if error is None else error + "; " + problem
 
 
-def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, fence):
+def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, fence, *, required_plan=None):
     known = {"host": host}
+    plan_option = {} if required_plan is None else {
+        "required_plan": required_plan, "team_config": request.pop("team_config", PLAN_UNSET)}
+
+    def before_spawn():
+        fence.check()
+        if required_plan is not None:
+            required_host_plan_bytes(launches.base, required_plan)
+
     try:
         fields(request, {"endpoint"}, ADD_ROLE_KEYS | {"start_timeout_seconds"})
         timeout = integer(request.get("start_timeout_seconds", DEFAULT_START_TIMEOUT_SECONDS), "start_timeout_seconds",
@@ -863,11 +897,14 @@ def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, 
             # Chosen here so that the start can be checked against it; Codex picks its own.
             session = str(uuid.uuid4())
             # Codex-only options go along so that claude_start refuses them by name.
-            started = claude_start({"base": str(launches.base), "endpoint": endpoint, "session": session, **options})
+            started = claude_start({"base": str(launches.base), "endpoint": endpoint, "session": session, **options},
+                                   **plan_option)
             argv = started["start_argv"]
         else:
-            started = codex_start({"base": str(launches.base), "endpoint": endpoint, **options})
+            started = codex_start({"base": str(launches.base), "endpoint": endpoint, **options}, **plan_option)
             argv = started["start_argv"] + [prompt]
+        if required_plan is not None:
+            before_spawn()
         folder = launches.make(endpoint, "logs")
         via = {}
         if host == CLAUDE:
@@ -878,17 +915,19 @@ def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, 
             via = {"prompt_via": "stdin", "prompt_file": str(prompt_file)}
     except Interrupted:
         launches.refuse(endpoint, identifier, "start", INTERRUPTED, **known)
+    except RequiredHostPlanError:
+        raise
     except (ValueError, OSError, TypeError, KeyError) as exc:
         launches.refuse(endpoint, identifier, "start", str(exc), **known)
     logs = {name: str(folder / (identifier + "." + name)) for name in ("stdout", "stderr")}
     deferred = Deferred()
     if host == CLAUDE:
         reported, exit_code, timed_out, error = run_start(argv, started["cwd"], logs, timeout, deferred,
-            stdin_path=prompt_file, read_session=claude_session, before_spawn=fence.check)
+            stdin_path=prompt_file, read_session=claude_session, before_spawn=before_spawn)
         session, error = confirmed(reported, session, home, error)
     else:
         session, exit_code, timed_out, error = run_start(argv, started["cwd"], logs, timeout, deferred,
-                                                        before_spawn=fence.check)
+                                                        before_spawn=before_spawn)
     # contract keeps its meaning (the role's own file); contracts lists every file the prompt carries.
     details = {"argv": argv, "cwd": started["cwd"], "contract": contracts[-1], "contracts": contracts,
                "start_timeout_seconds": timeout, "exit_code": exit_code, "timed_out": timed_out, **via}
@@ -912,7 +951,7 @@ def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, 
             raise Interrupted()
         fence.check()
         return fenced_add_role({"base": str(launches.base), "endpoint": endpoint, "host": host, "session": session,
-                                **{key: request[key] for key in ADD_ROLE_KEYS if key in request}}, fence)
+                                **{key: request[key] for key in ADD_ROLE_KEYS if key in request}}, fence, **plan_option)
     try:
         bound = patient(bind, BIND_WAIT_SECONDS)
     except Interrupted:
@@ -923,26 +962,57 @@ def locked_start(launches, request, endpoint, identifier, plan, host, stand_in, 
         # Still busy: the session is good, so the caller can bind it with add-role instead of starting again.
         state = "bind_busy" if isinstance(exc, ValueError) and "busy" in str(exc) else "bind_refused"
         record = launches.record(endpoint, identifier, "start", state, **known, **details, error=str(exc))
-        return 3, {**record, "log": logs}
+        return (2 if isinstance(exc, RequiredHostPlanError) or str(exc) == ENDPOINT_NAMESPACE_CHANGED else 3), {**record, "log": logs}
     kept = {key: bound[key] for key in ("connection", "wake_profile", "codex_profile") if key in bound}
     record = launches.record(endpoint, identifier, "start", "bound", generation=bound["generation"], **known, **details, **kept)
     return 0, {**record, "log": logs}
 
 
-def fenced_add_role(request, fence):
-    """Use the unchanged producer with a private Mailbox boundary, never shared-module monkeypatches."""
+def role_producer_defaults(producer):
+    """Keyword-only defaults for the live role producer.
+
+    A bind-boundary caller rebuilds that function around its own Mailbox and does not copy keyword-only
+    defaults. Those defaults belong to the plan option. Without them the rebuild raises before the mailbox
+    history read, so the start never checks the endpoint namespace again.
+    """
+    defaults = dict(producer.__kwdefaults__ or ())
+    code = producer.__code__
+    names = code.co_varnames[code.co_argcount:code.co_argcount + code.co_kwonlyargcount]
+    if all(name in defaults for name in names):
+        return defaults or None
+    original = producer.__globals__.get("add_role")
+    canonical = getattr(original, "__kwdefaults__", None) or {}
+    for name in names:
+        if name not in defaults and name in canonical:
+            defaults[name] = canonical[name]
+    return defaults or None
+
+
+def fenced_add_role(request, fence, **plan_option):
+    """Use the unchanged producer with a private Mailbox boundary, never shared-module monkeypatches.
+
+    The producer's own Mailbox reads binding history while it holds the writer lock. Recheck the endpoint
+    namespace after that read and again before publishing a binding.
+    """
     from types import FunctionType
 
     producer = add_role
     mailbox = producer.__globals__["Mailbox"]
+
     class FencedMailbox(mailbox):
+        def bindings(self, endpoint):
+            history = super().bindings(endpoint)
+            fence.check()
+            return history
+
         def bind(self, *args, **kwargs):
             fence.check()
             return super().bind(*args, **kwargs)
+
     private = FunctionType(producer.__code__, {**producer.__globals__, "Mailbox": FencedMailbox},
                            producer.__name__, producer.__defaults__, producer.__closure__)
-    private.__kwdefaults__ = producer.__kwdefaults__
-    return private(request)
+    private.__kwdefaults__ = role_producer_defaults(producer)
+    return private(request, **plan_option)
 
 
 def bound_session(launches, endpoint, identifier, action):
@@ -4091,7 +4161,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", required=True, help="Absolute path to a provisioned initiative base")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("start").add_argument("--request", required=True, help="Absolute path to a strict JSON request")
+    started = commands.add_parser("start")
+    started.add_argument("--request", required=True, help="Absolute path to a strict JSON request")
+    started.add_argument("--required-host-plan", help=argparse.SUPPRESS)
     resumed = commands.add_parser("resume")
     resumed.add_argument("--endpoint", required=True)
     resumed.add_argument("--dry-run", action="store_true", help="Run the wake tool's dry run; launch nothing")
@@ -4111,7 +4183,7 @@ def main(argv=None):
         require(args.command == "status" or os.name == "posix", "the launcher supports POSIX process groups only")
         launches = Launches(args.base)
         if args.command == "start":
-            code, result = start(launches, args.request)
+            code, result = start(launches, args.request, required_plan=args.required_host_plan)
         elif args.command == "resume":
             code, result = resume(launches, args.endpoint, args.dry_run)
         elif args.command == "_resume-wake":
