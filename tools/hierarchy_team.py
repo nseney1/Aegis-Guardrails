@@ -71,11 +71,9 @@ PYTHON_TEXT_LIMIT = 4096
 CODEX = hierarchy_provision.CODEX
 CLAUDE = hierarchy_provision.CLAUDE
 V1_HOSTS = {"root": CODEX, "team": CODEX}
-# Seconds, lowerable for CLI timeout tests; never extended past the normal 60-second status deadline.
 CLAUDE_AUTH_STATUS_TIMEOUT = "AEGIS_CLAUDE_AUTH_STATUS_TIMEOUT"
 # Managed settings can set an apiKeyHelper that --restricted still reads; login records whether the file exists.
 CLAUDE_MANAGED_SETTINGS = Path("/etc/claude-code/managed-settings.json")
-# A stand-in binding that never runs a host; the host plan lists it so status can say so (spec rule 6).
 FRONT_DOOR_HOST = hierarchy_provision.CLAUDE
 HOME_PLACEHOLDER = "/REPLACE/WITH/your/home/folder"
 PLACEHOLDER = re.compile(r"REPLACE|<[^<>]*>")
@@ -94,7 +92,6 @@ API_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 SPENDS_TURNS = ("login", "up", "approve", "turn")
 INIT_STEPS = ("codex-home", "recipes", "workspace", "provision", "front-door", "policy", "lifecycle", "slots",
               "worktrees", "leases", "checkouts", "preflight")
-# What init makes in the run folder; any of them already there means the folder is not fresh.
 MANAGED = ("store", "lifecycle", "initiatives", "evidence", "preflight", "recipes.json", "policy.json", "worktrees",
            "loop", "loop.pid", "loop.log", "requests", "events", "inputs", "starts")
 ROOT_PROMPT = ("Call team_pending, find request %s, then call root_decide once with that row's root_decide arguments, "
@@ -142,9 +139,7 @@ def write_atomic(path, raw):
 def as_json(value):
     return (json.dumps(value, indent=1, sort_keys=True) + "\n").encode("utf-8")
 
-
 # -- config -------------------------------------------------------------------------------------------------------------
-
 def placeholders(value, where=""):
     if isinstance(value, str):
         if PLACEHOLDER.search(value):
@@ -221,8 +216,6 @@ class Lane:
 
 
 class Run:
-    """The parsed team-run.json and the paths it implies."""
-
     def __init__(self, path):
         self.config_path = absolute(path, "--config")
         try:
@@ -237,6 +230,7 @@ class Run:
                 "hosts", "claude_home"})
         require(value["schema"] in (SCHEMA, SCHEMA_V2), "unsupported team-run schema: " + str(value["schema"])[:80])
         self.raw = value
+        self.plan = self.plan_sha256 = None
         self.hosts = self.check_hosts()
         require(value["schema"] == SCHEMA_V2 or "claude_home" not in value, "claude_home needs schema " + SCHEMA_V2)
         self.run = absolute(value["run"], "run")
@@ -244,7 +238,6 @@ class Run:
             # Before state reads or command logging, and before deriving paths passed to tools that reject symlinks.
             self.run = safe_run_folder(self)
         self.codex_home = absolute(value.get("codex_home", str(self.run / "codex-home")), "codex_home")
-        # Made and checked only when the plan uses claude-code (ADR T2(a) section 3).
         self.claude_home = absolute(value.get("claude_home", str(self.run / "claude-home")), "claude_home")
         self.source = absolute(value.get("source", str(REPO)), "source")
         self.project = absolute(value["project"], "project")
@@ -363,7 +356,6 @@ class Run:
         hosts = self.raw["hosts"]
         part("hosts", lambda: fields(hosts, {"root", "team"}))
         for key in ("root", "team"):
-            # Named apart from an unknown kind: provision knows native threads, and team runs start none.
             require(hosts[key] != hierarchy_hosts.NATIVE,
                     "hosts.%s is codex (native): team runs start no native threads" % key)
             require(isinstance(hosts[key], str) and hosts[key] in hierarchy_hosts.TEAM_HOSTS,
@@ -371,7 +363,6 @@ class Run:
         return {"root": hosts["root"], "team": hosts["team"]}
 
     def uses(self, kind):
-        """Whether ROOT or the team runs on this host kind; a v1 config uses codex-cli alone."""
         return kind in self.hosts.values()
 
     def check_preflight(self):
@@ -420,12 +411,9 @@ class Run:
     def endpoint(self, role):
         return "%s/%s" % (self.id, role)
 
-
 # -- recipes --------------------------------------------------------------------------------------------------------------
-
 def recipe_file(run):
-    """The run's recipe file: the template with the home folder filled in, the selected interpreter and commit identity,
-    and only the kept recipes. The jobs tool validates the result (check-recipes)."""
+    """Materialize the kept recipes for this run; the jobs tool validates the result."""
     python = run.python
     try:
         raw = run.template.read_text(encoding="utf-8")
@@ -467,9 +455,6 @@ def recipe_needs(recipes):
 def recipe_path(recipes):
     return os.pathsep.join(item for item in recipes.get("path", []) if isinstance(item, str))
 
-
-# -- the guard ----------------------------------------------------------------------------------------------------------
-
 def nearest(path):
     while not path.exists() and path.parent != path:
         path = path.parent
@@ -500,25 +485,22 @@ def inside_owner(real, owner, check_identity):
 
 
 def safe_home(run, home, label, variable, owners, apart=()):
-    """The realpath of a run's host home, or a refusal: never an owner folder or inside one, never holding HOME, the run
-    or an owner folder, apart from the run's other folders and from each (label, path) in `apart`, and no symlink."""
+    """Validate a run home against owner and run paths, then return its canonical path."""
     real = os.path.realpath(home)
     for owner in owners:
         if inside_owner(real, owner, run.uses(CLAUDE)):
             refuse("%s %s is inside ~/%s (%s); a team run uses its own folder" % (variable, home, owner.name, owner))
     candidate = Path(real)
-    def contains(parent, child):
-        return parent == child or parent in child.parents
     for protected in (Path.home(), run.run, *owners):
-        if contains(candidate, protected.resolve()):
+        if protected.resolve().is_relative_to(candidate):
             refuse("unsafe %s: it contains %s" % (label, protected))
     for protected in (run.project, run.source, run.evidence, *[run.run / name for name in MANAGED]):
         protected = protected.resolve()
-        if contains(candidate, protected) or contains(protected, candidate):
+        if candidate.is_relative_to(protected) or protected.is_relative_to(candidate):
             refuse("unsafe %s: it overlaps %s" % (label, protected))
     for other, path in apart:
         resolved = Path(os.path.realpath(path))
-        if contains(candidate, resolved) or contains(resolved, candidate):
+        if candidate.is_relative_to(resolved) or resolved.is_relative_to(candidate):
             refuse("unsafe %s: it overlaps %s %s" % (label, other, path))
     if home.is_symlink():
         refuse("unsafe %s: it is a symlink" % label)
@@ -531,8 +513,7 @@ def safe_codex_home(run):
 
 
 def owner_homes(kind):
-    """The owner's own folder for a host kind (~/.claude) under HOME and under the home the password database names,
-    once each: a test or a shell that sets HOME must not hide the real one. It can move into the host registry later."""
+    """Use both HOME and the account's home so a shell override cannot hide the latter."""
     folder = hierarchy_hosts.entry(kind)["home"]["owner_folder"]
     try:
         import pwd  # POSIX only, as the rest of this command is
@@ -560,7 +541,6 @@ def safe_run_folder(run):
                    (run.run, owner.name, owner))
     return real
 
-
 def revalidate_homes(run):
     """Narrow accidental changes between the start-time checks, host spawns and login persistence (ADR section 3)."""
     if not run.uses(CLAUDE):
@@ -569,11 +549,9 @@ def revalidate_homes(run):
         if check(run) != run.validated_homes[kind]:
             refuse("%s changed since it was validated for this command" % label)
 
-
 def revalidate_run(run):
     if run.uses(CLAUDE) and safe_run_folder(run) != run.run:
         refuse("run folder changed since it was validated for this command")
-
 
 def guard(run, command):
     real = safe_codex_home(run)
@@ -610,7 +588,6 @@ def guard(run, command):
                 refuse("required tool not found on the recipes' path: %s (kept recipe %s runs %s)" % (name, recipe, what))
             tools[name] = found
     if command in SPENDS_TURNS and run.uses(CODEX):
-        # In API_KEYS order, so the message stays what it was before the registry listed them.
         keys = [key for key in API_KEYS if key in hierarchy_hosts.billing_set(CODEX, os.environ)]
         if keys:
             refuse("unset OPENAI_API_KEY and CODEX_API_KEY: codex could bill this run to the key instead of the run's "
@@ -621,28 +598,19 @@ def guard(run, command):
             refuse("unset %s: claude could bill this run to them instead of the run's login" % ", ".join(names))
     return tools
 
-
 # -- state, evidence and child processes ----------------------------------------------------------------------------------
-
 def load_state(run):
     return read_json(run.state_path) if run.state_path.is_file() else None
-
 
 def custody(run):
     value = {key: run.raw.get(key) for key in ("run", "project", "source", "codex_home", "base", "branch",
                                               "initiative", "lanes", "roles")}
-    # Only when given, so a v1 run's recorded custody still matches. The plan is written once at init, and changing
-    # hosts during a run is out of scope (ADR T2(a) §1).
-    if "hosts" in run.raw:
-        value["hosts"] = run.raw["hosts"]
-    if "claude_home" in run.raw:
-        value["claude_home"] = run.raw["claude_home"]
+    # Preserve the shape of historical v1 custody.
+    value.update((key, run.raw[key]) for key in ("hosts", "claude_home") if key in run.raw)
     return value
-
 
 def save_state(run, state):
     write_atomic(run.state_path, as_json(state))
-
 
 def update_state(run, mutate):
     """Reload/mutate/save in a short transaction; mutate must not run a child or wait for browser/model work."""
@@ -686,10 +654,84 @@ def update_state(run, mutate):
         finally:
             os.close(descriptor)
 
-
 def init_complete(state):
     return bool(state and state["init"].get("complete_at"))
 
+PLAN_HISTORY_UNAVAILABLE = "cannot verify this run's host plan history"
+MISSING_V2_PLAN = "v2 MAIN host plan is missing or differs from team-run.json"
+MISSING_ISSUED_PLAN = "this run's issued host plan is missing; restore host-plan.json before continuing"
+
+def require_owner_plan(run, state, *, recheck=False):
+    """Admit owner work against the issued plan or proven historical absence."""
+    if recheck and run.plan_sha256 is None:
+        return
+    from sys import path as import_path
+    if str(REPO) not in import_path:
+        import_path.insert(0, str(REPO))
+    from aegis_core import storage_confined as storage, team_host_plan
+    from aegis_core.primitives import json_preflight
+    from aegis_core.team_mailbox_primitives import MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_NODES, strict_json as bounded_json
+
+    def read(folder, name):
+        with storage.open_directory(os.open, folder, retain_ancestors=True) as parent:
+            try:
+                if name is None:
+                    return os.stat("sessions", dir_fd=parent.fd, follow_symlinks=False)
+                return storage.ConfinedFile(parent.fd, name).read_checked(MAX_BYTES)[0]
+            except FileNotFoundError:
+                return None
+            except storage.ConfinedFileError as error:
+                if error.reason != "missing":
+                    raise
+                return None
+            finally:
+                parent.check()
+
+    unavailable = PLAN_HISTORY_UNAVAILABLE
+    v2 = run.raw["schema"] == SCHEMA_V2
+    mismatch = MISSING_V2_PLAN if v2 else unavailable
+    name = hierarchy_hosts.PLAN_FILE
+    try:
+        require(storage.descriptor_supported() and state.get("host_plan_issued", True) is True, unavailable)
+        raw = read(run.base, name)
+        if raw is not None:
+            plan_sha256 = hashlib.sha256(raw).hexdigest()
+            plan = team_host_plan.validate_plan(bounded_json(raw))
+            config = read(run.config_path.parent, run.config_path.name) if v2 else None
+            require(not v2 or config, unavailable)
+            if ((run.plan_sha256 and run.plan_sha256 != plan_sha256) or
+                    plan["hierarchy"] != run.id or any(plan[key] != host for key, host in run.hosts.items()) or
+                    plan["stand_ins"] != {run.endpoint("front-door"): FRONT_DOOR_HOST} or
+                    (config and plan["config_sha256"] != hashlib.sha256(config).hexdigest())):
+                refuse(mismatch, record_command=False)
+            run.plan, run.plan_sha256 = plan, plan_sha256
+            return
+        if v2:
+            refuse(mismatch, record_command=False)
+        issued = run.plan_sha256 or "host_plan_issued" in state
+        # Provision creates this directory exclusively for bindings covered by a plan.
+        sessions = None if issued else read(run.base, None)
+        if sessions is not None:
+            require(stat.S_ISDIR(sessions.st_mode), unavailable)
+            issued = True
+        raw = read(run.evidence, "index.json")
+        try:
+            index = bounded_json(raw)
+        except ValueError:
+            if raw is not None and not issued and read(run.evidence, name) is None:
+                # Recover only the historical decoder's diagnostic, with the same parse bounds.
+                json.loads(json_preflight(raw.decode("utf-8"), max_bytes=MAX_BYTES, max_depth=MAX_JSON_DEPTH,
+                                          max_nodes=MAX_JSON_NODES, max_items=MAX_JSON_ITEMS,
+                                          max_string=MAX_BYTES, max_atom=64))
+            raise
+        require(isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA and
+                isinstance(index.get("files"), dict), unavailable)
+        if issued or name in index["files"] or read(run.evidence, name) is not None:
+            refuse(MISSING_ISSUED_PLAN, record_command=False)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        refuse(str(error))
+    except (ValueError, OSError):
+        refuse(unavailable, record_command=False)
 
 def require_init(run, *, record_command=True, state=None):
     state = load_state(run) if state is None else state
@@ -699,7 +741,6 @@ def require_init(run, *, record_command=True, state=None):
         refuse("teardown has started; a new run needs a new run folder", record_command=record_command)
     return state
 
-
 def index(run, *names):
     path = run.evidence / "index.json"
     value = read_json(path) if path.is_file() else {"schema": INDEX_SCHEMA, "files": {}}
@@ -707,13 +748,11 @@ def index(run, *names):
         value["files"][name] = {"sha256": sha_file(run.evidence / name), "at": timestamp()}
     write_atomic(path, as_json(value))
 
-
 def save(run, name, value):
     path = run.evidence / name
     write_atomic(path, value if isinstance(value, bytes) else as_json(value))
     index(run, name)
     return {"path": str(path), "sha256": sha_file(path)}
-
 
 def append_evidence(run, name, raw):
     path = run.evidence / name
@@ -722,7 +761,6 @@ def append_evidence(run, name, raw):
         stream.write(raw)
     index(run, name)
     return path
-
 
 def child_env(run, path=None):
     revalidate_homes(run)
@@ -735,7 +773,6 @@ def child_env(run, path=None):
         env["PATH"] = path
     return env
 
-
 def last_json(stdout):
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
@@ -746,27 +783,42 @@ def last_json(stdout):
         return {"output": stdout[-2000:]}
     return value if isinstance(value, dict) else {"output": value}
 
-
-def tool(run, name, *arguments):
-    """(exit code, last JSON object of stdout, process) of one hierarchy tool run as a child."""
+def tool(run, name, *arguments, payload=None):
     argv = [run.orchestration_python, "-I", "-B", str(HERE / ("hierarchy_%s.py" % name)), *map(str, arguments)]
-    proc = subprocess.run(argv, capture_output=True, text=True, env=child_env(run), stdin=subprocess.DEVNULL)
-    return proc.returncode, last_json(proc.stdout), proc
+    source = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
+    proc = subprocess.run(argv, capture_output=True, text=True, env=child_env(run), **source)
+    answer = last_json(proc.stdout)
+    if payload is not None and proc.returncode == REFUSED:
+        if answer.get("error") == hierarchy_provision.REQUIRED_HOST_PLAN_CHANGED:
+            require_owner_plan(run, load_state(run))
+            refuse(PLAN_HISTORY_UNAVAILABLE, record_command=False)
+        if not answer:
+            refuse("the retained runtime could not verify this run's host plan", record_command=False)
+    return proc.returncode, answer, proc
 
+def dispatch_request(run, name, filename, request, *arguments, team_config=None):
+    if run.plan_sha256 is None:
+        return tool(run, name, *arguments, "--request", request_file(run, filename, request))
+    payload = request if team_config is None else {**request, "team_config": team_config}
+    result = tool(run, name, *arguments, "--request", "-", "--required-host-plan", run.plan_sha256,
+                  payload=as_json(payload).decode("utf-8"))
+    request_file(run, filename, request)
+    return result
 
 def checked(run, label, name, *arguments, ok=(0,)):
-    code, answer, proc = tool(run, name, *arguments)
+    return checked_result(label, tool(run, name, *arguments), ok)
+
+def checked_result(label, result, ok=(0,)):
+    code, answer, proc = result
     if code not in ok:
         reason = answer.get("error") or proc.stderr.strip()[-800:] or "exit %d" % code
         (refuse if code == REFUSED else fail)("%s: %s" % (label, reason), result=answer)
     return answer
 
-
 def request_file(run, name, value):
     path = run.inputs / name
     write_atomic(path, as_json(value))
     return path
-
 
 def git(cwd, *arguments, ok=False):
     proc = subprocess.run(["git", "-C", str(cwd), *arguments], capture_output=True, text=True,
@@ -774,7 +826,6 @@ def git(cwd, *arguments, ok=False):
     if not ok and proc.returncode != 0:
         raise ValueError("git %s failed in %s: %s" % (arguments[0], cwd, proc.stderr.strip()[-400:]))
     return proc if ok else proc.stdout.strip()
-
 
 def aegis(run, *arguments):
     """`aegis team ...` from this checkout, isolated (-I) with the package path named, and no AEGIS_* overrides."""
@@ -791,11 +842,15 @@ def aegis(run, *arguments):
         answer = {"output": proc.stdout[-2000:]}
     return proc.returncode, answer, proc
 
-
-# -- init ---------------------------------------------------------------------------------------------------------------
-
 def preconditions(run):
     """Checked on a fresh init only: the folders and the clone it may use. Nothing is written before these pass."""
+    reserved = Path(os.path.realpath(run.run)) / ".owner-custody"
+    for label in (("codex_home", "claude_home") if run.uses(CLAUDE) else ("codex_home",)):
+        home = Path(os.path.realpath(getattr(run, label)))
+        if home.is_relative_to(reserved):
+            refuse("unsafe %s: it overlaps %s" % (label, interpreter_display(str(reserved))), record_command=False)
+    if reserved.is_symlink() or reserved.exists():
+        refuse("run folder already holds .owner-custody; init needs a fresh run folder", record_command=False)
     for name in MANAGED:
         if (run.run / name).exists():
             refuse("run folder already holds %s; init needs a fresh run folder" % name)
@@ -824,7 +879,6 @@ def preconditions(run):
             refuse("branch %s already exists in the project" % lane.branch)
     return tree
 
-
 def once(run, state, key, action):
     """Persist intent before an external command; an uncertain result must never authorize a replay."""
     done = state["init"]["done"]
@@ -840,7 +894,6 @@ def once(run, state, key, action):
         save_state(run, state)
     return done[key]
 
-
 def make_home(run, home, label):
     """A host home with this run's owner mark; one already there must carry the mark (a resumed init)."""
     run.run.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -851,7 +904,6 @@ def make_home(run, home, label):
     os.chmod(home, 0o700)
     mark = {"run": str(run.run), "initiative": run.id, "created_at": timestamp()}
     write_atomic(home / OWNER_MARK, as_json(mark))
-
 
 def step_codex_home(run, state):
     """Named for Codex, as runs already past it recorded it: it makes each home the plan uses."""
@@ -866,7 +918,6 @@ def step_codex_home(run, state):
         detail["claude_home"] = str(run.claude_home)
     return detail
 
-
 def step_recipes(run, state):
     write_atomic(run.recipes, as_json(recipe_file(run)))
     answer = checked(run, "check-recipes", "jobs", "--store", run.store, "--recipes", run.recipes, "check-recipes")
@@ -875,43 +926,37 @@ def step_recipes(run, state):
     save(run, "recipes-check.json", answer)
     return {"recipes_sha256": answer["recipes_sha256"]}
 
-
 def step_workspace(run, state):
     limits = request_file(run, "limits.json", run.limits)
     save(run, "workspace-init.json", checked(run, "workspace init", "workspace", "--store", run.store, "init",
                                              "--request", limits))
 
-
 def initiative_record(run):
     return {**run.initiative, "checkouts": [str(run.project)], "source": "owner",
             "lanes": [lane.lease for lane in run.implementers]}
-
 
 def step_provision(run, state):
     request = {"store": str(run.store), "base": str(run.base), "source": str(run.source), "python": run.python,
                "roles": run.roles, "lanes": {lane.id: lane.kind for lane in run.lanes},
                "initiative": initiative_record(run)}
-    # Provision init refuses an initiative it already registered, so a failure after it (the evidence save or the plan
-    # write) resumes past it on --continue instead of running it again.
+    # Resume after successful provision init, including if plan publication failed.
     answer = once(run, state, "provision-init", lambda: checked(run, "provision init", "provision", "init", "--request",
                                                                request_file(run, "provision-init.json", request)))
     save(run, "provision-init.json", answer)
-    # Here rather than as a step of its own, so a run already past this step keeps today's unchecked bindings. Provision
-    # init refuses an existing base, so the plan can only follow it, before the first add-role.
     plan = hierarchy_hosts.plan_record(hierarchy=run.id, root=run.hosts["root"], team=run.hosts["team"],
                                        stand_ins={run.endpoint("front-door"): FRONT_DOOR_HOST},
                                        config_sha256=sha_file(run.config_path))
-    write_atomic(run.base / hierarchy_hosts.PLAN_FILE, as_json(plan))
+    raw = as_json(plan)
+    write_atomic(run.base / hierarchy_hosts.PLAN_FILE, raw)
     save(run, hierarchy_hosts.PLAN_FILE, plan)
-
+    state["host_plan_issued"] = True
+    run.plan, run.plan_sha256 = plan, hashlib.sha256(raw).hexdigest()
 
 def step_front_door(run, state):
-    # A stand-in binding that never runs a host: the owner's front-door mail goes through the mailbox CLI.
     request = {"base": str(run.base), "endpoint": run.endpoint("front-door"), "host": FRONT_DOOR_HOST,
                "session": str(uuid.uuid4()), "cwd": str(run.run)}
-    save(run, "front-door.json", checked(run, "front-door add-role", "provision", "add-role", "--request",
-                                         request_file(run, "front-door.json", request)))
-
+    result = dispatch_request(run, "provision", "front-door.json", request, "add-role")
+    save(run, "front-door.json", checked_result("front-door add-role", result))
 
 def policy_value(run, authority):
     roles = ["root", "router", "coordinator", "operator", "reviewer"] + (["decider"] if "decider" in run.roles else [])
@@ -930,7 +975,6 @@ def policy_value(run, authority):
             "authority": [authority], "actors": actors, "current": {role: role + "-1" for role in roles},
             "successors": {}}
 
-
 def step_policy(run, state):
     authority = save(run, "owner-authority.txt", ("Owner authorizes the team run %s on %s (base %s), %s.\n" % (
         run.id, run.project, run.base_commit, timestamp()[:10])).encode("utf-8"))
@@ -938,14 +982,12 @@ def step_policy(run, state):
     write_atomic(run.run / "policy.json", as_json(policy))
     save(run, "policy.json", policy)
 
-
 def step_lifecycle(run, state):
     once(run, state, "lifecycle-init", lambda: save(run, "lifecycle-init.json", checked(
         run, "lifecycle init", "lifecycle", "--root", run.lifecycle, "init", "--policy", run.run / "policy.json",
         "--evidence-only")))
     once(run, state, "checkpoint-before", lambda: save(run, "checkpoint-before.json", checked(
         run, "lifecycle checkpoint", "lifecycle", "--root", run.lifecycle, "checkpoint")))
-
 
 def step_slots(run, state):
     for lane in run.implementers:
@@ -969,7 +1011,6 @@ def step_slots(run, state):
             save(run, "slot-grant-%s.json" % lane.id, answer)
         once(run, state, "slot-grant:" + lane.id, grant)
 
-
 def step_worktrees(run, state):
     for lane in run.implementers:
         def add(lane=lane):
@@ -982,7 +1023,6 @@ def step_worktrees(run, state):
                 "tmpdir": None if lane.tmpdir is None else str(lane.tmpdir)})
             return {"path": str(lane.worktree), "branch": lane.branch}
         once(run, state, "worktree:" + lane.id, add)
-
 
 def step_leases(run, state):
     for lane in run.implementers:
@@ -997,13 +1037,11 @@ def step_leases(run, state):
             return {"lease": lane.lease, "oid": answer["oid"]}
         once(run, state, "lease:" + lane.id, claim)
 
-
 def step_checkouts(run, state):
     request = {"initiative": run.id, "source": "owner",
                "checkouts": [str(run.project)] + [str(lane.worktree) for lane in run.implementers]}
     save(run, "checkouts.json", checked(run, "workspace update", "workspace", "--store", run.store, "update",
                                         "--request", request_file(run, "checkouts.json", request)))
-
 
 def preflight_result(run, recipe, job, expect, recipes_sha256):
     path = run.run / "preflight" / "store" / "jobs" / (run.id + "pre") / job / "result.json"
@@ -1032,7 +1070,6 @@ def preflight_result(run, recipe, job, expect, recipes_sha256):
     if problem:
         row["problem"] = "preflight %s: %s" % (recipe, problem)
     return row
-
 
 def step_preflight(run, state):
     """The kept recipes on the base, in a store of their own, with stand-in sessions that never run."""
@@ -1092,22 +1129,18 @@ def step_preflight(run, state):
         fail(problems[0], results=rows)
     return {"attempt": attempt}
 
-
 STEPS = {"codex-home": step_codex_home, "recipes": step_recipes, "workspace": step_workspace,
          "provision": step_provision, "front-door": step_front_door, "policy": step_policy,
          "lifecycle": step_lifecycle, "slots": step_slots, "worktrees": step_worktrees, "leases": step_leases,
          "checkouts": step_checkouts, "preflight": step_preflight}
-
 
 def next_step(state):
     if state is None:
         return INIT_STEPS[0]
     return next((step for step in INIT_STEPS if step not in state["init"]["steps"]), None)
 
-
 def init(run, args):
     if run.hosts["team"] == CLAUDE:
-        # Provision makes tmpdir Codex-only, so a Claude team refuses one here rather than at up (ADR T2(a) section 1).
         for lane in run.implementers:
             if lane.tmpdir is not None:
                 refuse("lane %s: tmpdir is only for a Codex writer, and this run's team host is claude-code" % lane.id)
@@ -1119,6 +1152,8 @@ def init(run, args):
     if args.resume:
         if state is None:
             refuse("nothing to continue: init has not run in %s" % run.run)
+        if "provision" in state["init"]["steps"]:
+            require_owner_plan(run, state)
     elif state is not None:
         failed = state["init"].get("failed") or {"step": next_step(state), "error": "it was interrupted"}
         refuse("init stopped at %s: %s; fix the cause, then run init --continue" % (failed["step"], failed["error"]))
@@ -1138,9 +1173,12 @@ def init(run, args):
     for step in INIT_STEPS:
         if step in state["init"]["steps"]:
             continue
+        require_owner_plan(run, state, recheck=True)
         try:
             detail = STEPS[step](run, state)
         except (Stop, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, Stop) and not exc.record_command:
+                raise
             code = exc.code if isinstance(exc, Stop) else FAILED
             extra = exc.detail if isinstance(exc, Stop) else {}
             state["init"]["failed"] = {"step": step, "error": str(exc), "at": timestamp()}
@@ -1150,16 +1188,14 @@ def init(run, args):
         state["init"]["failed"] = None
         save_state(run, state)
         ran.append(step)
+    require_owner_plan(run, state, recheck=True)
     state["init"]["complete_at"] = timestamp()
     save_state(run, state)
     return OK, {"init": "complete", "ran": ran, "run": str(run.run), "evidence": str(run.evidence),
                 "next": "login, then root --session <your ROOT session>, then up"}
 
-
 # -- login and root -------------------------------------------------------------------------------------------------------
-
 claude_pin = hierarchy_claude_pin.ClaudeLoginPin(refuse, Stop, interpreter_display)
-
 
 def claude_login_preconditions(run, home):
     """All read-only Claude checks precede either host's interactive login in a mixed plan."""
@@ -1169,10 +1205,9 @@ def claude_login_preconditions(run, home):
     claude_pin.credential_observation(run, home, missing_ok=True)
     return timeout
 
-
 def login(run, args):
-    """Each host the plan uses, logged in to the run's own home. A Codex-only plan answers as it always did."""
-    require_init(run)
+    state = require_init(run)
+    require_owner_plan(run, state, recheck=True)
     if not run.uses(CLAUDE):
         return OK, login_codex(run)
     with claude_pin.login_lock(run, revalidate_run), \
@@ -1189,7 +1224,6 @@ def login(run, args):
                 stop.detail.setdefault("logins", logins)
             raise
         return OK, {"logins": logins}
-
 
 def login_codex(run):
     import hierarchy_native_probe as probe
@@ -1216,7 +1250,6 @@ def login_codex(run):
     save(run, "login.json", answer)
     return answer
 
-
 def discard_claude_login_evidence(run):
     """A failed login must not leave an accepted login record or its index entry, including from an earlier login."""
     revalidate_run(run)
@@ -1228,14 +1261,13 @@ def discard_claude_login_evidence(run):
             del value["files"]["login-claude.json"]
             write_atomic(path, as_json(value))
 
-
 def login_claude(run, timeout, home):
-    """claude auth login in the run's CLAUDE_CONFIG_DIR, which the owner finishes in the browser, then its status. The
-    evidence keeps the filtered auth record (no email or organization) and the credentials' hash, never the file."""
+    """Run interactive Claude login and retain the filtered auth status and credential hash."""
     revalidate_homes(run)
     before = claude_pin.credential_observation(run, home, missing_ok=True)
     home.check()
     state = require_init(run)
+    require_owner_plan(run, state, recheck=True)
     if CLAUDE in state.get("logins", {}):
         def invalidate(current):
             require_init(run, state=current)
@@ -1288,7 +1320,6 @@ def login_claude(run, timeout, home):
                        record_command=exc.record_command, **exc.detail) from exc
         # Keep TimeoutExpired intact: main maps subprocess failures to exit 3.
         raise
-
 
 def accept_claude_refresh(run, directory, home, env, pin):
     """Called only after the role process returns, while admission still holds the login lock."""
@@ -1344,7 +1375,6 @@ def accept_claude_refresh(run, directory, home, env, pin):
     except (ValueError, OSError, RecursionError, AttributeError, KeyError, subprocess.SubprocessError):
         fail("Claude refreshed credentials could not be validated")
 
-
 def adapter_tools(run, connection):
     """The tool names ROOT's own connection offers, read with tools/list over it."""
     server = read_json(Path(connection))["mcpServers"]["aegis_decision"]
@@ -1358,10 +1388,8 @@ def adapter_tools(run, connection):
             return [entry["name"] for entry in reply["result"]["tools"]]
     fail("ROOT's connection listed no tools: %s" % (proc.stdout + proc.stderr)[-400:])
 
-
 def current_actor(run, role):
     return read_json(run.run / "policy.json")["current"].get(role)
-
 
 def root(run, args):
     state = require_init(run)
@@ -1375,7 +1403,8 @@ def root(run, args):
     request = {"base": str(run.base), "endpoint": run.endpoint("root"), "host": CODEX, "session": args.session,
                "lifecycle": str(run.lifecycle), "actor": current_actor(run, "root"), "loop_state": str(run.loop_state),
                "evidence": str(run.evidence)}
-    code, answer, _ = tool(run, "provision", "add-role", "--request", request_file(run, "root.json", request))
+    require_owner_plan(run, state, recheck=True)
+    code, answer, _ = dispatch_request(run, "provision", "root.json", request, "add-role")
     if code != 0:
         (refuse if code == REFUSED else fail)(answer.get("error", "provision add-role exited %d" % code))
     tools = adapter_tools(run, answer["connection"])
@@ -1393,12 +1422,8 @@ def root(run, args):
     return OK, {"endpoint": answer["endpoint"], "session": args.session, "generation": answer["generation"],
                 "connection": answer["connection"], "mcp_config": answer["mcp_config"], "tools": tools}
 
-
-# -- up -------------------------------------------------------------------------------------------------------------------
-
 def loop_flags(run):
     return ["--lifecycle", run.lifecycle, "--store", run.store, "--recipes", run.recipes, "--state-dir", run.loop_state]
-
 
 def process_alive(pid):
     try:
@@ -1407,7 +1432,6 @@ def process_alive(pid):
             return stream.read().rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError):
         return False
-
 
 def loop_process(run):
     """(pid or None, alive, whether that process is this run's loop by its command line)."""
@@ -1426,14 +1450,12 @@ def loop_process(run):
         for index, word in enumerate(words))
     return pid, True, ours
 
-
 def loop_state(run):
     """The loop's own lock-based liveness (hierarchy_loop.py status): running, stale or not_running."""
     if not run.lifecycle.is_dir():
         return "not_running", None
     _code, answer, _ = tool(run, "loop", *loop_flags(run), "status")
     return answer.get("state", "not_running"), answer
-
 
 def plan_roles(run):
     """(endpoint, start request) in the order up starts them: router, orchestrator, decider, reviewers, implementers."""
@@ -1453,17 +1475,16 @@ def plan_roles(run):
         rows.append((lane.endpoint, request))
     return rows
 
-
 def expected_profile(run, mailbox, endpoint):
     """What provision builds the role's argv from: the registry's fixed profile, then team.json."""
     request, fixed = hierarchy_provision.fixed_profile({}, mailbox, endpoint, CODEX)
     options, _ = hierarchy_provision.team_settings(run.base, CODEX, request,
-                                                   hierarchy_provision.role_kind(mailbox, endpoint))
+        hierarchy_provision.role_kind(mailbox, endpoint),
+        **({"plan": run.plan, "mailbox_root": run.mailbox_root, "team_config": run.team} if run.plan else {}))
     if not (options.get("model") and options.get("effort")):
         refuse("%s would start with no model or effort; team.json must give both" % endpoint)
     return {"model": options["model"], "effort": options["effort"], "tier": hierarchy_provision.applied_tier(fixed),
             "effort_from": "the role registry" if fixed is not None else "team.json"}
-
 
 def find_rollout(run, endpoint, session):
     home = Path(run.validated_homes[CODEX]) if run.uses(CLAUDE) else run.codex_home
@@ -1474,15 +1495,12 @@ def find_rollout(run, endpoint, session):
                                                            home / "sessions"))
     return found[0]
 
-
 def stop_role(run, endpoint):
     _code, answer, _ = tool(run, "launcher", "--base", run.base, "stop", "--endpoint", endpoint)
     return answer
 
-
 def check_role(run, endpoint, session, want, accept):
-    """The started role's rollout: no sub-agent tools (unless accepted), and the model and effort asked for. The served
-    tier is reported, not checked: whether an account is served the Router's ultrafast tier is the probe's question."""
+    """Check the role's tools, model and effort, and report the served tier."""
     rollout = find_rollout(run, endpoint, session)
     try:
         catalog = hierarchy_native.multi_agent_state(str(rollout), cid=session)
@@ -1510,7 +1528,6 @@ def check_role(run, endpoint, session, want, accept):
         refuse(problem)
     return {"rollout": str(rollout), "model": served["model"], "effort": served["effort"],
             "tier": observed["served_tier"], "tier_asked": want["tier"] or "default", "agent_tools": offered}
-
 
 def start_loop(run):
     recipes = read_json(run.recipes)
@@ -1560,7 +1577,6 @@ def start_loop(run):
     return {"state": "started", "pid": process.pid, "interval": run.interval, "log": str(run.log_path),
             "cargo_on_path": cargo_dir}
 
-
 def up(run, args):
     state = require_init(run)
     # Before the loop status check, which runs a child: nothing is started or written for a Claude team yet.
@@ -1576,8 +1592,18 @@ def up(run, args):
     if team_path.is_file() and read_json(team_path) != run.team and any(mailbox.bindings(e) for e, _ in roles):
         refuse("team.json differs from this config's team, and roles already started under it keep their settings; "
                "restore it or hand those roles off")
-    write_atomic(team_path, as_json(run.team))
-    save(run, "team.json", run.team)
+    require_owner_plan(run, state, recheck=True)
+    wrote_settings = False
+
+    def record_settings():
+        nonlocal wrote_settings
+        if not wrote_settings:
+            write_atomic(team_path, as_json(run.team))
+            save(run, "team.json", run.team)
+            wrote_settings = True
+
+    if run.plan_sha256 is None:
+        record_settings()
     wanted = {endpoint: expected_profile(run, mailbox, endpoint) for endpoint, _ in roles}
     rows, accepted = [], {}
     for endpoint, request in roles:
@@ -1588,8 +1614,10 @@ def up(run, args):
                                                                                               history[-1]["host"]))
             session, label = history[-1]["session"], "already_bound"
         else:
-            path = request_file(run, "start-%s.json" % endpoint.replace("/", "%2F"), {"endpoint": endpoint, **request})
-            code, answer, proc = tool(run, "launcher", "--base", run.base, "start", "--request", path)
+            require_owner_plan(run, state, recheck=True)
+            code, answer, proc = dispatch_request(run, "launcher", "start-%s.json" % endpoint.replace("/", "%2F"),
+                {"endpoint": endpoint, **request}, "--base", run.base, "start", team_config=run.team)
+            record_settings()
             if code != 0 or answer.get("state") != "bound":
                 reason = answer.get("error") or proc.stderr.strip()[-400:] or "no error was recorded"
                 message = "%s did not start: %s (launcher exit %d, state %s)" % (endpoint, reason, code,
@@ -1600,11 +1628,14 @@ def up(run, args):
         if checked_role["agent_tools"]:
             accepted[endpoint] = checked_role["agent_tools"]
         rows.append({"endpoint": endpoint, "state": label, "session": session, **checked_role})
+    require_owner_plan(run, state, recheck=True)
+    record_settings()
     if accepted:
         save(run, "up-agent-tools-accepted.json", {"at": timestamp(), "roles": accepted,
                                                    "note": "accepted by the owner with --accept-agent-tools"})
     save(run, "up-roles.json", rows)
     save(run, "launcher-status-start.json", checked(run, "launcher status", "launcher", "--base", run.base, "status"))
+    require_owner_plan(run, state, recheck=True)
     loop = {"state": "not_started", "reason": "--no-loop"} if args.no_loop else start_loop(run)
     state["up"] = {"at": timestamp(), "roles": [row["endpoint"] for row in rows], "loop": loop}
     save_state(run, state)
@@ -1613,9 +1644,6 @@ def up(run, args):
         profile = hierarchy_roles.role(run.endpoint("router"))["model_profile"]
         note = ROUTER_NOTE % (profile["effort"], profile["tier"])
     return OK, {"roles": rows, "router": note, "loop": loop, "team_json": str(team_path)}
-
-
-# -- request, approve, turn -------------------------------------------------------------------------------------------------
 
 def request(run, args):
     require_init(run)
@@ -1653,9 +1681,7 @@ def request(run, args):
     save(run, "request-%s.json" % args.id, {"request_id": args.id, "sha256": canonical["sha256"], "receipt": answer})
     return OK, {"request_id": args.id, "sha256": canonical["sha256"], "published": True, "event": str(event_path)}
 
-
 def agent_items(stdout):
-    """What a codex --json turn did, as role_turn.py showed it: its messages and tool calls."""
     items = []
     for line in stdout.splitlines():
         try:
@@ -1670,7 +1696,6 @@ def agent_items(stdout):
         elif item.get("type") == "mcp_tool_call":
             items.append({"type": "mcp_tool_call", "tool": item.get("tool"), "arguments": item.get("arguments")})
     return items
-
 
 def approve(run, args):
     state = require_init(run)
@@ -1694,14 +1719,15 @@ def approve(run, args):
             refuse("request %s is not pending a ROOT decision (journal state: %s)" % (
                 args.id, existing["state"] if existing else "not published"))
     argv = ["codex"]
-    # ROOT reads and decides only: no shell, as provision gives any reader without reader_shell.
     for feature in hierarchy_provision.CODEX_DISABLED + hierarchy_provision.CODEX_SHELL:
         argv += ["--disable", feature]
     argv += ["exec", "--ignore-user-config", "--sandbox", "read-only", "-c", 'approval_policy="never"',
              "-c", bound["mcp_config"], "--json", "-C", str(run.project), "resume", bound["session"],
              (ROOT_PROMPT if not args.deny else ROOT_PROMPT.replace("Call team_pending", "Call team_status"))
              % (args.id, decision, reason)]
-    proc = subprocess.run(argv, cwd=str(run.project), env=child_env(run), stdin=subprocess.DEVNULL,
+    env = child_env(run)
+    require_owner_plan(run, state)
+    proc = subprocess.run(argv, cwd=str(run.project), env=env, stdin=subprocess.DEVNULL,
                           capture_output=True)
     stdout = proc.stdout.decode("utf-8", "replace")
     append_evidence(run, "root-turns.jsonl", proc.stdout)
@@ -1725,9 +1751,8 @@ def approve(run, args):
     return OK, {"request_id": args.id, "decision": decision, "request_sha256": row["request_sha256"],
                 "event_id": row["root_decide"]["event_id_" + decision], "root_last_message": last}
 
-
 def turn(run, args):
-    require_init(run)
+    state = require_init(run)
     endpoint = args.endpoint
     mailbox = Mailbox(run.mailbox_root)
     mailbox.endpoint(endpoint)
@@ -1758,14 +1783,16 @@ def turn(run, args):
     context = (claude_pin.claude_role_invocation(run, revalidate_run, require_init, child_env, accept_claude_refresh)
                if claude_role else nullcontext((None, None)))
     with context as (env, refresh):
+        env = child_env(run) if env is None else env
         with writer_lock(mailbox.root):
             current = Mailbox(mailbox.root).current_binding(endpoint)
             if run.uses(CLAUDE) and current["host"] != history[-1]["host"]:
                 refuse("binding changed before owner turn; the outgoing session was not started", record_command=False)
             require(all(profile[key] == current[key] for key in ("host", "session", "generation")),
                     "binding changed before owner turn; the outgoing session was not started")
+            require_owner_plan(run, state)
             marker = claim_wake(mailbox, endpoint)
-        proc = subprocess.run(argv, cwd=profile["cwd"], env=child_env(run) if env is None else env, capture_output=True,
+        proc = subprocess.run(argv, cwd=profile["cwd"], env=env, capture_output=True,
                               input=None if by_argv else args.prompt.encode("utf-8"),
                               stdin=subprocess.DEVNULL if by_argv else None)
         if refresh is not None and proc.returncode >= 0:
@@ -1780,9 +1807,6 @@ def turn(run, args):
         answer["stderr"] = proc.stderr.decode("utf-8", "replace")[-800:]
     return (OK if proc.returncode == 0 else FAILED), answer
 
-
-# -- status ---------------------------------------------------------------------------------------------------------------
-
 def launcher_roles(run):
     if not (run.base / "provision.json").is_file():
         return {}
@@ -1793,7 +1817,6 @@ def launcher_roles(run):
         rows[endpoint] = {"binding": row.get("binding"), "records": row.get("records"),
                           "last": {key: last.get(key) for key in ("action", "state", "at")} if last else None}
     return rows
-
 
 def status(run, args):
     state = load_state(run)
@@ -1813,7 +1836,6 @@ def status(run, args):
         return OK, answer
     print(status_text(run, answer), end="")
     return OK, None
-
 
 def status_text(run, answer):
     lines = ["team %s at %s" % (run.id, run.run)]
@@ -1856,9 +1878,7 @@ def status_text(run, answer):
         lines.append("pending ROOT decisions: none")
     return "\n".join(lines) + "\n"
 
-
 # -- down -----------------------------------------------------------------------------------------------------------------
-
 def stop_loop(run, wait):
     pid, alive, ours = loop_process(run)
     if pid is None or not alive:
@@ -1876,7 +1896,6 @@ def stop_loop(run, wait):
     fail("the loop (pid %d) did not stop within %d s after SIGTERM; a step may still be running. Run down again once "
          "it has stopped" % (pid, wait))
 
-
 def stop_roles(run):
     started = launcher_roles(run)
     order = [endpoint for endpoint, _ in plan_roles(run)] if run.lifecycle.is_dir() else []
@@ -1893,7 +1912,6 @@ def stop_roles(run):
             fail("%s could not be stopped: %s" % (endpoint, answer.get("error") or answer.get("state")), roles=rows)
     return rows
 
-
 def copy_tree(source, target):
     if target.exists():
         shutil.rmtree(target)
@@ -1902,11 +1920,8 @@ def copy_tree(source, target):
     else:
         target.mkdir(parents=True, mode=0o700)
 
-
 def rollout_turns(path):
-    """One rollout's turns, ported from the cost ADR's ledger (evidence/43-e2e-turn-ledger.py): each turn's token
-    spend is the delta of Codex's cumulative token_count, and its publishes are the message ids passed to
-    mailbox_publish, refused attempts included, so a repeated id is a retry."""
+    """Account for deltas in cumulative tokens and every publish attempt, including retries."""
     keys = ("input_tokens", "cached_input_tokens", "output_tokens")
     rows, current, totals, named, session = [], None, dict.fromkeys(keys, 0), None, None
     with open(path, encoding="utf-8", errors="replace") as stream:
@@ -1950,7 +1965,6 @@ def rollout_turns(path):
         turns.append({"turn": number, **spent, "prompt": row["prompt"], "publishes": row["publishes"],
                       "retried": retried})
     return session, named, turns, totals
-
 
 def turn_ledger(run, state, sessions):
     names = {}
@@ -2008,9 +2022,7 @@ def collect(run, state):
                          (run.run / "requests", "requests"), (run.run / "events", "events"),
                          (run.mailbox_root, "mailbox"), (run.store / "events", "store-events"),
                          (run.store / "jobs" / run.id, "jobs"), (run.codex_home / "sessions", "codex-sessions")):
-        # T2(a) PR 6 (down) adds (run.claude_home / "projects", "claude-projects") here for a plan that uses
-        # claude-code, and purge_claude then checks each copy as purge does. Nothing else of claude_home is copied:
-        # never its credentials.
+        # Claude evidence includes projects only. Credentials stay in the home.
         copy_tree(source, run.evidence / name)
     for source, name in ((run.run / "policy.json", "policy.json"), (run.recipes, "recipes.json"),
                          (run.pid_path, "loop.pid"), (run.log_path, "loop.log"),
@@ -2043,7 +2055,7 @@ def release_leases(run, state):
         identity = ("lane", "claim_id", "owner", "role", "branch", "paths")
         if not isinstance(claimed, dict) or any(lease.get(key) != claimed.get(key) for key in identity):
             fail("lease ownership changed for %s; resources were kept for inspection" % lane.lease)
-        # The oid is read now: a renewal since the claim changed it, and the real run failed on a pasted placeholder.
+        # Read the current lease oid in case it was renewed.
         code, answer, proc = aegis(run, "team", "release", lane.lease, "--workspace", str(run.project), "--expect",
                                    lease["oid"], "--json")
         if code != 0:
@@ -2158,8 +2170,7 @@ def check_claude_purge(run):
     if not run.claude_home.exists():
         return False
     ownership(run, run.claude_home, "claude_home")
-    # Until down copies projects/ to evidence (T2(a) PR 6, in collect), a transcript there would be lost, so a home
-    # holding any is kept.
+    # Keep homes with transcripts that have yet to be collected.
     projects = run.claude_home / "projects"
     if os.path.lexists(projects) and (projects.is_symlink() or not projects.is_dir() or any(projects.iterdir())):
         refuse("claude_home was kept: projects/ holds transcripts, which down copies to evidence from T2(a) PR 6")
@@ -2324,6 +2335,8 @@ def main(argv=None):
                 run.python = recorded
         if args.command != "status" and state and "custody" in state and state["custody"] != custody(run):
             refuse("run custody changed since init; restore the recorded configuration")
+        if args.command not in ("init", "status", "down") and init_complete(state):
+            require_owner_plan(run, state)
         guard(run, args.command)
         code, result = COMMANDS[args.command](run, args)
     except Stop as stop:
