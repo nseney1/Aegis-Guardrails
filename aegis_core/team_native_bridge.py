@@ -328,18 +328,17 @@ def _anchor(path, before_retry):
 
 
 @contextmanager
-def _evidence_child(store, path, parent, *, exclusive=False, known_missing=False):
+def _evidence_child(store, path, parent, opened, *, exclusive=False, known_missing=False):
     """Bind a shared ancestor or create a private leaf beneath the held parent."""
     if not exclusive and not known_missing:
-        with ExitStack() as existing:
-            try:
-                fd = existing.enter_context(store.directory(path, parent=parent))
-            except MailboxRefusal as error:
-                if error.reason != "missing":
-                    raise
-            else:
-                yield fd
-                return
+        try:
+            fd = opened.enter_context(store.directory(path, parent=parent))
+        except MailboxRefusal as error:
+            if error.reason != "missing":
+                raise
+        else:
+            yield fd, False
+            return
 
     created = False
     try:
@@ -353,11 +352,11 @@ def _evidence_child(store, path, parent, *, exclusive=False, known_missing=False
         if os.fstat(parent).st_nlink == 0:
             raise _CreationParentRemoved() from None
         raise
-    opened = False
+    bound = False
     try:
-        with store.directory(path, parent=parent) as fd:
-            opened = True
-            yield fd
+        fd = opened.enter_context(store.directory(path, parent=parent))
+        bound = True
+        yield fd, created
     except BaseException as error:
         if created:
             try:
@@ -368,9 +367,24 @@ def _evidence_child(store, path, parent, *, exclusive=False, known_missing=False
                 # A competing call may already have populated a shared parent.
                 if exclusive or cleanup.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                     raise
-        elif not opened and isinstance(error, MailboxRefusal) and error.reason == "missing":
+        elif not bound and isinstance(error, MailboxRefusal) and error.reason == "missing":
             raise _CreationParentRemoved() from None
         raise
+
+
+def _descend_evidence(store, path, parent, prefix, creating, *, exclusive=False, known_missing=False):
+    """Advance the walk and retain a parent only when it is needed for rollback."""
+    with ExitStack() as ownership, ExitStack() as child:
+        fd, created = ownership.enter_context(
+            _evidence_child(store, path, parent, child, exclusive=exclusive, known_missing=known_missing))
+        if created:
+            # Unwind the owned child name before closing its rollback parent.
+            creating.enter_context(prefix.pop_all())
+            creating.enter_context(ownership.pop_all())
+        else:
+            prefix.close()
+        prefix.enter_context(child.pop_all())
+    return fd
 
 
 def _write(fd, raw):
@@ -668,24 +682,23 @@ class ProcessBridge:
             while True:
                 self._check_creation(deadline)
                 try:
-                    with ExitStack() as creating:
+                    with ExitStack() as creating, ExitStack() as prefix:
                         store = cwd_store
                         if not self.evidence_dir.is_relative_to(self.cwd):
                             store = creating.enter_context(_anchor(self.evidence_dir,
                                                                   lambda: self._check_creation(deadline)))
                         path = store.root
-                        prefix = creating.enter_context(ExitStack())
                         parent = prefix.enter_context(store.directory(path))
                         folder_path, folder = self._evidence_candidate()
                         path, parent = self._existing_evidence(store, prefix, path, parent, deadline)
                         for index, name in enumerate(self.evidence_dir.relative_to(path).parts):
                             self._check_creation(deadline)
                             path /= name
-                            parent = creating.enter_context(_evidence_child(store, path, parent, known_missing=index == 0))
+                            parent = _descend_evidence(store, path, parent, prefix, creating, known_missing=index == 0)
                         while True:
                             self._check_creation(deadline)
                             try:
-                                leaf = creating.enter_context(_evidence_child(store, folder_path, parent, exclusive=True))
+                                leaf = _descend_evidence(store, folder_path, parent, prefix, creating, exclusive=True)
                             except FileExistsError:
                                 self._check_creation(deadline)
                                 folder_path, folder = self._evidence_candidate()
