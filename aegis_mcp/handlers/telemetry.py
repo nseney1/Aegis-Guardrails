@@ -189,40 +189,38 @@ def _record_edit(workspace, args: dict, idempotency_key: str, files: List[str]) 
 
 def handle_capture_insight(args: dict) -> dict:
     from aegis_core.git_path_codec import git_path_recovery
-    from aegis_core.insights import CaptureLimitReached, capture_suggestion
+    from aegis_core.insights.capture import CaptureLimitReached, CaptureRefusal, capture_refusal_message, capture_suggestion
 
     try:
         workspace = get_workspace(args)
     except ValueError as exc:
         return _fail(str(exc))
 
-    quote = args.get("quote")
-    if not isinstance(quote, str) or not quote.strip():
-        return _fail("'quote' is required and must be a non-empty string.")
-
     raw_paths = args.get("paths")
-    if raw_paths is not None and (
-        not isinstance(raw_paths, (list, tuple)) or not all(isinstance(p, str) for p in raw_paths)
-    ):
-        return _fail("'paths' must be a list of file paths.")
-
     host = str(args.get("_host") or "mcp")
     session = args.get("_session")
     try:
+        if raw_paths is not None and not isinstance(raw_paths, (list, tuple)):
+            raise CaptureRefusal("invalid", "path")
         row = capture_suggestion(
             workspace.root,
-            quote=quote,
-            paths=list(raw_paths) if raw_paths is not None else None,
+            quote=args.get("quote"),
+            paths=raw_paths,
             host=host,
             session=str(session) if session else None,
         )
-    except (PathTraversalError, CaptureLimitReached) as exc:
-        return _fail(str(exc))
     except Exception as exc:
+        refusal = capture_refusal_message(exc)
+        if isinstance(exc, PathTraversalError):
+            return _fail(refusal or "ERR_PATH_TRAVERSAL. Check insight storage and retry.")
+        if refusal is not None:
+            return _fail(f"Failed to capture insight: {refusal}")
+        if isinstance(exc, CaptureLimitReached):
+            return _fail(str(exc))
         advice = git_path_recovery(exc)
         if advice is not None:
             return _fail(f"Failed to capture insight: {advice}")
-        return _fail(f"Failed to capture insight: {exc}")
+        return _fail("Failed to capture insight: capture_unavailable. Check insight storage and retry.")
 
     return {
         "status": "OK",

@@ -10,6 +10,7 @@ import sys
 from threading import Barrier, Event, current_thread
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -1981,6 +1982,127 @@ def test_evidence_prefix_descriptor_peak(build, tmp_path, monkeypatch, location,
         print(f"{phase} {location} depth {depth}: peak {measurement.peak}, opens {len(opens)}, "
               f"absolute roots {roots}, selected prefix {opens.count((evidence.name, False))}")
         assert not live
+
+
+def _concurrent_suffix_case(root, peer, *, location, depth, population, refuse):
+    cwd = root / "working"
+    cwd.mkdir(parents=True, mode=0o700)
+    base = cwd if location == "inside" else root
+    names = [f"component-{index}" for index in range(depth)]
+    evidence = base.joinpath(*names)
+    shared = evidence.parent
+    if population == "preexisting":
+        evidence.mkdir(parents=True, mode=0o700)
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "print(json.dumps(dict(r,result={'state':'eligible','native_qualified':False})))")
+    adapter = bridge.ProcessBridge([sys.executable, "-I", "-c", program], cwd=cwd,
+                                   evidence_dir=evidence, evidence_only=True)
+
+    live = set()
+    peaks = []
+    rolled_back = []
+    peer_entries = []
+    leaves = []
+    denied = []
+    failed_name = None
+
+    def track(operation, *args, **kwargs):
+        if len(live) >= 8:
+            denied.append("budget")
+            raise OSError(errno.EMFILE, "fixture descriptor budget")
+        fd = operation(*args, **kwargs)
+        live.add(fd)
+        peaks.append(len(live))
+        return fd
+
+    def open_directory(name, *args, **kwargs):
+        if name == failed_name or (refuse and leaves and name == leaves[-1]):
+            denied.append(name)
+            raise OSError(errno.EMFILE, "private descriptor detail")
+        return track(os.open, name, *args, **kwargs)
+
+    def dup(fd):
+        return track(os.dup, fd)
+
+    def close(fd):
+        os.close(fd)
+        live.remove(fd)
+
+    def mkdir(name, mode, *, dir_fd):
+        if population == "peer" and name == names[0]:
+            peer.submit(shared.mkdir, parents=True, mode=0o700).result(timeout=2)
+            peer_entries.append(shared.stat())
+        os.mkdir(name, mode, dir_fd=dir_fd)
+        if name not in names:
+            leaves.append(name)
+
+    def rmdir(name, *, dir_fd):
+        rolled_back.append(name)
+        os.rmdir(name, dir_fd=dir_fd)
+
+    storage_os = SimpleNamespace(**{**vars(os), "open": open_directory, "dup": dup, "close": close})
+    bridge_os = SimpleNamespace(**{**vars(os), "mkdir": mkdir, "rmdir": rmdir})
+    with mock.patch.object(storage, "os", storage_os), mock.patch.object(bridge, "os", bridge_os):
+        with storage.Store.from_parent(evidence, allow_missing=True) as anchor:
+            expected = evidence if population == "preexisting" else base
+            assert anchor.root == expected
+            assert os.path.samestat(os.fstat(anchor.fd), expected.stat())
+        assert max(peaks) <= 3 and not live
+        peaks.clear()
+
+        result = adapter.observe("work-one", HASH)
+        binding_peak = max(peaks)
+        print(f"{location} {population} depth={depth} refuse={refuse}: binding peak={binding_peak}, "
+              f"budget exhausted={'budget' in denied}, live after={len(live)}")
+        assert not live and "budget" not in denied
+        if population == "peer":
+            assert len(peer_entries) == 1
+            assert os.path.samestat(peer_entries[0], shared.stat())
+        if refuse:
+            assert (result["state"], result["reason"], result["process"], result["evidence_dir"]) == (
+                "hold", "process bridge evidence unavailable", None, None)
+            assert "private descriptor detail" not in json.dumps(result)
+            assert len(leaves) == 1 and denied == leaves
+            leaf = leaves[0]
+            if population == "peer":
+                assert rolled_back == [leaf, evidence.name]
+                assert not evidence.exists()
+            else:
+                assert rolled_back == [leaf]
+                assert not list(evidence.iterdir())
+            refuse = False
+            result = adapter.observe("work-two", HASH)
+            assert not live and "budget" not in denied
+        else:
+            assert not rolled_back and not denied
+        assert result["state"] == "eligible" and result["process"]["reaped"]
+        folder = Path(result["evidence_dir"])
+        assert folder.parent == evidence
+        assert json.loads((folder / "result.json").read_bytes()) == result
+
+        peaks.clear()
+        with storage.Store.from_parent(evidence) as anchor:
+            assert os.path.samestat(os.fstat(anchor.fd), evidence.stat())
+        store_peak = max(peaks)
+        assert store_peak <= 3 and not live
+        failed_name = evidence.name
+        with pytest.raises(storage.MailboxRefusal, match="^mailbox refused: io$"):
+            storage.Store.from_parent(evidence, allow_missing=True)
+        assert denied[-1] == evidence.name and not live
+        return binding_peak, store_peak
+
+
+def test_evidence_concurrent_suffix_descriptor_budget(build, tmp_path):
+    with ThreadPoolExecutor(max_workers=1) as peer:
+        for location in ("inside", "outside"):
+            for population in ("preexisting", "peer"):
+                for refuse in (False, True):
+                    peaks = []
+                    for depth in (3, 20):
+                        root = tmp_path / f"{location}-{population}-{refuse}-{depth}"
+                        peaks.append(_concurrent_suffix_case(
+                            root, peer, location=location, depth=depth, population=population, refuse=refuse))
+                    assert peaks[0] == peaks[1], (location, population, refuse, peaks)
 
 
 def test_evidence_descriptor_exhaustion_keeps_boundary_reasons(build, tmp_path, monkeypatch):

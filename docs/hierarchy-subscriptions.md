@@ -188,9 +188,12 @@ The JSON summary has schema `aegis.subscriptions-status/v1` and these fields:
 | `held` | References still queued after the pass |
 | `subscription_suppressed` | Subscribers held because of their hourly budget |
 
-Exit 0 means the pass completed. Exit 2 returns a fixed JSON diagnostic with a
-`code` and `error`, never OS exception text or supplied input. Codes are
-`SUBSCRIPTIONS_INVALID` (configuration or CLI), `SUBSCRIPTIONS_STATE` (cursor or
+Exit 0 means the pass completed. Exit 2 prints a fixed JSON diagnostic on stdout
+with a `code` and `error`. For `SUBSCRIPTIONS_USAGE`, check the command and options
+with `python tools/hierarchy_subscriptions.py --help` or
+`python tools/hierarchy_subscriptions.py notify --help`. The diagnostic omits
+supplied arguments and OS exception text. Other codes are
+`SUBSCRIPTIONS_INVALID` (configuration), `SUBSCRIPTIONS_STATE` (cursor or
 notice conflict), `SUBSCRIPTIONS_LIMIT` (size/capacity), `SUBSCRIPTIONS_IO`,
 `SUBSCRIPTIONS_MAILBOX` (HM refusal), `SUBSCRIPTIONS_BUSY` (state lock),
 `SUBSCRIPTIONS_MAILBOX_LOCKED` (operator hold on HM's existing lock),

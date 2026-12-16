@@ -304,6 +304,115 @@ def test_round8_inventory_bounds_refuse_before_copy_then_recover(tmp_path, monke
     assert record_hook_prompt("cli", payload, workspace=workspace, home=home)
 
 
+def test_capture_refusals_share_fixed_advice_and_allow_retry(tmp_path, hb_home, capsys, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aegis_cli.rule import RuleCommand, run_rule
+    from aegis_core.insights.capture import MAX_CAPTURE_PATH_CHARS, MAX_CAPTURE_PATHS, MAX_INSIGHT_ITEMS, clean_insight_row
+    from aegis_core.redaction import RedactionRefusal
+    from aegis_mcp.handlers.telemetry import handle_capture_insight
+    from aegis_mcp.tools import execute_tool
+
+    workspace = tmp_path / "ws"
+    (workspace / ".aegis" / "rules" / "traps").mkdir(parents=True)
+    parser = argparse.ArgumentParser()
+    RuleCommand().configure_parser(parser)
+    private = "private capture payload"
+    broken_text = private + "\ud800"
+    clean_text = "Use descriptive names."
+
+    def cli(text, *flags, as_json):
+        argv = ["insight", "add", text, "--workspace", str(workspace), *flags]
+        rc = run_rule(parser.parse_args(argv + (["--json"] if as_json else [])))
+        out, err = capsys.readouterr()
+        return rc, out, err
+
+    def mcp(**fields):
+        return execute_tool("aegis_capture_insight", {"workspace": str(workspace), "quote": clean_text, **fields})
+
+    invalid_text = "invalid. Provide valid insight text."
+    invalid_paths = "ERR_PATH_TRAVERSAL. Provide valid workspace file paths."
+    for text, flags, advice in (
+        (broken_text, ("--paths", "app.py"), invalid_text),
+        ("ordinary " * 200 + broken_text, ("--paths", "app.py"), invalid_text),
+        ("  ", ("--paths", "app.py"), invalid_text),
+        (clean_text, ("--paths", "../" + private), invalid_paths),
+        (clean_text, ("--paths", *([private] * (MAX_INSIGHT_ITEMS + 1))),
+         f"too_large. Keep insight paths within the item limit of {MAX_INSIGHT_ITEMS}."),
+        (clean_text, ("--paths", "app.py", "--kind", broken_text), invalid_text),
+    ):
+        assert cli(text, *flags, as_json=False) == (1, "", f"Error: {advice}\n")
+        rc, out, err = cli(text, *flags, as_json=True)
+        assert (rc, json.loads(out), err) == (1, {"status": "error", "error": advice}, "")
+
+    for fields, advice in (
+        ({"quote": broken_text, "paths": ["app.py"]}, "Failed to capture insight: " + invalid_text),
+        ({"quote": "  "}, "Failed to capture insight: " + invalid_text),
+        ({"_host": broken_text, "paths": ["app.py"]}, "Failed to capture insight: " + invalid_text),
+        ({"paths": ["../" + private]}, invalid_paths),
+        ({"paths": {private: []}}, "Failed to capture insight: invalid. Provide a list of workspace file paths."),
+        ({"paths": [{private: []}]}, "Failed to capture insight: invalid. Provide a list of workspace file paths."),
+        ({"paths": [private] * (MAX_CAPTURE_PATHS + 1)},
+         "Failed to capture insight: too_large. Provide at most 20 paths of at most 512 characters."),
+        ({"paths": [private.ljust(MAX_CAPTURE_PATH_CHARS + 1)]},
+         "Failed to capture insight: too_large. Provide at most 20 paths of at most 512 characters."),
+    ):
+        assert mcp(**fields) == {"status": "FAIL", "error": advice}
+    assert handle_capture_insight({"workspace": str(workspace), "quote": {private: []}}) == {
+        "status": "FAIL", "error": "Failed to capture insight: " + invalid_text,
+    }
+    _put_rule(workspace, "trap-one")
+    _put_rule(workspace, "trap-two")
+    monkeypatch.setattr(core_insights.capture, "MAX_INSIGHT_ITEMS", 1)
+    advice = "too_large. Keep insight identity fields within the item limit of 1."
+    assert cli(clean_text, "--paths", "app.py", as_json=False) == (1, "", f"Error: {advice}\n")
+    rc, out, err = cli(clean_text, "--paths", "app.py", as_json=True)
+    assert (rc, json.loads(out), err) == (1, {"status": "error", "error": advice}, "")
+    assert mcp(paths=["app.py"], _session="safe-session") == {
+        "status": "FAIL", "error": "Failed to capture insight: " + advice,
+    }
+    monkeypatch.setattr(core_insights.capture, "MAX_INSIGHT_ITEMS", MAX_INSIGHT_ITEMS)
+    assert not list(hb_home.iterdir())
+
+    for payload, code, field, bound in (
+        ([], "invalid", "record", None),
+        ({private: broken_text}, "invalid", "unknown", None),
+        ({private: [broken_text] * (MAX_INSIGHT_ITEMS + 1)}, "too_large", "unknown", MAX_INSIGHT_ITEMS),
+        ({"insight_ids": [private]}, "invalid", "identity", None),
+        ({"revs": dict.fromkeys(range(MAX_INSIGHT_ITEMS + 1), private)},
+         "too_large", "identity", MAX_INSIGHT_ITEMS),
+    ):
+        with pytest.raises(RedactionRefusal, match=f"^{code}$") as caught:
+            clean_insight_row(payload, workspace=workspace)
+        assert (caught.value.code, caught.value.field, caught.value.bound) == (code, field, bound)
+
+    rc, out, err = cli(clean_text, "--paths", "app.py", "--commit", "", as_json=True)
+    cli_row = json.loads(out)
+    assert (rc, cli_row["text"], cli_row["level"], cli_row["approval_code"], err) == (
+        0, clean_text, "cli", "invalid_input", "",
+    )
+    assert cli_row["approval_trailer"].startswith("Aegis-Approve-Insight: ")
+
+    def attempt(index):
+        if index % 2:
+            return mcp(quote=broken_text, paths=["app.py"])
+        return mcp(paths=["app.py"])
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(attempt, range(6)))
+    assert all(reply["status"] == "OK" and reply["paths"] == ["app.py"] for reply in results[::2])
+    assert results[1::2] == [{"status": "FAIL", "error": "Failed to capture insight: " + invalid_text}] * 3
+    rows = read_insight_rows(workspace, home=hb_home)
+    assert len(rows) == 4 and {row["id"] for row in rows} == {cli_row["id"], *(row["id"] for row in results[::2])}
+    assert private not in json.dumps(rows)
+
+    monkeypatch.setattr(core_insights.capture, "MAX_CAPTURES_PER_SESSION", 3)
+    assert mcp(paths=["app.py"]) == {
+        "status": "FAIL", "error": "capture limit reached: at most 3 insights per session",
+    }
+    assert read_insight_rows(workspace, home=hb_home) == rows
+
+
 # One closed field policy and one decision enumeration. The six-value literal, the
 # field-policy dict and the 4096 bound are defined in records.py; capture and review import them.
 _CLOSED_DECISIONS = ("propose", "reject", "snooze", "merge-into-rule", "noise", "confirm")

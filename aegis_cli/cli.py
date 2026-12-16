@@ -481,10 +481,7 @@ def _invocation_policy(argv):
         policy = model
     mail_board = factories.get(("team", "mail")) or factories.get(("team", "board"))
     if mail_board is not None:
-        from aegis_cli.team import ModelArgumentError
-        from aegis_cli.team_queue import QueueArgumentError
-
-        policy = mail_board(policy, (ModelArgumentError, QueueArgumentError))
+        policy = mail_board(policy)
     return policy
 
 
