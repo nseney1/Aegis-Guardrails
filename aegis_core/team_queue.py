@@ -602,7 +602,7 @@ def _compact(root, state, caller):
 
 
 def _publish_claim(root, state, original, previous, lanes, found, policy, branch, tip):
-    """Verify the inputs through publication and restore the queue on refusal."""
+    """Publish the queue before retiring its receipt, and roll back only an uncommitted write."""
     leases = {(team.lane_ref(lease.lane), lease.oid) for lease in found.leases}
     write_started = False
 
@@ -625,12 +625,10 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
 
             published = _publish(root, state, before_publish=before_publish)
             verify(published)
-            try:
-                receipt.close()
-            except storage.ConfinedFileError:
-                return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
+            write_started = "committed"
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
-        # Unwinding the receipt context restores its bytes before this write.
+        if write_started == "committed":
+            return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
         if write_started:
             _publish(root, state, raw=original)
         raise
