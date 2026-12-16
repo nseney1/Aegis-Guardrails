@@ -12,7 +12,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest import mock
 
@@ -5029,6 +5029,97 @@ def test_contextual_refusal_advice_preserves_manifest_repairs(tmp_path, field):
     assert caught.value.as_dict()["next_action"] == MANIFEST_REPAIR_ACTIONS["manifest" if field == "budget" else field]
     assert str(caught.value) == "mailbox refused: " + ("too_large" if field == "budget" else "invalid_record")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_parseable_manifest_repair_advice_at_public_boundaries(tmp_path):
+    if not records_module.supported():
+        pytest.skip("record store publication support required")
+    patches = {
+        "manifest": {"unexpected": "PRIVATE\nmanifest"},
+        "schema": {"schema": "PRIVATE\nschema"},
+        "writer_limit": {"writer_limit": "PRIVATE\nwriter"},
+        "endpoints": {"endpoints": {**MANIFEST["endpoints"],
+                                    "alpha/lane/review": {"kind": "PRIVATE\nkind"}}},
+        "counterparts": {"counterparts": [["alpha/front-door", "PRIVATE\npair"]]},
+    }
+    stores = {}
+    for field in patches:
+        case = tmp_path / field
+        case.mkdir()
+        stores[field] = make_store(case)
+    # The fixture stores share the owner's evidence lock for writes.
+    writer_lock = Lock()
+
+    def check_field(field):
+        root = stores[field]
+        case = root.parent
+        candidate = {**MANIFEST, **patches[field]}
+        expected = {"status": "refused", "reason": "invalid_record", "code": 1,
+                    "next_action": MANIFEST_REPAIR_ACTIONS[field]}
+
+        @contextmanager
+        def rejects_without_writes():
+            before = snapshot(case), sorted(case.rglob("*"))
+            with refusal("invalid_record") as caught:
+                yield
+            assert caught.value.as_dict() == expected
+            assert (snapshot(case), sorted(case.rglob("*"))) == before
+
+        with writer_lock, rejects_without_writes():
+            mail.initialize(case / "new", candidate, roles=ROLES, caller_role="owner")
+        path = root / "manifest.json"
+        original = path.read_bytes()
+        endpoint = "alpha/orchestrator"
+        sender = {"from": endpoint, "host": "test-host", "session": endpoint, "binding_generation": 1}
+        message_id = "manifest-receipt"
+        delivery = case / "delivery"
+        brief_path = case / "brief.md"
+        brief_path.write_bytes(b"Manifest repair handoff brief\n")
+        brief = {"path": str(brief_path), "sha256": hashlib.sha256(brief_path.read_bytes()).hexdigest()}
+        draft_request = {"endpoint": endpoint, "host": "test-host", "session": "replacement",
+                         "outgoing_stopped": True, "briefs": [brief], "delivery_dir": str(delivery)}
+        with mailbox(root) as box:
+            with writer_lock:
+                bind(box, "alpha/front-door")
+                bind(box, "alpha/orchestrator")
+                box.publish(request(message_id))
+            records = records_module.Records(box, sender)
+            valid_status = box.status()
+            path.write_text(json.dumps(candidate), encoding="utf-8")
+            for _ in range(2):
+                with rejects_without_writes(), mailbox(root):
+                    pass
+                with rejects_without_writes():
+                    box.status()
+                with rejects_without_writes():
+                    records.call("mailbox_digest", {})
+                with writer_lock, rejects_without_writes():
+                    box.publish(request())
+                with writer_lock, rejects_without_writes():
+                    box.draft_handoff(draft_request)
+                with writer_lock, rejects_without_writes():
+                    box.record_read(delivery, sender, [message_id])
+            path.write_bytes(original)
+            with mailbox(root) as reopened:
+                assert reopened.status() == valid_status
+            assert box.status() == valid_status
+            digest = json.loads(records.call("mailbox_digest", {}))
+            assert [message["message_id"] for message in digest["messages"]] == [message_id]
+            with writer_lock:
+                draft = box.draft_handoff(draft_request)
+                box.record_read(delivery, sender, [message_id])
+            assert draft["endpoint"] == endpoint and draft["session"] == "replacement"
+            assert draft["expected_generation"] == 1
+            assert draft["checkpoint"]["briefs"] == [brief]
+            assert draft["checkpoint"]["pending_message_ids"] == [message_id]
+            receipt, = box.delivery_receipts(delivery, "reads", endpoint, box.messages())
+            assert receipt["message_ids"] == [message_id] and receipt["generation"] == 1
+            with writer_lock:
+                assert box.publish(request())["message"]["message_id"] == "message"
+
+    # Keep the invalid manifests in separate stores while the callers overlap.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_field, patches, timeout=30))
 
 
 @pytest.mark.parametrize("tool,code,expected_operational,expected_record", RECORD_REFUSAL_BASELINES)
