@@ -18,7 +18,7 @@ import math
 import re
 from threading import Lock
 
-from aegis_core import hosts as host_registry, team_profile
+from aegis_core import hosts as host_registry, team_capacity_policy, team_profile
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.team_host_adapter import (
     HostAdapter as HostAdapter, HostAdapterError as HostAdapterError, copy_environment,
@@ -152,8 +152,7 @@ def _normalize_window(window):
 def _normalize_windows(windows):
     if type(windows) is not dict or not 1 <= len(windows) <= team_profile.MAX_CAPACITY_WINDOWS:
         raise ValueError("invalid usage windows")
-    if any(type(name) is not str or len(name) > 10
-           or not re.fullmatch(team_profile.CAPACITY_WINDOW_PATTERN, name) for name in windows):
+    if any(team_capacity_policy.window_duration(name) is None for name in windows):
         raise ValueError("invalid usage window name")
     return {name: _normalize_window(window) for name, window in windows.items()}
 
@@ -183,14 +182,12 @@ def normalize_usage(value, source):
     return result
 
 
-def _blocking_resets(windows, capacity, defaults):
+def _blocking_resets(windows, effective_thresholds):
     """Keep the latest blocking reset for each role threshold."""
-    overrides = capacity.get("window_thresholds", {})
     blockers = {}
     for name, window in windows.items():
-        thresholds = team_profile.capacity_thresholds(capacity, window=name) if overrides.get(name) else defaults
         reset = window["resets_at"]
-        for key, limit in thresholds.items():
+        for key, limit in effective_thresholds[name].items():
             if window["used_pct"] >= limit and reset > blockers.get(key, ""):
                 blockers[key] = reset
     return blockers
@@ -211,12 +208,14 @@ def _tier_usage(capacity, tier, measured, observed_at, threshold):
         return None, False
     if source == "credits":
         return usage, usage["credits_left"] == 0
-    reading = usage.get("windows", {}).get(window)
-    if reading is None or reading["resets_at"] <= observed_at:
+    readings = {name: reading for name, reading in
+                team_capacity_policy.matching_windows(usage.get("windows", {}), window)
+                if reading["resets_at"] > observed_at}
+    if not readings:
         return None, False
     thresholds = team_profile.capacity_thresholds(capacity, window=window)
-    usage["windows"] = {window: reading}
-    return usage, reading["used_pct"] >= thresholds[threshold]
+    usage["windows"] = readings
+    return usage, any(reading["used_pct"] >= thresholds[threshold] for reading in readings.values())
 
 
 def _family(kind):
@@ -456,6 +455,22 @@ def _check_action(host, kind):
     return [prefix, {"identifier": host}, separator, {"identifier": kind}, suffix]
 
 
+def _capacity_evidence(snapshot_form, *, thresholds=None):
+    return {"snapshot_form": snapshot_form, "effective_thresholds": {} if thresholds is None else thresholds,
+            "missing_windows": [], "expired_windows": []}
+
+
+def _plural_evidence(windows, current, capacity):
+    effective = {name: team_profile.capacity_thresholds(capacity, window=name) for name in windows}
+    evidence = _capacity_evidence("windows", thresholds=effective)
+    duration = team_capacity_policy.window_duration
+    measured = {duration(name) for name in windows}
+    required = {name: duration(name) for name in capacity.get("window_thresholds", {})}
+    evidence["missing_windows"] = sorted(name for name, identity in required.items() if identity not in measured)
+    evidence["expired_windows"] = sorted(windows.keys() - current.keys())
+    return evidence, set(required.values()) <= {duration(name) for name in current}
+
+
 class HostCapacity:
     """One command's private per-host measurements at a fixed observation time."""
 
@@ -496,6 +511,7 @@ class HostCapacity:
         blockers = {}
         row = {"host": host, "host_kind": binding["kind"], "usage_source": source,
                "thresholds": team_profile.capacity_thresholds(capacity), "usage": {},
+               "capacity_evidence": _capacity_evidence("disabled" if source == "none" else "unavailable"),
                "usage_status": "none", "reason": "usage tracking disabled by profile",
                "next_action": "Configure a usage source and its adapter to obtain capacity advice."}
         if source != "none":
@@ -511,13 +527,19 @@ class HostCapacity:
                            next_action="Use aegis team hosts check HOST KIND --json before starting work.")
                 if "windows" in row["usage"]:
                     current = self._current_windows(row["usage"])
-                    blockers = _blocking_resets(current, capacity, row["thresholds"])
+                    evidence, complete = _plural_evidence(row["usage"]["windows"], current, capacity)
+                    row["capacity_evidence"] = evidence
+                    blockers = _blocking_resets(current, evidence["effective_thresholds"])
                     if not current:
                         row.update(usage_status="unknown", reason="unknown: no current usage windows")
-                    elif capacity.get("window_thresholds", {}).keys() - current.keys():
+                    elif not complete:
                         row.update(usage_status="unknown", reason="unknown: configured usage window evidence missing or expired")
                     if row["usage_status"] == "unknown":
                         row["next_action"] = "Refresh the host's usage snapshot, then recheck."
+                elif "window" in row["usage"]:
+                    row["capacity_evidence"] = _capacity_evidence("window", thresholds={"window": dict(row["thresholds"])})
+                else:
+                    row["capacity_evidence"] = _capacity_evidence("credits")
         return row, blockers
 
     def _rule(self, observation, kind, voting):
@@ -547,11 +569,12 @@ class HostCapacity:
             return {"credits_left": usage["credits_left"]}
         threshold = _threshold_key(plan["kind"], plan["voting"])
         if "windows" in usage:
-            capacity = self.settings["capacity"].get(host, {})
+            current = self._current_windows(usage)
+            matched = current.items() if window is None else team_capacity_policy.matching_windows(current, window)
+            effective = row["capacity_evidence"]["effective_thresholds"]
             windows = {
-                name: {"remaining_pct": max(0, team_profile.capacity_thresholds(capacity, window=name)[threshold]
-                                            - value["used_pct"]), "resets_at": value["resets_at"]}
-                for name, value in self._current_windows(usage).items() if window in (None, name)
+                name: {"remaining_pct": max(0, effective[name][threshold] - value["used_pct"]),
+                       "resets_at": value["resets_at"]} for name, value in matched
             }
             return {"windows": windows} if windows else None
         if window is None and "window" in usage and usage["window"]["resets_at"] > self._observed_at:
@@ -569,7 +592,7 @@ class HostCapacity:
         elif "credits_left" in headroom:
             blocked = headroom["credits_left"] == 0
         else:
-            blocked = headroom["windows"][window]["remaining_pct"] == 0
+            blocked = any(reading["remaining_pct"] == 0 for reading in headroom["windows"].values())
         if blocked:
             return None, None
         reason = "active timed route override"
