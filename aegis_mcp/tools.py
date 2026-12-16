@@ -1,6 +1,8 @@
 """Tool dispatch: argument check, one handler per tool, opt-in response projection."""
 from __future__ import annotations
 
+import re
+import sys
 from typing import Any, Optional
 from pathlib import Path
 
@@ -340,8 +342,11 @@ def _invalid_scalar(name: str, args: dict) -> Optional[str]:
     return None
 
 
-def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue_grant=None, queue_session=None) -> Any:
+def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue_grant=None,
+                 queue_session=None, isolation_workspace: Optional[str] = None) -> Any:
     """Check the arguments against the schema, dispatch, and project the response if a view is asked for."""
+    if name == "aegis_team_isolation_report":
+        return _isolation_report(args, None if client_arguments else isolation_workspace)
     if name == "aegis_team_queue_claim":
         from .queue_role import Grant, claim_argument_refusal, refusal
 
@@ -398,6 +403,66 @@ def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue
         return _TOOL_HANDLERS[name](args, project=lambda result: project_response(result, view=view) if view else result)
     result = _TOOL_HANDLERS[name](args)  # handle_request answers an unknown name before dispatch
     return project_response(result, view=view) if view else result
+
+
+_ISOLATION_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_ISOLATION_INPUT = ("role", "host_kind")
+_ISOLATION_SUCCESS = ("status", "code", "capabilities", "file_tools", "prohibited_calls", "uncovered_calls")
+_ISOLATION_UNAVAILABLE = frozenset({"ambiguous", "invalid_document", "oversized", "unknown_role", "unknown_host"})
+
+
+def _valid_isolation_arguments(args):
+    return (type(args) is dict and len(args) == len(_ISOLATION_INPUT)
+            and all(type(key) is str and key in _ISOLATION_INPUT for key in args)
+            and all(type(value) is str and 1 <= len(value) <= 64 and _ISOLATION_ID.fullmatch(value)
+                    for value in args.values()))
+
+
+def _isolation_refusal(code, actor, command):
+    return {"status": "refused", "code": code, "next_action": {"actor": actor, "command": command}}
+
+
+def _isolation_unavailable():
+    return _isolation_refusal("report_unavailable", "operator",
+                              "Ask the workspace owner to configure this workspace and role-host pair.")
+
+
+def _isolation_internal():
+    from aegis_core.team_isolation_refusal import refusal
+
+    print("aegis-mcp: isolation report internal failure", file=sys.stderr)
+    return refusal("internal")
+
+
+def _isolation_report(args, workspace):
+    """Resolve one owner-admitted pair using the separately supplied launch pin."""
+    if not _valid_isolation_arguments(args):
+        return _isolation_refusal("invalid_arguments", "caller", "Provide the role and host_kind IDs.")
+    if type(workspace) is not str or not workspace:
+        return _isolation_unavailable()
+    try:
+        return _resolve_isolation_report(args, workspace)
+    except Exception:
+        return _isolation_internal()
+
+
+def _resolve_isolation_report(args, workspace):
+    from aegis_core.team_isolation_refusal import CAPABILITY_CODES, IsolationRefusal, refusal
+    from aegis_core.team_isolation_report_config import ReportConfigRefusal, load_resolved_report
+
+    try:
+        result = load_resolved_report(workspace, args["role"], args["host_kind"])
+        if result["status"] == result["code"] == "resolved":
+            return {field: result[field] for field in _ISOLATION_SUCCESS}
+    except ReportConfigRefusal as exc:
+        if exc.code not in CAPABILITY_CODES or exc.code in _ISOLATION_UNAVAILABLE:
+            return _isolation_unavailable()
+        if exc.code != "internal":
+            return refusal(exc.code)
+    except IsolationRefusal as exc:
+        if exc.code in CAPABILITY_CODES and exc.code != "internal":
+            return refusal(exc.code)
+    return _isolation_internal()
 
 
 __all__ = ["execute_tool", "is_known_tool"]
