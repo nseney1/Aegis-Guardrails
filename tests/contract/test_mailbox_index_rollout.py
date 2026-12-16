@@ -487,7 +487,7 @@ def _tracked_names(root):
             try:
                 result = subprocess.run(
                     ["git", "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z", "--",
-                     "tools", "aegis_*", "rules", "skills"],
+                     ":(icase)tools", ":(icase)aegis_*", ":(icase)rules", ":(icase)skills"],
                     cwd=root, env=_git_environment(), stdout=output, stderr=errors, timeout=5, check=False,
                 )
             except FileNotFoundError as error:
@@ -511,8 +511,8 @@ def _tracked_names(root):
             fields = entry.split(b"\t", 1)
             _require(len(fields) == 2, None, "RF24_GIT")
             name = os.fsdecode(fields[1])
-            parts = _parts(name)
-            if not (parts[0] in RUNTIME_DIRS or parts[0].startswith("aegis_")):
+            runtime_root = _parts(name)[0].lower()
+            if not (runtime_root in RUNTIME_DIRS or runtime_root.startswith("aegis_")):
                 continue
             metadata = fields[0].split()
             _require(len(metadata) == 3 and metadata[2] == b"0", None, "RF24_GIT")
@@ -713,7 +713,7 @@ def test_tip_prefilters_once_with_clean_git_environment(monkeypatch):
     monkeypatch.setitem(globals(), "_tracked_names", observed_tracked_names)
     assert _runtime_violations(REPO) == []
     assert len(calls) == 1 and "ls-files" in calls[0]
-    assert all(path in calls[0] for path in ("tools", "aegis_*", "rules", "skills"))
+    assert calls[0][-4:] == [":(icase)tools", ":(icase)aegis_*", ":(icase)rules", ":(icase)skills"]
     assert parsed == [INDEX] + sorted(ADMITTED_IMPORTERS.intersection(tracked))
 
 
@@ -950,8 +950,9 @@ def _reader_reference_inventory(root):
         stem, _, suffix = name.rpartition(".")
         if suffix.lower() not in ("py", "pyw"):
             continue
-        # Apply Windows source suffix rules on every host. ImportGraph expects .py paths.
-        module_path = stem + ".py"
+        # Use canonical runtime roots and .py graph keys, retaining the index spelling for I/O.
+        runtime_root, separator, module = stem.partition("/")
+        module_path = (f"{runtime_root.lower()}/{module}" if separator else stem) + ".py"
         if module_path in trees:
             raise AssertionError(_message(name, code="RF24_PATH",
                                           action="give each tracked Python source a distinct module path"))
@@ -980,26 +981,35 @@ def test_reader_reference_inventory():
 
 
 @pytest.mark.parametrize("suffix", [".py", ".PY", ".pyw"], ids=["py", "uppercase-py", "pyw"])
-def test_reader_reference_inventory_uses_tracked_transport_reexports(tmp_path, suffix):
+@pytest.mark.parametrize("package,tracked_root", [
+    ("tools", "tools"), ("tools", "tOols"),
+    ("rules", "rules"), ("rules", "rUles"),
+    ("skills", "skills"), ("skills", "sKills"),
+    ("aegis_mcp", "aegis_mcp"), ("aegis_mcp", "aegis_mCp"),
+], ids=["tools", "mixed-tools", "rules", "mixed-rules",
+        "skills", "mixed-skills", "aegis-mcp", "mixed-aegis-mcp"])
+def test_reader_reference_inventory_uses_tracked_transport_reexports(tmp_path, suffix, package, tracked_root):
     if shutil.which("git") is None:
         pytest.skip("RF24_GIT: git is unavailable; install git and rerun")
-    for package in ("tools", "aegis_cli", "aegis_mcp"):
-        (tmp_path / package).mkdir()
+    for folder in ("tools", "aegis_cli"):
+        (tmp_path / folder).mkdir()
     for name in (*_REFERENCE_SITES, INDEX):
         shutil.copyfile(REPO / name, tmp_path / name)
 
     consumer = "aegis_cli/consumer.py"
-    consumer_source = "import aegis_mcp.relay as relay\nDEFAULT = relay.factory\n"
+    consumer_source = f"import {package}.relay as relay\nDEFAULT = relay.factory\n"
     (tmp_path / consumer).write_text(consumer_source, encoding="utf-8")
     _pipeline_git(tmp_path, "init", "--quiet")
     _pipeline_git(tmp_path, "add", "--", "tools", consumer)
 
-    relay = "aegis_mcp/relay" + suffix
+    relay = f"{tracked_root}/relay{suffix}"
+    (tmp_path / tracked_root).mkdir(exist_ok=True)
     reexport = "from hierarchy_jobs import mailbox_reader as factory\n"
     (tmp_path / relay).write_text(reexport, encoding="utf-8")
     _reader_reference_inventory(tmp_path)
 
-    _pipeline_git(tmp_path, "add", "--", relay)
+    # Stage the literal index path even when a checkout shares a directory across spellings.
+    _pipeline_git(tmp_path, "-c", "core.ignoreCase=false", "update-index", "--add", "--", relay)
     with pytest.raises(AssertionError) as refusal:
         _reader_reference_inventory(tmp_path)
     assert str(refusal.value) == _message(consumer, 2, "RF24_READER_OWNER",
@@ -1012,6 +1022,12 @@ def test_reader_reference_inventory_uses_tracked_transport_reexports(tmp_path, s
     assert str(refusal.value) == _message(relay, 1, "RF24_READER_OWNER",
                                           action="unreviewed mailbox_reader import binding")
 
+    # The separate text scan still admits the reviewed tools and flags plain mentions.
+    assert _runtime_violations(tmp_path) == []
+    (tmp_path / relay).write_text("# MailboxIndex\n", encoding="utf-8")
+    action = None if suffix == ".py" else "remove the mention; only Python importers can be admitted"
+    assert _runtime_violations(tmp_path) == [_message(relay, 1, "RF24_MENTION", action=action)]
+
     (tmp_path / relay).write_text("factory = None\n", encoding="utf-8")
     (tmp_path / consumer).write_text(consumer_source, encoding="utf-8")
     (tmp_path / ("tools/untracked" + suffix)).write_text(reexport, encoding="utf-8")
@@ -1022,15 +1038,17 @@ def test_reader_reference_inventory_uses_tracked_transport_reexports(tmp_path, s
         second.result(timeout=10)
 
 
-def test_reader_reference_inventory_refuses_colliding_source_suffixes(tmp_path):
+@pytest.mark.parametrize("tracked_root", ["aegis_mcp", "Aegis_Mcp"], ids=["canonical-root", "mixed-root"])
+def test_reader_reference_inventory_refuses_colliding_source_suffixes(tmp_path, tracked_root):
     if shutil.which("git") is None:
         pytest.skip("RF24_GIT: git is unavailable; install git and rerun")
     (tmp_path / "aegis_mcp").mkdir()
-    original, collision = "aegis_mcp/relay.py", "aegis_mcp/relay.pyw"
+    (tmp_path / tracked_root).mkdir(exist_ok=True)
+    original, collision = f"{tracked_root}/relay.py", "aegis_mcp/relay.pyw"
     (tmp_path / original).write_text("# relay\n", encoding="utf-8")
     (tmp_path / collision).write_text("# other relay\n", encoding="utf-8")
     _pipeline_git(tmp_path, "init", "--quiet")
-    _pipeline_git(tmp_path, "add", "--", original, collision)
+    _pipeline_git(tmp_path, "-c", "core.ignoreCase=false", "update-index", "--add", "--", original, collision)
 
     with pytest.raises(AssertionError) as refusal:
         _reader_reference_inventory(tmp_path)
@@ -1844,7 +1862,8 @@ def test_git_inventory_includes_shipped_rules_skills_and_non_python_files(tmp_pa
 
     monkeypatch.setattr(subprocess, "run", run)
     assert _tracked_names(tmp_path) == sorted(names)
-    assert len(calls) == 1 and calls[0][-4:] == ["tools", "aegis_*", "rules", "skills"]
+    assert len(calls) == 1 and calls[0][-4:] == [
+        ":(icase)tools", ":(icase)aegis_*", ":(icase)rules", ":(icase)skills"]
 
 def _index_source(body="", initializer="self.mailbox = mailbox", decorator=""):
     source = _GUARD_CONTEXT_SOURCE + _MODE_GUARD_SOURCE.replace(
