@@ -428,7 +428,7 @@ def test_policy_facade_imports_are_public_and_declared():
 
 @pytest.mark.parametrize("name", ["HARDENING_KEEP_HOOKS_PATH", "DEFAULT_HARDENING",
                                   "_LANE_OPTIONS", "_FIXED_CONFIG", "_argv", "_command"])
-def test_selector_pinned_policy_sites_stay_in_transport(name):
+def test_selector_pinned_policy_sites_live_in_policy(name):
     def definitions(module):
         tree = ast.parse((ROOT / "aegis_core" / (module + ".py")).read_text(encoding="utf-8"))
         return {node.name if isinstance(node, ast.FunctionDef) else target.id
@@ -436,8 +436,8 @@ def test_selector_pinned_policy_sites_stay_in_transport(name):
                 for target in ([node] if isinstance(node, ast.FunctionDef) else
                                node.targets if isinstance(node, ast.Assign) else [])
                 if isinstance(target, (ast.Name, ast.FunctionDef))}
-    assert name in definitions("gitsafe_run")
-    assert name not in definitions("gitsafe_policy")
+    assert name not in definitions("gitsafe_run")
+    assert name in definitions("gitsafe_policy")
 
 
 @pytest.mark.parametrize("entry", ["facade", "transport"])
