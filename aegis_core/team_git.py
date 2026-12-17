@@ -885,7 +885,8 @@ def cas_fast_forward(store: GitStore, ref: str, expected: Optional[str], new: st
     return "updated"
 
 
-def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None, *, conflict_tree=False) -> Plan:
+def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None, *,
+           conflict_tree=False, collect_conflicts=True) -> Plan:
     validate_oid(tip)
     validate_oid(head)
     if base is not None:
@@ -897,7 +898,9 @@ def _merge(store: GitStore, tip: str, head: str, base: Optional[str] = None, *, 
     tree = validate_oid(oid)
     if result.returncode == 0:
         return Plan("clean", tree)
-    labels, exact = team_git_snapshot.conflict_paths(result.stdout, start, _display, MAX_PATHS, MAX_PATH_BYTES)
+    exact = team_git_snapshot.scan_conflict_paths(
+        result.stdout, start, MAX_PATHS, MAX_PATH_BYTES, collect=collect_conflicts)
+    labels = tuple(map(_display, exact)) if exact else ()
     return Plan("conflict", tree if conflict_tree else None, conflicts=labels, paths=exact,
                 origin="conflict", certainty="confirmed")
 
@@ -907,6 +910,13 @@ def plan_merge(store: GitStore, tip: str, head: str, *, _runner=None) -> Plan:
     """Plan the merge without updating refs, index or worktree."""
     _require_runner(_runner)
     return _merge(store, tip, head)
+
+
+@_lane_operation
+def plan_queue_merge(store: GitStore, tip: str, head: str, *, _runner=None) -> Plan:
+    """Internal queue planner. Keep the clean tree or the validated conflict status."""
+    _require_runner(_runner)
+    return _merge(store, tip, head, collect_conflicts=False)
 
 
 def _parents(store: GitStore, commit: str, *, records=None) -> Tuple[str, ...]:
