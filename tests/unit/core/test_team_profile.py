@@ -3412,3 +3412,241 @@ def test_review_scheduler_policy_is_optional_and_review_schema_stays_closed():
     with pytest.raises(profile.ProfileError) as refused:
         profile.resolve(repo={"version": 1, "policy": {"review": {"deadline_seconds": 30}}})
     assert (refused.value.path, refused.value.exit_code) == ("policy.review.deadline_seconds", 1)
+
+
+_CROSS_FAMILY_PRESETS = {"solo": False, "pair": True, "mixed": True, "ci-only": False}
+_CROSS_FAMILY_LAYERS = {"solo": "preset:solo", "pair": "preset:pair", "mixed": "preset:mixed", "ci-only": "defaults"}
+_CROSS_FAMILY_GOVERNANCE = "governance policy is repository-only; use the approval-before-merge path"
+_CROSS_FAMILY_WRONG = "wrong type: policy.review.require_cross_family"
+_CROSS_FAMILY_NEEDS_HOSTS = "cross-family review needs declared writer and reviewer hosts"
+_CROSS_FAMILY_REACHES = "cross-family review route reaches the writer family"
+_CROSS_FAMILY_MALFORMED = ("false", "true", "false\ntrue", 0, 1, None, [], "yes")
+
+
+def _cross_family_hosts():
+    return {
+        "hosts": {"primary": {"kind": "codex-cli"}, "review": {"kind": "claude-code"}},
+        "roles": {
+            "writer": {"hosts": ["primary"]},
+            "reviewer.correctness": {"hosts": ["review"]},
+            "reviewer.security": {"hosts": ["primary"], "pinned_family": True},
+            "research": {"hosts": ["primary"]},
+        },
+    }
+
+
+def _assert_cross_family_refusal(document, message, *, layer, path, source):
+    before = json.dumps(document)
+    for _attempt in range(2):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(**{source: document})
+        error = refused.value
+        assert type(error) is profile.ProfileError
+        assert (str(error), error.exit_code, error.layer, error.path) == (message, 1, layer, path)
+        assert "\n" not in str(error) and "false true" not in str(error) and "yes" not in str(error)
+        assert json.dumps(document) == before
+
+
+def test_owner_profile_controls_cross_family_requirement(tmp_path):
+    """Only the repository profile sets require_cross_family, and it defaults off.
+
+    Absent, false and true are crossed with the owner profile and lane-writable
+    user/flag input, including malformed values. Other review settings and the
+    repository's preset selection stay in place.
+    """
+    assert profile.PRESET_DATA["defaults"]["policy"]["review"]["require_cross_family"] is False
+    assert profile.PRESET_DATA["presets"]["solo"]["policy"]["review"]["require_cross_family"] is False
+    assert profile.PRESET_DATA["presets"]["pair"]["policy"]["review"]["require_cross_family"] is True
+    assert profile.PRESET_DATA["presets"]["mixed"]["policy"]["review"]["require_cross_family"] is True
+    assert "policy" not in profile.PRESET_DATA["presets"]["ci-only"]
+    preset_snapshot = json.dumps(profile.PRESET_DATA["presets"])
+
+    absent = profile.resolve()
+    assert absent["profile"]["preset"] == "solo"
+    assert absent["profile"]["policy"]["review"]["require_cross_family"] is False
+    assert absent["values"]["policy.review.require_cross_family"]["layer"] == "preset:solo"
+    for name, expected in _CROSS_FAMILY_PRESETS.items():
+        resolved = profile.resolve(preset=name)
+        review = resolved["profile"]["policy"]["review"]
+        record = resolved["values"]["policy.review.require_cross_family"]
+        assert review["require_cross_family"] is expected
+        assert record == {"value": expected, "layer": _CROSS_FAMILY_LAYERS[name], "frozen_at_run_start": False,
+                          "path": ["policy", "review", "require_cross_family"]}
+        assert review["cap"] is None and review["mode"] == "full"
+        assert review["extra_lens_blocks_on"] == "confirmed" and review["lenses"] == []
+        assert "vote_deadline_s" not in review and "recurrence_threshold" not in review
+        profile.validate_resolved(resolved)
+
+    for name, expected in _CROSS_FAMILY_PRESETS.items():
+        kept = profile.resolve(repo={"preset": name})
+        assert kept["profile"]["preset"] == name
+        assert kept["profile"]["policy"]["review"]["require_cross_family"] is expected
+        assert kept["values"]["policy.review.require_cross_family"]["layer"] == _CROSS_FAMILY_LAYERS[name]
+
+    for name in ("pair", "mixed"):
+        disabled = profile.resolve(repo={"preset": name, "policy": {"review": {"require_cross_family": False}}})
+        review = disabled["profile"]["policy"]["review"]
+        assert disabled["profile"]["preset"] == name and review["require_cross_family"] is False
+        assert disabled["values"]["policy.review.require_cross_family"]["layer"] == "repo"
+        assert review["cap"] is None and review["mode"] == "full" and review["lenses"] == []
+        hosts = disabled["profile"]["model_settings"]["hosts"]
+        assert hosts["primary"]["kind"] == "codex-cli" and hosts["review"]["kind"] == "claude-code"
+        assert disabled["profile"]["model_settings"]["roles"]["reviewer.security"]["pinned_family"] is True
+        profile.validate_resolved(disabled)
+        shown = profile.display_profile(disabled)
+        assert shown["profile"]["policy"]["review"]["require_cross_family"] is False
+    mixed = profile.resolve(repo={"preset": "mixed", "policy": {"review": {"require_cross_family": False}}})
+    assert mixed["profile"]["policy"]["landing"]["batch_max"] == 4
+    assert mixed["profile"]["model_settings"]["roles"]["lens.extra"] == {"hosts": [], "optional": True}
+
+    enabled = profile.resolve(repo={"preset": "pair", "policy": {"review": {"require_cross_family": True}}})
+    assert enabled["profile"]["policy"]["review"]["require_cross_family"] is True
+    assert enabled["values"]["policy.review.require_cross_family"]["layer"] == "repo"
+    assert enabled["profile"]["policy"]["review"]["mode"] == "full"
+    owner_on = profile.resolve(repo={"preset": "solo", "policy": {"review": {"require_cross_family": True}},
+                                     "model_settings": _cross_family_hosts()})
+    assert owner_on["profile"]["preset"] == "solo"
+    assert owner_on["profile"]["policy"]["review"]["require_cross_family"] is True
+    assert owner_on["values"]["policy.review.require_cross_family"]["layer"] == "repo"
+    profile.validate_resolved(owner_on)
+
+    tuned = profile.resolve(repo={"preset": "pair", "policy": {"review": {
+        "require_cross_family": False, "cap": 4, "mode": "delta"}}})
+    assert tuned["profile"]["policy"]["review"]["require_cross_family"] is False
+    assert tuned["profile"]["policy"]["review"]["cap"] == 4
+    assert tuned["profile"]["policy"]["review"]["mode"] == "delta"
+    assert tuned["values"]["policy.review.cap"]["layer"] == "repo"
+    assert tuned["profile"]["preset"] == "pair"
+    with pytest.raises(profile.ProfileError) as cap_refused:
+        profile.resolve(preset="pair", user={"policy": {"review": {"cap": 4}}})
+    assert str(cap_refused.value) == _CROSS_FAMILY_GOVERNANCE and cap_refused.value.exit_code == 1
+
+    _assert_cross_family_refusal(
+        {"preset": "solo", "policy": {"review": {"require_cross_family": True}}},
+        _CROSS_FAMILY_REACHES, layer="repo", path="model_settings.roles.reviewer.correctness.hosts", source="repo")
+    _assert_cross_family_refusal(
+        {"preset": "ci-only", "policy": {"review": {"require_cross_family": True}}},
+        _CROSS_FAMILY_NEEDS_HOSTS, layer="repo", path="policy.review.require_cross_family", source="repo")
+    for value in _CROSS_FAMILY_MALFORMED:
+        _assert_cross_family_refusal(
+            {"policy": {"review": {"require_cross_family": value}}},
+            _CROSS_FAMILY_WRONG, layer="repo", path="policy.review.require_cross_family", source="repo")
+
+    for source, file in (("user", "~/.config/aegis/team.json"), ("flags", "<command-line>")):
+        for value in (False, True):
+            document = {"policy": {"review": {"require_cross_family": value}}}
+            before = json.dumps(document)
+            for _attempt in range(2):
+                with pytest.raises(profile.ProfileError) as refused:
+                    profile.resolve(preset="pair", **{source: document})
+                error = refused.value
+                assert type(error) is profile.ProfileError
+                assert (str(error), error.exit_code, error.layer, error.path, error.file) == (
+                    _CROSS_FAMILY_GOVERNANCE, 1, source, None, file)
+                assert json.dumps(document) == before
+            retried = profile.resolve(preset="pair")
+            assert retried["profile"]["policy"]["review"]["require_cross_family"] is True
+            assert retried["values"]["policy.review.require_cross_family"]["layer"] == "preset:pair"
+        for value in _CROSS_FAMILY_MALFORMED:
+            _assert_cross_family_refusal(
+                {"policy": {"review": {"require_cross_family": value}}},
+                _CROSS_FAMILY_WRONG, layer=source, path="policy.review.require_cross_family", source=source)
+        with pytest.raises(profile.ProfileError) as empty:
+            profile.resolve(preset="pair", **{source: {"policy": {}}})
+        assert str(empty.value) == _CROSS_FAMILY_GOVERNANCE and empty.value.layer == source
+
+    held = profile.resolve(preset="pair", user={"model_settings": {"hosts": {"codex-cli": {"auth_mode": "sso"}}}},
+                           flags={"run_config": {"runners": {"local": {"cpus": 2}}}})
+    assert held["profile"]["policy"]["review"]["require_cross_family"] is True
+    assert held["values"]["policy.review.require_cross_family"]["layer"] == "preset:pair"
+    assert held["profile"]["model_settings"]["hosts"]["primary"]["auth_mode"] == "sso"
+    assert held["profile"]["run_config"]["runners"]["local"]["cpus"] == 2
+    with pytest.raises(profile.ProfileError) as flipped:
+        profile.resolve(repo={"preset": "pair"}, flags={"preset": "solo"})
+    assert str(flipped.value) == "governance: select the preset in the repository profile"
+    assert flipped.value.layer == "flags" and flipped.value.exit_code == 1
+    with pytest.raises(profile.ProfileError) as live:
+        profile.resolve(preset="pair", flags={"policy": {"review": {"require_cross_family": False}}}, live_run=True)
+    assert str(live.value) == _CROSS_FAMILY_GOVERNANCE and live.value.layer == "flags"
+
+    broken = profile.resolve(preset="pair")
+    broken["profile"]["policy"]["review"]["require_cross_family"] = "false\ntrue"
+    with pytest.raises(profile.ProfileError) as consumed:
+        profile.validate_resolved(broken)
+    assert str(consumed.value) == _CROSS_FAMILY_WRONG and "\n" not in str(consumed.value)
+    assert consumed.value.exit_code == 1
+    recovered = profile.resolve(repo={"preset": "pair", "policy": {"review": {"require_cross_family": False}}})
+    assert recovered["profile"]["policy"]["review"]["require_cross_family"] is False
+
+    import threading
+    documents = {
+        "off": {"preset": "pair", "policy": {"review": {"require_cross_family": False}}},
+        "on": {"preset": "solo", "policy": {"review": {"require_cross_family": True}},
+               "model_settings": _cross_family_hosts()},
+    }
+    barrier = threading.Barrier(2)
+    found, errors = {}, []
+
+    def worker(name):
+        try:
+            barrier.wait(timeout=5)
+            for _attempt in range(4):
+                resolved = profile.resolve(repo=documents[name])
+                assert resolved["profile"]["policy"]["review"]["require_cross_family"] is (name == "on")
+                assert resolved["profile"]["preset"] == documents[name]["preset"]
+                found[name] = resolved["profile"]["policy"]["review"]["require_cross_family"]
+        except Exception as exc:
+            errors.append((name, type(exc).__name__, str(exc)))
+
+    threads = [threading.Thread(target=worker, args=(name,)) for name in documents]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == [] and found == {"off": False, "on": True}
+    assert all(not thread.is_alive() for thread in threads)
+    assert json.dumps(profile.PRESET_DATA["presets"]) == preset_snapshot
+
+    if profile.descriptor_supported():
+        root = make_store(tmp_path)
+        target = root.joinpath(*profile.REPO_PATH)
+        target.parent.mkdir(mode=0o700, parents=True)
+        secret = "false\ntrue"
+        bad = {"version": 1, "preset": "pair", "policy": {"review": {"require_cross_family": secret}}}
+        raw = (json.dumps(bad) + "\n").encode("utf-8")
+        target.write_bytes(raw)
+        for _attempt in range(2):
+            with pytest.raises(profile.ProfileError) as refused:
+                profile.load(root, user_root=root)
+            error = refused.value
+            assert type(error) is profile.ProfileError
+            assert (str(error), error.exit_code, error.layer, error.path, error.file) == (
+                _CROSS_FAMILY_WRONG, 1, "repo", "policy.review.require_cross_family", str(target))
+            assert secret not in str(error) and "\n" not in str(error) and "false true" not in str(error)
+            assert target.read_bytes() == raw
+        good = {"version": 1, "preset": "pair", "policy": {"review": {"require_cross_family": False}}}
+        good_raw = (json.dumps(good) + "\n").encode("utf-8")
+        target.write_bytes(good_raw)
+        loaded = profile.load(root, user_root=root)
+        assert loaded["profile"]["policy"]["review"]["require_cross_family"] is False
+        assert loaded["profile"]["preset"] == "pair"
+        assert loaded["profile"]["policy"]["review"]["mode"] == "full"
+        assert loaded["profile"]["policy"]["landing"]["signature_required_for"] == ["main"]
+        profile.validate_resolved(loaded)
+        user = root.joinpath(*profile.USER_PATH)
+        user.parent.mkdir(mode=0o700, parents=True)
+        user_raw = (json.dumps({"version": 1, "policy": {"review": {"require_cross_family": True}}}) + "\n").encode()
+        user.write_bytes(user_raw)
+        for _attempt in range(2):
+            with pytest.raises(profile.ProfileError) as refused:
+                profile.load(root, user_root=root)
+            error = refused.value
+            assert str(error) == _CROSS_FAMILY_GOVERNANCE and error.layer == "user" and error.file == str(user)
+            assert error.exit_code == 1 and "\n" not in str(error)
+            assert user.read_bytes() == user_raw and target.read_bytes() == good_raw
+        user.write_text(json.dumps({"version": 1, "model_settings": {"hosts": {"claude-code": {"auth_mode": "token"}}}}),
+                        encoding="utf-8")
+        restored = profile.load(root, user_root=root)
+        assert restored["profile"]["policy"]["review"]["require_cross_family"] is False
+        assert restored["values"]["policy.review.require_cross_family"]["layer"] == "repo"
+        assert target.read_bytes() == good_raw
