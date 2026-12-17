@@ -636,6 +636,131 @@ def test_help_says_a_lease_is_not_a_lock(ws: Path, capsys):
 
 # ── renew, transfer, release, gc ─────────────────────────────────────────────
 
+@pytest.mark.parametrize("mode", ["text", "json"])
+@pytest.mark.parametrize("field", ["lane", "owner", "branch", "oversize"])
+@pytest.mark.parametrize("backend", ["descriptor", "pathname"])
+@pytest.mark.parametrize("specimen", [
+    pytest.param("qmxzkwfvetrjpidhngbcsu", id="flat-20"),
+    pytest.param("9a71a5a480a2a6a37a2a9517a0a4a8a6", id="reduced-alphabet"),
+    pytest.param("01234.56789_abcde-f0123", id="joined-hex"),
+])
+def test_renew_pre_custody(ws, capsys, monkeypatch, mode, field, backend, specimen):
+    if backend == "descriptor" and not team_lease_custody.descriptor_supported():
+        pytest.skip("requires descriptor lease custody")
+    if backend == "pathname":
+        monkeypatch.setattr(team_lease_custody, "descriptor_supported", lambda: False)
+
+    lane, expect = "docs", "a" * 40
+    if field == "lane":
+        lane = specimen
+    elif field == "oversize":
+        lane = specimen + "a" * 4096
+    else:
+        blob = {"v": 1, "lane": lane, "owner": "writer@box", "role": "implementer",
+                "claim_id": "0123456789abcdef", "gen": 1, "branch": "main",
+                "paths": ["src/**"], "ts": int(time.time()), "ttl_s": 3600}
+        blob[field] = specimen
+        expect = _plant_blob(ws, lane, blob)
+    scratch = ws / ".git" / "aegis-lease-scratch"
+    before = _git(ws, "count-objects"), _ref(ws, "docs")
+    argv = ["renew", lane, "--expect", expect]
+    message = "invalid lane name" if field == "oversize" else "opaque_label"
+    if mode == "json":
+        argv.append("--json")
+    for _ in range(2):
+        code, out, err = _run(capsys, *argv)
+        assert not scratch.exists()
+        assert specimen not in out + err
+        assert code == 2
+        if mode == "json":
+            assert err == "" and json.loads(out)["error"] == message
+        else:
+            assert (out, err) == ("", f"Error: {message}\n")
+    assert (_git(ws, "count-objects"), _ref(ws, "docs")) == before
+    assert not events.events_path(ws).exists()
+
+
+@pytest.mark.parametrize("label", [
+    "fix-QML-and-web-proxy-123", "fix-qml-and-web-proxy-v123",
+    "update-python39-schema", "update-python39-scripts", "qmxza-kwfve-trjpi-248976",
+])
+def test_renew_ordinary_ticket_owner_and_branch(ws, capsys, label):
+    branch = "feature/" + label
+    _git(ws, "branch", branch)
+    rc, claimed, err = _json(capsys, "claim", "docs", "--paths", "src/**", "--owner", label, "--branch", branch)
+    assert (rc, err) == (0, "")
+    oid = claimed["oid"]
+    for _ in range(2):
+        rc, renewed, err = _json(capsys, "renew", "docs", "--expect", oid)
+        assert (rc, renewed["status"], err) == (0, "renewed", "")
+        assert renewed["oid"] != oid
+        assert (renewed["lease"]["owner"], renewed["lease"]["branch"]) == (label, branch)
+        oid = renewed["oid"]
+
+
+def test_claim_and_renew_qualified_local_branch(ws, capsys):
+    name = "feature/login-page"
+    branch = "refs/heads/" + name
+    _git(ws, "branch", name)
+    rc, claimed, err = _json(capsys, "claim", "docs", "--paths", "src/**", "--owner", "writer", "--branch", branch)
+    assert (rc, claimed.get("status"), err) == (0, "claimed", "")
+    assert claimed["lease"]["branch"] == branch
+    oid = claimed["oid"]
+    for _ in range(2):
+        rc, renewed, err = _json(capsys, "renew", "docs", "--expect", oid)
+        assert (rc, renewed.get("status"), err) == (0, "renewed", "")
+        assert renewed["lease"]["branch"] == branch
+        oid = renewed["oid"]
+
+
+@pytest.mark.parametrize("change", ["winner", "rebind"])
+def test_renew_admission_keeps_expected_oid_and_repository(ws, capsys, monkeypatch, change):
+    if change == "rebind" and not team_lease_custody.descriptor_supported():
+        pytest.skip("requires descriptor lease custody")
+    old = team.claim(ws, "docs", ["src/**"], owner="writer@box", branch="main")
+    winner = team.renew(ws, "docs", old.oid)
+    ref = team.lane_ref("docs")
+    _git(ws, "update-ref", ref, old.oid, winner.oid)
+    replacement = _fresh_repo(ws.parent, "replacement")
+    held = ws.parent / "held.git"
+    scratch = ws / ".git" / "aegis-lease-scratch"
+    before = events.events_path(ws).read_bytes()
+    run = rendering_git.run
+    observed = []
+
+    def read(args, cwd, **kwargs):
+        result = run(args, cwd, **kwargs)
+        if args in (["cat-file", "-t", old.oid], ["cat-file", "-s", old.oid]) and result.returncode == 0:
+            result.stdout = result.stdout.rstrip(b"\r\n") + b"\r\n"
+        if args == ["cat-file", "blob", old.oid] and not observed:
+            assert not scratch.exists()
+            assert kwargs.get("stdin") is None
+            observed.append(True)
+            if change == "winner":
+                _git(ws, "update-ref", ref, winner.oid, old.oid)
+            else:
+                (ws / ".git").rename(held)
+                (replacement / ".git").rename(ws / ".git")
+        return result
+
+    monkeypatch.setattr(team_lease_custody, "gitsafe", SimpleNamespace(**{**vars(rendering_git), "run": read}))
+    try:
+        rc, payload, err = _json(capsys, "renew", "docs", "--expect", old.oid)
+        assert observed == [True]
+        reason = "stale" if change == "winner" else "liveness_unknown"
+        assert (rc, payload["reason"], err) == (1, reason, "")
+        if change == "winner":
+            assert payload["current"] == winner.oid == _ref(ws, "docs")
+        else:
+            assert not scratch.exists() and not (held / scratch.name).exists()
+    finally:
+        if held.exists():
+            (ws / ".git").rename(replacement / ".git")
+            held.rename(ws / ".git")
+    assert events.events_path(ws).read_bytes() == before
+    assert _json(capsys, "renew", "docs", "--expect", _ref(ws, "docs"))[0] == 0
+
+
 def test_renew_transfer_and_release_chain_through_expect(ws: Path, capsys):
     _, first, _ = _run(capsys, "claim", "docs", "--paths", "docs/**", "--owner", "a@h", "--ttl", "600")
     rc, renewed, err = _run(capsys, "renew", "docs", "--expect", first.strip(), "--ttl", "900")
@@ -1192,10 +1317,12 @@ def test_lease_liveness_uses_metadata_scratch_without_descriptor_support(ws, cap
     args = ("renew", "docs", "--expect", old.oid) if action == "renew" else ("gc",)
     rc, payload, err = _json(capsys, *args)
     assert (rc, payload["status"], err) == (0, "renewed" if action == "renew" else "collected", "")
-    assert seen[0] == Path(ws.anchor)  # No-stdin discovery never opens this bootstrap scratch.
-    assert limits[0] == (65536, 65536)
-    assert seen[1:] and all(path == common / "aegis-lease-scratch" for path in seen[1:])
-    assert seen[1].is_dir() and list(seen[1].iterdir()) == []
+    bootstrap = 2 if action == "renew" else 1  # Bounded discovery and the renewal-only exact read.
+    assert seen[:bootstrap] == [Path(ws.anchor)] * bootstrap
+    assert limits[:bootstrap] == [(65536, 65536)] * bootstrap
+    scratch = common / "aegis-lease-scratch"
+    assert seen[bootstrap:] and all(path == scratch for path in seen[bootstrap:])
+    assert scratch.is_dir() and list(scratch.iterdir()) == []
 
 
 @pytest.mark.parametrize("action", ["renew", "gc"])
@@ -1921,7 +2048,7 @@ def test_long_overlap_refusal_preserves_complete_message(ws, mode, legacy):
     held = {}
     commands = []
     for index in range(3 if legacy else 10):
-        lane = f"lane{index:02d}-".ljust(63, "a")
+        lane = f"lane{index:02d}-".ljust(63, "a") if legacy else "ghijklmnop"[index] * 63
         lanes.append(lane)
         if legacy:
             oid = _plant_blob(ws, lane, {
