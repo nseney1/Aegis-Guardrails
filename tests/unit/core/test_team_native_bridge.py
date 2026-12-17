@@ -2121,16 +2121,20 @@ def test_evidence_descriptor_exhaustion_keeps_boundary_reasons(build, tmp_path, 
         build(evidence_dir=evidence)
 
 
-@pytest.mark.parametrize("stage", ["direct", "provider-validation", "provider-construction"])
-@pytest.mark.parametrize("when", ["before-name", "after-name"])
-def test_validation_recovers_detached_evidence_prefix(build, tmp_path, monkeypatch, stage, when):
+@pytest.mark.parametrize("stage,outcome", [
+    (stage, outcome)
+    for stage in ("direct", "provider-validation", "provider-construction", "runtime")
+    for outcome in ("same", "changed")
+] + [("runtime", "deadline")])
+@pytest.mark.parametrize("when", ["before-name", "after-name", "link-count"])
+def test_validation_recovers_detached_evidence_prefix(build, tmp_path, monkeypatch, stage, outcome, when):
     prefix = tmp_path / "prefix"
     prefix.mkdir(mode=0o700)
     evidence = prefix / "undiscovered"
-    original = prefix.stat()
-    missing = []
+    original, survivor = prefix.stat(), tmp_path.stat()
+    missing, checks, reopened, opened = [], [], [], {}
     pending, detached = Event(), Event()
-    target = 2 if stage == "provider-construction" else 1
+    target = {"provider-construction": 2, "runtime": 3}.get(stage, 1)
 
     def remove():
         prefix.rmdir()
@@ -2138,7 +2142,7 @@ def test_validation_recovers_detached_evidence_prefix(build, tmp_path, monkeypat
 
     def open_missing(name, *args, **kwargs):
         try:
-            return os.open(name, *args, **kwargs)
+            fd = os.open(name, *args, **kwargs)
         except FileNotFoundError:
             if name == evidence.name:
                 missing.append(name)
@@ -2148,35 +2152,97 @@ def test_validation_recovers_detached_evidence_prefix(build, tmp_path, monkeypat
                     else:
                         pending.set()
             raise
+        opened[fd] = detached.is_set()
+        if detached.is_set():
+            reopened.append(name)
+        return fd
+
+    def close_directory(fd):
+        os.close(fd)
+        opened.pop(fd, None)
+
+    def changed(info):
+        if outcome != "same" and os.path.samestat(info, survivor):
+            return os.stat_result((info.st_mode, info.st_ino + 1, *info[2:]))
+        return info
+
+    def named(*args, **kwargs):
+        info = os.stat(*args, **kwargs)
+        return changed(info) if detached.is_set() else info
 
     def fstat(fd):
         info = os.fstat(fd)
         if pending.is_set() and not detached.is_set() and os.path.samestat(info, original):
-            remove()
-            return os.fstat(fd)
-        return info
+            checks.append(info)
+            if len(checks) == (1 if when == "after-name" else 2):
+                remove()
+                return os.fstat(fd)
+        return changed(info) if opened.get(fd) else info
 
-    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "fstat": fstat}))
-    if stage == "direct":
-        build(evidence_dir=evidence)
-        assert not prefix.exists()
-    else:
-        program = ("import json,sys;r=json.load(sys.stdin);"
-                   "v={'qualified':True,'mode':'fixture','source':r['request']['source'],"
-                   "'gates':dict.fromkeys(('source','capability','lease','capacity','observer','job'),True),"
-                   "'reason':'fixture'};print(json.dumps(dict(r,result=v)))")
-        spec = descriptor(tmp_path, program)
-        spec["evidence_dir"] = evidence.as_posix()
+    program = ("import json,sys;r=json.load(sys.stdin);"
+               "v={'qualified':True,'mode':'fixture','source':r['request']['source'],"
+               "'gates':dict.fromkeys(('source','capability','lease','capacity','observer','job'),True),"
+               "'reason':'fixture'};print(json.dumps(dict(r,result=v)))")
+    cwd = tmp_path
+    if stage == "runtime":
+        cwd = tmp_path / "cwd"
+        cwd.mkdir(mode=0o700)
+    spec = descriptor(cwd, program)
+    spec["evidence_dir"] = evidence.as_posix()
+    deadline = time.monotonic() + 4
+    if outcome == "deadline":
+        deadline = 4
+        monkeypatch.setattr(bridge, "time", SimpleNamespace(**{**vars(time),
+                                                               "monotonic": lambda: 5 if detached.is_set() else 0}))
+
+    def invoke():
+        if stage == "direct":
+            return build(evidence_dir=evidence)
         if stage == "provider-validation":
-            assert bridge.validate_process_provider(spec) == spec
-            assert not prefix.exists()
+            return bridge.validate_process_provider(spec)
+        return bridge.process_provider_call(
+            spec, "inspect", {"id": "work-one", "source": {}}, HASH,
+            actor="operator", generation=1, deadline=deadline, evidence_only=True)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "close": close_directory,
+                                                           "fstat": fstat, "stat": named}))
+    if outcome == "changed" and stage in {"direct", "provider-validation"}:
+        with pytest.raises(bridge.BridgeRefusal, match="^native bridge refused: unsafe_path$"):
+            invoke()
+    else:
+        result = invoke()
+        if outcome != "same":
+            reason = ("process bridge deadline reached" if outcome == "deadline" else
+                      "process provider controls unavailable" if stage == "provider-construction" else
+                      "process bridge evidence unavailable")
+            assert (result["transport"], result["reason"], result["process"], result["evidence_dir"]) == (
+                "not_sent", reason, None, None)
+        elif stage == "provider-validation":
+            assert result == spec
+        elif stage == "direct":
+            assert result.evidence_dir == evidence
         else:
-            result = bridge.process_provider_call(
-                spec, "inspect", {"id": "work-one", "source": {}}, HASH,
-                actor="operator", generation=1, deadline=time.monotonic() + 4, evidence_only=True)
             assert (result["transport"], result["reason"]) == ("received", "")
             assert Path(result["evidence_dir"]).parent == evidence
-    assert detached.is_set()
+    assert detached.is_set() and opened == {}
+    if outcome == "deadline":
+        assert not reopened
+    else:
+        assert tmp_path.name in reopened
+    if outcome != "same" or stage in {"direct", "provider-validation"}:
+        assert not prefix.exists()
+    if outcome != "same":
+        monkeypatch.setattr(storage, "os", os)
+        monkeypatch.setattr(bridge, "time", time)
+        deadline = time.monotonic() + 4
+        retry = invoke()
+        if stage == "provider-validation":
+            assert retry == spec
+        elif stage == "direct":
+            assert retry.evidence_dir == evidence
+        else:
+            assert retry["transport"] == "received"
+            assert Path(retry["evidence_dir"]).parent == evidence
 
 
 def test_child_refusal_keeps_diagnostic_separate_from_fixed_reason(build):

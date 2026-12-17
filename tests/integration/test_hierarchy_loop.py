@@ -1002,6 +1002,108 @@ def test_status_reads_not_running_stale_and_running(world):
     assert world.status(expect=3)["state"] == "not_running"
 
 
+def test_status_text_reports_subscription_backlog(tmp_path):
+    state = tmp_path / "loop-state"
+    state.mkdir()
+    status = state / "status.json"
+    argv = [sys.executable, "-I", "-B", str(LOOP), "--lifecycle", str(tmp_path / "lifecycle"),
+            "--store", str(tmp_path / "store"), "--recipes", str(tmp_path / "recipes.json"),
+            "--state-dir", str(state), "status"]
+    schema = "aegis.loop-status/v1"
+    finished = "2026-01-01T00:00:00.000000Z"
+    last = {"schema": schema, "pass_id": 1, "finished_at": finished, "interval": None,
+            "holds": [], "steps": [], "consecutive_journal_unavailable": 0}
+    head = f"loop: not_running (pass 1, finished {finished}, interval once)"
+    row = {"initiative": "pilot", "subscriber": "pilot/root", "reason": "budget", "held": 2}
+    enabled = {**last, "subscriptions_sha256": "a" * 64, "subscription_suppressed": [],
+               "subscription_suppressed_complete": False}
+    partial = {**enabled, "steps": [{"step": "notify", "complete": False, "held": None}]}
+    complete = {**enabled, "subscription_suppressed_complete": True}
+    cases = [
+        (None, "loop: not_running", None),
+        (last, head, None),
+        (enabled, head, "incomplete"),
+        (partial, head, "incomplete"),
+        ({**partial, "subscription_suppressed": [row]}, head, "incomplete (2 budget-held observed)"),
+        ({**complete, "steps": [{"step": "notify", "complete": True, "held": 0}]}, head, "0 held"),
+        ({**complete, "steps": [{"step": "notify", "complete": True, "held": 3}]}, head, "3 held"),
+        ({**complete, "steps": [{"step": "notify", "complete": True, "held": 10**100}],
+          "subscription_suppressed": [{**row, "held": "untrusted\n0 held"}]}, head, "incomplete"),
+        ({**complete, "steps": [{"step": "notify", "complete": True, "held": 0}],
+          "subscription_suppressed": [row], "current_step": "sweep", "step_started_at": finished},
+         f"{head} step sweep since {finished}", "total unavailable (2 budget-held)"),
+    ]
+    for snapshot, heading, backlog in cases:
+        raw = None if snapshot is None else json.dumps(snapshot).encode("utf-8")
+        if raw is not None:
+            status.write_bytes(raw)
+        projected = json.loads(loop_stdout(argv, expect=3))
+        if snapshot is not None and snapshot.get("current_step"):
+            assert projected.pop("step_age_seconds") >= 0
+        assert projected == {"schema": schema, "state": "not_running", "last": snapshot}
+        shown = loop_stdout([*argv, "--text"], expect=3)
+        if snapshot is not None and snapshot.get("current_step"):
+            shown = re.sub(r" step sweep running for \d+s since ", " step sweep since ", shown)
+        expected = [heading] if backlog is None else [heading, f"subscription backlog: {backlog}"]
+        assert shown.splitlines() == expected
+        assert (status.read_bytes() if status.exists() else None) == raw
+
+
+def test_status_backlog_follows_current_pass_subscription_mode(world):
+    from tools.hierarchy_subscriptions import supported
+
+    if not supported():
+        pytest.skip("anchored subscriptions operations unavailable")
+    config = subscription_file(world)
+    value = json.loads(config.read_text(encoding="utf-8"))
+    value["subscriptions"][0]["batch_size"] = 1
+    config.write_text(json.dumps(value), encoding="utf-8")
+    for index in range(3):
+        world.publish(f"status-held-{index}", "info", "Original")
+    flags = ("--subscriptions", str(config), "once")
+    subscribed = json.loads(world.loop(*flags, expect=3))
+    notify = next(row for row in subscribed["steps"] if row["step"] == "notify")
+    assert (notify["complete"], notify["held"], subscribed["subscription_suppressed"]) == (True, 2, [])
+    assert "subscription backlog: 2 held" in world.status("--text", expect=3).splitlines()
+
+    # Read public status after each real heartbeat write, before the next step can replace it.
+    snapshots = probed_loop(world, """
+import json
+from contextlib import redirect_stdout
+from io import StringIO
+
+write_status = loop.write_status
+status_args = [*sys.argv[2:-1], 'status']
+def observe(state_dir, value):
+    write_status(state_dir, value)
+    if value.get('current_step') is not None:
+        output = StringIO()
+        with redirect_stdout(output):
+            assert loop.main(status_args) == 0
+        status = json.loads(output.getvalue())
+        output = StringIO()
+        with redirect_stdout(output):
+            assert loop.main([*status_args, '--text']) == 0
+        print(json.dumps({'status': status, 'text': output.getvalue()}))
+loop.write_status = observe
+""", "once", expect=3)
+    *beats, finished = snapshots
+    keys = {"subscriptions_sha256", "subscription_suppressed", "subscription_suppressed_complete"}
+    assert [beat["status"]["last"]["current_step"] for beat in beats] == [
+        "router_status", "route", "sweep", "run_open"]
+    for beat in beats:
+        assert keys.isdisjoint(beat["status"]["last"])
+        assert "subscription backlog:" not in beat["text"]
+    assert keys.isdisjoint(finished)
+    assert world.status(expect=3)["last"] == finished
+    assert "subscription backlog:" not in world.status("--text", expect=3)
+
+    resumed = json.loads(world.loop(*flags, expect=3))
+    assert keys <= resumed.keys()
+    assert world.status(expect=3)["last"] == resumed
+    assert "subscription backlog: 1 held" in world.status("--text", expect=3).splitlines()
+
+
 def test_status_text_groups_holds_by_who_must_act(world):
     world.send("pilot/orchestrator", "pilot/root", "for-root")
     (world.ledger.path / ".write.lock").write_text("fixture writer")

@@ -63,7 +63,7 @@ def _close_all(descriptors):
             pass
 
 class _DetachedPrefix(Exception):
-    """The held prefix was removed. The argument is its lexical parent."""
+    """The held prefix was removed. Carry its lexical parent's path and sampled identity."""
 
 
 class _ChangedPrefix(Exception):
@@ -84,7 +84,7 @@ def _verify_prefix(path, fd, parent, ancestors):
             if named is not None and not os.path.samestat(named, held):
                 raise _ChangedPrefix()
             if held.st_nlink == 0:
-                raise _DetachedPrefix(path.parent)
+                raise _DetachedPrefix(path.parent, expected_parent)
             if named is None:
                 raise _ChangedPrefix()
             previous, fd, parent = fd, parent, None
@@ -95,7 +95,7 @@ def _verify_prefix(path, fd, parent, ancestors):
         _close_all(owned for owned in (fd, parent) if owned is not None and owned != selected)
 
 
-def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=False):
+def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=False, retry_identity=None):
     """Open from the filesystem root, or take the fixed parent step used by verification."""
     ancestors = []
     parent = None
@@ -116,15 +116,18 @@ def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=
             else:
                 os.close(parent)
                 parent = None
+        # A retry must reach the sampled parent itself, even if a higher prefix exists.
+        if retry_identity is not None and (len(ancestors) + 1 != len(path.parts)
+                                           or not os.path.samestat(os.fstat(fd), retry_identity)):
+            raise _ChangedPrefix()
         if allow_missing:
             path = Path(*path.parts[:len(ancestors) + 1])
         if allow_missing or verify_names:
             held_parent, parent = parent, None
             _verify_prefix(path, fd, held_parent, ancestors)
-        if allow_missing:
-            if _private_directory(fd).st_nlink == 0:
-                require(path != path.parent, reason="missing")
-                raise _DetachedPrefix(path.parent)
+        if allow_missing and _private_directory(fd).st_nlink == 0:
+            require(bool(ancestors), reason="missing")
+            raise _DetachedPrefix(path.parent, ancestors[-1])
         return fd, path
     except BaseException:
         os.close(fd)
@@ -135,14 +138,15 @@ def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=
 
 
 def _open_prefix(path, before_retry):
+    retry_identity = None
     while True:
         try:
-            return _open_absolute(path, allow_missing=True)
+            return _open_absolute(path, allow_missing=True, retry_identity=retry_identity)
         except _ChangedPrefix:
             raise MailboxRefusal("unsafe_path") from None
         except _DetachedPrefix as detached:
             # Each retry removes at least one component from the bounded input path.
-            path = detached.args[0]
+            path, retry_identity = detached.args
             if before_retry is not None:
                 before_retry()
 
