@@ -111,6 +111,41 @@
       }
     },
     {
+      "name": "aegis_team_isolation_report",
+      "description": "Read owner-configured isolation capabilities. Select one role and host.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "title": "Team Isolation Report"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Installed Teams role ID."
+          },
+          "host_kind": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Admitted Teams host ID."
+          }
+        },
+        "required": [
+          "role",
+          "host_kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "aegis_team_queue",
       "description": "List queue items. Read-only.",
       "annotations": {
@@ -143,7 +178,7 @@
     },
     {
       "name": "aegis_scan",
-      "description": "Call before edits to rank rules by fitness within budget and record scan exposure. Reviewed base gates and invariants use at most two slots, with excess in `omitted_mandatory`. See `unreviewed_rules` for branch edits, browse with `aegis_list_rules`, and verify before `aegis_report_outcome`. Unloadable rules fail closed.",
+      "description": "Before editing, rank rules and record exposure. Reviewed gates/invariants: at most two slots; see omitted_mandatory and unreviewed_rules. Browse with aegis_list_rules; verify before aegis_report_outcome. Unloadable rules fail closed.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -195,7 +230,7 @@
               "pass",
               "fail"
             ],
-            "description": "'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive."
+            "description": "Claim success with success, tp or pass; others are a neutral trigger, never a false positive."
           },
           "idempotency_key": {
             "type": "string",
@@ -215,7 +250,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "description": "Rule IDs from aegis_scan. Credit uses exposure and the tested diff."
+            "description": "Scanned rule IDs; credit needs exposure and tested diff."
           },
           "tests_passed": {
             "type": "boolean",
@@ -236,7 +271,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Paths edited in this change, for scan-before-edit compliance only (at most one 'edit' event per report); never affects credit."
+            "description": "Edited paths for scan-before-edit tracking; no credit."
           },
           "view": {
             "type": "string",
@@ -258,7 +293,7 @@
     },
     {
       "name": "aegis_create_rule",
-      "description": "Draft a rule prompt from `description` with up to three active workspace rules (500 chars each); writes nothing. Save to `.aegis/rules/<type_dir>/<id>.md` per `instruction`. First check `aegis_list_rules`.",
+      "description": "Draft from description using up to 3 active rules (500 chars each). See aegis_list_rules; save to .aegis/rules/<type_dir>/<id>.md per instruction.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -271,7 +306,7 @@
         "properties": {
           "description": {
             "type": "string",
-            "description": "The defect, anti-pattern or invariant the rule should codify."
+            "description": "Defect, anti-pattern or invariant."
           },
           "rule_type": {
             "type": "string",
@@ -287,7 +322,7 @@
           },
           "domain": {
             "type": "string",
-            "description": "Domain hint, e.g. security, correctness, efficiency, style or governance."
+            "description": "Draft domain hint."
           }
         },
         "required": [
@@ -298,7 +333,7 @@
     },
     {
       "name": "aegis_list_rules",
-      "description": "List rules, metadata and ledger fitness: `_error` unloadable, `_expired` retired; `stale_rules` changed since `aegis sync`; `ignored` non-rule files. No scan/exposure recorded; call `aegis_scan` before edits.",
+      "description": "List rules, metadata and fitness; _error unloadable, _expired retired, stale_rules changed since aegis sync, ignored non-rule files. Use aegis_scan before edits to record exposure.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -336,7 +371,7 @@
     },
     {
       "name": "aegis_capture_insight",
-      "description": "Appends a user correction or preference to `~/.aegis/insights/` for rule curation; use `aegis_report_outcome` to report whether rules helped. Secrets are redacted, `quote` is cut to 300 characters and `paths` default to the dirty git paths. Agent captures stay at `level: 'suggestion'`: invisible to `aegis_scan`, never counted by `aegis rule insight review`, never upgraded. Capped at 50 captures per session and rate-limited to 5 calls per 60 seconds.",
+      "description": "Save corrections/preferences to ~/.aegis/insights/; use aegis_report_outcome. Redact secrets; keep 300 quote chars; default to dirty paths. Agent suggestions stay outside aegis_scan and aegis rule insight review. Limits: 50 captures per session and 5 calls per 60 seconds.",
       "annotations": {
         "readOnlyHint": false,
         "title": "Capture Insight"
@@ -347,7 +382,7 @@
           "quote": {
             "type": "string",
             "maxLength": 1024,
-            "description": "The user's verbatim correction (1-1024 chars); secrets are redacted and 300 chars stored."
+            "description": "Verbatim correction; redact and store 300 chars."
           },
           "paths": {
             "type": "array",
@@ -356,7 +391,7 @@
               "maxLength": 512
             },
             "maxItems": 20,
-            "description": "Paths it applies to (psrc 'explicit'; at most 20 of 512 chars); default: up to 20 dirty git paths (psrc 'dirty')."
+            "description": "Up to 20 explicit paths; default to 20 dirty paths."
           }
         },
         "required": [

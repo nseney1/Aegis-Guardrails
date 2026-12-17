@@ -1,4 +1,4 @@
-"""The private isolation report uses only the server's owner binding."""
+"""The repository isolation report uses only the server's owner binding."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
@@ -76,7 +76,7 @@ def _params(args, foreign):
 
 
 def _call(args, foreign):
-    reply = server._isolation_report_call(1, _params(args, foreign))
+    reply = server.handle_request(_request("tools/call", _params(args, foreign)))
     assert reply.keys() == {"jsonrpc", "id", "result"}
     assert reply["id"] == 1
     value = reply["result"]
@@ -149,6 +149,10 @@ def _portable_matrix(root, foreign, reads, overrides, capsys):
 
 
 def _check_arguments_and_binding(root, foreign, reads):
+    reply = server.handle_request(_request("tools/call", {"name": _TOOL}))
+    assert "result" in reply, reply
+    assert reply["result"]["isError"] is True
+    _refused(json.loads(reply["result"]["content"][0]["text"]), "invalid_arguments", "caller")
     for role in _PROFILES:
         args = _args(role)
         malformed = (None, [], {}, {"role": role}, dict(args, host_kind=None), dict(args, role=True),
@@ -241,18 +245,20 @@ def _wire_stream(args, foreign):
     return io.StringIO("".join(json.dumps(frame) + "\n" for frame in frames))
 
 
-def _wire_unlisted(capsys):
+def _wire_report(capsys):
     inventory = Path(__file__).resolve().parents[3] / "tests" / "contract" / "mcp_tools.json"
     expected = json.loads(inventory.read_text(encoding="utf-8"))
+    text = json.dumps(_success("reviewer"), separators=(",", ":"))
     assert server.run_stdio_server() == 0
     captured = capsys.readouterr()
     replies = captured.out.splitlines()
     assert replies[1:] == [
         json.dumps({"jsonrpc": "2.0", "id": 2, "result": expected}),
-        json.dumps({"jsonrpc": "2.0", "id": 3,
-                    "error": {"code": -32602, "message": "Unknown tool: " + _TOOL}}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "result": {
+            "content": [{"type": "text", "text": text}], "isError": False,
+        }}),
     ]
-    assert not tools.is_known_tool(_TOOL)
+    assert tools.is_known_tool(_TOOL)
     assert captured.err == ""
 
 
@@ -273,8 +279,13 @@ def report_server(tmp_path, monkeypatch):
         server._start({})
 
 
+def _start_repository(environ=None):
+    server._start(environ)
+    assert "result" in server.handle_request(_request("initialize"))
+
+
 def _seed_binding(root, foreign, reads):
-    server._start({"AEGIS_WORKSPACE": str(root)})
+    _start_repository({"AEGIS_WORKSPACE": str(root)})
     reads.clear()
     for role in _PROFILES:
         assert _call(_args(role), foreign) == _success(role)
@@ -291,14 +302,14 @@ def _assert_unbound(root, foreign, reads):
     _seed_binding(root, foreign, reads)
 
 
-def test_private_isolation_report_boundaries(report_server, monkeypatch, capsys, owner_declaration):
+def test_repository_isolation_report_boundaries(report_server, monkeypatch, capsys, owner_declaration):
     root, foreign, environ = report_server
     args = _args("reviewer")
     no_effects = _effect_guard()
     reads, overrides = [], {}
     load_report = config.load_resolved_report
     recording_reader = _owner_boundary_double(reads, overrides)
-    server._start()
+    _start_repository()
     environ["AEGIS_WORKSPACE"] = str(foreign)
     monkeypatch.setattr(config, "load_resolved_report", recording_reader)
     monkeypatch.setattr(server, "_host_roots", (str(foreign),))
@@ -308,27 +319,31 @@ def test_private_isolation_report_boundaries(report_server, monkeypatch, capsys,
     _owner_roundtrip(root, foreign, owner_declaration, no_effects)
     monkeypatch.setattr(config, "load_resolved_report", recording_reader)
     _seed_binding(root, foreign, reads)
-    server._start({"AEGIS_WORKSPACE": str(root / "missing")})
+    _start_repository({"AEGIS_WORKSPACE": str(root / "missing")})
     capsys.readouterr()
     with no_effects():
         _assert_unbound(root, foreign, reads)
         assert capsys.readouterr() == ("", "")
-        server._start({})
+        _start_repository({})
         _assert_unbound(root, foreign, reads)
     monkeypatch.setattr(server, "sys", SimpleNamespace(stdin=_wire_stream(args, foreign), stderr=sys.stderr))
     monkeypatch.setattr(server, "harden_process", lambda: False)
     environ["AEGIS_WORKSPACE"] = str(root)
-    _wire_unlisted(capsys)
+    _wire_report(capsys)
+    assert reads == [(str(root), "reviewer", _HOST)]
+    reads.clear()
+    assert server.handle_request(_request("tools/list"))["error"]["code"] == -32002
+    server.handle_request(_request("initialize"))
     with no_effects():
         _assert_unbound(root, foreign, reads)
 
 
-def test_private_isolation_report_unsupported_descriptors(report_server, monkeypatch, capsys):
+def test_repository_isolation_report_unsupported_descriptors(report_server, monkeypatch, capsys):
     root, foreign, _environ = report_server
     lookups = []
     monkeypatch.setattr(config, "descriptor_supported", lambda: False)
     monkeypatch.setattr(config, "_owner_home", lambda: lookups.append("home"))
-    server._start()
+    _start_repository()
     no_effects = _effect_guard()
     with no_effects():
         for role in _PROFILES:
@@ -349,11 +364,11 @@ def _field_variants():
 
 
 @pytest.mark.parametrize("role", _PROFILES)
-def test_private_isolation_report_refusal_parity(report_server, owner_declaration, capsys, role):
+def test_repository_isolation_report_refusal_parity(report_server, owner_declaration, capsys, role):
     if owner_declaration is None:
         pytest.skip("requires descriptor-relative no-follow storage")
     root, foreign, _environ = report_server
-    server._start()
+    _start_repository()
     document = _owner_document(root)
     original = json.dumps(document).encode("utf-8")
     profile = document["workspaces"][str(root)]["profiles"][role][_HOST]
@@ -381,11 +396,11 @@ def test_private_isolation_report_refusal_parity(report_server, owner_declaratio
         assert capsys.readouterr() == ("", "")
 
 
-def test_private_isolation_report_resolves_once(report_server, owner_declaration, monkeypatch, capsys):
+def test_repository_isolation_report_resolves_once(report_server, owner_declaration, monkeypatch, capsys):
     if owner_declaration is None:
         pytest.skip("requires descriptor-relative no-follow storage")
     root, foreign, _environ = report_server
-    server._start()
+    _start_repository()
     owner_declaration.write_text(json.dumps(_owner_document(root)), encoding="utf-8")
     resolve = capability.capability_report
     calls, lock = [], Lock()
