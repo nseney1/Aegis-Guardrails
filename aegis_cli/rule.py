@@ -871,7 +871,7 @@ def _emit_insight_capture_error(args: argparse.Namespace, exc: Exception) -> int
 
 def _run_insight(args: argparse.Namespace) -> int:
     from aegis_core.insights import (
-        add_insight, measure_recurrence, record_decision, review_insights, write_proposal,
+        add_insight, measure_recurrence, record_decision, review_insights,
     )
     sub_action = getattr(args, "insight_action", None)
     use_json = bool(getattr(args, "json", False))
@@ -916,43 +916,42 @@ def _run_insight(args: argparse.Namespace) -> int:
         return 0
 
     if sub_action == "review":
-        root = _resolve_workspace_root(args)
-        decision = getattr(args, "decision", None)
-        ids = list(dict.fromkeys(getattr(args, "insight_ids", None) or []))
-        if decision and not ids:
-            return _usage_error(args, f"--decision {decision} needs --insight ID")
-        if decision == "reject" and not (getattr(args, "reason", None) or "").strip():
-            return _usage_error(args, "--decision reject needs --reason")
-        rev = review_insights(root)
+        from aegis_core.insights.review import bounded_review_ids, review_identity_advice, review_refusal_message
+
+        try:
+            root = _resolve_workspace_root(args)
+            decision = getattr(args, "decision", None)
+            ids = bounded_review_ids(getattr(args, "insight_ids", None) or []) if decision else []
+            if decision and not ids:
+                return _usage_error(args, f"--decision {decision} needs --insight ID")
+            if decision == "reject" and not (getattr(args, "reason", None) or "").strip():
+                return _usage_error(args, "--decision reject needs --reason")
+            rev = review_insights(root)
+        except Exception as exc:
+            return _emit_error(args, review_refusal_message(exc))
         if decision:
             if decision == "confirm":
-                one, many = "an unconfirmed suggestion", "unconfirmed suggestions"
-                valid = [str(s.get("id")) for s in rev["suggestions"]]
+                subject, label = "an unconfirmed suggestion", "unconfirmed suggestions"
+                groups = (rev["suggestions"],)
             else:
-                one, many = "a counted insight", "counted insights"
-                valid = [e["id"] for e in rev["insights"] + rev["suppressed"]]
-            unknown = [i for i in ids if i not in valid]
-            if unknown:
-                return _emit_error(args, f"not {one}: {sanitize_display(', '.join(unknown))}; "
-                                         f"{many}: {sanitize_display(', '.join(valid), 400) or 'none'}")
+                subject, label = "a counted insight", "counted insights"
+                groups = (rev["insights"], rev["suppressed"])
+            if set(ids).difference(str(row.get("id")) for group in groups for row in group):
+                return _emit_error(args, review_identity_advice(f"not {subject}", label=label, groups=groups))
             try:
-                proposal_path = None
-                # A propose row hides its insights, so it is written only once the proposal exists.
+                # The decision validates before publication and hides insights after publication.
+                proposal_id, summary = None, None
+
                 if decision == "propose":
-                    prop_id = getattr(args, "proposal_id", None) or _default_proposal_id(ids)
+                    proposal_id = getattr(args, "proposal_id", None) or _default_proposal_id(ids)
                     summary = getattr(args, "summary", None)
-                    proposal_path = str(write_proposal(
-                        root, proposal_id=prop_id, insight_ids=ids, summary_bullets=[summary] if summary else [],
-                        kind=getattr(args, "kind", None),
-                    ))
                 dec_row = record_decision(
                     root, decision=decision, insight_ids=ids, kind=getattr(args, "kind", None),
                     reason=getattr(args, "reason", None), rule_id=getattr(args, "rule_id", None),
+                    proposal_id=proposal_id, summary_bullets=[summary] if summary else [],
                 )
-                if proposal_path is not None:
-                    dec_row["proposal_path"] = proposal_path
             except Exception as exc:
-                return _emit_error(args, str(exc))
+                return _emit_error(args, review_refusal_message(exc))
             print(json.dumps(dec_row, indent=2) if use_json else f"Recorded decision '{decision}' for {', '.join(ids)}")
             return 0
 
@@ -960,7 +959,8 @@ def _run_insight(args: argparse.Namespace) -> int:
             try:
                 rev["recurrence"] = measure_recurrence(root, rule_id)
             except Exception as exc:
-                return _emit_error(args, str(exc))
+                message = review_identity_advice("unknown rule") if type(exc) is ValueError else review_refusal_message(exc)
+                return _emit_error(args, message)
         if use_json:
             print(json.dumps(rev, indent=2))
         else:
