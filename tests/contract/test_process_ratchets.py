@@ -318,15 +318,65 @@ def checked_prefix_function(modules, key, pins):
     return nodes[0]
 
 
-def test_process_census_matches_reviewed_sites(checkout_census):
-    selector_errors, sites, holder_spawns = checkout_census
-    assert selector_errors == []
-    record = json.loads(RECORD.read_text())
-    assert census_errors(sites, record) == []
-    assert sum(v["count"] for k, v in record.items() if k.startswith("typeerror:")) <= 18
-    assert sum(v["count"] for k, v in record.items() if k.startswith("envelope:")) <= 2
-    assert all(v["reason"].strip() for v in record.values())
-    assert sites["process:aegis_core/gitops_holder.py:main:subprocess.Popen"] == [holder_spawns[0].lineno]
+CHECKOUT_CENSUS_CHUNKS = ("selectors", "process")
+
+
+def checkout_reviewed_sites(record):
+    return {"selectors": tuple(row[:2] for row in SELECTOR_SITE_TABLE), "process": tuple(record)}
+
+
+def checkout_census_partition_errors(reviewed, chunks):
+    expected = set().union(*reviewed.values())
+    counts = Counter(site for chunk in chunks for site in chunk)
+    duplicates = (site for site, count in counts.items() if count > 1)
+    return ([f"duplicate census site {site!r}" for site in sorted(duplicates, key=repr)]
+            + [f"missing census site {site!r}" for site in sorted(expected - counts.keys(), key=repr)]
+            + [f"unexpected census site {site!r}" for site in sorted(counts.keys() - expected, key=repr)])
+
+
+@pytest.mark.parametrize("chunk", CHECKOUT_CENSUS_CHUNKS)
+def test_process_census_matches_reviewed_sites(checkout_census, chunk):
+    modules, resolver = checkout_census
+    record = json.loads(RECORD.read_text(encoding="utf-8"))
+    reviewed = checkout_reviewed_sites(record)
+    if chunk == "selectors":
+        selectors, escapes = checkout_selector_sites(modules, resolver)
+        sites = selectors.keys() | escapes.keys()
+    else:
+        sites = resolved_process_sites(modules, resolver, SELECTOR_SITE_TABLE,
+                                       checked_literal_exceptions(LITERAL_PROGRAM_EXCEPTIONS))
+        assert census_errors(sites, record) == []
+        assert sum(v["count"] for k, v in record.items() if k.startswith("typeerror:")) <= 18
+        assert sum(v["count"] for k, v in record.items() if k.startswith("envelope:")) <= 2
+        assert all(v["reason"].strip() for v in record.values())
+        holder_spawns = holder_spawn_calls(modules["aegis_core/gitops_holder.py"])
+        assert len(holder_spawns) == 1
+        assert sites["process:aegis_core/gitops_holder.py:main:subprocess.Popen"] == [holder_spawns[0].lineno]
+    # Each worker substitutes its observations for exactly one reviewed chunk.
+    # The complete selection covers the union without coordinating worker state.
+    observed = {**reviewed, chunk: sites}
+    assert checkout_census_partition_errors(reviewed, (observed[name] for name in CHECKOUT_CENSUS_CHUNKS)) == []
+
+
+@pytest.mark.parametrize("chunk", CHECKOUT_CENSUS_CHUNKS)
+@pytest.mark.parametrize("change", ("unchanged", "duplicate", "missing", "unexpected"))
+def test_process_census_matches_reviewed_sites_partition_controls(chunk, change):
+    reviewed = checkout_reviewed_sites(json.loads(RECORD.read_text(encoding="utf-8")))
+    chunks = {name: list(reviewed[name]) for name in CHECKOUT_CENSUS_CHUNKS}
+    site = chunks[chunk][0]
+    expected = []
+    if change == "duplicate":
+        other = next(name for name in CHECKOUT_CENSUS_CHUNKS if name != chunk)
+        chunks[other].append(site)
+        expected = [f"duplicate census site {site!r}"]
+    elif change == "missing":
+        chunks[chunk].remove(site)
+        expected = [f"missing census site {site!r}"]
+    elif change == "unexpected":
+        extra = ("aegis_core/unreviewed.py", "<module>") if chunk == "selectors" else "process:unreviewed"
+        chunks[chunk].append(extra)
+        expected = [f"unexpected census site {extra!r}"]
+    assert checkout_census_partition_errors(reviewed, chunks.values()) == expected
 
 
 def test_census_detects_aliases_duplicate_calls_and_relocation(tmp_path):
@@ -1405,9 +1455,9 @@ def selector_site_errors(current, table):
     return errors
 
 
-def selector_gate_errors(modules, table, *, non_escape_sites=None, imports=None):
+def selector_gate_errors(modules, table, *, non_escape_sites=None, imports=None, escape_sites=None):
     """Review every selector and API escape, including the escape row kind."""
-    escapes = selector_escape_sites(modules, imports=imports)
+    escapes = selector_escape_sites(modules, imports=imports) if escape_sites is None else escape_sites
     current = (selector_sites(modules, include_escapes=False, table=table) if non_escape_sites is None else
                {key: lines.copy() for key, lines in non_escape_sites.items()})
     for key, lines in escapes.items():
@@ -4550,12 +4600,20 @@ def process_sites(root, *, option_pins=None, selector_table=None, literal_except
         resolver = CommandResolver(modules, option_pins={})
     current = (selector_sites(modules, include_escapes=False, table=selector_table, resolver=resolver)
                if non_escape_sites is None else non_escape_sites)
+    errors = process_selector_errors(current, selector_table)
+    if errors:
+        raise ValueError(errors[0])
+    return resolved_process_sites(modules, resolver, selector_table, literal_exceptions, option_pins=option_pins)
+
+
+def process_selector_errors(current, selector_table):
     # Escape review belongs to the selector gate; keep the process/reference
     # inventory independent, including the pinned default-expression fixture.
     applicable = tuple(row for row in selector_table if row[2] != "escape" or row[:2] in current)
-    errors = selector_site_errors(current, applicable)
-    if errors:
-        raise ValueError(errors[0])
+    return selector_site_errors(current, applicable)
+
+
+def resolved_process_sites(modules, resolver, selector_table, literal_exceptions, *, option_pins=None):
     resolver.set_option_pins(option_pins, modules)
     found = module_process_sites(modules, imports=resolver.imports)
     literals, constructors, used_reviews = [], set(), set()
@@ -12248,15 +12306,18 @@ def test_census_formal_1531_imported_quoted_tail(tmp_path, route, opaque, launch
 @pytest.fixture(scope="session")
 def checkout_census():
     modules = dict(module_trees(REPO))
-    resolver = CommandResolver(modules, option_pins={})
+    return modules, CommandResolver(modules, option_pins={})
+
+
+def checkout_selector_sites(modules, resolver):
+    # The process chunk uses the checked source pins. Selectors always run
+    # without those exemptions, including when scheduled second on a worker.
+    resolver.set_option_pins({}, modules)
     selectors = selector_sites(modules, include_escapes=False, table=SELECTOR_SITE_TABLE, resolver=resolver)
-    errors = selector_gate_errors(modules, SELECTOR_SITE_TABLE, non_escape_sites=selectors, imports=resolver.imports)
-    if errors:
-        return errors, None, ()
-    sites = process_sites(REPO, modules=modules, non_escape_sites=selectors, resolver=resolver)
-    spawns = holder_spawn_calls(modules["aegis_core/gitops_holder.py"])
-    assert len(spawns) == 1
-    return errors, sites, spawns
+    escapes = selector_escape_sites(modules, imports=resolver.imports)
+    assert selector_gate_errors(modules, SELECTOR_SITE_TABLE, non_escape_sites=selectors, escape_sites=escapes) == []
+    assert process_selector_errors(selectors, SELECTOR_SITE_TABLE) == []
+    return selectors, escapes
 
 
 def holder_spawn_calls(tree):
