@@ -59,6 +59,7 @@ MAX_PAGE_POSTS = 50
 RATE_LIMIT_ACTIONS = 30
 RATE_WINDOW_SECONDS = 60
 LOCK_WAIT_SECONDS = 5.0
+LOCK_POLL_SECONDS = 0.01
 DIGEST_RECENT_POSTS = 50
 DIGEST_LINE_CHARS = 160
 KINDS = ("note", "blocker")
@@ -344,11 +345,27 @@ class Board:
         while True:
             try:
                 fd = os.open(lock, flags if parent is None else flags | os.O_NOFOLLOW, 0o600, **options)
+            except FileExistsError:
+                pass
+            else:
                 break
-            except FileExistsError as exc:
-                if not wait or time.monotonic() >= deadline:
-                    raise ValueError("board is busy; inspect an abandoned lock before retrying") from exc
-                time.sleep(0.01)
+
+            try:
+                if parent is None and cursor_descriptors_supported():
+                    with self._cursor_directories(root_only=True) as (root, _, _):
+                        _cursor_info(root, lock.name)
+                else:
+                    _cursor_info(parent, lock)
+            except OSError:
+                raise ValueError("board lock storage is unavailable") from None
+            # A release during the probe does not undo the collision at open.
+            remaining = deadline - time.monotonic() if wait else 0
+            if remaining <= 0:
+                # Use the shared tool signal without loading routing on an uncontended call.
+                from hierarchy_router import BusyError
+
+                raise BusyError("board is busy; inspect an abandoned lock before retrying") from None
+            time.sleep(min(LOCK_POLL_SECONDS, remaining))
         try:
             try:
                 with os.fdopen(fd, "wb", closefd=False) as stream:
@@ -527,7 +544,7 @@ class Board:
         return candidates == 1
 
     @contextmanager
-    def _cursor_directories(self):
+    def _cursor_directories(self, *, root_only=False):
         require(cursor_descriptors_supported(), "unsupported board cursor platform")
         require(len(self.path.parts) <= 128, "board path has too many components")
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -539,6 +556,9 @@ class Board:
                     root = os.open(part, flags, dir_fd=root)
                     stack.callback(os.close, root)
                 _private_cursor_directory(root)
+                if root_only:
+                    yield root, None, None
+                    return
                 children = []
                 for name in ("positions", "events", "content"):
                     fd = os.open(name, flags, dir_fd=root)

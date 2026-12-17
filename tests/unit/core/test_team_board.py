@@ -178,6 +178,335 @@ def test_busy_is_typed_then_retry_succeeds(tmp_path):
         assert board.publish("a/lane/one", post())["replayed"] is False
 
 
+@pytest.mark.parametrize("first", ["installed", "legacy"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
+def test_board_contention_parity(tmp_path, monkeypatch, first, malformed):
+    from hierarchy_router import BusyError as ToolBusyError, lock_contention
+
+    root = make_store(tmp_path, "busy-board")
+    event = root / "events" / "00000003.json"
+    original = event.read_bytes()
+    if malformed:
+        record = json.loads(original)
+        event.write_bytes(core.encoded({**record, "digest": "0" * 64}) + b"\n")
+    before = snapshot(root)
+    entered, release = Event(), Event()
+
+    @contextmanager
+    def held_writer():
+        entered.set()
+        assert release.wait(5)
+        yield
+
+    def integrity_refusal(action, installed):
+        message = "mailbox refused: invalid_record" if installed else "board event changed: 00000003.json"
+        with pytest.raises(ValueError) as caught:
+            action()
+        assert str(caught.value) == message
+        assert not lock_contention(caught.value)
+
+    monkeypatch.setattr(legacy, "now_utc", lambda: NOW)
+    monkeypatch.setattr(legacy, "timestamp", lambda: "2026-11-16T12:00:00.000000Z")
+    with core.Board(root, **OPTIONS) as installed, ThreadPoolExecutor(max_workers=1) as pool:
+        old = legacy.Board(root)
+        winner, contender = (installed, old) if first == "installed" else (old, installed)
+        winner.writer_guard = held_writer
+        timer = WaitClock()
+        timer.after_sleep = lambda: setattr(timer, "elapsed", 5.0)
+        timer.inject(installed)
+        monkeypatch.setattr(legacy, "time", timer)
+        future = pool.submit(winner.publish, "a/lane/one", post("first"))
+
+        def publish_after_wait():
+            return contender.publish("a/lane/one", post("second"))
+
+        def release_writer():
+            release.set()
+            if malformed:
+                integrity_refusal(lambda: future.result(timeout=5), winner is installed)
+            else:
+                sent = future.result(timeout=5)
+                assert (sent["seq"], sent["replayed"]) == (4, False)
+
+        try:
+            assert entered.wait(5)
+            held = snapshot(root)
+            assert held == {**before, ".write.lock": held[".write.lock"]}
+            busy_type = BusyError if contender is installed else ToolBusyError
+            with pytest.raises(busy_type) as caught:
+                publish_after_wait()
+            assert lock_contention(caught.value)
+            message = ("mailbox refused: busy" if contender is installed else
+                       "board is busy; inspect an abandoned lock before retrying")
+            assert str(caught.value) == message
+            assert timer.elapsed == 5.0
+            assert snapshot(root) == held
+
+            timer.elapsed = 0.0
+            timer.after_sleep = release_writer
+            if malformed:
+                integrity_refusal(publish_after_wait, contender is installed)
+                assert snapshot(root) == before
+                event.write_bytes(original)
+                assert publish_after_wait()["seq"] == 4
+            else:
+                sent = publish_after_wait()
+                assert (sent["seq"], sent["replayed"]) == (5, False)
+            assert 0 < timer.elapsed < 5.0
+        finally:
+            release.set()
+
+        count = 1 if malformed else 2
+        assert installed.verify() == old.verify() == {"ok": True, "events": 3 + count, "posts": count}
+        after = snapshot(root)
+        assert installed.publish("a/lane/one", post("second"))["replayed"] is True
+        assert old.publish("a/lane/one", post("second"))["replayed"] is True
+        assert snapshot(root) == after
+
+
+@pytest.mark.parametrize("operation", ["legacy-publish", "legacy-cursor", "installed-publish"])
+@pytest.mark.parametrize("shape", ["directory", "fifo", "hardlink", "symlink"])
+def test_unsafe_board_lock_refuses_without_waiting(tmp_path, monkeypatch, operation, shape):
+    root = make_store(tmp_path)
+    from hierarchy_router import lock_contention
+
+    lock = root / ".write.lock"
+    target = tmp_path / "lock-target"
+    target.write_bytes(b"other record")
+    if shape == "directory":
+        lock.mkdir()
+    elif shape == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFO support required")
+        os.mkfifo(lock)
+    elif shape == "hardlink":
+        os.link(target, lock)
+    else:
+        symlink_or_skip(target, lock)
+
+    before = snapshot(root)
+    entry = lock.lstat()
+    timer = WaitClock()
+    timer.after_sleep = lambda: setattr(timer, "elapsed", 5.0)
+    monkeypatch.setattr(legacy, "time", timer)
+    endpoint = "a/lane/one"
+    if operation == "installed-publish":
+        with core.Board(root, **OPTIONS) as board, refused("unsafe_path") as caught:
+            timer.inject(board)
+            board.publish(endpoint, post())
+        assert caught.value.reason == "unsafe_path"
+    else:
+        board = legacy.Board(root)
+        with pytest.raises(ValueError) as caught:
+            if operation == "legacy-publish":
+                board.publish(endpoint, post())
+            else:
+                board.position(endpoint, "alpha")
+
+    assert not lock_contention(caught.value)
+    if operation != "installed-publish":
+        assert type(caught.value) is ValueError
+        message = ("symlink paths are not supported: " + str(lock)
+                   if shape == "symlink" and operation == "legacy-publish" else "unsafe board record")
+        assert str(caught.value) == message
+    assert timer.elapsed == 0
+    assert snapshot(root) == before
+    after = lock.lstat()
+    assert (after.st_dev, after.st_ino, after.st_mode, after.st_nlink) == (
+        entry.st_dev, entry.st_ino, entry.st_mode, entry.st_nlink)
+    assert target.read_bytes() == b"other record"
+
+
+def _same_lock_path(name, lock):
+    try:
+        spelled = os.fspath(name)
+    except TypeError:
+        return False
+    return os.path.normcase(spelled) == os.path.normcase(os.fspath(lock))
+
+
+def _lock_probe_kind(name, lock, kwargs):
+    """Anchored probes use the basename and a directory descriptor.
+
+    Legacy publish falls back to the absolute lock path, passing dir_fd=None,
+    when cursor descriptors are unavailable.
+    """
+    parent = kwargs.get("dir_fd")
+    if name == lock.name and parent is not None:
+        return "anchored"
+    if parent is None and _same_lock_path(name, lock):
+        return "absolute"
+    return None
+
+
+def _os_with_probe(open_fn, stat_fn, *, cursor_descriptors=True):
+    # Cursor support requires rename(dir_fd). Installed storage does not.
+    if cursor_descriptors:
+        return SimpleNamespace(**{**vars(os), "open": open_fn, "stat": stat_fn})
+    narrowed = {function for function in os.supports_dir_fd
+                if getattr(function, "__name__", "") != "rename"}
+    return SimpleNamespace(**{**vars(os), "open": open_fn, "stat": stat_fn, "supports_dir_fd": narrowed})
+
+
+def _vanish_during_probe(lock, timer, budget, collisions, probes, kinds):
+    def observe_open(name, flags, *args, **kwargs):
+        try:
+            return os.open(name, flags, *args, **kwargs)
+        except FileExistsError:
+            if flags & os.O_EXCL and (name == lock.name or _same_lock_path(name, lock)):
+                collisions.append(name)
+            raise
+
+    def inspect(name, *args, **kwargs):
+        kind = _lock_probe_kind(name, lock, kwargs)
+        if kind is not None and collisions and not probes:
+            assert len(collisions) == 1
+            assert kwargs["follow_symlinks"] is False
+            probes.append(lock.name)
+            kinds.append(kind)
+            if kind == "anchored":
+                os.unlink(name, dir_fd=kwargs["dir_fd"])
+            else:
+                os.unlink(lock)
+            if budget == "deadline":
+                timer.elapsed = core.LOCK_WAIT_SECONDS
+        return os.stat(name, *args, **kwargs)
+
+    return observe_open, inspect
+
+
+@pytest.mark.parametrize("surface,budget", [
+    ("legacy-publish", "remaining"), ("legacy-publish", "deadline"),
+    ("legacy-publish-absolute", "remaining"), ("legacy-publish-absolute", "deadline"),
+    ("legacy-position", "remaining"), ("legacy-position", "deadline"),
+    ("legacy-advance", "no-wait"),
+    ("installed-publish", "remaining"), ("installed-publish", "deadline"),
+])
+def test_board_lock_release_during_probe(tmp_path, monkeypatch, surface, budget):
+    root = make_store(tmp_path)
+    forced_absolute = surface == "legacy-publish-absolute"
+    active = "legacy-publish" if forced_absolute else surface
+    cursor_supported = legacy.cursor_descriptors_supported()
+    if active in {"legacy-position", "legacy-advance"} and not cursor_supported:
+        pytest.skip("descriptor-relative legacy cursor required")
+    from hierarchy_router import BusyError as ToolBusyError, lock_contention
+
+    endpoint, channel = "a/lane/one", "alpha"
+    lock = root / ".write.lock"
+    with core.Board(root, **OPTIONS) as board:
+        board.publish(endpoint, post())
+    before = snapshot(root)
+    lock.touch()
+    collisions, probes, kinds, polls = [], [], [], []
+    timer = WaitClock(lambda: polls.append(timer.elapsed))
+    observe_open, inspect = _vanish_during_probe(lock, timer, budget, collisions, probes, kinds)
+    boundary = _os_with_probe(observe_open, inspect, cursor_descriptors=not forced_absolute)
+    installed = active == "installed-publish"
+    # Patch the module binding the product calls. A computed target is not classifiable.
+    if installed:
+        monkeypatch.setattr(storage, "os", boundary)
+    else:
+        monkeypatch.setattr(legacy, "os", boundary)
+    if forced_absolute:
+        assert storage.descriptor_supported()
+        assert not legacy.cursor_descriptors_supported()
+    monkeypatch.setattr(legacy, "time", timer)
+    with core.Board(root, **OPTIONS) as board:
+        timer.inject(board)
+        old = legacy.Board(root)
+
+        def call():
+            if active == "legacy-position":
+                return old.position(endpoint, channel)
+            if active == "legacy-advance":
+                return old.move_position(endpoint, channel, 0)
+            return (board if installed else old).publish(endpoint, post())
+
+        if budget == "remaining":
+            result = call()
+            if active == "legacy-position":
+                assert result == 0
+            else:
+                assert result["replayed"] is True
+            assert polls == [core.LOCK_POLL_SECONDS]
+        else:
+            with pytest.raises(BusyError if installed else ToolBusyError) as caught:
+                call()
+            assert lock_contention(caught.value)
+            assert not polls
+
+    expect_kind = "absolute" if forced_absolute or (active == "legacy-publish" and not cursor_supported) else "anchored"
+    assert probes == [lock.name]
+    assert kinds == [expect_kind]
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("operation,budget", [
+    ("position", "remaining"), ("position", "deadline"),
+    ("move_position", "remaining"), ("move_position", "deadline"),
+])
+def test_installed_cursor_vanished_lock_parity(tmp_path, monkeypatch, operation, budget):
+    """Installed cursor acquisition retries a vanished lock and stays typed at the deadline."""
+    root = make_store(tmp_path)
+    from hierarchy_router import lock_contention
+
+    endpoint, channel = "a/lane/one", "alpha"
+    lock = root / ".write.lock"
+    with core.Board(root, **OPTIONS) as board:
+        board.publish(endpoint, post())
+    before = snapshot(root)
+    lock.touch()
+    collisions, probes, kinds, polls = [], [], [], []
+    timer = WaitClock(lambda: polls.append(timer.elapsed))
+    observe_open, inspect = _vanish_during_probe(lock, timer, budget, collisions, probes, kinds)
+    # Patch the module binding the product calls. A computed target is not classifiable.
+    monkeypatch.setattr(storage, "os", _os_with_probe(observe_open, inspect))
+    with core.Board(root, **OPTIONS) as board:
+        timer.inject(board)
+
+        def call():
+            if operation == "position":
+                return board.position(endpoint, channel)
+            return board.move_position(endpoint, channel, 0)
+
+        if budget == "remaining":
+            result = call()
+            assert result == (0 if operation == "position" else None)
+            assert polls == [core.LOCK_POLL_SECONDS]
+        else:
+            with pytest.raises(BusyError) as caught:
+                call()
+            assert lock_contention(caught.value)
+            assert not polls
+
+    assert probes == [lock.name]
+    assert kinds == ["anchored"]
+    assert snapshot(root) == before
+
+
+def test_legacy_cursor_lock_probe_refusal(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    if not legacy.cursor_descriptors_supported():
+        pytest.skip("descriptor-relative legacy cursor required")
+    from hierarchy_router import lock_contention
+
+    lock = root / ".write.lock"
+    before = snapshot(root)
+    lock.touch()
+
+    def inspect(name, *args, **kwargs):
+        if name == lock.name and kwargs.get("dir_fd") is not None:
+            raise PermissionError(errno.EACCES, "private lock detail")
+        return os.stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(legacy, "os", SimpleNamespace(**{**vars(os), "stat": inspect}))
+    board = legacy.Board(root)
+    with pytest.raises(ValueError, match="^board lock storage is unavailable$") as caught:
+        board.move_position("a/lane/one", "alpha", 0)
+    assert not lock_contention(caught.value)
+    assert snapshot(root) == {**before, lock.name: b""}
+
+
 def test_release_during_final_poll_is_acquired(tmp_path):
     """A holder that releases as the last poll lands on the deadline is still inside the budget."""
     root = make_store(tmp_path)
