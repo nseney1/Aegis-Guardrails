@@ -4141,3 +4141,294 @@ def test_concurrent_predicate_refusals_leave_one_claim(make_store):
     retry = queue.claim(make_store, "ONE", expect=stored["revision"], lane="alpha",
                         capabilities=["core"], branch="lane/alpha", now=112)
     assert not retry["refused"] and retry["item"]["branch"] == "lane/alpha"
+
+
+def release_checkout(root):
+    profile = root / ".aegis" / "team" / "profile.json"
+    profile.parent.mkdir()
+    profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"target_branch": "delivery"}},
+                                   "run_config": {"limits": {"writers_max": 2}}}), encoding="utf-8")
+    owned_git(root, "symbolic-ref", "HEAD", "refs/heads/delivery")
+    (root / "tests").mkdir()
+    (root / "src").mkdir()
+    owned_commit(root, "tests/test_release.py", b"def test_release():\n    pass\n")
+    owned_commit(root, "src/ready.py", b"# existing\n")
+
+
+def release_item(identifier="READY", *, paths=None, new_paths=(), selectors=None, **fields):
+    writes = ["src/ready.py"] if paths is None else paths
+    requested = ["tests/test_release.py::test_release"] if selectors is None else selectors
+    return item(identifier, **{"brief_paths": writes, "hold_until": [{"kind": "release", "paths": writes,
+                        "new_paths": list(new_paths), "selectors": requested}], **fields})
+
+
+def test_claim_evaluates_release_against_configured_target(make_store):
+    root = make_store
+    release_checkout(root)
+    owned_git(root, "checkout", "-qb", "scratch")
+    owned_commit(root, "src/later.py", b"# only on scratch\n")
+    value = release_item(paths=["src/later.py", "src/new.py"], new_paths=["src/new.py"])
+    queued = queue.add(root, value, now=100)
+    assert queued["refused"] is False, queued
+    revision = queued["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    refused = claim(root, revision, "READY")
+    assert refused["reason"] == "blocked"
+    assert [block["reason"] for block in refused["blockers"]] == ["release_paths_missing"]
+    assert refused["blockers"][0]["paths"] == ["src/later.py"]
+    assert refused["blockers"][0]["next_action"] and state.read_bytes() == before
+    automatic = queue.claim_next(root, lane="alpha", capabilities=["core"], now=101)
+    assert automatic["reason"] == "no_matching_item"
+    assert automatic["blockers"] == [{**refused["blockers"][0], "candidate_id": "READY"}]
+    assert state.read_bytes() == before
+    owned_git(root, "branch", "-f", "delivery", "scratch")
+    result = claim(root, revision, "READY")
+    assert result["refused"] is False and result["item"]["state"] == "claimed"
+    assert result["item"]["revision"] != revision and state.read_bytes() != before
+    renewed = queue.claim_next(root, lane="beta", capabilities=["core"], now=111)
+    assert renewed["refused"] is False and renewed["item"]["lane"] == "beta"
+    assert renewed["item"]["revision"] != result["item"]["revision"]
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("no-target", "release_target_unavailable"), ("no-brief", "release_brief_missing"),
+    ("mismatch", "release_brief_mismatch"), ("no-selectors", "release_selectors_missing"),
+    ("missing-selector", "release_selectors_unavailable"), ("already-exists", "release_new_paths_occupied"),
+    ("file-parent", "release_new_paths_occupied"), ("after", "after"),
+])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_release_claim_refusals_leave_queue_bytes(make_store, mode, reason, automatic):
+    root = make_store
+    release_checkout(root)
+    value = release_item()
+    condition = value["hold_until"][0]
+    if mode == "no-target":
+        owned_git(root, "branch", "-m", "renamed")
+    elif mode == "no-brief":
+        del value["brief_paths"]
+    elif mode == "mismatch":
+        value["brief_paths"] = ["src/extra.py"]
+    elif mode == "no-selectors":
+        condition["selectors"] = []
+    elif mode == "missing-selector":
+        condition["selectors"] = ["tests/test_absent.py"]
+    elif mode == "already-exists":
+        condition["new_paths"] = ["src/ready.py"]
+    elif mode == "file-parent":
+        value = release_item(paths=["src/ready.py/child.py"], new_paths=["src/ready.py/child.py"])
+    else:
+        value["after"] = ["DEPENDENCY"]
+    added = queue.add(root, value, now=100)
+    assert added["refused"] is False, added
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    if automatic:
+        result = queue.claim_next(root, lane="alpha", capabilities=["core"], now=101)
+    else:
+        result = claim(root, added["item"]["revision"], "READY")
+    assert result["reason"] == ("no_matching_item" if automatic else "blocked")
+    assert [block["reason"] for block in result["blockers"]] == [reason]
+    assert result["blockers"][0]["next_action"] and state.read_bytes() == before
+
+
+def test_claim_next_skips_refused_candidates_under_competing_writers(make_store):
+    root = make_store
+    release_checkout(root)
+    candidates = [release_item("A-MISSING", paths=["src/absent.py"]), release_item("B-FIRST"),
+                  release_item("C-SECOND")]
+    for value in candidates:
+        assert queue.add(root, value, now=100)["refused"] is False
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = json.loads(state.read_bytes())
+    start = threading.Barrier(2, timeout=5)
+
+    def select(lane):
+        start.wait()
+        return queue.claim_next(root, lane=lane, capabilities=["core"], now=101)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = [executor.submit(select, lane) for lane in ("alpha", "beta")]
+        outcomes = [pending.result(timeout=15) for pending in outcomes]
+    claimed = next(outcome for outcome in outcomes if not outcome["refused"])
+    refused = next(outcome for outcome in outcomes if outcome["refused"])
+    assert claimed["item"]["id"] == "B-FIRST"
+    assert refused["reason"] == "no_matching_item"
+    assert {block["reason"] for block in refused["blockers"]} == {"release_paths_missing", "scope_overlap"}
+    after = json.loads(state.read_bytes())
+    assert after["items"]["A-MISSING"] == before["items"]["A-MISSING"]
+    assert after["items"]["C-SECOND"] == before["items"]["C-SECOND"]
+    assert after["items"]["B-FIRST"]["state"] == "claimed"
+
+
+def test_release_claim_rejects_multiline_and_repeated_hold(make_store):
+    root = make_store
+    malformed = release_item(selectors=["tests/test_release.py\nprivate-input"])
+    doubled = release_item()
+    doubled["hold_until"] *= 2
+    for value in (malformed, doubled):
+        result = queue.add(root, value, now=100)
+        assert result["reason"] == "invalid_item" and result["next_action"]
+        assert "private-input" not in json.dumps(result)
+    assert not (root / ".aegis" / "state" / "team-queue.json").exists()
+
+
+@pytest.mark.parametrize("holder", ["alpha", "beta"])
+def test_release_claim_retries_after_covering_repository_lease(make_store, holder):
+    root = make_store
+    release_checkout(root)
+    queued = queue.add(root, release_item(), now=100)
+    assert queued["refused"] is False, queued
+    revision = queued["item"]["revision"]
+    lease = team.claim(root, holder, ["src/**"], owner="peer", now=100, ttl_s=10)
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    refused = claim(root, revision, "READY")
+    assert refused["reason"] == "lease_overlap_wait" and refused["wait_until"] == 110
+    assert refused["blockers"][0]["lane"] == holder and refused["blockers"][0]["next_action"]
+    assert state.read_bytes() == before
+    team.release(root, holder, lease.oid, caller="peer")
+    assert claim(root, revision, "READY", now=102)["refused"] is False
+
+
+def test_release_target_drift_restores_exact_queue_bytes(make_store):
+    root = make_store
+    release_checkout(root)
+    owned_git(root, "checkout", "-qb", "scratch")
+    owned_git(root, "rm", "--", "src/ready.py")
+    owned_git(root, "commit", "-qm", "drop approved path")
+    queued = queue.add(root, release_item(), now=100)
+    assert queued["refused"] is False, queued
+    revision = queued["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    write = queue.atomic_write_bytes
+    moved = []
+
+    def move_target_after_write(target, raw, **kwargs):
+        write(target, raw, **kwargs)
+        if target == state and not moved:
+            owned_git(root, "branch", "-f", "delivery", "scratch")
+            moved.append(True)
+
+    with queue_patch.object(queue, "atomic_write_bytes", move_target_after_write):
+        refused = claim(root, revision, "READY")
+    assert moved and refused["reason"] == "claim_inputs_changed"
+    assert refused["next_action"] == "The landing target changed. Recheck the release evidence and retry."
+    assert state.read_bytes() == before
+    assert claim(root, revision, "READY")["blockers"][0]["reason"] == "release_paths_missing"
+
+
+def test_release_claim_refuses_link_selectors_and_link_parents(make_store):
+    root = make_store
+    release_checkout(root)
+    symlink_or_skip(root / "tests", root / "src" / "linked", target_is_directory=True)
+    symlink_or_skip(root / "tests" / "test_release.py", root / "tests" / "test_link.py")
+    owned_git(root, "add", "--", "src/linked", "tests/test_link.py")
+    owned_git(root, "commit", "-qm", "record links")
+    value = release_item(paths=["src/linked/new.py"], new_paths=["src/linked/new.py"],
+                         selectors=["tests/test_link.py"])
+    added = queue.add(root, value, now=100)
+    assert added["refused"] is False, added
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    refused = claim(root, added["item"]["revision"], "READY")
+    assert [block["reason"] for block in refused["blockers"]] == [
+        "release_new_paths_occupied", "release_selectors_unavailable"]
+    assert state.read_bytes() == before
+
+
+def test_claim_next_unsupported_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
+    result = queue.claim_next(tmp_path, lane="alpha", capabilities=["core"], now=101)
+    assert result["reason"] == "unsupported_platform" and result["exit_code"] == 1
+    assert result["next_action"] and not (tmp_path / ".aegis").exists()
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["claim", "claim-next"])
+@pytest.mark.parametrize("case,selector,blocker", [
+    ("missing-function", "tests/test_release.py::test_missing", "release_selector_node_unavailable"),
+    ("missing-class", "tests/test_release.py::TestMissing", "release_selector_node_unavailable"),
+    ("missing-method", "tests/test_release.py::TestRelease::test_missing", "release_selector_node_unavailable"),
+    ("parameter-case", "tests/test_release.py::test_release[case]", "release_selector_node_unavailable"),
+    ("oversized", "tests/test_release.py::test_release", "release_selector_node_unavailable"),
+    ("unparsable", "tests/test_release.py::test_release", "release_selector_node_unavailable"),
+    ("unreadable", "tests/test_release.py::test_release", "release_selector_node_unavailable"),
+    ("function", "tests/test_release.py::test_release", None),
+    ("class", "tests/test_release.py::TestRelease", None),
+    ("method", "tests/test_release.py::TestRelease::test_method", None),
+    ("file", "tests/test_release.py", None),
+    ("directory", "tests", None),
+    ("directory-node", "tests::test_release", "release_selectors_unavailable"),
+], ids=lambda value: value)
+def test_release_claim_selector_evidence(make_store, automatic, case, selector, blocker):
+    root = make_store
+    release_checkout(root)
+    source = (b"def test_release():\n    pass\n\n"
+              b"class TestRelease:\n    def test_method(self):\n        pass\n\n"
+              b"raise RuntimeError('selector source must never execute')\n")
+    if case == "oversized":
+        source += b"#" + b"x" * (1024 * 1024) + b"\n"
+    if case in ("unparsable", "file", "directory"):
+        source += b"def missing_colon()\n    pass\n"
+    owned_commit(root, "tests/test_release.py", source)
+    if case == "unreadable":
+        oid = owned_git(root, "rev-parse", "HEAD:tests/test_release.py").strip().decode("ascii")
+        (root / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    added = queue.add(root, release_item(selectors=[selector]), now=100)
+    assert added["refused"] is False, added
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+    result = (queue.claim_next(root, lane="alpha", capabilities=["core"], now=101) if automatic else
+              claim(root, added["item"]["revision"], "READY"))
+    if blocker is None:
+        assert result["refused"] is False and result["item"]["state"] == "claimed"
+        assert state.read_bytes() != before
+        return
+    assert result["refused"] is True, result
+    assert result["reason"] == ("no_matching_item" if automatic else "blocked")
+    assert [entry["reason"] for entry in result["blockers"]] == [blocker]
+    entry = result["blockers"][0]
+    assert entry["selectors"] == [selector]
+    if blocker == "release_selector_node_unavailable":
+        assert entry["next_action"] == "Correct the test node selector or use the test file selector."
+    assert state.read_bytes() == before and queue.read_assignments(root, now=102) == {}
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["claim", "claim-next"])
+def test_release_claim_node_requires_landing_tip_and_can_retry(make_store, automatic):
+    root = make_store
+    release_checkout(root)
+    owned_git(root, "checkout", "-qb", "scratch")
+    owned_commit(root, "tests/test_release.py", b"def test_on_scratch():\n    pass\n")
+    added = queue.add(root, release_item(selectors=["tests/test_release.py::test_on_scratch"]), now=100)
+    assert added["refused"] is False, added
+    state = root / ".aegis" / "state" / "team-queue.json"
+    before = state.read_bytes()
+
+    def attempt():
+        if automatic:
+            return queue.claim_next(root, lane="alpha", capabilities=["core"], now=101)
+        return claim(root, added["item"]["revision"], "READY")
+
+    refused = attempt()
+    assert refused["refused"] is True, refused
+    assert [entry["reason"] for entry in refused["blockers"]] == ["release_selector_node_unavailable"]
+    assert state.read_bytes() == before and queue.read_assignments(root, now=102) == {}
+    owned_git(root, "branch", "-f", "delivery", "scratch")
+    result = attempt()
+    assert result["refused"] is False and result["item"]["state"] == "claimed"
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["claim", "claim-next"])
+def test_release_claim_node_does_not_emit_parser_warnings(make_store, automatic, recwarn):
+    root = make_store
+    release_checkout(root)
+    source = b"def test_release():\n    pass\n" + br'pattern = "\q"' + b"\n"
+    owned_commit(root, "tests/test_release.py", source)
+    added = queue.add(root, release_item(), now=100)
+    assert added["refused"] is False, added
+    result = (queue.claim_next(root, lane="alpha", capabilities=["core"], now=101) if automatic else
+              claim(root, added["item"]["revision"], "READY"))
+    assert result["refused"] is False and result["item"]["state"] == "claimed", result
+    assert not recwarn.list

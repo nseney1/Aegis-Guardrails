@@ -261,6 +261,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_publish": 2,
     "aegis_core.team_qualify": 0,
     "aegis_core.team_queue": 2,
+    "aegis_core.team_queue_holds": 1,
     "aegis_core.team_queue_next": 0,
     "aegis_core.team_review": 0,
     "aegis_core.team_review_control": 0,
