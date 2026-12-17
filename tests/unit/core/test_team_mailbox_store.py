@@ -1,11 +1,13 @@
 """Public parent-anchored Store construction and descriptor lifetime."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import json
 import multiprocessing
 import os
+from pathlib import Path
 import stat
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest import mock
@@ -297,21 +299,52 @@ def test_parent_anchor_refuses_symlink_components(parent, component):
     assert list(saved.iterdir()) == ([] if component == "parent" else [saved / "child"])
 
 
+@contextmanager
+def _ancestor_rename_store(parent, rename):
+    # Both names stay under one owned workspace, even if replacement setup fails.
+    with TemporaryDirectory(dir=parent) as workspace:
+        ancestor = Path(workspace) / "ancestor"
+        selected = ancestor / "selected"
+        selected.mkdir(parents=True, mode=0o700)
+        (selected / "record").write_bytes(b"original")
+        with storage.Store.from_parent(selected) as store:
+            saved = ancestor.with_name("saved")
+            assert store.read(selected / "record") == b"original"
+            rename(ancestor, saved)
+            yield selected, store
+
+
 def test_parent_anchor_stays_confined_after_ancestor_rename(parent):
-    (parent / "record").write_bytes(b"original")
-    with storage.Store.from_parent(parent) as store:
-        saved = parent.parent.with_name(parent.parent.name + "-saved")
-        parent.parent.rename(saved)
-        try:
-            parent.mkdir(parents=True, mode=0o700)
-            (parent / "record").write_bytes(b"replacement")
-            assert store.read(parent / "record") == b"original"
-            assert (parent / "record").read_bytes() == b"replacement"
-        finally:
-            (parent / "record").unlink()
-            parent.rmdir()
-            parent.parent.rmdir()
-            saved.rename(parent.parent)
+    harness = parent.parent
+    harness_identity = harness.stat()
+    for phase in ("rename", "replacement", "success"):
+        failure = OSError(errno.EIO, f"injected {phase} failure")
+        workspaces = []
+
+        def rename(ancestor, saved):
+            assert ancestor.parent.parent == parent
+            assert saved.parent == ancestor.parent
+            workspaces.append(ancestor.parent)
+            if phase == "rename":
+                raise failure
+            ancestor.rename(saved)
+
+        expected = nullcontext() if phase == "success" else pytest.raises(OSError)
+        with expected as caught, _ancestor_rename_store(parent, rename) as (selected, store):
+            assert os.path.samestat(harness_identity, harness.stat())
+            assert not selected.exists()
+            if phase == "replacement":
+                assert store.read(selected / "record") == b"original"
+                raise failure
+            selected.mkdir(parents=True, mode=0o700)
+            (selected / "record").write_bytes(b"replacement")
+            assert store.read(selected / "record") == b"original"
+            assert (selected / "record").read_bytes() == b"replacement"
+
+        if caught is not None:
+            assert caught.value is failure
+        assert len(workspaces) == 1 and not workspaces[0].exists()
+        assert os.path.samestat(harness_identity, harness.stat())
 
 
 @pytest.mark.parametrize("failure", ["walk", "validation", "replaced"])
