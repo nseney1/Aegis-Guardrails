@@ -12,17 +12,20 @@ asks), a served model or effort other than the argv asked for, and a role offere
 record from tests/fixtures/hierarchy_native_multi_agent). Every other call runs hierarchy_fake_codex.py in rollout
 mode. These tests show the tool carries the run's steps together on fixtures, not that real sessions behave this way.
 """
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import venv
@@ -30,6 +33,7 @@ import venv
 import pytest
 
 from aegis_core.primitives import redact_display_secrets, sanitize_display
+from tests.helpers_process_custody import ProcessCustody, capture_team_loop
 from tests.integration.hierarchy_fake_wrapper import shell_exec
 from tests.integration.test_hierarchy_mailbox import ROOT, git
 
@@ -276,12 +280,36 @@ def command(argv, **extra):
     return {"kind": "command", "heavy": False, "sandbox": "none", "timeout_seconds": 60, "steps": [argv], **extra}
 
 
+def team_up_worker():
+    """Report up's CLI exit before waiting for the fixture to release the loop owner."""
+    return """
+import os, sys
+from pathlib import Path
+root, ready = Path(sys.argv[1]), int(sys.argv[2])
+sys.path[:0] = [str(root), str(root / "tools")]
+import hierarchy_team
+from tests.helpers_process_custody import ProcessCustody, capture_team_loop
+with ProcessCustody() as custody:
+    try:
+        with capture_team_loop(hierarchy_team, custody):
+            code = hierarchy_team.main(sys.argv[3:])
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.write(ready, bytes([code]))
+    finally:
+        os.close(ready)
+    sys.stdin.buffer.read(1)
+"""
+
+
 class Run:
     """One team run on fixtures: a committed Aegis source copy, a project clone on `develop`, a recipe template with
     the home-folder placeholder, the run folder and its config."""
 
     def __init__(self, tmp_path, monkeypatch):
         self.tmp = tmp_path
+        self.loop_custody = None
+        self.loop_workers = []
         self.monkeypatch = monkeypatch
         self.home = tmp_path / "home"
         self.home.mkdir()
@@ -380,11 +408,57 @@ class Run:
                 "CLAUDE_CONFIG_DIR": str(self.tmp / "claude-home"), **extra}
 
     def team(self, *words, expect=0, stderr="", **extra):
-        proc = subprocess.run([sys.executable, "-I", "-B", str(TEAM), "--config", str(self.config_path), *words],
-                              capture_output=True, text=True, timeout=600, env=self.env(**extra))
+        args = ["--config", str(self.config_path), *words]
+        if self.loop_custody is not None and words[:1] == ("up",) and "--no-loop" not in words:
+            proc = self.custodied_up(args, self.env(**extra))
+        else:
+            proc = subprocess.run([sys.executable, "-I", "-B", str(TEAM), *args],
+                                  capture_output=True, text=True, timeout=600, env=self.env(**extra))
         assert proc.returncode == expect, proc.stdout[-6000:] + proc.stderr[-3000:]
         assert proc.stderr == stderr, proc.stderr
-        return json.loads(proc.stdout.splitlines()[-1])
+        answer = json.loads(proc.stdout.splitlines()[-1])
+        if self.loop_custody is not None and words[:1] == ("down",) and answer.get("loop", {}).get("state") == "stopped":
+            self.close_loop_workers()
+            self.loop_custody.stop("loop")
+        return answer
+
+    def custodied_up(self, args, env):
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout, \
+                tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr:
+            ready, notify = os.pipe()
+            try:
+                try:
+                    argv = [sys.executable, "-I", "-B", "-c", team_up_worker(), str(ROOT), str(notify), *args]
+                    child = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
+                                             pass_fds=(notify,))
+                    self.loop_workers.append(child)
+                finally:
+                    os.close(notify)
+                if not select.select([ready], [], [], 600)[0]:
+                    raise subprocess.TimeoutExpired("Team fixture up", 600)
+                result = os.read(ready, 1)
+            finally:
+                os.close(ready)
+            code = result[0] if result else child.wait(timeout=5)
+            stdout.seek(0)
+            stderr.seek(0)
+            limit = 1024 * 1024
+            output, errors = stdout.read(limit + 1), stderr.read(limit + 1)
+            if len(output) > limit or len(errors) > limit:
+                raise RuntimeError("Team fixture up exceeded its output limit")
+            return subprocess.CompletedProcess(args, code, output, errors)
+
+    def close_loop_workers(self):
+        def reap(child):
+            code = child.wait(timeout=10)
+            assert code == 0, "Team loop fixture worker failed"
+
+        with ExitStack() as cleanup:
+            for child in self.loop_workers:
+                cleanup.callback(reap, child)
+            for child in self.loop_workers:
+                cleanup.callback(child.stdin.close)
+        self.loop_workers.clear()
 
     def calls(self, kind):
         return [row for row in map(json.loads, self.log.read_text().splitlines()) if row["kind"] == kind] \
@@ -439,14 +513,11 @@ class Run:
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     built = Run(tmp_path, monkeypatch)
-    yield built
-    # A loop left by a failed test would keep running against a deleted folder.
-    pid_file = built.run / "loop.pid"
-    if pid_file.exists():
+    with ProcessCustody() as built.loop_custody:
         try:
-            os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
-        except (ValueError, ProcessLookupError):
-            pass
+            yield built
+        finally:
+            built.close_loop_workers()
 
 
 def in_process(run, *words, capsys):
@@ -454,7 +525,12 @@ def in_process(run, *words, capsys):
     sys.path.insert(0, str(ROOT / "tools"))
     import hierarchy_team
     capsys.readouterr()
-    code = hierarchy_team.main(["--config", str(run.config_path), *words])
+    args = ["--config", str(run.config_path), *words]
+    if run.loop_custody is not None and words[:1] == ("up",):
+        with capture_team_loop(hierarchy_team, run.loop_custody):
+            code = hierarchy_team.main(args)
+    else:
+        code = hierarchy_team.main(args)
     out = capsys.readouterr().out
     return code, json.loads(out.splitlines()[-1])
 
