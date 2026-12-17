@@ -11,7 +11,6 @@ import copy
 from contextlib import contextmanager
 from functools import wraps
 import os
-import stat
 import sys
 import threading
 from types import SimpleNamespace
@@ -276,6 +275,7 @@ class _CapturedPathGuard:
         self._identity_error = None
         self._global_failure = None
         self._snapshot_lock = threading.RLock()
+        self.row_planned, self.host_plan_witnesses = None, {}
 
     def _latch_global(self, error):
         with self._snapshot_lock:
@@ -334,9 +334,11 @@ class _CapturedPathGuard:
         _refuse_private_paths(paths, self.roots, _guard=self)
 
     def verify(self):
+        from hierarchy_fresh_brief import _verify_host_plans
         self.current()
         if self.home != _owner_home() or self.declarations != _home_declarations():
             raise self._latch_global(CapturedPolicyError("owner-home policy changed during capture"))
+        _verify_host_plans(self)
 
 
 def route_id(sha256):
@@ -591,7 +593,8 @@ def oversized(key, raw):
     return len(route_body(key, raw).encode("utf-8")) > MAX_BODY
 
 
-def row_view(state, key, row, ledger, at):
+def row_view(state, key, row, ledger, at, failures=()):
+    from hierarchy_fresh_brief import PUBLIC_LINK_HOLD, _CapturedMailbox, _raise_global
     value = row["request"]
     team = value["team"]
     view = {"request_id": key, "request_sha256": row["raw"]["sha256"], "team": team,
@@ -601,16 +604,16 @@ def row_view(state, key, row, ledger, at):
     if stage == "routed":
         view.update(state="routed", to=row["routed"]["to"], routed=row["routed"], revoked_after_route=revoked)
         return view
+    if stage not in {"denied", "closed"} and any(detail == PUBLIC_LINK_HOLD for _, detail in failures):
+        return dict(view, state="held", reason="reference_unavailable", detail=PUBLIC_LINK_HOLD)
     initiative = ledger.initiatives.get(team)
     mailbox = None
     if initiative is not None and "mailbox_root" in initiative:
         try:
-            from hierarchy_fresh_brief import _CapturedMailbox
             mailbox = _CapturedMailbox(initiative["mailbox_root"])
             prior = prior_delivery(mailbox, team, key, row["raw"])
             mailbox.operation.verify()
         except (ValueError, OSError, UnicodeError) as exc:
-            from hierarchy_fresh_brief import _raise_global
             _raise_global(exc, guard=_operation_guard())
             prior = None
             if stage is None:
@@ -626,12 +629,10 @@ def row_view(state, key, row, ledger, at):
             reason = "request_too_large"
         if reason is None:
             try:
-                from hierarchy_fresh_brief import _CapturedMailbox
                 mailbox = mailbox if mailbox is not None else _CapturedMailbox(root)
                 reason = endpoint_reason(mailbox, team)
                 mailbox.operation.verify()
             except (ValueError, OSError, UnicodeError) as exc:
-                from hierarchy_fresh_brief import _raise_global
                 _raise_global(exc, guard=_operation_guard())
                 reason, view["detail"] = "team_mailbox_unreadable", str(exc)[:1024]
         stage = "ready" if reason is None else "held"
@@ -643,12 +644,12 @@ def row_view(state, key, row, ledger, at):
 
 @_request_context
 def report(lifecycle, store, wait, held=None):
-    from hierarchy_fresh_brief import _Operation
-    from hierarchy_small_change_dispatch import _CapturedStore
+    from hierarchy_fresh_brief import _Operation, _bind_router_plans, _router_store
     operation = lifecycle.operation if hasattr(lifecycle, "operation") else _Operation()
+    _bind_router_plans(operation.path_guard, store)
     lifecycle = operation.lifecycle(lifecycle.root)
     _policy, state = locked_load(lifecycle, wait)
-    ledger = _CapturedStore(store.path, operation).load()
+    ledger = _router_store(store, operation)
     operation.verify()
     return request_rows(state, ledger, held, getattr(lifecycle, "refusals_for", None))
 
@@ -661,8 +662,8 @@ def request_rows(state, ledger, held=None, references=None):
     for key, row in authority_rows(state):
         if "small_change" in row:
             continue
-        view = row_view(state, key, row, ledger, at)
         failures = references(key) if references is not None else []
+        view = row_view(state, key, row, ledger, at, failures)
         if failures and view["state"] not in {"delivered_unrecorded", "routed", "closed", "denied"}:
             view.update(state="held", reason="reference_unavailable", detail=failures[0][1])
         if row["request"]["team"] in mixed and view["state"] == "ready":
@@ -712,19 +713,15 @@ def blamed(source, action):
 
 @_request_context
 def status(lifecycle, store, wait, recipes=None, *, _operation=None):
-    from hierarchy_fresh_brief import _Operation
+    from hierarchy_fresh_brief import _Operation, _bind_router_plans, _router_store
     operation = _Operation() if _operation is None else _operation
+    _bind_router_plans(operation.path_guard, store)
     preflight_paths(lifecycle.root, store.path, *([recipes] if recipes is not None else []),
                     _guard=operation.path_guard)
     captured = operation.lifecycle(lifecycle.root)
     _policy, state = blamed("journal", lambda: locked_load(captured, wait))
     operation.verify()
-    from hierarchy_small_change_dispatch import _CapturedStore
-    def load_store():
-        checked = operation.path_guard.check(store.path)
-        require(checked is None or stat.S_ISDIR(checked[0].st_mode), "workspace store is not initialized")
-        return _CapturedStore(store.path, operation).load()
-    ledger = blamed("store", load_store)
+    ledger = blamed("store", lambda: _router_store(store, operation, check_directory=True))
     operation.verify()
     # Read journal custody so the caller follows a router succession.
     result = {"schema": STATUS, "execution_enabled": False, "identity": "configured", "authenticated": False,
@@ -767,10 +764,11 @@ def journal_accepts(policy, state, envelope):
 @_request_context
 def deliver(lifecycle, ledger, actor, key, wait):
     """Publish and record under mailbox-then-journal lock order."""
-    from hierarchy_fresh_brief import _CapturedLifecycle, _CommittedEvent, _Operation
+    from hierarchy_fresh_brief import PUBLIC_LINK_HOLD, _CapturedLifecycle, _CommittedEvent, _Operation, _bind_router_plans, _raise_global
     try:
         if not isinstance(lifecycle, _CapturedLifecycle):
             lifecycle = _Operation().lifecycle(lifecycle.root)
+        _bind_router_plans(lifecycle.operation.path_guard, ledger=ledger)
         preflight_paths(lifecycle.root, _guard=lifecycle.operation.path_guard)
         _policy, state = locked_load(lifecycle, wait)
         team = state["requests"][key]["request"]["team"]
@@ -789,13 +787,15 @@ def deliver(lifecycle, ledger, actor, key, wait):
                 raw = row["raw"]
                 if row["routed"] is not None:
                     return None, {"reason": "already_routed"}
+                failures = lifecycle.refusals_for(key)
+                if any(detail == PUBLIC_LINK_HOLD for _, detail in failures):
+                    return None, {"reason": "reference_unavailable", "detail": PUBLIC_LINK_HOLD}
                 expected = expected_message(team, key, raw)
                 envelope = route_envelope(policy, state, actor, key, raw, expected["to"])
                 prior = prior_delivery(mailbox, team, key, raw)
                 if prior == "conflict":
                     return None, {"reason": "route_message_conflict"}
                 if prior is None:
-                    failures = lifecycle.refusals_for(key)
                     if failures:
                         return None, {"reason": "reference_unavailable", "detail": failures[0][1]}
                     from hierarchy_small_change_dispatch import mixed_teams
@@ -824,19 +824,18 @@ def deliver(lifecycle, ledger, actor, key, wait):
 
         return patient(attempt, wait)
     except _CommittedEvent as exc:
-        from hierarchy_fresh_brief import _raise_global
         _raise_global(exc, guard=_operation_guard())
         return None, {"reason": "delivery_error", "detail": str(exc)[:1024], "partial_publication": exc.record}
     except (ValueError, OSError, UnicodeError) as exc:
-        from hierarchy_fresh_brief import _raise_global
         _raise_global(exc, guard=_operation_guard())
         return None, {"reason": "delivery_error", "detail": str(exc)[:1024]}
 
 
 @_request_context
 def route(lifecycle, store, actor, wait, only=None, *, _operation=None):
-    from hierarchy_fresh_brief import _Operation
+    from hierarchy_fresh_brief import _Operation, _bind_router_plans, _router_store
     operation = _Operation() if _operation is None else _operation
+    _bind_router_plans(operation.path_guard, store)
     lifecycle = operation.lifecycle(lifecycle.root)
     matching(actor, SLUG, "router actor")
     policy, state = locked_load(lifecycle, wait)
@@ -845,8 +844,7 @@ def route(lifecycle, store, actor, wait, only=None, *, _operation=None):
         require(only in state["requests"], "unknown request id: " + only)
         authority = state["requests"][only]["request"]["authority"]
         require(authority == only, "only an authority request is routed; %s travels inside %s" % (only, authority))
-    from hierarchy_small_change_dispatch import _CapturedStore
-    ledger = _CapturedStore(store.path, operation).load()
+    ledger = _router_store(store, operation)
     operation.verify()
     at = timestamp()
     routed, held = [], {}
@@ -857,7 +855,7 @@ def route(lifecycle, store, actor, wait, only=None, *, _operation=None):
             continue
         if only is not None and key != only:
             continue
-        view = row_view(state, key, row, ledger, at)
+        view = row_view(state, key, row, ledger, at, lifecycle.refusals_for(key))
         if row["request"]["team"] in mixed and view["state"] != "delivered_unrecorded":
             continue
         if view["state"] not in {"ready", "delivered_unrecorded"}:
