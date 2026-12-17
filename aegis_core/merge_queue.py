@@ -384,7 +384,7 @@ class MergeQueue:
             return Landing("pending", item.lane, tip, item.head, _tree(store, item.head))
         if _ancestor(store, item.head, tip):
             raise QueueRefused("already_integrated")
-        merged = team_git.plan_merge(store, tip, item.head)
+        merged = team_git.plan_queue_merge(store, tip, item.head)
         if merged.status == "conflict":
             return Landing("conflict", item.lane, tip)
         if merged.status != "clean" or not model.valid_oid(merged.tree):

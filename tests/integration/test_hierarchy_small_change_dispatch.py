@@ -100,6 +100,61 @@ def test_round13_row_target_error_retains_its_baseline_hold(tmp_path,planned):
 JOBS = ROOT / "tools/hierarchy_jobs.py"
 
 
+@pytest.mark.parametrize("entry", ["dispatch", "refresh"])
+@pytest.mark.parametrize("planned", [True, False], ids=["valid", "absent"])
+def test_project_scopes_stored_public_link_to_its_team(tmp_path, entry, planned):
+    from types import SimpleNamespace
+    from tests.conftest import symlink_or_skip
+    from tests.integration.test_hierarchy_host_plan import write_plan
+    import hierarchy_fresh_brief as fresh
+    import hierarchy_loop as loop
+
+    if not fresh._descriptor_capabilities() or fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    world = DispatchWorld(tmp_path)
+    affected_mailbox = world.team("docs")
+    linked, target = tmp_path / "linked-scope", tmp_path / "ordinary-scope"
+    linked.mkdir()
+    source = linked / "note.py"
+    source.touch()
+    affected = SmallChange(world.ledger, request("linked-row", team="docs", paths=[str(source)]))
+    affected.plan["plan"].update(projects=["docs"], path_scopes=[[str(source)]])
+    affected.register()
+    if planned:
+        for team, root in world.mailboxes.items():
+            write_plan(SimpleNamespace(base=root.parent), hierarchy=team, stand_ins={})
+    linked.rename(target)
+    symlink_or_skip(target, linked, target_is_directory=True)
+    before = world.ledger.files(), mailbox_snapshot(affected_mailbox)
+    refusal = "symlink paths are not supported: " + str(linked)
+
+    if entry == "dispatch":
+        result = world.dispatch(expect=0 if planned else 2)
+        if not planned:
+            assert result["error"] == refusal
+            assert not world.messages()
+            assert (world.ledger.files(), mailbox_snapshot(affected_mailbox)) == before
+            return
+        rows = result["small_changes"]
+        assert len(world.messages("dispatch")) == 1
+    else:
+        work = loop.Pass(SimpleNamespace(dispatcher_host_plan=world.dispatcher_plan,
+            lifecycle=world.ledger.path, store=world.workspace.store, recipes=world.recipes_path))
+        assert work.refresh_planning() is planned, work.holds
+        if not planned:
+            assert [(hold["kind"], hold["detail"]) for hold in work.holds] == [
+                ("planning_exclusions_unavailable", refusal)]
+            assert (world.ledger.files(), mailbox_snapshot(affected_mailbox)) == before
+            return
+        rows = work.small_changes
+        assert world.ledger.files() == before[0] and not world.messages()
+    by_id = {row["request_id"]: row for row in rows}
+    held = by_id[affected.value["id"]]
+    assert (held["state"], held["detail"]) == ("held", "public symlink in stored path")
+    assert by_id[world.change.value["id"]]["state"] == ("writer_sent" if entry == "dispatch" else "writer_ready")
+    assert mailbox_snapshot(affected_mailbox) == before[1]
+
+
 @pytest.mark.parametrize("entry", ["prove", "project", "plan", "refresh", "path", "store"])
 def test_round6_dispatch_request_owns_all_helper_probes(tmp_path, monkeypatch, entry):
     from types import SimpleNamespace
