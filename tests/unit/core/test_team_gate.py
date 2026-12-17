@@ -16,7 +16,8 @@ import pytest
 from tests.conftest import symlink_or_skip
 from aegis_core import team_gate
 from aegis_core import team_gate_runner
-from aegis_core import team_profile
+from aegis_core import team_profile, team_review_schedule
+from aegis_core.team_review import FormalReviewRound
 from aegis_core.redaction import RedactionRefusal
 
 
@@ -191,11 +192,29 @@ def _owner_evidence(rows, payloads=None):
     return {"admissions": admissions, "completions": completions}
 
 
-def _review_fixture(reviews):
+def _formal_review(policy=None, *, author_family="writer-family", security_family=None):
+    policy = {} if policy is None else policy
+    return FormalReviewRound(
+        "orchard", "round-one", TREE_A, "review-owner", author_family,
+        policy.get("require_cross_family", False), security_family, policy.get("cap"), policy.get("mode", "full"),
+        tuple((row["name"], row["voting"]) for row in policy.get("lenses", ())),
+    )
+
+
+def _review_fixture(reviews, *, formal=None):
     fields = ("role", "reviewer", "family", "tree", "attempt", "finished_at")
-    rows = [{"state": "completed", "reviewer": "r-13", "family": "review-family", **entry} for entry in reviews]
+    rows = []
+    for entry in reviews:
+        row = {"state": "completed", "reviewer": "r-13", "family": "review-family"}
+        if formal is not None:
+            row.update(review_object=formal.review_object, round_id=formal.round_id)
+            if entry["role"] == "reviewer.security" and formal.require_cross_family:
+                row["family"] = formal.security_family or "security-family"
+        rows.append({**row, **entry})
     bindings = {
-        str(index): {**{field: row.get(field) for field in fields}, "verified": True,
+        str(index): {**{field: row.get(field) for field in fields},
+                     **{field: row[field] for field in ("review_object", "round_id") if field in row},
+                     "verified": True,
                      "result_sha256": team_gate.evidence_digest(row)}
         for index, row in enumerate(rows)
     }
@@ -205,7 +224,9 @@ def _review_fixture(reviews):
 def _decide(rows, *, reviews=None, **request):
     owner = _owner_evidence(rows) if all(type(row) is dict for row in rows) else {}
     if reviews is not None and all("attempt" in row for row in reviews):
-        reviews, owner["review_evidence"] = _review_fixture(reviews)
+        if request.get("review_policy") is not None:
+            request.setdefault("formal_round", _formal_review(request["review_policy"]))
+        reviews, owner["review_evidence"] = _review_fixture(reviews, formal=request.get("formal_round"))
     return team_gate.decide_reuse(rows, reviews=reviews, author_family="writer-family", **request, **owner)
 
 
@@ -1191,18 +1212,19 @@ def test_review_retry_needs_completed_tree_bound_cross_family_vote():
     receipt = _gate_receipt()
     owner = _owner_evidence([receipt])
     policy = {"require_cross_family": True}
-    request = {**_REQUEST, **owner, "review_policy": policy}
+    formal = _formal_review(policy)
+    request = {**_REQUEST, **owner, "review_policy": policy, "formal_round": formal}
     assert team_gate.decide_reuse([receipt], **request)["decision"] == "hold"
     rows, bindings = _review_fixture([
         {"role": "reviewer.correctness", "verdict": "accept", "tree": TREE_A, "attempt": 1},
         {"role": "reviewer.security", "verdict": "accept", "tree": TREE_A, "attempt": 1},
         {"role": "lens.extra", "verdict": "reject", "tree": TREE_A, "attempt": 1},
-    ])
+    ], formal=formal)
     for family in (None, "review-family", "writer-family"):
         result = team_gate.decide_reuse(
             [receipt], reviews=rows, review_evidence=bindings, author_family=family, **request
         )
-        assert result["decision"] == ("reuse" if family == "writer-family" else "hold")
+        assert result["decision"] == ("hold" if family == "review-family" else "reuse")
     # A later admission with no settled result supersedes the earlier acceptance.
     bindings["next"] = {**bindings["0"], "attempt": 2}
     del bindings["next"]["result_sha256"]
@@ -1264,10 +1286,102 @@ def _votes(*extra):
 
 
 def _review_decision(decide, votes, *, change=None, **options):
-    rows, bindings = _review_fixture(votes)
+    if "formal_round" not in options:
+        options["formal_round"] = _formal_review(
+            options.get("review_policy"), author_family=options.get("author_family", "writer-family"),
+            security_family=options.get("security_family"),
+        )
+    rows, bindings = _review_fixture(votes, formal=options["formal_round"])
     if change is not None:
         change(rows, bindings)
     return decide([_gate_receipt(gate=options.get("gate"))], reviews=rows, review_evidence=bindings, **options)
+
+
+def test_reuse_requires_one_formal_round(round1c_decide):
+    correct, security = _votes()
+    correct["round_id"], security["round_id"] = "round-one", "round-two"
+    for changed in (security, {**security, "review_object": "another-object", "round_id": "round-one"},
+                    {**security, "round_id": "round-one", "tree": TREE_B}):
+        decision = _review_decision(round1c_decide, [correct, changed])
+        assert (decision["decision"], decision["reason"]) == ("hold", "review_unavailable")
+
+    active = {**security, "round_id": "round-one"}
+    late = {**security, "attempt": 9, "verdict": "reject"}
+    assert _review_decision(round1c_decide, [late, correct, active])["reusable"]
+    retry = {**active, "attempt": 2, "verdict": "unavailable"}
+    assert _review_decision(round1c_decide, [late, correct, active, retry])["reason"] == "review_unavailable"
+
+    def rewrite_result(rows, bindings):
+        rows[1]["round_id"] = "round-two"
+        bindings["1"]["result_sha256"] = team_gate.evidence_digest(rows[1])
+
+    with pytest.raises(team_gate.GateRefusal) as error:
+        _review_decision(round1c_decide, [correct, active], change=rewrite_result)
+    assert (error.value.code, error.value.exit_code) == ("invalid_review", 1)
+
+
+def test_reuse_uses_round_policy(round1c_decide):
+    votes = [{**vote, "family": "claude"} for vote in _votes()]
+    assert round1c_decide([_gate_receipt()])["reusable"]
+    held = _review_decision(round1c_decide, votes, formal_round=None)
+    assert (held["decision"], held["reason"]) == ("hold", "review_unavailable")
+    resolved = team_profile.resolve(preset="pair", repo={"policy": {"review": {"cap": 5}}})
+    target = team_review_schedule.ReviewTarget("orchard", TREE_A, "round-one", "review-owner", "codex")
+    admitted = team_review_schedule.create_schedule(resolved, target=target)
+    on = admitted.effect.formal_round
+    distinct = [votes[0], {**votes[1], "family": "codex"}]
+    assert _review_decision(round1c_decide, distinct, formal_round=on)["reusable"]
+    for override in ({"require_cross_family": False}, {"cap": 9}, {"mode": "delta"}):
+        result = _review_decision(round1c_decide, distinct, formal_round=on, review_policy=override)
+        assert (result["decision"], result["reason"]) == ("hold", "review_unavailable")
+    assert _review_decision(round1c_decide, votes, formal_round=_formal_review())["reusable"]
+
+
+def test_both_lenses_require_independent_families(round1c_decide):
+    votes = [{**vote, "family": "claude"} for vote in _votes()]
+    advisory = {"role": "lens.extra", "verdict": "accept", "tree": TREE_A, "attempt": 1, "family": "peer-family"}
+    formal = _formal_review({"require_cross_family": True})
+    distinct = [votes[0], {**votes[1], "family": "peer-family"}]
+    for submitted in (votes, [*votes, advisory], [*distinct, {**votes[0], "family": "other-family"}]):
+        assert _review_decision(round1c_decide, submitted, formal_round=formal)["reason"] == "review_unavailable"
+
+    def verification(rows, bindings):
+        bindings["1"]["verified"] = False
+
+    assert _review_decision(round1c_decide, distinct, change=verification,
+                            formal_round=formal)["reason"] == "review_unavailable"
+    assert _review_decision(round1c_decide, distinct, formal_round=formal)["reusable"]
+    with_confirmed = [*distinct, {**advisory, "verdict": "confirmed"}]
+    assert _review_decision(round1c_decide, with_confirmed, formal_round=formal)["reason"] == "review_blocked"
+
+
+@pytest.mark.parametrize("setting", [None, False, True], ids=["absent", "off", "on"])
+@pytest.mark.parametrize("family", ["codex", "claude"])
+def test_gate_uses_resolved_cross_family_requirement(round1c_decide, setting, family):
+    review = {} if setting is None else {"require_cross_family": setting}
+    preset = "ci-only" if setting is None else "pair"
+    profile = team_profile.resolve(preset=preset, repo={"policy": {"review": review}})["profile"]
+    votes = _votes()
+    votes[0]["family"], votes[1]["family"] = family, "codex"
+    options = {"review_policy": profile["policy"]["review"], "author_family": "codex", "security_family": "codex"}
+    allowed = setting is not True or family != "codex"
+    decision = _review_decision(round1c_decide, votes, **options)
+    assert decision["reusable"] is allowed
+    if not allowed:
+        assert decision["reason"] == "review_unavailable"
+
+    rejected = {**votes[0], "attempt": 2, "verdict": "reject"}
+    assert _review_decision(round1c_decide, [*votes, rejected], **options)["reason"] == "review_blocked"
+    extra = {"role": "lens.extra", "tree": TREE_A, "attempt": 1, "verdict": "confirmed", "family": family}
+    assert _review_decision(round1c_decide, [*votes, extra], **options)["reason"] == "review_blocked"
+
+    def claim_other_family(rows, bindings):
+        rows[0]["family"] = "claimed-family"
+        bindings["0"]["result_sha256"] = team_gate.evidence_digest(rows[0])
+
+    with pytest.raises(team_gate.GateRefusal) as refused:
+        _review_decision(round1c_decide, votes, change=claim_other_family, **options)
+    assert (refused.value.code, refused.value.exit_code) == ("invalid_review", 1)
 
 
 @pytest.mark.parametrize("change", ["missing", "state", "identity", "verdict", "chronology"])
@@ -2227,8 +2341,10 @@ def test_round1i_refusal_requires_re_evaluation_before_direct_reuse(round1c_deci
 
     fresh = [_gate_receipt(gate=gate, shard=shard, attempt=2, finished_at="2026-11-24T02:01:00Z")
              for shard in ("unit", "integration")]
-    reviews, review_evidence = _review_fixture(_votes())
-    repaired = round1c_decide([*rows, *fresh], gate=gate, reviews=reviews, review_evidence=review_evidence)
+    formal = _formal_review()
+    reviews, review_evidence = _review_fixture(_votes(), formal=formal)
+    repaired = round1c_decide([*rows, *fresh], gate=gate, reviews=reviews, review_evidence=review_evidence,
+                              formal_round=formal)
     assert (repaired["reason"], repaired["passed_shards"], repaired["red_shards"]) == (
         "exact_tree_pass", ["unit", "integration"], [],
     )
