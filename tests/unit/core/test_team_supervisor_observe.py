@@ -198,6 +198,44 @@ def test_credits_capacity(tmp_path, services, credits, state):
     assert rows["usage"]["hosts"][0]["usage"] == {"credits_left": credits}
 
 
+def test_supervisor_reports_duration_evidence_for_partial_hold_and_retry(tmp_path, services):
+    config = {"usage_source": "subscription-window", "window_thresholds": {
+        "1h": {"hold_pct": 60}, "1d": {}, "1mo": {},
+    }}
+    resolved = team_profile.resolve(repo={"model_settings": {"capacity": {"primary": config}}})
+    snapshot = {"windows": {
+        "60m": {"used_pct": 60, "resets_at": "1970-01-01T00:01:41Z"},
+        "24h": {"used_pct": 100, "resets_at": "1970-01-01T00:01:40Z"},
+    }}
+    reader = team_hosts.FakeUsageAdapter({"primary": snapshot})
+    for now, state, expired in ((100, "at_limit", ["24h"]), (101, "unknown", ["24h", "60m"])):
+        rows = observations(run(tmp_path, resolved, reader, now=now))
+        measured = rows["usage"]["hosts"][0]
+        assert measured["usage"] == snapshot and measured["state"] == "unknown"
+        assert rows["capacity"]["state"] == state
+        assert measured["capacity_evidence"] == {
+            "snapshot_form": "windows",
+            "effective_thresholds": {
+                "60m": {"hold_pct": 60, "route_pct": 60, "flex_route_pct": 60},
+                "24h": team_profile.CAPACITY_DEFAULTS,
+            },
+            "missing_windows": ["1mo"], "expired_windows": expired,
+        }
+    assert reader.calls == [("primary", "subscription-window")] * 2
+    reader.snapshots["primary"] = {"window": snapshot["windows"]["60m"]}
+    legacy = observations(run(tmp_path, resolved, reader, now=101))
+    assert legacy["capacity"]["state"] == "available"
+    assert legacy["usage"]["hosts"][0]["capacity_evidence"] == {
+        "snapshot_form": "window", "effective_thresholds": {"window": team_profile.CAPACITY_DEFAULTS},
+        "missing_windows": [], "expired_windows": [],
+    }
+    disabled = observations(run(tmp_path, profile("none"), reader))
+    assert disabled["capacity"]["state"] == "unknown"
+    assert disabled["usage"]["hosts"][0]["capacity_evidence"] == {
+        "snapshot_form": "disabled", "effective_thresholds": {}, "missing_windows": [], "expired_windows": [],
+    }
+
+
 def test_plural_window_observation_reports_the_weekly_limit(tmp_path, services):
     snapshot = {"windows": {
         "5h": {"used_pct": 10, "resets_at": "1970-01-01T05:00:00Z"},
@@ -209,6 +247,11 @@ def test_plural_window_observation_reports_the_weekly_limit(tmp_path, services):
     assert rows["usage"]["state"] == "known"
     assert rows["usage"]["hosts"][0] == {
         "host": "primary", "state": "known", "source": "subscription-window", "usage": snapshot,
+        "capacity_evidence": {
+            "snapshot_form": "windows",
+            "effective_thresholds": dict.fromkeys(snapshot["windows"], team_profile.CAPACITY_DEFAULTS),
+            "missing_windows": [], "expired_windows": [],
+        },
     }
     assert rows["capacity"] == {"state": "at_limit", "hosts": [
         {"host": "primary", "state": "at_limit"},

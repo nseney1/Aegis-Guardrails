@@ -418,6 +418,44 @@ def test_window_thresholds_inherit_host_values_and_keep_independent_overrides():
     assert profile.capacity_thresholds(entry, window="30d") == capacity["thresholds"]
 
 
+def test_duration_alias_policies_share_effective_thresholds_and_refuse_conflicts():
+    path = "model_settings.capacity.primary.window_thresholds.60m"
+    windows = {"1h": {"hold_pct": 60}, "60m": {"route_pct": 60, "hold_pct": 60},
+               "1mo": {"hold_pct": 65}, "30d": {"hold_pct": 70}}
+    for overrides in (windows, dict(reversed(tuple(windows.items())))):
+        repo = {"model_settings": {"capacity": {"primary": {"window_thresholds": overrides}}}}
+        resolved = profile.resolve(repo=repo)
+        entry = resolved["profile"]["model_settings"]["capacity"]["primary"]
+        assert entry["window_thresholds"] == windows
+        assert profile.capacity_thresholds(entry, window="3600s") == {
+            "hold_pct": 60, "route_pct": 60, "flex_route_pct": 60}
+        assert profile.capacity_thresholds(entry, window="1mo")["hold_pct"] == 65
+        assert profile.capacity_thresholds(entry, window="720h")["hold_pct"] == 70
+        overrides["60m"] = {"hold_pct": 61}
+        with pytest.raises(profile.ProfileError, match="equivalent capacity windows have conflicting thresholds") as refused:
+            profile.resolve(repo=repo)
+        assert (refused.value.exit_code, refused.value.path) == (1, path)
+        overrides["60m"] = {"hold_pct": 60}
+        assert profile.capacity_thresholds(
+            profile.resolve(repo=repo)["profile"]["model_settings"]["capacity"]["primary"],
+            window="3600s",
+        )["hold_pct"] == 60
+        overrides["60m"] = {"route_pct": 60, "hold_pct": 60}
+
+
+def test_user_preferences_cannot_split_equivalent_window_policies():
+    repo = {"model_settings": {"capacity": {"primary": {
+        "thresholds": {"hold_pct": 70}, "window_thresholds": {"1h": {}, "60m": {"hold_pct": 70}},
+    }}}}
+    user = {"model_settings": {"capacity": {"codex-cli": {"thresholds": {"hold_pct": 80}}}}}
+    resolved = profile.resolve(repo=repo, user=user)
+    preference = resolved["values"]["user.model_settings.capacity.codex-cli.thresholds.hold_pct"]
+    assert preference["status"] == "ignored"
+    assert preference["reason"] == "threshold preferences conflict with repository"
+    entry = resolved["profile"]["model_settings"]["capacity"]["primary"]
+    assert profile.capacity_thresholds(entry, window="3600s")["hold_pct"] == 70
+
+
 def test_window_threshold_order_refuses_at_the_window_and_user_conflicts_are_ignored():
     path = "model_settings.capacity.primary.window_thresholds.7d"
     with pytest.raises(profile.ProfileError, match="capacity thresholds must satisfy") as refused:
