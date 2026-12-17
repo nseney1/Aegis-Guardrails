@@ -51,7 +51,7 @@ CAPACITY_KINDS = ("writer", "review", "extra-review", "doc", "research",
                   "reviewer.correctness", "reviewer.security", "lens.extra")
 CAPACITY_DEFAULTS = team_capacity_policy.CAPACITY_DEFAULTS
 MAX_CAPACITY_WINDOWS = 8
-CAPACITY_WINDOW_PATTERN = r"^[1-9][0-9]{0,7}(?:s|m|h|d|w|mo)$"
+CAPACITY_WINDOW_PATTERN = team_capacity_policy.CAPACITY_WINDOW_PATTERN
 _CAPACITY_ALIASES = {"review": "reviewer.correctness", "extra-review": "lens.extra"}
 # Bounds, declarations and required bindings precede these route-kind checks.
 _ROUTE_REFUSAL_ORDER = {
@@ -292,11 +292,9 @@ def _capacity_complete(settings):
         path = "model_settings.capacity." + name
         if name not in hosts:
             raise ProfileError("capacity references undeclared host", path=path)
-        invalid, window = team_capacity_policy.first_threshold_violation(capacity)
-        if invalid:
-            field = "thresholds" if window is None else "window_thresholds." + window
-            raise ProfileError("capacity thresholds must satisfy flex_route_pct <= route_pct <= hold_pct",
-                               path=path + "." + field)
+        refusal, field = team_capacity_policy.threshold_refusal(capacity)
+        if refusal is not None:
+            raise ProfileError(refusal, path=path + "." + field)
         fallbacks = capacity.get("fallback", {})
         for kind in sorted(fallbacks):
             chain = fallbacks[kind]
@@ -557,22 +555,12 @@ def _set_leaf(document, path, value):
     document[path[-1]] = deepcopy(value)
 
 
-def _user_threshold_hosts(repository, names, entry):
-    compatible = []
-    for name in names:
-        prior = repository["model_settings"]["capacity"].get(name, {})
-        thresholds = {**prior.get("thresholds", {}), **entry.get("thresholds", {})}
-        invalid, _ = team_capacity_policy.first_threshold_violation({**prior, "thresholds": thresholds})
-        if not invalid:
-            compatible.append(name)
-    return compatible
-
-
 def _user_layer(document, repository):
     """Bind preferences by components; record repetitions without merging them."""
     result, records, applied = deepcopy(document), {}, {}
     settings = result.pop("model_settings", {})
-    hosts, roles = repository["model_settings"]["hosts"], repository["model_settings"]["roles"]
+    repository_settings = repository["model_settings"]
+    hosts, roles = repository_settings["hosts"], repository_settings["roles"]
 
     def record(path, value, targets, reason):
         repeated = [target for target in targets if _lookup(repository, target) == value]
@@ -591,7 +579,8 @@ def _user_layer(document, repository):
     for section in ("hosts", "capacity"):
         for kind, entry in settings.get(section, {}).items():
             names = [name for name, host in hosts.items() if host.get("kind") == kind]
-            threshold_hosts = _user_threshold_hosts(repository, names, entry) if section == "capacity" else names
+            threshold_hosts = (team_capacity_policy.compatible_threshold_hosts(
+                repository_settings["capacity"], names, entry.get("thresholds", {})) if section == "capacity" else names)
             for field, value in list(_leaves(entry)) or [((), {})]:
                 targets = [("model_settings", section, name, *field) for name in names if type(value) is not dict and
                            (field[:1] != ("thresholds",) or name in threshold_hosts) and
@@ -986,10 +975,26 @@ def doctor(resolved, root=None):
 
 
 def display_profile(value: Any, *, capacity=False) -> Any:
-    """Render through the shared policy; capacity views opt into typed actions."""
+    """Render profiles and apply the same CLI projection to every host decision."""
     value, snapshot = _validate(value, {"type": "display", "profile_keys": tuple(JSON_SCHEMA["properties"])}, "", "repo")
     registry_fields = {}
     if snapshot is not None:
         _validate_resolved(snapshot, registry_fields=registry_fields)
-    return _render_profile(value, capacity=capacity, registry_fields=registry_fields,
-                           identifier_pattern=_IDENTIFIER_PATTERN, max_string=MAX_STRING)
+    rendered = _render_profile(value, capacity=capacity, registry_fields=registry_fields,
+                               identifier_pattern=_IDENTIFIER_PATTERN, max_string=MAX_STRING)
+    if capacity and type(rendered) is dict:
+        schema = rendered.get("schema")
+        decisions = [rendered] if schema == "aegis.team.hosts.check/v1" else []
+        if type(rendered.get("hosts")) is list:
+            for host in rendered["hosts"]:
+                if type(host) is not dict:
+                    continue
+                if schema == "aegis.team.hosts.usage/v1":
+                    host.pop("capacity_evidence", None)
+                elif (schema in ("aegis.team.hosts.status/v1", "aegis.team.doctor/v1")
+                      and type(host.get("decisions")) is list):
+                    decisions.extend(host["decisions"])
+        for decision in decisions:
+            if type(decision) is dict and type(decision.get("usage")) is dict:
+                decision["usage"].pop("capacity_evidence", None)
+    return rendered
