@@ -18,7 +18,7 @@ __all__ = ["GitRefusal", "OID_PATTERN", "STAT_CLEAN", "baseline_requests", "bina
            "clean_eol", "conversion_settings", "decode_worktree", "eol_rule", "filter_drivers", "index_clean", "index_matches",
            "index_records", "is_attribute_path", "preserved_paths", "snapshot_attributes", "snapshot_entries", "snapshot_rules",
            "attribute_version", "attribute_entries", "attribute_fallbacks", "deleted_attribute_rules",
-           "conflict_paths", "failure_cause", "failure_observation", "merge_tree_oid", "parse_commit_header"]
+           "scan_conflict_paths", "failure_cause", "failure_observation", "merge_tree_oid", "parse_commit_header"]
 
 OID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 # Captured row state: payload reading was skipped under the index stat proof.
@@ -578,17 +578,20 @@ def merge_tree_oid(out):
         raise GitRefusal("invalid_object") from None
 
 
-def conflict_paths(out, start, display, max_paths, max_path_bytes):
-    """Collect bounded path bytes up to Git's empty separator, then label them."""
-    exact = []
+def scan_conflict_paths(out, start, max_paths, max_path_bytes, *, collect):
+    """Validate bounded path records up to Git's empty separator, optionally collecting them."""
+    exact = [] if collect else None
+    count = 0
     while start < len(out) and out[start] != 0:
-        if len(exact) >= max_paths:
+        if count >= max_paths:
             raise GitRefusal("size_limit")
         end = out.find(b"\0", start, start + max_path_bytes + 1)
         if end == -1:
             raise GitRefusal("size_limit" if len(out) - start > max_path_bytes else "invalid_object")
-        exact.append(out[start:end])
+        if exact is not None:
+            exact.append(out[start:end])
+        count += 1
         start = end + 1
     if start >= len(out):
         raise GitRefusal("invalid_object")
-    return tuple(display(path) for path in exact), tuple(exact)
+    return tuple(exact) if exact is not None else ()
