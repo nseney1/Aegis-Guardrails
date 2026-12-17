@@ -57,6 +57,7 @@ import hierarchy_native  # noqa: E402
 import hierarchy_provision  # noqa: E402
 import hierarchy_roles  # noqa: E402
 import hierarchy_router  # noqa: E402
+import hierarchy_team_log_admission as log_admission  # noqa: E402
 import hierarchy_team_view  # noqa: E402
 
 
@@ -657,10 +658,6 @@ def update_state(run, mutate):
 def init_complete(state):
     return bool(state and state["init"].get("complete_at"))
 
-PLAN_HISTORY_UNAVAILABLE = "cannot verify this run's host plan history"
-MISSING_V2_PLAN = "v2 MAIN host plan is missing or differs from team-run.json"
-MISSING_ISSUED_PLAN = "this run's issued host plan is missing; restore host-plan.json before continuing"
-
 def require_owner_plan(run, state, *, recheck=False):
     """Admit owner work against the issued plan or proven historical absence."""
     if recheck and run.plan_sha256 is None:
@@ -668,70 +665,10 @@ def require_owner_plan(run, state, *, recheck=False):
     from sys import path as import_path
     if str(REPO) not in import_path:
         import_path.insert(0, str(REPO))
-    from aegis_core import storage_confined as storage, team_host_plan
-    from aegis_core.primitives import json_preflight
-    from aegis_core.team_mailbox_primitives import MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_NODES, strict_json as bounded_json
-
-    def read(folder, name):
-        with storage.open_directory(os.open, folder, retain_ancestors=True) as parent:
-            try:
-                if name is None:
-                    return os.stat("sessions", dir_fd=parent.fd, follow_symlinks=False)
-                return storage.ConfinedFile(parent.fd, name).read_checked(MAX_BYTES)[0]
-            except FileNotFoundError:
-                return None
-            except storage.ConfinedFileError as error:
-                if error.reason != "missing":
-                    raise
-                return None
-            finally:
-                parent.check()
-
-    unavailable = PLAN_HISTORY_UNAVAILABLE
-    v2 = run.raw["schema"] == SCHEMA_V2
-    mismatch = MISSING_V2_PLAN if v2 else unavailable
-    name = hierarchy_hosts.PLAN_FILE
-    try:
-        require(storage.descriptor_supported() and state.get("host_plan_issued", True) is True, unavailable)
-        raw = read(run.base, name)
-        if raw is not None:
-            plan_sha256 = hashlib.sha256(raw).hexdigest()
-            plan = team_host_plan.validate_plan(bounded_json(raw))
-            config = read(run.config_path.parent, run.config_path.name) if v2 else None
-            require(not v2 or config, unavailable)
-            if ((run.plan_sha256 and run.plan_sha256 != plan_sha256) or
-                    plan["hierarchy"] != run.id or any(plan[key] != host for key, host in run.hosts.items()) or
-                    plan["stand_ins"] != {run.endpoint("front-door"): FRONT_DOOR_HOST} or
-                    (config and plan["config_sha256"] != hashlib.sha256(config).hexdigest())):
-                refuse(mismatch, record_command=False)
-            run.plan, run.plan_sha256 = plan, plan_sha256
-            return
-        if v2:
-            refuse(mismatch, record_command=False)
-        issued = run.plan_sha256 or "host_plan_issued" in state
-        # Provision creates this directory exclusively for bindings covered by a plan.
-        sessions = None if issued else read(run.base, None)
-        if sessions is not None:
-            require(stat.S_ISDIR(sessions.st_mode), unavailable)
-            issued = True
-        raw = read(run.evidence, "index.json")
-        try:
-            index = bounded_json(raw)
-        except ValueError:
-            if raw is not None and not issued and read(run.evidence, name) is None:
-                # Recover only the historical decoder's diagnostic, with the same parse bounds.
-                json.loads(json_preflight(raw.decode("utf-8"), max_bytes=MAX_BYTES, max_depth=MAX_JSON_DEPTH,
-                                          max_nodes=MAX_JSON_NODES, max_items=MAX_JSON_ITEMS,
-                                          max_string=MAX_BYTES, max_atom=64))
-            raise
-        require(isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA and
-                isinstance(index.get("files"), dict), unavailable)
-        if issued or name in index["files"] or read(run.evidence, name) is not None:
-            refuse(MISSING_ISSUED_PLAN, record_command=False)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        refuse(str(error))
-    except (ValueError, OSError):
-        refuse(unavailable, record_command=False)
+    log_admission.require_owner_plan(
+        run, state, v2=run.raw["schema"] == SCHEMA_V2, index_schema=INDEX_SCHEMA,
+        front_door_host=FRONT_DOOR_HOST, os=os, refuse=refuse,
+    )
 
 def require_init(run, *, record_command=True, state=None):
     state = load_state(run) if state is None else state
@@ -762,6 +699,14 @@ def append_evidence(run, name, raw):
     index(run, name)
     return path
 
+def publish_turn_log(run, name, raw):
+    try:
+        return append_evidence(run, name, raw)
+    except (OSError, ValueError):
+        if run.plan_sha256 is None:
+            raise
+        fail("could not append the turn log; preserve it and inspect the retained wake before retrying")
+
 def child_env(run, path=None):
     revalidate_homes(run)
     env = dict(os.environ)
@@ -791,7 +736,7 @@ def tool(run, name, *arguments, payload=None):
     if payload is not None and proc.returncode == REFUSED:
         if answer.get("error") == hierarchy_provision.REQUIRED_HOST_PLAN_CHANGED:
             require_owner_plan(run, load_state(run))
-            refuse(PLAN_HISTORY_UNAVAILABLE, record_command=False)
+            refuse(log_admission.PLAN_HISTORY_UNAVAILABLE, record_command=False)
         if not answer:
             refuse("the retained runtime could not verify this run's host plan", record_command=False)
     return proc.returncode, answer, proc
@@ -1707,17 +1652,31 @@ def approve(run, args):
     text(reason, "reason", 512)
     decision = "deny" if args.deny else "approve"
     lifecycle = hierarchy_lifecycle.Lifecycle(run.lifecycle)
-    _policy, before = hierarchy_router.locked_load(lifecycle, 5.0)
-    row = next((row for row in hierarchy_team_view.pending(lifecycle)["pending"] if row["request_id"] == args.id), None)
-    if row is None:
-        rows = {r["request_id"]: r for r in hierarchy_team_view.status(lifecycle)["requests"]}
-        existing = rows.get(args.id)
-        latest = next((r for r in reversed(before["decisions"]) if r["request_id"] == args.id), None)
-        if args.deny and existing and latest and latest["decision"] == "approve":
-            row = existing
-        else:
-            refuse("request %s is not pending a ROOT decision (journal state: %s)" % (
-                args.id, existing["state"] if existing else "not published"))
+    from hierarchy_mailbox import writer_lock
+    from hierarchy_wake import claim_wake
+    mailbox = Mailbox(run.mailbox_root) if run.plan_sha256 is not None else None
+    endpoint, name, marker = run.endpoint("root"), "root-turns.jsonl", None
+    with writer_lock(mailbox.root) if mailbox is not None else nullcontext():
+        if mailbox is not None and mailbox.wake_marker(endpoint).exists():
+            refuse("a ROOT wake is retained; inspect it before retrying", record_command=False)
+        _policy, before = hierarchy_router.locked_load(lifecycle, 5.0)
+        row = next((row for row in hierarchy_team_view.pending(lifecycle)["pending"] if row["request_id"] == args.id), None)
+        if row is None:
+            rows = {r["request_id"]: r for r in hierarchy_team_view.status(lifecycle)["requests"]}
+            existing = rows.get(args.id)
+            latest = next((r for r in reversed(before["decisions"]) if r["request_id"] == args.id), None)
+            if args.deny and existing and latest and latest["decision"] == "approve":
+                row = existing
+            else:
+                refuse("request %s is not pending a ROOT decision (journal state: %s)" % (
+                    args.id, existing["state"] if existing else "not published"))
+        env = child_env(run)
+        require_owner_plan(run, state)
+        if run.plan_sha256 is not None:
+            if mailbox is None:
+                refuse("a host plan appeared during approval; retry with the issued plan", record_command=False)
+            log_admission.require_turn_log(run, name, os=os, refuse=refuse, display=interpreter_display)
+            marker = claim_wake(mailbox, endpoint)
     argv = ["codex"]
     for feature in hierarchy_provision.CODEX_DISABLED + hierarchy_provision.CODEX_SHELL:
         argv += ["--disable", feature]
@@ -1725,12 +1684,15 @@ def approve(run, args):
              "-c", bound["mcp_config"], "--json", "-C", str(run.project), "resume", bound["session"],
              (ROOT_PROMPT if not args.deny else ROOT_PROMPT.replace("Call team_pending", "Call team_status"))
              % (args.id, decision, reason)]
-    env = child_env(run)
-    require_owner_plan(run, state)
     proc = subprocess.run(argv, cwd=str(run.project), env=env, stdin=subprocess.DEVNULL,
                           capture_output=True)
     stdout = proc.stdout.decode("utf-8", "replace")
-    append_evidence(run, "root-turns.jsonl", proc.stdout)
+    publish_turn_log(run, name, proc.stdout)
+    if marker is not None:
+        try:
+            marker.unlink()
+        except OSError:
+            fail("the turn log was recorded; inspect the ROOT wake before retrying")
     messages = [item["text"] for item in agent_items(stdout) if item["type"] == "agent_message"]
     last = messages[-1] if messages else None
     _policy, journal = hierarchy_router.locked_load(lifecycle, 5.0)
@@ -1762,6 +1724,7 @@ def turn(run, args):
     if not history:
         refuse("%s is not bound; start it with up first" % endpoint)
     quoted = endpoint.replace("/", "%2F")
+    name = "role-turns-%s.jsonl" % quoted
     generation = history[-1]["generation"]
     profile_path = run.base / "profiles" / ("%s-g%d.wake.json" % (quoted, generation))
     if not profile_path.is_file():
@@ -1791,15 +1754,23 @@ def turn(run, args):
             require(all(profile[key] == current[key] for key in ("host", "session", "generation")),
                     "binding changed before owner turn; the outgoing session was not started")
             require_owner_plan(run, state)
+            if run.plan_sha256 is not None and marker.exists():
+                refuse("a wake is already in progress for this endpoint; inspect the lock before retrying")
+            log_admission.require_turn_log(run, name, os=os, refuse=refuse, display=interpreter_display)
             marker = claim_wake(mailbox, endpoint)
         proc = subprocess.run(argv, cwd=profile["cwd"], env=env, capture_output=True,
                               input=None if by_argv else args.prompt.encode("utf-8"),
                               stdin=subprocess.DEVNULL if by_argv else None)
         if refresh is not None and proc.returncode >= 0:
             refresh()
-        # An interrupted or uncertain launch retains the marker for inspection.
-        marker.unlink()
-        log = append_evidence(run, "role-turns-%s.jsonl" % quoted, proc.stdout)
+        if run.plan_sha256 is None:
+            marker.unlink()
+        log = publish_turn_log(run, name, proc.stdout)
+        if run.plan_sha256 is not None:
+            try:
+                marker.unlink()
+            except OSError:
+                fail("the turn log was recorded; inspect the role wake before retrying")
     answer = {"endpoint": endpoint, "exit_code": proc.returncode, "items": agent_items(proc.stdout.decode("utf-8",
                                                                                                           "replace")),
               "log": str(log)}

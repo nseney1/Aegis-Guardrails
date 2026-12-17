@@ -212,6 +212,7 @@ def _host_snapshot(measurement, host):
     label = _host_text(host)
     unknown = {"host": label, **_unknown("usage_unavailable")}
     measured = {"host": label, "state": "known"} if row["usage_status"] == "known" else dict(unknown)
+    measured["capacity_evidence"] = row["capacity_evidence"]
     if row["usage"]:
         measured.update(source=row["usage_source"], usage=row["usage"])
     limit = unknown if capacity_state == "unknown" else {"host": label, "state": capacity_state}
