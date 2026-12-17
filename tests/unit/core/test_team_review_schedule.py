@@ -538,6 +538,66 @@ def test_cross_family_policy_keeps_pinned_security_exception(scheduler):
     assert (refused.value.path, refused.value.exit_code) == ("model_settings.roles.reviewer.correctness.hosts", 1)
 
 
+def test_schedule_binds_owner_policy(scheduler):
+    required = vote(scheduler, "correctness", obj="orchard")
+    resolved = team_profile.resolve(preset="pair", repo={"policy": {"review": {"cap": 2}}})
+    created = scheduler.create_schedule(resolved, target=required.target)
+    assert created.effect.status == "ready"
+    formal = created.effect.formal_round
+    assert (formal.review_object, formal.round_id, formal.tree, formal.owner) == (
+        required.target.review_object, required.target.round_id, required.target.tree, required.target.owner,
+    )
+    assert (formal.require_cross_family, formal.cap, formal.security_family) == (True, 2, "codex")
+    with pytest.raises(FrozenInstanceError):
+        formal.require_cross_family = False
+    resolved["profile"]["policy"]["review"]["require_cross_family"] = False
+    resolved["profile"]["policy"]["review"]["cap"] = 1
+
+    for target in (replace(required.target, round_id="other-round"), replace(required.target, owner="other-owner")):
+        for _ in range(2):
+            refused = scheduler.queue_vote(created.state, replace(required, target=target), now=1)
+            assert refused.state is created.state and refused.effect.reason == "round_mismatch"
+    queued = scheduler.queue_vote(created.state, required, now=1)
+    assert scheduler.queue_vote(queued.state, required, now=1).state is queued.state
+    live = (scheduler.HostCapacity("review", "reader", "claude", 1),)
+    dispatch_result = scheduler.reserve_vote(queued.state, "correctness-start", live, now=2)
+    assert dispatch_result.effect.reservation.family == "claude"
+    assert formal.require_cross_family is True and formal.cap == 2
+
+
+@pytest.mark.parametrize("setting", [None, False, True], ids=["absent", "off", "on"])
+@pytest.mark.parametrize("family", ["codex", "claude"])
+def test_formal_schedule_keeps_the_served_family(scheduler, setting, family):
+    doc = document()
+    if setting is None:
+        del doc["policy"]["review"]["require_cross_family"]
+    else:
+        doc["policy"]["review"]["require_cross_family"] = setting
+    host = "cedar" if family == "codex" else "birch"
+    doc["model_settings"]["roles"]["reviewer.correctness"] = {"hosts": [host]}
+    if setting is True and family == "codex":
+        with pytest.raises(team_profile.ProfileError) as refused:
+            team_profile.resolve(repo=doc)
+        assert (refused.value.path, refused.value.exit_code) == ("model_settings.roles.reviewer.correctness.hosts", 1)
+        return
+
+    state = enqueue(scheduler, open_schedule(scheduler, doc), vote(scheduler, "required"), 1)
+    live = (scheduler.HostCapacity(host, host + "-reader", family, 1),)
+    issued = scheduler.reserve_vote(state, "start", live, now=2)
+    assert issued.effect.status == "reserved"
+    row = issued.effect.reservation
+    assert row.family == family
+    other = "codex" if family == "claude" else "claude"
+    forged = terminal(scheduler, row, 3, family=other)
+    result = scheduler.settle_vote(issued.state, forged, now=3)
+    assert result.state is issued.state and result.effect.reason == "reservation_mismatch"
+    record = terminal(scheduler, row, 3)
+    settled = scheduler.settle_vote(issued.state, record, now=3)
+    assert settled.effect.settlement.verdict == "accept"
+    assert settled.effect.settlement.terminal.family == family
+    assert scheduler.settle_vote(settled.state, record, now=4) == settled
+
+
 def test_boundary_timeout_releases_once_and_only_admits_unchanged_retry(scheduler):
     state = open_schedule(scheduler, document(vote_deadline_s=7))
     original = vote(scheduler, "original", obj="orchard")
