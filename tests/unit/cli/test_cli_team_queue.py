@@ -1372,6 +1372,41 @@ def test_cli_queue_branch_evidence_is_explicit(workspace, capsys, branch):
     assert [row["code"] for row in audited["findings"]] == (["CLAIM-BRANCH-UNKNOWN"] if branch is None else [])
 
 
+def test_cli_queue_audit_reference_views(workspace, capsys):
+    item = {"id": "MARSH", "title": "Review the marsh plan", "paths": ["src/**"],
+            "capabilities": [], "scope_rulings": ["follow_up_item:ESTUARY", "follow_up_item:-"]}
+    code, _ = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    path = workspace / ".aegis" / "state" / "team-queue.json"
+    saved = path.read_bytes()
+    code, full = run(capsys, workspace, "audit", "--view", "full")
+    assert code == 0 and [row["id"] for row in full["items"]] == ["MARSH"]
+    code, findings = run(capsys, workspace, "audit", "--view", "findings")
+    assert code == 0 and "items" not in findings
+    assert full["findings"] == findings["findings"]
+    finding, = findings["findings"]
+    assert finding["item_id"] == "MARSH" and finding["reason"] == "dangling_follow_up"
+    assert findings["counts"] == {"items": 1, "findings": 1, "affected_items": 1}
+    assert path.read_bytes() == saved
+
+
+def test_cli_queue_audit_keeps_lesson_revision_on_unresolved_promise(workspace, capsys):
+    value = {"id": "ORCHARD", "title": "Track proposed harvest report", "paths": ["src/**"],
+             "capabilities": [], "product_absorption": [{"target": "HARVEST", "revision": "Criterion-2"}]}
+    assert run(capsys, workspace, "add", "--item", json.dumps(value))[0] == 0
+    value = {"id": "HARVEST", "title": "Implement harvest report", "paths": ["src/**"], "capabilities": []}
+    assert run(capsys, workspace, "add", "--item", json.dumps(value))[0] == 0
+    path = workspace / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    code, audit = run(capsys, workspace, "audit", "--view", "findings")
+    assert code == 0
+    finding, = audit["findings"]
+    assert (finding["item_id"], finding["target_id"], finding["lesson_revision"], finding["reason"]) == (
+        "ORCHARD", "HARVEST", "Criterion-2", "name_only")
+    assert finding["raw"] == {"target": "HARVEST", "revision": "Criterion-2"}
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("branch,accepted", [
     ("feature/c++", True), ("fix/issue#12", True), ("user@topic", True), ("feat/naïve", True),
     ("refs/heads/x", True), ("x" * 200, True), ("x" * 201, False),

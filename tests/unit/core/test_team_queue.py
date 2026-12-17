@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
+import hashlib
 import json
 import multiprocessing
 import os
@@ -2499,6 +2500,18 @@ def test_unsupported_platform_has_stable_refusal(tmp_path, monkeypatch):
         assert result["reason"] == "unsupported_platform" and result["refused"]
 
 
+def test_reference_audit_unsupported_platform_keeps_queue_bytes(tmp_path, monkeypatch):
+    path = tmp_path / ".aegis" / "state" / "team-queue.json"
+    path.parent.mkdir(parents=True)
+    original = b'{"version":1,"items":{},"milestones":[]}'
+    path.write_bytes(original)
+    monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
+    for view in ("full", "findings"):
+        result = queue.audit(tmp_path, view=view)
+        assert (result["reason"], result["exit_code"]) == ("unsupported_platform", 1)
+    assert path.read_bytes() == original
+
+
 def test_symlinked_state_is_refused_without_touching_target(make_store, tmp_path):
     target = tmp_path / "outside"
     target.mkdir()
@@ -3027,6 +3040,332 @@ def finish_one(root, identifier="ONE"):
     assert not claimed["refused"], claimed
     completed = queue.done(root, identifier, expect=claimed["item"]["revision"], lane="alpha", now=102)
     assert not completed["refused"], completed
+
+
+def test_audit_reference_findings_survive_compaction(make_store):
+    root = make_store
+    finish_one(root, "RETIRED")
+    finish_one(root, "REQUIRED")
+    add(root, "SENDER", after=["REQUIRED", "UNFILED"], scope_rulings=[
+        "follow_up_item:RETIRED", "follow_up_item:FUTURE", "follow_up_item:-",
+        "absorbs:ABSENT", "absorbs:bad id", "Ordinary scope prose",
+    ])
+    path = root / ".aegis" / "state" / "team-queue.json"
+
+    def audited():
+        before = path.read_bytes()
+        full = queue.audit(root, now=103)
+        findings = queue.audit(root, view="findings", now=103)
+        assert full["exit_code"] == findings["exit_code"] == 0
+        assert "items" in full and "items" not in findings
+        assert full["findings"] == findings["findings"]
+        assert findings["counts"]["findings"] == len(full["findings"])
+        assert queue.audit(root, view="findings", now=103) == findings
+        assert path.read_bytes() == before
+        return Counter(row["reason"] for row in full["findings"] if row["item_id"] == "SENDER")
+
+    expected = Counter(dangling_after=1, destination_not_open=1, dangling_follow_up=1,
+                       dangling_absorption=1, malformed_reference=1)
+    assert audited() == expected
+    add(root, "FUTURE")
+    del expected["dangling_follow_up"]
+    assert audited() == expected
+    compacted = queue.compact(root, now=104)
+    assert compacted["removed_ids"] == ["RETIRED"]
+    assert audited() == expected
+
+
+def test_audit_classifies_structured_and_legacy_references(make_store):
+    root = make_store
+    finish_one(root, "DONE")
+    assert queue.compact(root, now=103)["removed_ids"] == ["DONE"]
+    add(root, "OPEN")
+    add(root, "STATION", after=["DONE", "OPEN"], scope_rulings=[
+        {"follow_up_item": "OPEN"}, {"follow_up_item": "DONE"}, {"follow_up_item": "-"},
+        {"follow_up_item": -1}, {"follow_up_item": "OPEN", "unexpected": "value"},
+        "follow_up_item:../private-path", "Legacy prose",
+    ], product_absorption=["OPEN", "NOT-FILED", {"target": "OPEN", "revision": "bad revision"}])
+    add(root, "EMPTY", product_absorption=[])
+    path = root / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    full = queue.audit(root, now=104)
+    only = queue.audit(root, now=104, view="findings")
+    assert full["exit_code"] == only["exit_code"] == 0
+    assert queue.audit(root, now=104) == full
+    assert full["reference_schema"] == 1
+    assert full["findings"] == only["findings"] and "references" not in only
+    assert [(ref["encoding"], ref["target_state"]) for ref in full["references"]] == [
+        ("legacy", "compacted"), ("legacy", "open"), ("v1", "open"), ("v1", "compacted"),
+        ("v1", "sentinel"), ("v1", "malformed"), ("v1", "unsupported"), ("legacy", "malformed"),
+        ("v1", "open"), ("v1", "missing"), ("v1", "malformed"),
+    ]
+    assert Counter(row["reason"] for row in only["findings"]) == Counter({
+        "destination_not_open": 1, "malformed_reference": 3, "unsupported_reference": 1,
+        "dangling_absorption": 1, "name_only": 1, "unresolvable_acceptance": 1,
+    })
+    assert any(row["raw"] == {"follow_up_item": -1} for row in only["findings"])
+    assert path.read_bytes() == before
+
+
+def test_audit_binds_lesson_revision_to_scoped_acceptance_and_closure(make_store):
+    root = make_store
+    add(root, "ORIGIN", product_absorption=[{"target": "DELIVERY", "revision": "Lesson-7"}])
+    accepted = {"source": "ORIGIN", "revision": "Lesson-7", "path": "src/report.py",
+                "field": "reported_skips", "expected": 3}
+    target = add(root, "DELIVERY", acceptance_refs=[accepted])
+    assert queue.audit(root, now=100)["references"][0]["obligation_status"] == "scoped_acceptance"
+    claimed = claim(root, target, "DELIVERY")
+    finished = queue.done(root, "DELIVERY", expect=claimed["item"]["revision"], lane="alpha", now=102)
+    assert finished["exit_code"] == 0
+    late = queue.audit(root, view="findings", now=103)
+    unresolved, = [row for row in late["findings"] if row["item_id"] == "ORIGIN"
+                   and row["reason"] == "unresolvable_acceptance"]
+    assert unresolved["lesson_revision"] == "Lesson-7"
+    assert unresolved["obligation_status"] == "acceptance_unbound_at_closure"
+    path = root / ".aegis" / "state" / "team-queue.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    evidence = state["items"]["DELIVERY"]["item"]
+    serialized = json.dumps(accepted, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    evidence["closure_evidence"] = [{"source": "ORIGIN", "revision": "Lesson-7",
+                                    "acceptance_sha256": hashlib.sha256(serialized.encode("ascii")).hexdigest(),
+                                    "target_revision": finished["item"]["revision"], "receipt": "RECEIPT-7"}]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    recorded = queue.audit(root, view="findings", now=103)
+    disposition, = recorded["findings"]
+    assert (disposition["reason"], disposition["obligation_status"], disposition["closure_receipt"]) == (
+        "destination_not_open", "recorded_closure", "RECEIPT-7")
+
+    accepted["expected"] = 4
+    evidence["acceptance_refs"] = [accepted]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    original = path.read_bytes()
+    changed = queue.audit(root, now=103)
+    assert {row["reason"] for row in changed["findings"]} == {
+        "destination_not_open", "unresolvable_acceptance", "invalid_closure_evidence",
+    }
+    assert changed["references"][0]["obligation_status"] == "acceptance_unbound_at_closure"
+    assert queue.compact(root, now=103)["removed_count"] == 0
+    assert queue.audit(root, now=103) == changed and path.read_bytes() == original
+
+    accepted["path"] = "other/report.py"
+    evidence["closure_evidence"][0]["target_revision"] = target
+    path.write_text(json.dumps(state), encoding="utf-8")
+    rejected = queue.audit(root, view="findings", now=103)
+    assert {row["reason"] for row in rejected["findings"] if row["item_id"] == "DELIVERY"} == {
+        "unresolvable_acceptance", "invalid_closure_evidence",
+    }
+
+
+@pytest.mark.parametrize("view", ["full", "findings"])
+def test_reference_audit_uses_observed_snapshot_during_claim_and_compaction(make_store, monkeypatch, view):
+    root = make_store
+    finish_one(root, "RETIRED")
+    revision = add(root, "OPEN")
+    add(root, "POINTER", scope_rulings=[{"follow_up_item": "OPEN"}, "follow_up_item:RETIRED"])
+    path = root / ".aegis" / "state" / "team-queue.json"
+    observed = queue.audit(root, view=view, now=103)
+    sampled, resume = threading.Event(), threading.Event()
+    read_lanes = queue._lanes
+
+    def pause_lane_read(workspace):
+        if threading.current_thread() is not threading.main_thread():
+            sampled.set()
+            assert resume.wait(10)
+        return read_lanes(workspace)
+
+    monkeypatch.setattr(queue, "_lanes", pause_lane_read)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(queue.audit, root, view=view, now=103)
+        try:
+            assert sampled.wait(10)
+            assert claim(root, revision, "OPEN", now=103)["exit_code"] == 0
+            assert queue.compact(root, now=103)["removed_ids"] == ["RETIRED"]
+            after = path.read_bytes()
+        finally:
+            resume.set()
+        assert pending.result(timeout=10) == observed
+    fresh = queue.audit(root, view=view, now=103)
+    promise, = [row for row in fresh["findings"] if row["reason"] == "destination_not_open"]
+    assert promise["target_state"] == "compacted"
+    if view == "full":
+        assert fresh["references"][0]["target_state"] == "open"
+        assert next(row for row in fresh["items"] if row["id"] == "OPEN")["state"] == "claimed"
+    assert path.read_bytes() == after
+
+
+def test_compaction_retains_done_sources_with_unresolved_promises(make_store):
+    root = make_store
+    revision = add(root, "SOURCE", product_absorption=["UNFILED"])
+    claimed = claim(root, revision, "SOURCE")
+    assert queue.done(root, "SOURCE", expect=claimed["item"]["revision"], lane="alpha", now=102)["exit_code"] == 0
+    path = root / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    assert queue.compact(root, now=103)["removed_count"] == 0
+    result = queue.audit(root, now=103, view="findings")
+    finding, = result["findings"]
+    assert (finding["item_id"], finding["reason"], finding["raw"]) == ("SOURCE", "dangling_absorption", "UNFILED")
+    assert result["affected_items"][0]["state"] == "done"
+    assert path.read_bytes() == before
+
+
+def test_absorption_targets_survive_compaction_and_tombstones_report_unknown_closure(make_store):
+    root = make_store
+    finish_one(root, "RETAIN")
+    finish_one(root, "RETAIN-V1")
+    finish_one(root, "HISTORY")
+    add(root, "LEGACY", scope_rulings=["absorbs:RETAIN"])
+    add(root, "VERSIONED", product_absorption=[{"target": "RETAIN-V1", "revision": "Lesson-6"}])
+    compacted = queue.compact(root, now=103)
+    promise = {"target": "HISTORY", "revision": "Lesson-7"}
+    add(root, "LATE", product_absorption=[promise])
+    path = root / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    full = queue.audit(root, now=104)
+    findings = queue.audit(root, view="findings", now=104)
+    assert full["findings"] == findings["findings"]
+    unknown = [row for row in findings["findings"] if row["reason"] == "closure_evidence_unavailable"]
+    assert [(row["item_id"], row["target_state"], row["lesson_revision"], row["raw"]) for row in unknown] == [
+        ("LATE", "compacted", "Lesson-7", promise),
+    ]
+    assert compacted["removed_ids"] == ["HISTORY"]
+    retained = next(row for row in full["references"] if row["item_id"] == "LEGACY")
+    assert (retained["target_state"], retained["obligation_status"]) == ("closed", "name_only")
+    assert queue.compact(root, now=104)["removed_count"] == 0
+    assert path.read_bytes() == before and queue.audit(root, now=104) == full
+
+    finish_one(root, "DISCARD")
+    sampled, author_ready, release = threading.Event(), threading.Event(), threading.Event()
+    read_queue_bytes = queue._queue_bytes
+
+    def pause_compact_read(workspace):
+        snapshot = read_queue_bytes(workspace)
+        sampled.set()
+        assert release.wait(10)
+        return snapshot
+
+    acceptance = {"source": "LEGACY", "revision": None, "path": "src/report.py",
+                  "field": "reported_skips", "expected": 0}
+
+    def record_acceptance():
+        # Exercise a late publication at the same storage lock boundary as compaction.
+        author_ready.set()
+        with storage.locked(root, timeout=10):
+            state = json.loads(path.read_text(encoding="utf-8"))
+            state["items"]["RETAIN"]["item"]["acceptance_refs"] = [acceptance]
+            atomicio.atomic_write_bytes(path, json.dumps(state).encode("utf-8"), mode=0o600, follow_links=False)
+
+    with queue_patch.object(queue, "_queue_bytes", pause_compact_read), ThreadPoolExecutor(max_workers=2) as workers:
+        compaction = workers.submit(queue.compact, root, now=105)
+        try:
+            assert sampled.wait(10)
+            author = workers.submit(record_acceptance)
+            assert author_ready.wait(10)
+        finally:
+            release.set()
+        assert compaction.result(timeout=10)["removed_ids"] == ["DISCARD"]
+        author.result(timeout=10)
+    after = path.read_bytes()
+    audited = queue.audit(root, view="findings", now=105)
+    assert any(row["item_id"] == "RETAIN" and row["evidence_issue"] == "closure_missing"
+               and row["raw"] == acceptance for row in audited["findings"])
+    assert queue.compact(root, now=106)["removed_ids"] == [] and path.read_bytes() == after
+
+
+def test_audit_reports_unjoined_acceptance_and_closure_records(make_store):
+    root = make_store
+    finish_one(root, "SOURCE")
+    assert queue.compact(root, now=103)["removed_ids"] == ["SOURCE"]
+    acceptance = {"source": "SOURCE", "revision": "Lesson-7", "path": "src/report.py",
+                  "text": "Report each skipped entry"}
+    revision = add(root, "DELIVERY", acceptance_refs=[acceptance])
+    claimed = claim(root, revision, "DELIVERY")
+    finished = queue.done(root, "DELIVERY", expect=claimed["item"]["revision"], lane="alpha", now=102)
+    assert finished["exit_code"] == 0
+    path = root / ".aegis" / "state" / "team-queue.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    closure = {"source": "SOURCE", "revision": "Lesson-7", "acceptance_sha256": "a" * 64,
+               "target_revision": finished["item"]["revision"], "receipt": "RECEIPT-7"}
+    state["items"]["DELIVERY"]["item"]["closure_evidence"] = [closure]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    before = path.read_bytes()
+    full = queue.audit(root, now=104)
+    findings = queue.audit(root, view="findings", now=104)
+    assert full["findings"] == findings["findings"]
+    assert [(row["reason"], row["raw"]) for row in full["findings"]] == [
+        ("unresolvable_acceptance", acceptance), ("invalid_closure_evidence", closure),
+    ]
+    assert all(row["source_state"] == "compacted" and row["evidence_issue"] == "promise_missing"
+               for row in full["findings"])
+    assert queue.audit(root, now=104) == full and path.read_bytes() == before
+
+    add(root, "ACTIVE", product_absorption=[{"target": "DELIVERY", "revision": "Lesson-8"}])
+    matching = {"source": "ACTIVE", "revision": "Lesson-8", "path": "src/report.py",
+                "field": "exit_code", "expected": 0}
+    wrong_revision = {**matching, "revision": "Lesson-9"}
+    receipt = {**closure, "source": "ACTIVE", "revision": "Lesson-8", "receipt": "RECEIPT-8"}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    item_evidence = state["items"]["DELIVERY"]["item"]
+    item_evidence["acceptance_refs"].extend([matching, wrong_revision])
+    item_evidence["closure_evidence"].append(receipt)
+    path.write_text(json.dumps(state), encoding="utf-8")
+    unmatched = queue.audit(root, view="findings", now=104)["findings"]
+    assert {row["evidence_issue"] for row in unmatched if row["item_id"] == "DELIVERY"} == {
+        "promise_missing", "acceptance_mismatch", "closure_missing",
+    }
+    assert any(row["raw"] == wrong_revision and row["source_state"] == "open" for row in unmatched)
+    serial = json.dumps(matching, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    receipt["acceptance_sha256"] = hashlib.sha256(serial.encode("ascii")).hexdigest()
+    path.write_text(json.dumps(state), encoding="utf-8")
+    rebound = queue.audit(root, view="findings", now=104)["findings"]
+    assert {row["evidence_issue"] for row in rebound if row["item_id"] == "DELIVERY"} == {"promise_missing"}
+    linked, = [row for row in rebound if row["item_id"] == "ACTIVE"]
+    assert (linked["closure_receipt"], linked["obligation_status"]) == ("RECEIPT-8", "recorded_closure")
+
+
+def test_audit_rejects_pointer_only_acceptance_criteria(make_store):
+    root = make_store
+    add(root, "ORIGIN", product_absorption=[{"target": name, "revision": "Lesson-7"}
+                                            for name in ("POINTER", "WILDCARD")])
+    records = {}
+    for name, text in (("POINTER", "See BRIEF.md"), ("WILDCARD", "Implement *")):
+        records[name] = {"source": "ORIGIN", "revision": "Lesson-7", "path": "src/report.py", "text": text}
+        add(root, name, acceptance_refs=[records[name]])
+    path = root / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    full = queue.audit(root, now=103)
+    findings = queue.audit(root, view="findings", now=103)
+    assert full["findings"] == findings["findings"]
+    assert {row["item_id"]: row["raw"] for row in full["findings"] if row["item_id"] in records
+            and row["reason"] == "unresolvable_acceptance"} == records
+    assert {row["obligation_status"] for row in full["references"]} == {"unresolvable_acceptance"}
+    assert queue.audit(root, now=103) == full and path.read_bytes() == before
+
+    state = json.loads(path.read_text(encoding="utf-8"))
+    explicit = {"source": "ORIGIN", "revision": "Lesson-7", "path": "src/report.py",
+                "field": "*", "expected": 0}
+    state["items"]["WILDCARD"]["item"]["acceptance_refs"] = [explicit]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert any(row["raw"] == explicit and row["reason"] == "unresolvable_acceptance"
+               for row in queue.audit(root, now=104)["findings"] if row["item_id"] == "WILDCARD")
+    explicit["field"] = "exit_code"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    resolved = next(row for row in queue.audit(root, now=104)["references"] if row["target_id"] == "WILDCARD")
+    assert resolved["obligation_status"] == "scoped_acceptance"
+
+
+@pytest.mark.parametrize("fields,reason", [
+    ({"scope_rulings": [{"follow_up_item": "ESTUARY\nNEXT"}]}, "invalid_item"),
+    ({"product_absorption": ["ID"] * (queue.MAX_FIELDS + 1)}, "invalid_item"),
+    ({"acceptance_refs": [{"text": "token=private-value"}]}, "credential_like_text"),
+    ({"closure_evidence": [{"receipt": 2**64}]}, "invalid_item"),
+])
+def test_reference_input_limits_and_text_refusal(make_store, fields, reason):
+    path = make_store / ".aegis" / "state" / "team-queue.json"
+    added = queue.add(make_store, item(**fields), now=100)
+    assert (added["reason"], added["exit_code"]) == (reason, 2)
+    assert queue.parse_item(json.dumps(item(**fields)))["reason"] == reason
+    assert "private-value" not in json.dumps(added) and not path.exists()
+    assert queue.add(make_store, item(), now=101)["exit_code"] == 0
 
 
 def test_completed_filter_and_compaction_preserve_live_dependencies(make_store):
