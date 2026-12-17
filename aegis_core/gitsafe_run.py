@@ -96,6 +96,15 @@ class _LaneServices:
     executable: object
 def _program_supported():
     return os.name == "posix" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and {"open", "readlink", "stat"} <= {f.__name__ for f in os.supports_dir_fd} and os.path.isdir("/proc/self/fd")
+def _borrowed_parent(parent, lent):
+    """Return parent_fd while its number and inode stay the lent pair."""
+    fd = parent.parent_fd
+    info = os.fstat(fd)
+    identity = (fd, info.st_dev, info.st_ino)
+    if lent[0] is not None and identity != lent[0]:
+        raise OSError()
+    lent[0] = identity
+    return fd
 def _pin_program(path, roots, error, stack):
     """Walk links from held parents; retain the no-follow regular executable fd."""
     import stat
@@ -112,9 +121,10 @@ def _pin_program(path, roots, error, stack):
             candidate = os.path.normpath(os.path.join(directory, component))
             if any(key_within(candidate, root) for root in roots): environment_refusal(error, "effect_command_refused")
             with storage_confined.confined_file(directory, ("aegis-program",)) as parent:
-                info = os.stat(component, dir_fd=parent._parent, follow_symlinks=False)
+                lent = [None]
+                info = os.stat(component, dir_fd=_borrowed_parent(parent, lent), follow_symlinks=False)
                 if stat.S_ISLNK(info.st_mode):
-                    target = os.readlink(component, dir_fd=parent._parent)
+                    target = os.readlink(component, dir_fd=_borrowed_parent(parent, lent))
                     if len(target) > 16384 or len(pending) + target.count("/") + 1 > 512: environment_refusal(error, "effect_command_refused")
                     pending = target.split("/") + pending
                     directory = "/" if target.startswith("/") else directory
@@ -122,7 +132,7 @@ def _pin_program(path, roots, error, stack):
                 if pending:
                     directory = candidate
                     continue
-                fd = os.open(component, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=parent._parent)
+                fd = os.open(component, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=_borrowed_parent(parent, lent))
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode) or not os.access(f"/proc/self/fd/{fd}", os.X_OK): environment_refusal(error, "effect_command_refused")
                 if os.pread(fd, 4, 0) != b"\x7fELF": environment_refusal(error, "effect_command_refused", path)
