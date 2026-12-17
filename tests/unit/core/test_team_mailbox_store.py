@@ -1,11 +1,13 @@
 """Public parent-anchored Store construction and descriptor lifetime."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import json
 import multiprocessing
 import os
+from pathlib import Path
 import stat
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest import mock
@@ -122,31 +124,70 @@ def test_directory_name_status_rechecks_opened_ancestors_and_closes_descriptors(
         assert storage.Store.directory_name_status(selected, held) == "verified"
 
 
-def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch):
+@pytest.mark.parametrize("when", ["name-check", "link-count"])
+@pytest.mark.parametrize("outcome", ["same", "changed", "deadline"])
+def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch, when, outcome):
     prefix = parent / "prefix"
     prefix.mkdir(mode=0o700)
-    original = prefix.stat()
+    original, survivor = prefix.stat(), parent.stat()
+    opened, checks, retries = {}, [], []
+    measurement = SimpleNamespace(peak=0)
     missing, detached = Event(), Event()
 
     def open_missing(name, *args, **kwargs):
         try:
-            return os.open(name, *args, **kwargs)
+            fd = os.open(name, *args, **kwargs)
         except FileNotFoundError:
             if name == "absent":
                 missing.set()
             raise
+        opened[fd] = detached.is_set()
+        measurement.peak = max(measurement.peak, len(opened))
+        return fd
+
+    def close_directory(fd):
+        os.close(fd)
+        del opened[fd]
+
+    def changed(info):
+        if outcome == "changed" and os.path.samestat(info, survivor):
+            return os.stat_result((info.st_mode, info.st_ino + 1, *info[2:]))
+        return info
+
+    def named(*args, **kwargs):
+        info = os.stat(*args, **kwargs)
+        return changed(info) if detached.is_set() else info
 
     def fstat(fd):
         info = os.fstat(fd)
         if missing.is_set() and not detached.is_set() and os.path.samestat(info, original):
-            prefix.rmdir()
-            detached.set()
-        return info
+            checks.append(info)
+            if len(checks) == (1 if when == "name-check" else 2):
+                prefix.rmdir()
+                detached.set()
+                return os.fstat(fd)
+        return changed(info) if opened[fd] else info
 
-    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "fstat": fstat}))
+    def before_retry():
+        retries.append(detached.is_set())
+        if outcome == "deadline":
+            raise TimeoutError("retry deadline")
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "close": close_directory,
+                                                           "fstat": fstat, "stat": named}))
+    if outcome == "same":
+        with storage.Store.from_parent(prefix / "absent", allow_missing=True, before_retry=before_retry) as store:
+            assert store.root == parent and os.path.samestat(os.fstat(store.fd), survivor)
+    else:
+        # Store's public callback errors follow its existing OS refusal mapping.
+        reason = "io" if outcome == "deadline" else "unsafe_path"
+        with pytest.raises(MailboxRefusal, match=f"^mailbox refused: {reason}$"):
+            storage.Store.from_parent(prefix / "absent", allow_missing=True, before_retry=before_retry)
+    assert retries == [True] and not prefix.exists() and opened == {}
+    assert measurement.peak <= 3
+    monkeypatch.setattr(storage, "os", os)
     with storage.Store.from_parent(prefix / "absent", allow_missing=True) as store:
-        assert detached.is_set() and not prefix.exists()
-        assert store.root == parent and os.path.samestat(os.fstat(store.fd), parent.stat())
+        assert store.root == parent
 
 
 @pytest.mark.parametrize("problem", ["non_private", "symlink", "io"])
@@ -258,21 +299,52 @@ def test_parent_anchor_refuses_symlink_components(parent, component):
     assert list(saved.iterdir()) == ([] if component == "parent" else [saved / "child"])
 
 
+@contextmanager
+def _ancestor_rename_store(parent, rename):
+    # Both names stay under one owned workspace, even if replacement setup fails.
+    with TemporaryDirectory(dir=parent) as workspace:
+        ancestor = Path(workspace) / "ancestor"
+        selected = ancestor / "selected"
+        selected.mkdir(parents=True, mode=0o700)
+        (selected / "record").write_bytes(b"original")
+        with storage.Store.from_parent(selected) as store:
+            saved = ancestor.with_name("saved")
+            assert store.read(selected / "record") == b"original"
+            rename(ancestor, saved)
+            yield selected, store
+
+
 def test_parent_anchor_stays_confined_after_ancestor_rename(parent):
-    (parent / "record").write_bytes(b"original")
-    with storage.Store.from_parent(parent) as store:
-        saved = parent.parent.with_name(parent.parent.name + "-saved")
-        parent.parent.rename(saved)
-        try:
-            parent.mkdir(parents=True, mode=0o700)
-            (parent / "record").write_bytes(b"replacement")
-            assert store.read(parent / "record") == b"original"
-            assert (parent / "record").read_bytes() == b"replacement"
-        finally:
-            (parent / "record").unlink()
-            parent.rmdir()
-            parent.parent.rmdir()
-            saved.rename(parent.parent)
+    harness = parent.parent
+    harness_identity = harness.stat()
+    for phase in ("rename", "replacement", "success"):
+        failure = OSError(errno.EIO, f"injected {phase} failure")
+        workspaces = []
+
+        def rename(ancestor, saved):
+            assert ancestor.parent.parent == parent
+            assert saved.parent == ancestor.parent
+            workspaces.append(ancestor.parent)
+            if phase == "rename":
+                raise failure
+            ancestor.rename(saved)
+
+        expected = nullcontext() if phase == "success" else pytest.raises(OSError)
+        with expected as caught, _ancestor_rename_store(parent, rename) as (selected, store):
+            assert os.path.samestat(harness_identity, harness.stat())
+            assert not selected.exists()
+            if phase == "replacement":
+                assert store.read(selected / "record") == b"original"
+                raise failure
+            selected.mkdir(parents=True, mode=0o700)
+            (selected / "record").write_bytes(b"replacement")
+            assert store.read(selected / "record") == b"original"
+            assert (selected / "record").read_bytes() == b"replacement"
+
+        if caught is not None:
+            assert caught.value is failure
+        assert len(workspaces) == 1 and not workspaces[0].exists()
+        assert os.path.samestat(harness_identity, harness.stat())
 
 
 @pytest.mark.parametrize("failure", ["walk", "validation", "replaced"])

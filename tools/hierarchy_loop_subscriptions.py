@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import time
 
-from hierarchy_mailbox import ACROSS_ROLES, Mailbox, strict_json
+from hierarchy_mailbox import ACROSS_ROLES, MAX_RECORDS, Mailbox, strict_json
 from hierarchy_subscriptions import MAX_CONFIG, MAX_ENTRIES, SubscriptionError, notify, supported, validate
 from hierarchy_workspace import Store
 from aegis_core.primitives import json_preflight, sanitize_display
@@ -440,6 +440,9 @@ def arm_nudge(args):
     return watcher
 
 
+_STATUS_SUBSCRIPTION_KEYS = ("subscriptions_sha256", "subscription_suppressed", "subscription_suppressed_complete")
+
+
 class SubscriptionStatus:
     """Status keys appear only when a subscription runner is configured."""
 
@@ -448,6 +451,8 @@ class SubscriptionStatus:
 
     def seed(self, base):
         if self.runner is None:
+            for key in _STATUS_SUBSCRIPTION_KEYS:
+                base.pop(key, None)
             return
         base.update(subscriptions_sha256=self.runner.sha256, subscription_suppressed=[],
                     subscription_suppressed_complete=False)
@@ -464,6 +469,36 @@ class SubscriptionStatus:
         value.update(subscriptions_sha256=self.runner.sha256,
                      subscription_suppressed=work.subscription_suppressed,
                      subscription_suppressed_complete=work.subscription_suppressed_complete)
+
+
+def subscription_backlog_text(last):
+    if not any(key in last for key in _STATUS_SUBSCRIPTION_KEYS):
+        return None
+
+    complete = last.get("subscription_suppressed_complete") is True
+    steps = last.get("steps")
+    # Heartbeats update suppression but keep the previous pass's steps.
+    if complete and not last.get("current_step") and isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and step.get("step") == "notify" and step.get("complete") is True:
+                held = step.get("held")
+                if type(held) is int and 0 <= held <= MAX_RECORDS * MAX_ENTRIES:
+                    return f"{held} held"
+
+    rows = last.get("subscription_suppressed")
+    if not isinstance(rows, list) or len(rows) > MAX_ENTRIES:
+        return "incomplete"
+    budget_held = 0
+    for row in rows:
+        held = row.get("held") if isinstance(row, dict) else None
+        if type(held) is not int or not 0 <= held <= MAX_RECORDS:
+            return "incomplete"
+        budget_held += held
+    if complete:
+        return f"total unavailable ({budget_held} budget-held)"
+    if budget_held:
+        return f"incomplete ({budget_held} budget-held observed)"
+    return "incomplete"
 
 
 def subscription_parser_type(argv):

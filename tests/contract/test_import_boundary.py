@@ -136,6 +136,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_isolation_verify": 0,
     "aegis_core.team_jobs_recipes": 0,
     "aegis_core.team_jobs_source": 0,
+    "aegis_core.team_label_ingress": 0,
     "aegis_core.team_land_plan": 0,
     "aegis_core.team_landing": 2,
     "aegis_core.team_landing_registry": 0,

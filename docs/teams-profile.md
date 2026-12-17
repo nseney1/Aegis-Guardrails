@@ -104,7 +104,11 @@ Objects merge recursively; arrays and scalar values replace. Empty objects do
 not clear prior settings. Policy blocks (`policy.review`, `policy.gates`,
 `policy.landing`, `run_config.autopilot` and `run_config.limits`) are settable
 only in the repository layer. User and flag layers refuse these blocks even
-when they repeat the existing value. Preset selection belongs to the repository; user and
+when they repeat the existing value. `policy.review.require_cross_family` is one
+of those values: it defaults to false, an explicit preset may replace the default,
+and only the repository profile may replace the preset. A user or flag boolean is
+refused as repository-only policy. Any other type is refused as the wrong type and
+is neither applied nor echoed. Preset selection belongs to the repository; user and
 flag layers cannot switch its policy by selecting another preset. The current
 CLI exposes no arbitrary override flag. The Python `resolve` API accepts `repo`,
 `user` and `flags` documents and `live_run=True` for consumers resolving an active
@@ -168,7 +172,7 @@ generic object merge: the repository layer may only narrow them. See
 
 | Section | Area | Fields |
 | --- | --- | --- |
-| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
+| `policy` | `review` | `require_cross_family` boolean, default false, repository profile only; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
@@ -310,12 +314,17 @@ the resolved settings on platforms that support profile loading.
 
 ## Presets
 
+Only the repository profile controls `policy.review.require_cross_family`, which
+defaults off. Resolution applies the built-in default, then the selected preset,
+then the repository profile. User settings and flags cannot set the field. Other
+review settings stay repository-only, and preset selection stays with the repository.
+
 | Preset | Hosts and roles | Policy and runners |
 | --- | --- | --- |
 | solo | One Codex CLI host fills writer, review and research roles | Explicit require_cross_family=false; local runner; full gate |
-| pair | Codex CLI writer, Claude correctness reviewer; security pinned to Codex | Cross-family review; local runner |
-| mixed | Codex CLI writer/security, Claude correctness, declared research chain | Cross-family review; batches up to four; local runner until remote runner settings are supplied |
-| ci-only | No model hosts or reviewers; review by humans | Gates and landing only |
+| pair | Codex CLI writer, Claude correctness reviewer; security pinned to Codex | Explicit require_cross_family=true; repository profile may set false; local runner |
+| mixed | Codex CLI writer/security, Claude correctness, declared research chain | Explicit require_cross_family=true; repository profile may set false; batches up to four; local runner until remote runner settings are supplied |
+| ci-only | No model hosts or reviewers; review by humans | Inherits require_cross_family=false; gates and landing only |
 
 Mixed's optional extra lens has an empty binding until a qualified third registry
 kind exists. Candidate host kinds can be registered without qualifying any role.

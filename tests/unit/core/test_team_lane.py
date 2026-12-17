@@ -1145,11 +1145,19 @@ def test_configured_empty_lane_matches_across_list_and_status(make_repo):
     assert "quiet" not in json.dumps(absent)
 
 
+def _store_historical_lease(root, lane, owner, *, branch=None, ttl_s=3600):
+    payload = {"v": 1, "lane": lane, "role": "implementer", "owner": owner,
+               "claim_id": "0123456789abcdef", "gen": 1, "branch": branch,
+               "paths": ["src/**"], "ts": 100, "ttl_s": ttl_s}
+    oid = gitsafe.write_blob(root, json.dumps(payload).encode("ascii"))
+    assert gitsafe.update_ref(root, team.lane_ref(lane), oid, None) is None
+
+
 def test_join_live_stale_and_moved_assignment_without_mutation(make_repo):
     root = make_repo()
     token = "ghp_" + ("b" * 20)
     owner = ("n" * 60) + " " + token
-    team.claim(root, "north", ["src/**"], owner=owner, branch="lane-north", ttl_s=10, now=100)
+    _store_historical_lease(root, "north", owner, branch="lane-north", ttl_s=10)
     revision = _add(root, "WORK-1", "Write the notes", ["docs/**"])
     claimed = _claim(root, "WORK-1", revision, "north", now=100, ttl_s=30)
     assert claimed["refused"] is False, claimed
@@ -1244,7 +1252,7 @@ def test_secret_shaped_lease_is_withheld(make_repo):
     secret = "ghp_" + ("a" * 20)
     assert team.valid_lane(secret)
     assert team_queue.valid_lane(secret) is False
-    team.claim(root, secret, ["src/**"], owner="keeper", now=100)
+    _store_historical_lease(root, secret, "keeper")
     report = team_lane.list_lanes(root, now=100)
     dumped = json.dumps(report)
     assert report["refused"] is False
@@ -1731,6 +1739,33 @@ def test_round1b_status_ignores_the_list_union_cap(make_repo, monkeypatch):
     assert seen == [((), {"lane": None}), ((), {"lane": "lane-000"})]
 
 
+@pytest.mark.parametrize("name", [
+    "update-python39-xml-bridge", "fix-qml-and-web-proxy-123", "fix-qml-and-web-proxy-v123",
+    "update-python39-schema", "update-python39-scripts",
+])
+def test_admitted_ordinary_labels_stay_visible_with_historical_lanes(make_repo, name):
+    root = make_repo(lanes=False)
+    owner = "writer@example.org"
+    branch = "feature/update-python39-src-checks"
+    historical = "prefixghp_" + "short"
+    opaque = "01234.56789_abcde-f0123"
+    data = json.dumps({"v": 1, "lanes": {name: ["src/**"], historical: ["docs/**"], opaque: []}}).encode()
+    (root / team.TEAM_FILE).write_bytes(data)
+    change = team.claim(root, name, ["src/**"], owner=owner, branch=branch, now=100)
+    team.renew(root, name, change.oid, now=101)
+
+    before = _aegis_bytes(root), _refs(root)
+    listed = team_lane.list_lanes(root, now=105)
+    row = team_lane.status(root, name, now=105)["lane"]
+    assert row == _index(listed)[name]
+    assert (row["configured"], row["lease_owner"], row["lease_branch"]) == (True, owner, branch)
+    assert team_lane.status(root, opaque, now=105)["lane"] == _index(listed)[opaque]
+    assert _index(listed)[opaque]["configured"] is True
+    assert listed["withheld_lane_count"] == 1
+    assert historical not in json.dumps(listed)
+    assert (_aegis_bytes(root), _refs(root)) == before
+
+
 @pytest.mark.parametrize("label_kind", ["basic", "provider"])
 def test_round1b_complete_labels_are_screened_and_unsafe_keys_withheld(make_repo, label_kind):
     root = make_repo(lanes=False)
@@ -1738,10 +1773,13 @@ def test_round1b_complete_labels_are_screened_and_unsafe_keys_withheld(make_repo
     basic_payload = base64.b64encode(b"sample-user:sample-value").decode("ascii")
     basic = "Basic " + basic_payload
     label = basic if label_kind == "basic" else token
-    policy = {"v": 1, "lanes": {"north": ["docs/**"], token: ["src/**"]}}
-    (root / ".aegis" / "team.json").write_text(json.dumps(policy), encoding="utf-8")
+    policy = {"v": 1, "lanes": {"north": ["docs/**"]}}
+    policy_path = root / team.TEAM_FILE
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
     assert _claim(root, token, _add(root, token, "x" * 70 + " " + label), "north")["refused"] is False
-    team.claim(root, "north", ["src/**"], owner=label, branch=token, now=100)
+    policy["lanes"][token] = ["src/**"]
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    _store_historical_lease(root, "north", label, branch=token)
     listed = team_lane.list_lanes(root, now=105)
     row = team_lane.status(root, "north", now=105)
     assert row["lane"] == _index(listed)["north"]

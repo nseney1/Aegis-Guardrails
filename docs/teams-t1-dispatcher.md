@@ -313,6 +313,16 @@ recorded owned-HOLD rules still apply). Preserve unknown effects, retained messa
 their briefs list the refused row as a hold linked to its original journal record, without promoting its private declaration into approved
 scope or a usable artifact reference. Global policy/store/configuration failures remain global; row reference refusals remain scoped.
 
+A validated host plan for the registered initiative also scopes a proved public symlink refusal during lifecycle scope replay or stored
+message readiness validation. The router and fresh brief report `reference_unavailable` and small-change projection reports
+`small_change_configuration` for the held row. The refused declaration supplies no route publication, route receipt, or accepted
+readiness. Healthy work can progress even in the same mailbox. The request guard reuses the first plan decision
+and checks the captured plan before publication. A missing, unreadable, or invalid plan gives no public-link exception to the legacy path
+checks. Direct dispatch and loop planning share the same request guard. Stored readiness uses the message endpoints to select plans.
+A cross-hierarchy message needs a positive plan decision for both hierarchies. Both fresh-brief entry points use the cached proof's
+classifier, so a proved public link without a matching plan keeps the existing refusal. Fresh brief composition retains its refusal
+for invalid host configuration. Private path refusals retain their existing scope.
+
 R15 extends this read-only quarantine to canonical rows and list-valued scope paths, before any private metadata discovery. R16 restores
 inert canonical evidence in status/route: lexical privacy quarantine only, without evidence metadata/content reads. Changed/missing/huge
 canonical artifacts do not hold ready work or override routed/closed/denied states. Small-change consumption lazily validates its complete

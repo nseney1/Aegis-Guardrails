@@ -10773,6 +10773,385 @@ def test_bound_root_holds_for_ordinary_lookup_when_descriptors_are_unavailable(t
     assert pathlookup.ordinary_root.get() is None
 
 
+# ── bounded blob and tree streams (one deadline, identity before credit) ──
+
+_STREAM_LIMIT = 2147483648
+
+
+def _stream_oid(kind, payload, width):
+    import hashlib
+    digest = hashlib.sha256() if width == 64 else hashlib.sha1()
+    digest.update(("%s %d\0" % (kind, len(payload))).encode("ascii"))
+    digest.update(payload)
+    return digest.hexdigest()
+
+
+def _install_stream(monkeypatch, header, chunks, events, *, fail=None):
+    def invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+        events.append(argv[-1])
+        if fail is not None and argv[-1] == fail:
+            raise gitsafe.GitError("bounded object timed out", code="git_timeout")
+        if argv[-1] == "--batch-check":
+            return subprocess.CompletedProcess(argv, 0, header, b"")
+        if sink is not None:
+            for chunk in chunks:
+                sink(chunk)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+
+
+def test_stream_bounded_object_proves_a_blob_and_a_tree(repo, monkeypatch):
+    """Invariant: a blob or tree is credited only after kind, OID and length match."""
+    from aegis_core.workspace.git_objects import object_id
+
+    blob = _git(repo, "rev-parse", "HEAD:a.py").strip()
+    blob_bytes = owned_git(repo, "cat-file", "blob", blob)
+    assert object_id(blob_bytes, len(blob), "blob") == blob
+    got = []
+    proved = gitsafe.stream_bounded_object(
+        repo, blob, kind="blob", sink=got.append, max_bytes=len(blob_bytes))
+    assert proved == len(blob_bytes) and b"".join(got) == blob_bytes
+    got.clear()
+    with pytest.raises(gitsafe.GitError) as over:
+        gitsafe.stream_bounded_object(
+            repo, blob, kind="blob", sink=got.append, max_bytes=len(blob_bytes) - 1)
+    assert over.value.code == "git_object_limit" and got == []
+    assert "\n" not in str(over.value) and "\r" not in str(over.value)
+    tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
+    tree_bytes = owned_git(repo, "cat-file", "tree", tree)
+    assert object_id(tree_bytes, len(tree), "tree") == tree
+    got.clear()
+    proved = gitsafe.stream_bounded_object(
+        repo, tree, kind="tree", sink=got.append, max_bytes=len(tree_bytes))
+    assert proved == len(tree_bytes) and b"".join(got) == tree_bytes
+    calls = []
+    real = gitsafe_run._bounded_invoke
+
+    def spy(*args, **kwargs):
+        calls.append(args[0][-1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", spy)
+    with pytest.raises(gitsafe.GitError) as missing:
+        gitsafe.stream_bounded_object(repo, "1" * 40, kind="blob", sink=got.append, max_bytes=32)
+    assert missing.value.code == "object_missing" and calls == ["--batch-check"]
+    assert blob not in str(missing.value)
+
+
+@pytest.mark.parametrize("kind", ["blob", "tree"])
+@pytest.mark.parametrize("width", [40, 64])
+@pytest.mark.parametrize("bound", ["exact", "one-over"])
+def test_stream_ceiling_is_inclusive_and_refuses_one_byte_over(tmp_path, monkeypatch, kind, width, bound):
+    oid = ("ab" * 32)[:width]
+    size = _STREAM_LIMIT if bound == "exact" else _STREAM_LIMIT + 1
+    events = []
+    header = ("%s %s %d\n" % (oid, kind, size)).encode("ascii")
+    _install_stream(monkeypatch, header, (b"",), events)
+    sink = []
+    if bound == "one-over":
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(
+                tmp_path, oid, kind=kind, sink=sink.append, max_bytes=_STREAM_LIMIT)
+        assert caught.value.code == "git_object_limit"
+        assert events == ["--batch-check"] and sink == []
+        assert str(size) not in str(caught.value)
+    else:
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(
+                tmp_path, oid, kind=kind, sink=sink.append, max_bytes=_STREAM_LIMIT)
+        assert caught.value.code == "object_incomplete"
+        assert events == ["--batch-check", "--batch"]
+        assert gitsafe_run.BLOB_STREAM_LIMIT == _STREAM_LIMIT
+
+
+@pytest.mark.parametrize("kind", ["blob", "tree"])
+@pytest.mark.parametrize("width", [40, 64])
+@pytest.mark.parametrize("case", ["valid", "incomplete", "mismatched", "timeout"])
+def test_stream_matrix_proves_or_refuses_under_one_deadline(tmp_path, monkeypatch, kind, width, case):
+    payload = b"bounded-" + kind.encode("ascii") + b"-" + str(width).encode("ascii")
+    oid = _stream_oid(kind, payload, width)
+    header = ("%s %s %d\n" % (oid, kind, len(payload))).encode("ascii")
+    frame = header + payload + b"\n"
+    events = []
+    if case == "incomplete":
+        chunks = (frame[:-2],)
+    elif case == "mismatched":
+        flipped = header + bytes([payload[0] ^ 1]) + payload[1:] + b"\n"
+        chunks = (flipped[:4], flipped[4:])
+    else:
+        chunks = (frame[:4], frame[4:])
+    _install_stream(monkeypatch, header, chunks, events, fail="--batch" if case == "timeout" else None)
+    got = []
+    if case == "valid":
+        proved = gitsafe.stream_bounded_object(
+            tmp_path, oid, kind=kind, sink=got.append, max_bytes=len(payload), timeout=30)
+        assert proved == len(payload) and b"".join(got) == payload
+        assert events == ["--batch-check", "--batch"]
+        return
+    with pytest.raises(gitsafe.GitError) as caught:
+        gitsafe.stream_bounded_object(
+            tmp_path, oid, kind=kind, sink=got.append, max_bytes=len(payload), timeout=30)
+    expected = {"incomplete": "object_incomplete", "mismatched": "object_mismatch", "timeout": "git_timeout"}
+    assert caught.value.code == expected[case]
+    assert "\n" not in str(caught.value) and payload not in str(caught.value).encode("utf-8", "replace")
+    if case == "timeout":
+        assert events == ["--batch-check", "--batch"] and got == []
+
+
+def test_stream_deadline_expires_between_preflight_and_body(tmp_path, monkeypatch):
+    oid = "ab" * 20
+    events = []
+    clock = {"now": 0.0}
+    monkeypatch.setattr(gitsafe_run, "_monotonic", lambda: clock["now"])
+
+    def invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+        events.append(argv[-1])
+        clock["now"] = 5.0
+        return subprocess.CompletedProcess(argv, 0, (oid + " blob 1\n").encode("ascii"), b"")
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+    with pytest.raises(gitsafe.GitError) as caught:
+        gitsafe.stream_bounded_object(tmp_path, oid, kind="blob", sink=lambda _chunk: None, timeout=5)
+    assert caught.value.code == "git_timeout" and events == ["--batch-check"]
+
+
+def test_stream_refuses_a_multiline_preflight_without_joining(tmp_path, monkeypatch):
+    events = []
+    planted = b"secret-line\nsecond-line\n"
+
+    def invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+        events.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, planted, planted)
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+    with pytest.raises(gitsafe.GitError) as caught:
+        gitsafe.stream_bounded_object(tmp_path, "cd" * 20, kind="blob", sink=lambda _chunk: None)
+    assert caught.value.code == "invalid_object" and events == ["--batch-check"]
+    assert "secret-line" not in str(caught.value) and "\n" not in str(caught.value)
+
+
+@pytest.mark.parametrize("kind,oid,max_bytes,timeout", [
+    ("commit", "ab" * 20, 4, 5),
+    ("blob", "HEAD", 4, 5),
+    ("blob", "AB" * 20, 4, 5),
+    ("blob", "ab" * 20, True, 5),
+    ("blob", "ab" * 20, -1, 5),
+    ("blob", "ab" * 20, _STREAM_LIMIT + 1, 5),
+    ("blob", "ab" * 20, 4, True),
+    ("blob", "ab" * 20, 4, 0),
+    ("blob", "ab" * 20, 4, 301),
+    ("blob\n", "ab" * 20, 4, 5),
+])
+def test_stream_refuses_invalid_requests_before_git(tmp_path, monkeypatch, kind, oid, max_bytes, timeout):
+    def invoke(*_args, **_kwargs):
+        pytest.fail("invalid bounded request reached git")
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+    with pytest.raises(gitsafe.GitError) as caught:
+        gitsafe.stream_bounded_object(
+            tmp_path, oid, kind=kind, sink=lambda _chunk: None, max_bytes=max_bytes, timeout=timeout)
+    assert caught.value.code == "invalid_object" and "\n" not in str(caught.value)
+
+
+def test_stream_retry_after_timeout_then_proves_the_object(tmp_path, monkeypatch):
+    payload = b"retry-me"
+    oid = _stream_oid("blob", payload, 40)
+    header = ("%s blob %d\n" % (oid, len(payload))).encode("ascii")
+    frame = header + payload + b"\n"
+    calls = {"n": 0}
+
+    def invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise gitsafe.GitError("bounded object timed out", code="git_timeout")
+        if argv[-1] == "--batch-check":
+            return subprocess.CompletedProcess(argv, 0, header, b"")
+        sink(frame[:6])
+        sink(frame[6:])
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+    with pytest.raises(gitsafe.GitError) as first:
+        gitsafe.stream_bounded_object(tmp_path, oid, kind="blob", sink=lambda _chunk: None, max_bytes=len(payload))
+    assert first.value.code == "git_timeout" and calls["n"] == 1
+    got = []
+    proved = gitsafe.stream_bounded_object(tmp_path, oid, kind="blob", sink=got.append, max_bytes=len(payload))
+    assert proved == len(payload) and b"".join(got) == payload and calls["n"] == 3
+
+
+def test_stream_concurrency_isolates_a_failure_from_a_proved_read(repo):
+    blob = _git(repo, "rev-parse", "HEAD:a.py").strip()
+    data = owned_git(repo, "cat-file", "blob", blob)
+    other = _git(repo, "rev-parse", "HEAD:b.py").strip()
+    other_data = owned_git(repo, "cat-file", "blob", other)
+    results = {}
+
+    def prove(name, oid, expected):
+        got = []
+        results[name] = gitsafe.stream_bounded_object(
+            repo, oid, kind="blob", sink=got.append, max_bytes=len(expected))
+        assert b"".join(got) == expected
+
+    def fail():
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(repo, "2" * 40, kind="tree", sink=lambda _chunk: None, max_bytes=64)
+        results["code"] = caught.value.code
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(prove, "a", blob, data),
+            pool.submit(prove, "b", other, other_data),
+            pool.submit(fail),
+        ]
+        for future in futures:
+            future.result()
+    assert results["a"] == len(data) and results["b"] == len(other_data)
+    assert results["code"] == "object_missing"
+
+
+def test_stream_sha256_blob_and_tree_when_git_supports_them(tmp_path):
+    repo = tmp_path / "sha256-objects"
+    repo.mkdir()
+    env = fixture_git_environment(tmp_path / "sha256-home")
+    initialized = subprocess.run(
+        ["git", "init", "-q", "--object-format=sha256", "-b", "main", "--template="],
+        cwd=repo, capture_output=True, env=env)
+    if b"unknown option" in initialized.stderr or b"unknown hash algorithm" in initialized.stderr:
+        pytest.skip("git does not support SHA-256 repositories")
+    assert initialized.returncode == 0, initialized.stderr
+    (repo / "note.txt").write_bytes(b"sha256-note\n")
+    _git(repo, "add", "--", "note.txt", env=env)
+    _git(repo, "commit", "-qm", "sha256 note", env=env)
+    blob = _git(repo, "rev-parse", "HEAD:note.txt", env=env).strip()
+    tree = _git(repo, "rev-parse", "HEAD^{tree}", env=env).strip()
+    assert len(blob) == 64 and len(tree) == 64
+    for kind, oid in (("blob", blob), ("tree", tree)):
+        payload = owned_git(repo, "cat-file", kind, oid, env=env)
+        got = []
+        proved = gitsafe.stream_bounded_object(
+            repo, oid, kind=kind, sink=got.append, max_bytes=len(payload))
+        assert proved == len(payload) and b"".join(got) == payload
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs a procfd table")
+def test_stream_failure_closes_descriptors(repo):
+    blob = _git(repo, "rev-parse", "HEAD:a.py").strip()
+    before = set(os.listdir("/proc/self/fd"))
+
+    def sink(_chunk):
+        raise gitsafe.GitError("bounded object was not proved", code="object_mismatch")
+
+    with pytest.raises(gitsafe.GitError) as caught:
+        gitsafe.stream_bounded_object(repo, blob, kind="blob", sink=sink, max_bytes=64)
+    assert caught.value.code == "object_mismatch"
+    assert set(os.listdir("/proc/self/fd")) == before
+
+
+def test_stream_strict_custody_is_refused_before_a_read(repo, tmp_path, monkeypatch):
+    def invoke(*_args, **_kwargs):
+        pytest.fail("strict custody reached the object stream")
+
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+    blob = _git(repo, "rev-parse", "HEAD:a.py").strip()
+    with gitsafe.custody(scratch=tmp_path, strict_lane=True, worktree_root=repo):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(repo, blob, kind="blob", sink=lambda _chunk: None, max_bytes=32)
+    assert caught.value.code == "git_custody_refused"
+
+
+def test_stream_resolution_failure_retry_and_concurrency(tmp_path, monkeypatch):
+    """Invariant: only the facade resolver supplies git; a bad program is refused, then a later call can prove."""
+    sentinel = str(tmp_path / "facade-git")
+    marker = "planted-secret"
+    state = {"n": 0}
+    programs = []
+    oid = _stream_oid("blob", b"", 40)
+    header = ("%s blob 0\n" % oid).encode("ascii")
+
+    def resolve(*, cwd=None, **_kwargs):
+        state["n"] += 1
+        if str(cwd).endswith("bad-root"):
+            raise gitsafe.GitError(marker + "\nsecond")
+        if state["n"] == 1:
+            raise gitsafe.GitError(marker + "\nsecond")
+        if state["n"] == 2:
+            return "bad\rpath"
+        if state["n"] == 3:
+            raise OSError(marker + "\nsecond")
+        return sentinel
+
+    def invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+        programs.append(argv[0])
+        if argv[-1] == "--batch-check":
+            return subprocess.CompletedProcess(argv, 0, header, b"")
+        sink(header + b"\n")
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(gitsafe, "git_executable", resolve)
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", invoke)
+
+    def refuse(cwd):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(cwd, oid, kind="blob", sink=lambda _chunk: None, max_bytes=0)
+        assert caught.value.code == "git_failed"
+        assert str(caught.value) == "bounded object read failed"
+        assert marker not in str(caught.value) and "\n" not in str(caught.value) and "\r" not in str(caught.value)
+
+    refuse(tmp_path / "first")
+    refuse(tmp_path / "second")
+    refuse(tmp_path / "third")
+    assert programs == []
+    got = []
+    proved = gitsafe.stream_bounded_object(tmp_path / "fourth", oid, kind="blob", sink=got.append, max_bytes=0)
+    assert proved == 0 and got == [] and programs == [sentinel, sentinel]
+    with pytest.raises(gitsafe.GitError) as raw:
+        gitsafe_run.stream_bounded_object(tmp_path / "fifth", oid, None, kind="blob", sink=lambda _chunk: None, max_bytes=0)
+    assert raw.value.code == "git_failed" and str(raw.value) == "bounded object read failed"
+    before = state["n"]
+    with pytest.raises(gitsafe.GitError) as invalid:
+        gitsafe.stream_bounded_object(tmp_path / "sixth", "HEAD", kind="blob", sink=lambda _chunk: None, max_bytes=0)
+    assert invalid.value.code == "invalid_object" and state["n"] == before
+
+    bad, good = tmp_path / "bad-root", tmp_path / "good-root"
+    results = {}
+
+    def fail():
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(bad, oid, kind="blob", sink=lambda _chunk: None, max_bytes=0)
+        results["code"] = caught.value.code
+        results["text"] = str(caught.value)
+
+    def prove():
+        body = []
+        results["proved"] = gitsafe.stream_bounded_object(good, oid, kind="blob", sink=body.append, max_bytes=0)
+        results["body"] = b"".join(body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(fail), pool.submit(prove)]
+        for future in futures:
+            future.result()
+    assert results["code"] == "git_failed" and results["text"] == "bounded object read failed"
+    assert marker not in results["text"] and "\n" not in results["text"]
+    assert results["proved"] == 0 and results["body"] == b""
+    assert programs[-1] == sentinel
+
+
+def test_stream_strict_custody_does_not_resolve_git(tmp_path, monkeypatch):
+    """Strict custody is refused before the facade resolver runs."""
+    def resolve(*, cwd=None, **_kwargs):
+        raise AssertionError("resolved git during strict custody")
+
+    monkeypatch.setattr(gitsafe, "git_executable", resolve)
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", lambda *_args, **_kwargs: pytest.fail("git ran"))
+    with gitsafe.custody(scratch=tmp_path, strict_lane=True, worktree_root=tmp_path):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(tmp_path, "ab" * 20, kind="blob", sink=lambda _chunk: None, max_bytes=1)
+    assert caught.value.code == "git_custody_refused"
+    assert str(caught.value) == "bounded object stream refused"
+    assert "\n" not in str(caught.value) and "\r" not in str(caught.value)
+
+
 def test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup(tmp_path, monkeypatch, fresh_git_lookup):
     from types import SimpleNamespace
     from aegis_core import pathlookup
