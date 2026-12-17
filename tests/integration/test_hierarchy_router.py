@@ -188,18 +188,18 @@ class Loop:
         self.ledger.approve(value)
         return value
 
-    def run(self, command, *args, expect=0, at=None):
+    def run(self, command, *args, expect=0, at=None, env=None):
         entry = [str(TOOL)] if at is None else ["-c", ROUTER_CLOCK, str(ROOT / "tools"), at]
         proc = subprocess.run([sys.executable, "-I", "-B", *entry, "--lifecycle", str(self.ledger.path),
                                "--store", str(self.workspace.store), command, *args],
                               capture_output=True, text=True, timeout=30,
-                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                              env={**os.environ, **(env or {}), "PYTHONDONTWRITEBYTECODE": "1"})
         assert not proc.stderr, proc.stderr
         assert proc.returncode == expect, proc.stdout
         return json.loads(proc.stdout)
 
-    def route(self, *args, actor="router-1", expect=0, at=None, wait="0.2"):
-        return self.run("route", "--actor", actor, "--evidence-only", "--wait", str(wait), *args, expect=expect, at=at)
+    def route(self, *args, actor="router-1", expect=0, at=None, wait="0.2", env=None):
+        return self.run("route", "--actor", actor, "--evidence-only", "--wait", str(wait), *args, expect=expect, at=at, env=env)
 
     def status(self, *, at=None):
         return {row["request_id"]: row for row in self.run("status", at=at)["requests"]}
@@ -303,6 +303,64 @@ def test_round8_stored_public_scope_symlink_is_a_global_cli_refusal(loop):
         answer = loop.run("status", "--wait", "5", expect=2)
         assert answer["error"].encode() == expected.encode()
         assert answer["state"] == "hold" and "requests" not in answer
+
+
+@pytest.mark.parametrize("plan_kind,link_kind", [
+    pytest.param(plan, link, id=plan if link == "public" else plan + "-private")
+    for plan in ("valid", "absent", "invalid", "unreadable") for link in ("public", "private")
+])
+def test_host_plan_scopes_stored_public_link_refusal(loop, plan_kind, link_kind):
+    from tests.conftest import symlink_or_skip
+    from tests.integration.test_hierarchy_fresh_brief import portable_fresh
+    import hierarchy_hosts
+
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    plan = loop.mailboxes["engine"].parent / hierarchy_hosts.PLAN_FILE
+    if plan_kind == "valid":
+        plan.write_text(json.dumps(hierarchy_hosts.plan_record("engine", "codex-cli", "codex-cli", {}, "0" * 64)))
+    elif plan_kind == "invalid":
+        plan.write_text("{}")
+    elif plan_kind == "unreadable":
+        plan.mkdir()  # The plan reader requires a regular file.
+
+    linked, target = loop.tmp / "linked", loop.tmp / "public"
+    linked.mkdir()
+    (linked / "note.py").write_text("fixture\n")
+    env = {"CODEX_HOME": str(target)} if link_kind == "private" else None
+    loop.approved(request("blocked", paths=[str(linked / "note.py")]))
+    healthy = loop.approved(request("healthy"))
+    linked.rename(target)
+    symlink_or_skip(target, linked, target_is_directory=True)
+    before = loop.ledger.files(), mailbox_snapshot(loop.mailboxes["engine"])
+
+    local_hold = plan_kind == "valid" or link_kind == "private"
+
+    def status():
+        return loop.run("status", expect=0 if local_hold else 2, env=env)
+
+    first = status()
+    assert status() == first
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(status) for _ in range(2)]
+        assert [result.result(timeout=30) for result in results] == [first, first]
+    assert (loop.ledger.files(), mailbox_snapshot(loop.mailboxes["engine"])) == before
+    if local_hold:
+        rows = {row["request_id"]: row for row in first["requests"]}
+        assert (rows["blocked"]["state"], rows["blocked"]["reason"]) == ("held", "reference_unavailable")
+        assert rows["healthy"]["state"] == "ready"
+        assert [row["request_id"] for row in loop.route(env=env)["routed"]] == ["healthy"]
+        assert loop.route(env=env)["routed"] == []
+        assert [row["message"]["message_id"] for row in loop.inbox("engine")] == [
+            "route-" + raw_request(healthy)["sha256"]]
+        route_events = [json.loads(raw)["envelope"]["event"] for name, raw in loop.ledger.files().items()
+                        if name.startswith("events/") and name not in before[0]]
+        assert [(event["type"], event["request_id"]) for event in route_events] == [("route", "healthy")]
+    else:
+        expected = "symlink paths are not supported: " + str(linked)
+        assert first == {"state": "hold", "source": "journal", "execution_enabled": False, "error": expected}
+        assert loop.route(expect=2) == {"state": "hold", "execution_enabled": False, "error": expected}
+        assert (loop.ledger.files(), mailbox_snapshot(loop.mailboxes["engine"])) == before
 
 
 def test_round6_no_plan_missing_journal_lock_bytes(tmp_path):
