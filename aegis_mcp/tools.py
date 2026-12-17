@@ -121,6 +121,29 @@ def _handle_team_queue(args):
     return result
 
 
+def host_argument_refusal(arguments):
+    if type(arguments) is not dict or arguments:
+        return {"status": "refused", "reason": "invalid_arguments", "exit_code": 2}
+    return None
+
+
+def host_profile_unavailable():
+    return {"status": "refused", "reason": "profile_unavailable", "exit_code": 1}
+
+
+def _handle_team_hosts(args):
+    from aegis_core.workspace.base import Workspace
+    from aegis_mcp.team_hosts import project_hosts
+
+    if (type(args) is not dict or len(args) > len(SERVER_INJECTED)
+            or any(key not in SERVER_INJECTED for key in args)):
+        return host_argument_refusal(args)
+    workspace = args.get("workspace")
+    if not isinstance(workspace, Workspace):
+        return host_profile_unavailable()
+    return project_hosts(workspace.root, {})
+
+
 def _model_output_safe(value):
     """Refuse any changed field; successful operational values stay lossless."""
     from aegis_core.redaction import redact_command_secrets
@@ -255,6 +278,7 @@ _TOOL_HANDLERS = {
     "aegis_msg_read": handle_msg_read,
     "aegis_msg_write": handle_msg_write,
     "aegis_team_config": _handle_team_config,
+    "aegis_team_hosts": _handle_team_hosts,
     "aegis_team_model": _handle_team_model,
     "aegis_team_queue": _handle_team_queue,
 }
@@ -362,6 +386,10 @@ def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue
             if invalid is not None:
                 return invalid
         return _handle_team_queue(args)
+    if name == "aegis_team_hosts":
+        if client_arguments:
+            return host_argument_refusal(args) or host_profile_unavailable()
+        return _handle_team_hosts(args)
     if name == "aegis_team_model":
         if client_arguments and (type(args) is not dict or any(key in SERVER_INJECTED for key in args)):
             return {"error": "invalid_model_arguments"}

@@ -122,31 +122,70 @@ def test_directory_name_status_rechecks_opened_ancestors_and_closes_descriptors(
         assert storage.Store.directory_name_status(selected, held) == "verified"
 
 
-def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch):
+@pytest.mark.parametrize("when", ["name-check", "link-count"])
+@pytest.mark.parametrize("outcome", ["same", "changed", "deadline"])
+def test_prefix_detached_after_identity_sample_recovers_held_parent(parent, monkeypatch, when, outcome):
     prefix = parent / "prefix"
     prefix.mkdir(mode=0o700)
-    original = prefix.stat()
+    original, survivor = prefix.stat(), parent.stat()
+    opened, checks, retries = {}, [], []
+    measurement = SimpleNamespace(peak=0)
     missing, detached = Event(), Event()
 
     def open_missing(name, *args, **kwargs):
         try:
-            return os.open(name, *args, **kwargs)
+            fd = os.open(name, *args, **kwargs)
         except FileNotFoundError:
             if name == "absent":
                 missing.set()
             raise
+        opened[fd] = detached.is_set()
+        measurement.peak = max(measurement.peak, len(opened))
+        return fd
+
+    def close_directory(fd):
+        os.close(fd)
+        del opened[fd]
+
+    def changed(info):
+        if outcome == "changed" and os.path.samestat(info, survivor):
+            return os.stat_result((info.st_mode, info.st_ino + 1, *info[2:]))
+        return info
+
+    def named(*args, **kwargs):
+        info = os.stat(*args, **kwargs)
+        return changed(info) if detached.is_set() else info
 
     def fstat(fd):
         info = os.fstat(fd)
         if missing.is_set() and not detached.is_set() and os.path.samestat(info, original):
-            prefix.rmdir()
-            detached.set()
-        return info
+            checks.append(info)
+            if len(checks) == (1 if when == "name-check" else 2):
+                prefix.rmdir()
+                detached.set()
+                return os.fstat(fd)
+        return changed(info) if opened[fd] else info
 
-    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "fstat": fstat}))
+    def before_retry():
+        retries.append(detached.is_set())
+        if outcome == "deadline":
+            raise TimeoutError("retry deadline")
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": open_missing, "close": close_directory,
+                                                           "fstat": fstat, "stat": named}))
+    if outcome == "same":
+        with storage.Store.from_parent(prefix / "absent", allow_missing=True, before_retry=before_retry) as store:
+            assert store.root == parent and os.path.samestat(os.fstat(store.fd), survivor)
+    else:
+        # Store's public callback errors follow its existing OS refusal mapping.
+        reason = "io" if outcome == "deadline" else "unsafe_path"
+        with pytest.raises(MailboxRefusal, match=f"^mailbox refused: {reason}$"):
+            storage.Store.from_parent(prefix / "absent", allow_missing=True, before_retry=before_retry)
+    assert retries == [True] and not prefix.exists() and opened == {}
+    assert measurement.peak <= 3
+    monkeypatch.setattr(storage, "os", os)
     with storage.Store.from_parent(prefix / "absent", allow_missing=True) as store:
-        assert detached.is_set() and not prefix.exists()
-        assert store.root == parent and os.path.samestat(os.fstat(store.fd), parent.stat())
+        assert store.root == parent
 
 
 @pytest.mark.parametrize("problem", ["non_private", "symlink", "io"])

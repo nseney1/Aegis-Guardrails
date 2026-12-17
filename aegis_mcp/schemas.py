@@ -11,7 +11,7 @@ _VIEW_PROPERTY = {
     "type": "string",
     "enum": ["full", "summary", "ids"],
     "description": (
-        "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+        "Full default. Summary<=_count. Scan full if no larger or over limits."
     ),
 }
 _RULE_TYPE_PROPERTY = {"type": "string", "enum": list(CANONICAL_RULE_TYPES)}
@@ -65,6 +65,12 @@ TOOL_DEFINITIONS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "aegis_team_hosts",
+        "description": "Read effective routes and measured host usage. Uses the bound workspace.",
+        "annotations": _read("Team Hosts"),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "aegis_team_queue",
         "description": "List queue items. Read-only.",
         "annotations": _read("Team Queue"),
@@ -79,12 +85,10 @@ TOOL_DEFINITIONS = [
     {
         "name": "aegis_scan",
         "description": (
-            "Call before editing files: returns the rules for `files` (default: the git diff), ranked by "
-            "fitness within the token budget, and records this session's scan and rule exposure. Mandatory "
-            "rules (gates, invariants) take at most two slots (the excess is in `omitted_mandatory`) and are "
-            "served from the reviewed base, so branch-local edits to them do not bind and are listed in "
-            "`unreviewed_rules`. Use `aegis_list_rules` to browse without recording and `aegis_report_outcome` "
-            "after verifying. Fails closed if a rule file cannot be loaded."
+            "Call before edits to rank rules by fitness within budget and record scan exposure. "
+            "Reviewed base gates and invariants use at most two slots, with excess in `omitted_mandatory`. "
+            "See `unreviewed_rules` for branch edits, browse with `aegis_list_rules`, and verify before "
+            "`aegis_report_outcome`. Unloadable rules fail closed."
         ),
         "annotations": _read("Scan JIT Rules"),
         "inputSchema": {
@@ -93,10 +97,7 @@ TOOL_DEFINITIONS = [
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "Paths you are about to edit; omitted or empty means the files changed in the git "
-                        "work tree and index."
-                    ),
+                    "description": "Edit targets. Omit or pass [] to use the git diff.",
                 },
                 "view": _VIEW_PROPERTY,
             },
@@ -125,10 +126,7 @@ TOOL_DEFINITIONS = [
                 "idempotency_key": {
                     "type": "string",
                     "maxLength": 256,
-                    "description": (
-                        "Unique per report (scoped by host and session): a retry is a no-op; reuse with "
-                        "another outcome fails."
-                    ),
+                    "description": "Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails.",
                 },
                 "scan_ref": {
                     "type": "string",
@@ -141,7 +139,7 @@ TOOL_DEFINITIONS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit.",
+                    "description": "Rule IDs from aegis_scan. Credit uses exposure and the tested diff.",
                 },
                 "tests_passed": {"type": "boolean", "description": _IGNORED},
                 "rework_count": {"type": "integer", "default": 0, "description": _IGNORED},
@@ -178,7 +176,7 @@ TOOL_DEFINITIONS = [
                 "domain": {
                     "type": "string",
                     "description": (
-                        "Domain hint for the draft prompt (security, correctness, efficiency, style, governance)."
+                        "Domain hint, e.g. security, correctness, efficiency, style or governance."
                     ),
                 },
             },

@@ -1013,6 +1013,7 @@ The server speaks MCP over stdio. Its tools, as `tools/list` returns them. A wri
 | --- | --- |
 | `aegis_team_model` | Team Model |
 | `aegis_team_config` | Team Config |
+| `aegis_team_hosts` | Team Hosts |
 | `aegis_team_queue` | Team Queue |
 | `aegis_scan` | Scan JIT Rules |
 | `aegis_report_outcome` | Report Outcome |
@@ -1136,6 +1137,24 @@ Input schema:
 }
 ```
 
+### `aegis_team_hosts`
+
+**Team Hosts** (read-only, idempotent)
+
+Read effective routes and measured host usage. Uses the bound workspace.
+
+It takes no parameters.
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
+}
+```
+
 ### `aegis_team_queue`
 
 **Team Queue** (read-only, idempotent)
@@ -1176,12 +1195,12 @@ Input schema:
 
 **Scan JIT Rules** (read-only, idempotent)
 
-Call before editing files: returns the rules for `files` (default: the git diff), ranked by fitness within the token budget, and records this session's scan and rule exposure. Mandatory rules (gates, invariants) take at most two slots (the excess is in `omitted_mandatory`) and are served from the reviewed base, so branch-local edits to them do not bind and are listed in `unreviewed_rules`. Use `aegis_list_rules` to browse without recording and `aegis_report_outcome` after verifying. Fails closed if a rule file cannot be loaded.
+Call before edits to rank rules by fitness within budget and record scan exposure. Reviewed base gates and invariants use at most two slots, with excess in `omitted_mandatory`. See `unreviewed_rules` for branch edits, browse with `aegis_list_rules`, and verify before `aegis_report_outcome`. Unloadable rules fail closed.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `files` | array of string | no | Paths you are about to edit; omitted or empty means the files changed in the git work tree and index. |
-| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget. |
+| `files` | array of string | no | Edit targets. Omit or pass [] to use the git diff. |
+| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default. Summary<=_count. Scan full if no larger or over limits. |
 
 Input schema:
 
@@ -1194,7 +1213,7 @@ Input schema:
       "items": {
         "type": "string"
       },
-      "description": "Paths you are about to edit; omitted or empty means the files changed in the git work tree and index."
+      "description": "Edit targets. Omit or pass [] to use the git diff."
     },
     "view": {
       "type": "string",
@@ -1203,7 +1222,7 @@ Input schema:
         "summary",
         "ids"
       ],
-      "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+      "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
     }
   },
   "additionalProperties": false
@@ -1219,14 +1238,14 @@ Report aegis_scan evidence; use aegis_capture_insight for corrections. Matching 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `outcome` | string: one of `"success"`, `"partial"`, `"failure"`, `"tp"`, `"fp"`, `"pass"`, `"fail"` | yes | 'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive. |
-| `idempotency_key` | string | yes | Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails. |
+| `idempotency_key` | string | yes | Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails. |
 | `scan_ref` | string | no | Optional scan receipt from the same session. |
-| `rules_used` | array of string | yes | Rule IDs from aegis_scan. Exposure and the tested diff determine credit. |
+| `rules_used` | array of string | yes | Rule IDs from aegis_scan. Credit uses exposure and the tested diff. |
 | `tests_passed` | boolean | no | Accepted for compatibility; ignored, never stored. |
 | `rework_count` | integer | no | Accepted for compatibility; ignored, never stored. |
 | `notes` | string | no | Accepted for compatibility; ignored, never stored. |
 | `files` | array of string | no | Paths edited in this change, for scan-before-edit compliance only (at most one 'edit' event per report); never affects credit. |
-| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget. |
+| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default. Summary<=_count. Scan full if no larger or over limits. |
 
 Input schema:
 
@@ -1250,7 +1269,7 @@ Input schema:
     "idempotency_key": {
       "type": "string",
       "maxLength": 256,
-      "description": "Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails."
+      "description": "Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails."
     },
     "scan_ref": {
       "type": "string",
@@ -1265,7 +1284,7 @@ Input schema:
         "type": "string"
       },
       "minItems": 1,
-      "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit."
+      "description": "Rule IDs from aegis_scan. Credit uses exposure and the tested diff."
     },
     "tests_passed": {
       "type": "boolean",
@@ -1295,7 +1314,7 @@ Input schema:
         "summary",
         "ids"
       ],
-      "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+      "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
     }
   },
   "required": [
@@ -1317,7 +1336,7 @@ Draft a rule prompt from `description` with up to three active workspace rules (
 | --- | --- | --- | --- |
 | `description` | string | yes | The defect, anti-pattern or invariant the rule should codify. |
 | `rule_type` | string: one of `"invariant"`, `"trap"`, `"gate"`, `"boundary"`, `"persona"`, `"contract"` | no | Rule type, passed to the draft prompt as a hint. |
-| `domain` | string | no | Domain hint for the draft prompt (security, correctness, efficiency, style, governance). |
+| `domain` | string | no | Domain hint, e.g. security, correctness, efficiency, style or governance. |
 
 Input schema:
 
@@ -1343,7 +1362,7 @@ Input schema:
     },
     "domain": {
       "type": "string",
-      "description": "Domain hint for the draft prompt (security, correctness, efficiency, style, governance)."
+      "description": "Domain hint, e.g. security, correctness, efficiency, style or governance."
     }
   },
   "required": [
@@ -1362,7 +1381,7 @@ List rules, metadata and ledger fitness: `_error` unloadable, `_expired` retired
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `rule_type` | string: one of `"invariant"`, `"trap"`, `"gate"`, `"boundary"`, `"persona"`, `"contract"` | no | Only rules and stale_rules of this type. |
-| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget. |
+| `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default. Summary<=_count. Scan full if no larger or over limits. |
 
 Input schema:
 
@@ -1389,7 +1408,7 @@ Input schema:
         "summary",
         "ids"
       ],
-      "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+      "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
     }
   },
   "additionalProperties": false

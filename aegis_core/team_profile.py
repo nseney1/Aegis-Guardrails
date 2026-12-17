@@ -664,8 +664,8 @@ def _split_supervisor(layers):
 def _resolve(*, preset=None, repo=None, user=None, flags=None, live_run=False):
     """Validate partial layers before merging; return values and per-leaf origins.
 
-    Repository policy changes go through the existing human gate before merge.
-    User/flag layers cannot set policy. There is no runtime approval switch.
+    Only the repository profile sets require_cross_family (default off) via the human gate.
+    User and flag layers cannot set policy. There is no runtime approval switch.
     """
     layers, fragments = _split_supervisor([
         ("repo", {} if repo is None else repo), ("user", {} if user is None else user),

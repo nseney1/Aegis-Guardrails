@@ -295,6 +295,14 @@ rows and completeness. Retry never assumes that an incomplete pass published not
 Without `--subscriptions`, these fields and the notify step are absent, and the
 existing pass and mail behavior is preserved.
 
+`status --text` shows `subscription backlog: N held` when the recorded pass has a
+complete notify total. The count includes references held by the batch limit or
+hourly budget. A heartbeat can show `total unavailable (N budget-held)` once
+notify finishes. Any notify total in the heartbeat's steps belongs to the
+previous pass. An incomplete observation shows `subscription backlog: incomplete` and
+includes the observed budget-held count when positive. The backlog line is
+omitted when the status snapshot is absent or has no subscription fields.
+
 State lives at `<mailbox-parent>/subscriptions`, outside the mailbox and within
 the parent allowed for HM brief references. The loop creates this directory with
 mode 0700 and refuses a directory owned by another UID or writable by group/others.

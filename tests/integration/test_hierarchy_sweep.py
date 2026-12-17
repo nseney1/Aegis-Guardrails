@@ -498,7 +498,6 @@ def test_background_mode_holder_cleanup_only_signals_live_handles(state):
 def test_background_reader_exited_unreaped_leader_keeps_group_signal_custody():
     import select
 
-    require_background_supervisor()
     ready, writer = os.pipe()
     signals = []
 
@@ -873,14 +872,28 @@ def test_background_reader_concurrent_launches_retain_exactly_one_child(tmp_path
     assert supervisor.custody.status("reader00").returncode is not None
 
 
-@pytest.mark.parametrize("hold_past_join", [False, True])
-def test_background_reader_concurrent_control_stop_and_teardown_share_custody(tmp_path, hold_past_join):
+@pytest.mark.parametrize(("hold_past_join", "use_pidfd"), [
+    pytest.param(False, True, id="False"),
+    pytest.param(True, True, id="True"),
+    pytest.param(False, False, id="ordinary-no-pidfd"),
+    pytest.param(True, False, id="held-no-pidfd"),
+])
+def test_background_reader_concurrent_control_stop_and_teardown_share_custody(
+    tmp_path, monkeypatch, hold_past_join, use_pidfd
+):
     from concurrent.futures import ThreadPoolExecutor
     import threading
 
     require_background_supervisor()
-    entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+    if use_pidfd and not background_pidfd_supported():
+        pytest.skip("Linux pidfd signalling is unavailable")
+    if not use_pidfd:
+        monkeypatch.setattr("tests.integration.test_hierarchy_sweep.background_pidfd_supported", lambda: False)
+
+    entered, release = threading.Event(), threading.Event()
+    joining, cleaned = threading.Event(), threading.Event()
     signals = []
+    join_timeouts = []
 
     def signal_group(pid, sig):
         held = supervisor.custody.status("old00000")
@@ -892,35 +905,54 @@ def test_background_reader_concurrent_control_stop_and_teardown_share_custody(tm
         os.killpg(pid, sig)
 
     supervisor = BackgroundReaderSupervisor(tmp_path, "reader00-session", "pilot/orchestrator", signal_group)
+    join = supervisor.thread.join
+    close_custody = supervisor.custody.close
+
+    def join_worker(timeout):
+        if hold_past_join and not joining.is_set():
+            timeout = 0.05
+        join_timeouts.append(timeout)
+        joining.set()
+        join(timeout=timeout)
+
+    def close_after_worker_exit():
+        assert not supervisor.thread.is_alive(), "cleanup started with a live request worker"
+        close_custody()
+        cleaned.set()
+
+    supervisor.thread.join = join_worker
     supervisor.__enter__()
 
     def control_stop():
         return subprocess.run([sys.executable, str(supervisor.stub), str(supervisor.state), "control", "stop", "old00000"],
                               capture_output=True, text=True, timeout=15)
 
-    def close():
-        closing.set()
-        supervisor.__exit__(None, None, None)
-
     try:
+        assert supervisor.custody.status("old00000").has_pidfd is use_pidfd
+        supervisor.custody.close = close_after_worker_exit
         with ThreadPoolExecutor(max_workers=2) as clients:
             stopped = clients.submit(control_stop)
             try:
                 assert entered.wait(5), "control stop did not acquire custody"
-                closed = clients.submit(close)
-                assert closing.wait(5), "teardown did not start"
+                closed = clients.submit(supervisor.__exit__, None, None, None)
+                assert joining.wait(5), "teardown did not reach the worker join"
+                assert not cleaned.is_set()
                 if hold_past_join:
                     with pytest.raises(TimeoutError, match="^background supervisor did not stop$"):
                         closed.result(timeout=7)
                     assert supervisor.thread.is_alive()
+                    assert not cleaned.is_set()
                     assert [sig for sig, _ in signals] == [signal.SIGTERM], "live-worker teardown signalled a child"
             finally:
                 release.set()
             result = stopped.result(timeout=5)
             assert result.returncode == 0 and not result.stderr
-            if not hold_past_join:
+            if hold_past_join:
+                supervisor.__exit__(None, None, None)
+            else:
                 closed.result(timeout=5)
-        supervisor.__exit__(None, None, None)
+        assert cleaned.is_set()
+        assert join_timeouts == ([0.05, 5] if hold_past_join else [5])
         assert not supervisor.thread.is_alive()
         assert supervisor.custody.status("old00000").returncode is not None
         assert not supervisor.custody.status("old00000").has_pidfd
@@ -930,7 +962,7 @@ def test_background_reader_concurrent_control_stop_and_teardown_share_custody(tm
         assert [sig for sig, _ in signals] == [signal.SIGTERM, signal.SIGKILL]
     finally:
         release.set()
-        supervisor.thread.join(timeout=5)
+        join(timeout=5)
         supervisor.__exit__(None, None, None)
 
 

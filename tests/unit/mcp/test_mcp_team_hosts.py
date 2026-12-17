@@ -10,6 +10,7 @@ import pytest
 from aegis_cli import team as cli
 from aegis_core import team_hosts as capacity, team_profile
 from aegis_core.workspace.layout import UserLayout
+from aegis_mcp import server, team_hosts as projection
 from aegis_mcp.team_hosts import project_hosts
 from tests.unit.cli.test_team_hosts_cli import invoke
 from tests.unit.core.test_team_profile import make_store
@@ -329,3 +330,98 @@ def test_projection_window_expiry(repository, monkeypatch):
     assert check["decision"] == "hold" and check["override"]["applied"] is False
     assert check["headroom"] is None and "next_action_parts" not in check
     assert tier_at(result)["binding"]["tier"] == "swift"
+
+
+@pytest.fixture
+def public_connection():
+    server.handle_request({"jsonrpc": "2.0", "id": 0, "method": "initialize"})
+
+
+def public_host_call(**params):
+    response = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "aegis_team_hosts", **params}})
+    assert "result" in response, response
+    result = response["result"]
+    return result["isError"], json.loads(result["content"][0]["text"])
+
+
+@pytest.mark.parametrize("key", sorted(server.SERVER_OWNED_KEYS | {"files", "record", "unknown"}))
+def test_public_hosts_refuses_each_client_key_before_binding(public_connection, monkeypatch, key):
+    def unexpected_binding(*args, **kwargs):
+        pytest.fail("a nonempty client object reached workspace binding")
+
+    monkeypatch.setattr(server, "_bind", unexpected_binding)
+    assert public_host_call(arguments={key: ["private client input\nforged"]}) == (
+        True, {"status": "refused", "reason": "invalid_arguments", "exit_code": 2},
+    )
+
+
+@pytest.mark.parametrize("arguments", [None, [], False, "private client input"],
+                         ids=["null", "array", "boolean", "string"])
+def test_public_hosts_refuses_nonobjects(public_connection, arguments):
+    assert public_host_call(arguments=arguments) == (
+        True, {"status": "refused", "reason": "invalid_arguments", "exit_code": 2},
+    )
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["unbound", "missing-pin"])
+def test_public_hosts_unavailable_binding_is_fixed(public_connection, tmp_path, monkeypatch, pinned):
+    if pinned:
+        monkeypatch.setattr(server, "_canonical_workspace", str(tmp_path / "private-missing-workspace"))
+    assert public_host_call() == (
+        True, {"status": "refused", "reason": "profile_unavailable", "exit_code": 1},
+    )
+
+
+def test_public_hosts_reads_bound_workspace_and_matches_cli(public_connection, repository, monkeypatch, capsys):
+    (repository / ".aegis" / "rules").mkdir(parents=True)
+    path = write_profile(repository, orchard("available"))
+    before = path.read_bytes()
+    monkeypatch.setattr(server, "_canonical_workspace", str(repository))
+    monkeypatch.setattr(projection, "datetime", SimpleNamespace(now=lambda zone: instant(NOW)))
+    monkeypatch.setattr(cli, "time", SimpleNamespace(time=lambda: NOW))
+    reader = capacity.FakeUsageAdapter(snapshots("available"))
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+    is_error, projected = public_host_call()
+    assert is_error is False
+    assert projected == project_hosts(repository, {})
+    code, status = invoke(repository, capsys, "hosts", "status")
+    assert code == 0
+    assert role_at(projected)["selected_host"] == role_at(status)["selected_host"] == "maple"
+    code, usage = invoke(repository, capsys, "hosts", "usage")
+    assert code == 0
+    assert {row["host"]: row["usage"] for row in projected["hosts"]} == {
+        row["host"]: row["usage"] for row in usage["hosts"]
+    }
+
+    load_profile = team_profile.load
+
+    def unreadable(root):
+        raise OSError("private profile diagnostic")
+
+    monkeypatch.setattr(team_profile, "load", unreadable)
+    assert public_host_call(arguments={}) == (
+        True, {"status": "refused", "reason": "profile_unavailable", "exit_code": 1},
+    )
+    assert capsys.readouterr().err == ""
+    monkeypatch.setattr(team_profile, "load", load_profile)
+    parallel = ConcurrentUsageAdapter()
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: parallel)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(public_host_call, arguments={})
+        second = pool.submit(public_host_call)
+        assert first.result(timeout=10) == second.result(timeout=10) == (False, projected)
+    assert path.read_bytes() == before
+
+
+def test_public_hosts_refuses_unsupported_platform(public_connection, tmp_path, monkeypatch):
+    (tmp_path / ".aegis" / "rules").mkdir(parents=True)
+    monkeypatch.setattr(server, "_canonical_workspace", str(tmp_path))
+    monkeypatch.setattr(team_profile, "UserLayout", SimpleNamespace(current=lambda: UserLayout(tmp_path)))
+    monkeypatch.setattr(team_profile, "descriptor_supported", lambda: False)
+    reader = capacity.FakeUsageAdapter({})
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+    assert public_host_call() == (
+        True, {"status": "refused", "reason": "profile_unavailable", "exit_code": 1},
+    )
+    assert reader.calls == []
