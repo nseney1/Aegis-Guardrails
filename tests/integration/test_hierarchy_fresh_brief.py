@@ -6052,20 +6052,24 @@ AS_OF = "2026-11-07T12:00:00Z"
 secure_publication = pytest.mark.skipif(os.name != "posix", reason="secure brief publication requires POSIX dir_fd support")
 
 
-def cli(*args, expect=0):
-    proc = subprocess.run([sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
+def cli(*args, expect=0, env=None, imported=False):
+    entry = [str(TOOL)]
+    if imported:
+        entry = ["-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                 "from hierarchy_fresh_brief import main; sys.exit(main())", str(TOOL.parent)]
+    proc = subprocess.run([sys.executable, "-I", "-B", *entry, *map(str, args)],
                           capture_output=True, text=True, timeout=30,
-                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                          env={**os.environ, **(env or {}), "PYTHONDONTWRITEBYTECODE": "1"})
     assert proc.returncode == expect, proc.stdout + proc.stderr
     assert not proc.stderr, proc.stderr
     return json.loads(proc.stdout)
 
 
-def compose(root, endpoint=ENDPOINT, expect=0, **flags):
+def compose(root, endpoint=ENDPOINT, expect=0, *, env=None, imported=False, **flags):
     argv = ["compose", "--root", root, "--initiative", "a", "--endpoint", endpoint]
     for key, value in flags.items():
         argv += ["--" + key.replace("_", "-"), value]
-    return cli(*argv, expect=expect)
+    return cli(*argv, expect=expect, env=env, imported=imported)
 
 
 def sections(brief):
@@ -6078,6 +6082,308 @@ def sections(brief):
             result[current].append(json.loads(line[2:]))
     assert tuple(result) == SECTIONS
     return result
+
+
+def stored_readiness(root, folder, sender, recipient, linked, *, parent):
+    from hierarchy_mailbox import VERIFICATION, encoded
+
+    acceptance = message(sender, recipient, identifier="linked-acceptance", kind="ack",
+                         acknowledgment="accepted", in_reply_to=parent, readiness={
+                             "worktree": str(linked), "scan_workspace": str(linked), "branch": "fixture",
+                             "base_revision": "a" * 40, "lease_ref": "refs/aegis/lanes/fixture", "lease_oid": "b" * 40,
+                             "lease_expires_at": "2099-01-01T00:00:00Z", "owned_paths": ["tools/**"],
+                             "scan_evidence": "fixture", "hook_evidence": "fixture", "enforcement_tier": "advisory"})
+    body = acceptance.pop("body")
+    acceptance.update(schema="aegis.mailbox/v1", created_at=AS_OF, authority="information_only",
+                      verification=VERIFICATION)
+    path = root / folder / "linked-acceptance.md"
+    path.write_bytes(b"---\n" + encoded(acceptance) + b"\n---\n\n" + body.encode("utf-8"))
+    return path
+
+
+@secure_publication
+@pytest.mark.parametrize("imported", [False, True], ids=["script", "imported"])
+@pytest.mark.parametrize("plan", ["absent", "peer-unplanned", "positive"])
+@pytest.mark.parametrize("record", ["readiness", "scope"])
+def test_stored_readiness_quarantines_producer_proof_error(pilot, tmp_path, imported, plan, record):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    if os.geteuid() == 0:
+        pytest.skip("mode-000 witness requires an unprivileged runner")
+    root, packet = pilot
+    ledger = Ledger(tmp_path)
+    ledger.publish(request("healthy", team="a"))
+    team = "b" if plan == "peer-unplanned" else "a"
+    linked, denied = tmp_path / "linked", tmp_path / "public" / "denied"
+    destination = denied / "intermediate"
+    (destination / "checkout").mkdir(parents=True)
+    if record == "readiness":
+        sender = "b/lane/f6" if team == "b" else "a/lane/f2"
+        recipient = team + "/orchestrator"
+        invoke(root, "publish", message(recipient, sender, kind="dispatch", brief=packet))
+        stored = stored_readiness(root, team + "/orchestrator", sender, recipient, linked / "checkout",
+                                  parent="dispatch-1")
+        prefix = "malformed mailbox message: " + str(stored) + ": "
+        declaration = linked / "checkout"
+    else:
+        (linked / "checkout").mkdir(parents=True)
+        declaration = linked / "checkout" / "note.py"
+        declaration.touch()
+        ledger.publish(request("linked-scope", team=team, paths=[str(declaration)]))
+        declaration.unlink()
+        declaration.parent.rmdir()
+        linked.rmdir()
+        prefix = ""
+    invoke(root, "publish", message("a/front-door", "a/orchestrator", identifier="healthy-note"))
+    if plan != "absent":
+        write_plan(SimpleNamespace(base=root.parent), hierarchy="a", stand_ins={})
+    symlink_or_skip(destination, linked, target_is_directory=True)
+    before = files(root), ledger.files(), files(root.parent / "delivery")
+    diagnostic = str(PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(declaration)))
+    keep = imported or plan == "positive"
+
+    def read():
+        return compose(root, "a/orchestrator", lifecycle=str(ledger.path), as_of=AS_OF,
+                       expect=0 if keep else 2, imported=imported)
+
+    denied.chmod(0)
+    try:
+        answer = read()
+        if plan == "positive" and record == "readiness":
+            assert read() == answer
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                reads = [pool.submit(read) for _ in range(2)]
+                assert [future.result(timeout=30) for future in reads] == [answer, answer]
+    finally:
+        denied.chmod(0o700)
+    assert (files(root), ledger.files(), files(root.parent / "delivery")) == before
+    if not keep:
+        assert answer == {"error": prefix + diagnostic}
+        assert not (root.parent / "briefs").exists()
+        return
+    rows = sections(answer["brief"])
+    assert [row["request_id"] for row in rows["Approved scope"] if row["kind"] == "request_scope"] == ["healthy"]
+    assert any(row.get("message_id") == "healthy-note" for row in rows["Unread work"])
+    assert not any(row["kind"] == "accepted_lease" for row in rows["Approved scope"])
+    if record == "readiness":
+        holds = [row for row in rows["Unread work"] if row["kind"] == "message_hold"]
+        assert [(row["message_id"], row["detail"]) for row in holds] == (
+            [("linked-acceptance", prefix + diagnostic)] if team == "a" else [])
+    else:
+        held = [row for row in rows["Open obligations"] if row["kind"] == "lifecycle_hold"]
+        assert [(row["request_id"], row["detail"]) for row in held] == [("linked-scope", diagnostic)]
+
+
+@secure_publication
+@pytest.mark.parametrize("imported", [False, True], ids=["script", "imported"])
+@pytest.mark.parametrize("plan", ["absent", "peer-unplanned", "positive"])
+@pytest.mark.parametrize("record", ["scope", "readiness"])
+@pytest.mark.parametrize("linked", [True, False], ids=["public-link", "ordinary"])
+def test_absent_plan_public_symlink_script_entry_refuses_globally(pilot, tmp_path, imported, plan, record, linked):  # noqa: F811
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    root, packet = pilot
+    ledger = Ledger(tmp_path)
+    declaration, target = tmp_path / "declared", tmp_path / "ordinary"
+    declaration.mkdir()
+    (declaration / "scope.py").touch()
+    team = "b" if plan == "peer-unplanned" else "a"
+    ledger.publish(request("healthy", team="a"))
+    if record == "scope":
+        ledger.publish(request("checked", team=team, paths=[str(declaration / "scope.py")]))
+        error_prefix = ""
+    else:
+        sender = "b/lane/f6" if team == "b" else "a/lane/f2"
+        recipient = team + "/orchestrator"
+        invoke(root, "publish", message(recipient, sender, kind="dispatch", brief=packet))
+        stored = stored_readiness(root, team + "/orchestrator", sender, recipient, declaration, parent="dispatch-1")
+        error_prefix = "malformed mailbox message: " + str(stored) + ": "
+    if plan != "absent":
+        write_plan(SimpleNamespace(base=root.parent), hierarchy="a", stand_ins={})
+    if linked:
+        declaration.rename(target)
+        symlink_or_skip(target, declaration, target_is_directory=True)
+
+    before = files(root), ledger.files(), files(root.parent / "delivery")
+    refuse = linked and plan != "positive"
+    result = compose(root, "a/orchestrator", expect=2 if refuse else 0, imported=imported,
+                     lifecycle=str(ledger.path), as_of=AS_OF)
+    assert (files(root), ledger.files(), files(root.parent / "delivery")) == before
+    if refuse:
+        assert result == {"error": error_prefix + "symlink paths are not supported: " + str(declaration)}
+        assert not (root.parent / "briefs").exists()
+        return
+    rows = sections(result["brief"])
+    scopes = {row["request_id"] for row in rows["Approved scope"] if row["kind"] == "request_scope"}
+    assert scopes == ({"healthy", "checked"} if record == "scope" and not linked else {"healthy"})
+    if record == "scope":
+        assert [row["request_id"] for row in rows["Open obligations"] if row["kind"] == "lifecycle_hold"] == (
+            ["checked"] if linked else [])
+    else:
+        assert [row["message_id"] for row in rows["Unread work"] if row["kind"] == "message_hold"] == (
+            ["linked-acceptance"] if linked else [])
+
+
+@secure_publication
+@pytest.mark.parametrize("first", ["a", "b"])
+@pytest.mark.parametrize("plans", ["a", "b", "both"])
+@pytest.mark.parametrize("message_team", ["a", "b", "cross"])
+def test_stored_readiness_requires_each_message_hierarchy_plan(tmp_path, first, plans, message_team):
+    from tests.integration.test_hierarchy_router import Loop
+
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    world = Loop(tmp_path)
+    local = "a" if plans == "a" else "b"
+    peer = "b" if local == "a" else "a"
+    root = tmp_path / local / "mailbox"
+    root.parent.mkdir()
+    endpoints = {f"{team}/{role}": {} for team in (first, "b" if first == "a" else "a")
+                 for role in ("front-door", "orchestrator", "router")}
+    manifest = {"schema": "aegis.hierarchy-pilot/v1", "endpoints": endpoints, "writer_limit": 3,
+                "counterparts": [["a/orchestrator", "b/orchestrator"]]}
+    invoke(root, "init", manifest)
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for endpoint in endpoints:
+        invoke(root, "bind", {"endpoint": endpoint, "host": "host-one", "session": endpoint,
+                              "expected_generation": 0})
+    world.workspace.register(local, mailbox_root=str(root))
+    peer_root = world.team(peer)
+    world.approved(request("local-row", team=local))
+    world.approved(request("peer-row", team=peer))
+    (root.parent / "provision.json").write_text(json.dumps({"initiative": local, "mailbox_root": str(root),
+        "source": str(ROOT), "store": str(world.workspace.store), "delivery_dir": str(root.parent / "delivery")}),
+        encoding="utf-8")
+    write_plan(SimpleNamespace(base=root.parent), hierarchy=local, stand_ins={})
+    if plans == "both":
+        write_plan(SimpleNamespace(base=peer_root.parent), hierarchy=peer, stand_ins={})
+    if message_team == "cross":
+        sender, recipient, folder = peer + "/orchestrator", local + "/orchestrator", "across/orchestrator"
+    else:
+        sender, recipient = message_team + "/front-door", message_team + "/orchestrator"
+        folder = message_team + "/orchestrator"
+    invoke(root, "publish", message(recipient, sender, identifier="fixture-parent"))
+    invoke(root, "publish", message(local + "/front-door", local + "/orchestrator", identifier="healthy-note"))
+    linked, target = tmp_path / "linked-worktree", tmp_path / "ordinary-worktree"
+    target.mkdir()
+    symlink_or_skip(target, linked, target_is_directory=True)
+    refusal_path = stored_readiness(root, folder, sender, recipient, linked, parent="fixture-parent")
+    expected = "malformed mailbox message: " + str(refusal_path) + ": symlink paths are not supported: " + str(linked)
+    held_locally = plans == "both" or message_team == local
+    before = files(root), world.ledger.files()
+
+    result = cli("compose", "--root", root, "--initiative", local, "--endpoint", local + "/orchestrator",
+                 "--lifecycle", world.ledger.path, "--as-of", AS_OF, expect=0 if held_locally else 2)
+    rows = world.status()
+    assert rows["peer-row"]["state"] == "ready"
+    if held_locally:
+        assert rows["local-row"]["state"] == "ready"
+        unread = sections(result["brief"])["Unread work"]
+        assert any(row.get("message_id") == "healthy-note" for row in unread)
+        holds = [row["message_id"] for row in unread if row["kind"] == "message_hold"]
+        assert holds == (["linked-acceptance"] if message_team in {local, "cross"} else [])
+    else:
+        assert result == {"error": expected}
+        assert not (root.parent / "briefs").exists()
+        assert (rows["local-row"]["state"], rows["local-row"]["reason"], rows["local-row"]["detail"]) == (
+            "held", "team_mailbox_unreadable", expected)
+    assert (files(root), world.ledger.files()) == before
+
+
+@secure_publication
+@pytest.mark.parametrize("plan_kind", ["valid", "absent", "invalid", "unreadable"])
+@pytest.mark.parametrize("link_kind", ["public", "private"])
+def test_compose_stored_link_scope_and_readiness(pilot, tmp_path, plan_kind, link_kind):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    root, dispatch = pilot
+    store = Ledger(tmp_path)
+    linked, destination = tmp_path / "linked", tmp_path / "destination"
+    linked.mkdir()
+    (linked / "scope.py").write_text("fixture\n", encoding="utf-8")
+    env = {"CODEX_HOME": str(destination)} if link_kind == "private" else None
+    store.publish(request("blocked", team="a", paths=[str(linked / "scope.py")]))
+    store.publish(request("healthy", team="a"))
+    invoke(root, "publish", message(kind="dispatch", brief=dispatch))
+    invoke(root, "publish", message(sender="a/lane/f2", recipient="a/orchestrator", identifier="healthy-note"))
+    # Stored readiness exercises replay with no checkout history or live lease required.
+    stored_readiness(root, "a/orchestrator", "a/lane/f2", "a/orchestrator", linked, parent="dispatch-1")
+    if plan_kind == "valid" and link_kind == "public":
+        invoke(root, "publish", message(identifier="acceptance-reply", in_reply_to="linked-acceptance"))
+        invoke(root, "publish", message("a/lane/f2", "a/orchestrator", identifier="acceptance-followup", kind="ack",
+                                        in_reply_to="acceptance-reply", acknowledgment="completed"))
+    plan = root.parent / "host-plan.json"
+    if plan_kind == "valid":
+        write_plan(SimpleNamespace(base=root.parent), hierarchy="a", stand_ins={})
+    elif plan_kind == "invalid":
+        plan.write_text("{}", encoding="utf-8")
+    elif plan_kind == "unreadable":
+        plan.mkdir()
+    linked.rename(destination)
+    symlink_or_skip(destination, linked, target_is_directory=True)
+    before = files(root), store.files(), files(root.parent / "delivery")
+    expected = {"invalid": "host plan is missing config_sha256, hierarchy, root, schema, stand_ins, team",
+                "unreadable": "reference must be a regular file: " + str(plan)}.get(plan_kind)
+    absent_public = plan_kind == "absent" and link_kind == "public"
+    if absent_public:
+        expected = "symlink paths are not supported: " + str(linked)
+
+    def read():
+        return compose(root, "a/orchestrator", lifecycle=str(store.path), as_of=AS_OF,
+                       expect=2 if expected is not None else 0, env=env)
+
+    result = read()
+    assert read() == result
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reads = [pool.submit(read) for _ in range(2)]
+        assert [future.result(timeout=30) for future in reads] == [result, result]
+    assert (files(root), store.files(), files(root.parent / "delivery")) == before
+    if expected is not None:
+        assert result == {"error": expected}
+        assert not (root.parent / "briefs").exists()
+    else:
+        rows = sections(result["brief"])
+        assert [(row["request_id"], row["state"]) for row in rows["Open obligations"]
+                if row["kind"] == "lifecycle_hold"] == [("blocked", "held")]
+        assert [row["request_id"] for row in rows["Approved scope"] if row["kind"] == "request_scope"] == ["healthy"]
+        assert not any(row["kind"] == "accepted_lease" for row in rows["Approved scope"])
+        assert [(row["message_id"], row["state"]) for row in rows["Unread work"]
+                if row["kind"] == "message_hold"] == [("linked-acceptance", "held")]
+        assert any(row.get("message_id") == "healthy-note" for row in rows["Unread work"])
+        if plan_kind == "valid" and link_kind == "public":
+            assert not any(row.get("message_id") == "linked-acceptance" and row["kind"] == "message"
+                           for row in rows["Unread work"])
+            assert not any(row.get("message_id") == "acceptance-followup" for row in rows["Unread work"])
+            assert not any(row.get("request_id") == "blocked" and row["kind"] == "lifecycle_obligation"
+                           for row in rows["Open obligations"])
+
+
+@secure_publication
+@pytest.mark.parametrize("plan_kind", ["absent", "unsupported"])
+def test_compose_without_descriptor_plan_capture_keeps_public_refusal(pilot, tmp_path, monkeypatch, plan_kind):  # noqa: F811
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("the portable reference reader still needs the native proof fixture")
+    root, _ = pilot
+    store = Ledger(tmp_path)
+    linked, target = tmp_path / "linked", tmp_path / "destination"
+    linked.mkdir()
+    (linked / "file.py").write_text("fixture\n", encoding="utf-8")
+    store.publish(request("blocked", team="a", paths=[str(linked / "file.py")]))
+    linked.rename(target)
+    symlink_or_skip(target, linked, target_is_directory=True)
+    if plan_kind == "unsupported":
+        write_plan(SimpleNamespace(base=root.parent), hierarchy="a", stand_ins={})
+        monkeypatch.setattr(portable_fresh, "_reference_descriptors", lambda: False)
+    args = SimpleNamespace(root=str(root), initiative="a", endpoint="a/orchestrator", lifecycle=str(store.path),
+                           delivery_dir=None, as_of=AS_OF, target_generation=1)
+    with pytest.raises(alias_router.SymlinkPathError) as failure:
+        portable_fresh.prepare(args)
+    assert str(failure.value) == "symlink paths are not supported: " + str(linked)
+    assert not (root.parent / "briefs").exists()
 
 
 @secure_publication
