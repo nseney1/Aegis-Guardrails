@@ -413,6 +413,140 @@ def test_capture_refusals_share_fixed_advice_and_allow_retry(tmp_path, hb_home, 
     assert read_insight_rows(workspace, home=hb_home) == rows
 
 
+def test_cli_insight_review_refusals_share_fixed_advice(tmp_path, hb_home, capsys, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from aegis_cli.rule import RuleCommand, run_rule
+    from aegis_core.insights.records import MAX_INSIGHT_ITEMS
+    from aegis_core.proposals.model import MAX_TEXT
+    from aegis_mcp.tools import execute_tool
+
+    workspace = tmp_path / "ws"
+    (workspace / ".aegis" / "rules" / "traps").mkdir(parents=True)
+    (workspace / "app.py").write_text("pass\n", encoding="utf-8")
+    member = add_insight(workspace, "Use clear names.", paths=["app.py"], kind="correctness", home=hb_home)
+    path = insights_path(workspace, home=hb_home)
+    parser = argparse.ArgumentParser()
+    RuleCommand().configure_parser(parser)
+    private = "private caller value"
+    broken_text = private + "\ud800"
+    identity_advice = "Provide a valid insight identity."
+    invalid_text = "invalid. Provide valid insight text."
+
+    def cli(*flags, as_json):
+        argv = ["insight", "review", "--workspace", str(workspace), *flags]
+        rc = run_rule(parser.parse_args(argv + (["--json"] if as_json else [])))
+        out, err = capsys.readouterr()
+        return rc, json.loads(out) if as_json and out else out, err
+
+    def refuse(flags, advice, code=1):
+        assert cli(*flags, as_json=False) == (code, "", f"Error: {advice}\n")
+        assert cli(*flags, as_json=True) == (code, {"status": "error", "error": advice}, "")
+
+    text_review = cli(as_json=False)
+    json_review = cli(as_json=True)
+    clean_log = path.read_bytes()
+    with path.open("ab") as log:
+        log.write(b'{"invalid persisted row"\n["ignored"]\n')
+    before = path.read_bytes()
+    with path.open("ab") as log:
+        log.write(b'{"event":"decision","decision":"noise","proposal_ids":[],"insight_ids":1}\n')
+    assert cli(as_json=False) == text_review
+    assert cli(as_json=True) == json_review
+    assert json_review[0] == 0 and [entry["id"] for entry in json_review[1]["insights"]] == [member["id"]]
+    # Review ignores historical proposal decisions. The proposal store still validates them.
+    path.write_bytes(before)
+
+    reject = ("--decision", "reject", "--insight", member["id"])
+    propose = ("--decision", "propose", "--insight", member["id"], "--proposal-id", "trap-safe")
+    for flags, advice in (
+        (("--decision", "noise", "--insight", private + "\nsecond line"),
+         f"not a counted insight. {identity_advice} counted insights: {member['id']}"),
+        (("--decision", "confirm", "--insight", member["id"]),
+         f"not an unconfirmed suggestion. {identity_advice} unconfirmed suggestions: none"),
+        ((*reject, "--reason", broken_text), invalid_text),
+        ((*reject, "--reason", "Ordinary reason.", "--kind", broken_text), invalid_text),
+        ((*reject, "--reason", "Ordinary reason.", "--rule", private), "invalid. " + identity_advice),
+        (("--decision", "noise", *[flag for index in range(MAX_INSIGHT_ITEMS + 1)
+                                  for flag in ("--insight", f"ins-{index:012x}")]),
+         f"too_large. Keep insight identity fields within the item limit of {MAX_INSIGHT_ITEMS}."),
+        ((*propose, "--summary", private.ljust(MAX_TEXT + 1)),
+         f"proposal refused: too_large. Keep insight text within the item limit of {MAX_TEXT}."),
+        ((*propose, "--proposal-id", private), "invalid proposal_id. " + identity_advice),
+        ((*propose, "--kind", private + "\nsecond line"), "proposal refused: " + invalid_text),
+        ((*propose, "--reason", broken_text), invalid_text),
+        (("--rule", private), "unknown rule. " + identity_advice),
+        (("--rule", "trap-absent"), "unknown rule. " + identity_advice),
+    ):
+        refuse(flags, advice)
+        assert path.read_bytes() == before
+        assert not (workspace / ".aegis" / "proposals").exists()
+    refuse(("--decision", "reject"), "--decision reject needs --insight ID", code=2)
+    refuse(reject, "--decision reject needs --reason", code=2)
+    assert execute_tool("aegis_capture_insight", {"workspace": str(workspace), "quote": broken_text}) == {
+        "status": "FAIL", "error": "Failed to capture insight: " + invalid_text,
+    }
+    assert cli(as_json=False) == text_review
+    assert cli(as_json=True) == json_review
+    assert path.read_bytes() == before
+    stored_ids = [f"ins-{index:012x}" for index in range(24)]
+    with path.open("ab") as log:
+        for stored_id in ("malformed stored field", *stored_ids):
+            suggestion = dict(member, id=stored_id, source="mcp", level="suggestion")
+            log.write((json.dumps(suggestion) + "\n").encode("utf-8"))
+    listing = ", ".join(stored_ids)[:397] + "..."
+    with_suggestions = path.read_bytes()
+    refuse(("--decision", "confirm", "--insight", private),
+           f"not an unconfirmed suggestion. {identity_advice} unconfirmed suggestions: {listing}")
+    assert path.read_bytes() == with_suggestions
+    path.write_bytes(before)
+    with path.open("ab") as log:
+        log.write(b'{"event":"decision","decision":"noise","insight_ids":1}\n')
+    malformed = path.read_bytes()
+    refuse((), "review_unavailable. Check insight storage and retry.")
+    assert path.read_bytes() == malformed
+    path.write_bytes(clean_log)
+
+    append_ready, resume_append = Event(), Event()
+    append = insight_review._append_user_insights
+
+    def paused_append(log, rows):
+        append_ready.set()
+        assert resume_append.wait(timeout=10)
+        append(log, rows)
+
+    monkeypatch.setattr(insight_review, "_append_user_insights", paused_append)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        accepted = pool.submit(record_decision, workspace, decision="noise",
+                               insight_ids=["ins-000000000000"], home=hb_home)
+        try:
+            assert append_ready.wait(timeout=10)
+            refuse((*reject, "--reason", broken_text), invalid_text)
+            assert path.read_bytes() == clean_log
+        finally:
+            resume_append.set()
+        other_row = accepted.result(timeout=10)
+    monkeypatch.setattr(insight_review, "_append_user_insights", append)
+    rc, row, err = cli(*reject, "--insight", member["id"], "--reason", "Reconsider later.", as_json=True)
+    assert (rc, row["decision"], row["insight_ids"], err) == (0, "reject", [member["id"]], "")
+    assert read_insight_rows(workspace, home=hb_home)[-2:] == [other_row, row]
+    rc, projection, err = cli(as_json=True)
+    assert (rc, projection["insights"], [entry["id"] for entry in projection["suppressed"]], err) == (
+        0, [], [member["id"]], "",
+    )
+    rc, row, err = cli(*propose, "--summary", "Name values for readers.", as_json=True)
+    proposal_path = workspace / ".aegis" / "proposals" / "trap-safe.md"
+    assert (rc, err) == (0, ""), row
+    assert (row["decision"], row["proposal_path"]) == ("propose", str(proposal_path))
+    assert proposal_path.is_file()
+    assert read_insight_rows(workspace, home=hb_home)[-1] == {k: v for k, v in row.items() if k != "proposal_path"}
+    monkeypatch.setattr("aegis_core.proposals.store.descriptor_supported", lambda: False)
+    rc, row, err = cli(*propose, "--proposal-id", "trap-portable", as_json=True)
+    assert (rc, err) == (0, ""), row
+    assert (workspace / ".aegis" / "proposals" / "trap-portable.md").is_file()
+
+
 # One closed field policy and one decision enumeration. The six-value literal, the
 # field-policy dict and the 4096 bound are defined in records.py; capture and review import them.
 _CLOSED_DECISIONS = ("propose", "reject", "snooze", "merge-into-rule", "noise", "confirm")
