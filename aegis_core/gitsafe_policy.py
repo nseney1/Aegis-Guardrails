@@ -16,8 +16,13 @@ from aegis_core.redaction import MAX_LINE_LENGTH, redact_insight_text
 
 __all__ = [
     "BASE_ENV",
+    "DEFAULT_HARDENING",
+    "HARDENING_KEEP_HOOKS_PATH",
+    "LANE_OPTIONS",
     "LOCAL_ENV",
     "GitError",
+    "build_argv",
+    "validate_command",
     "outside_roots",
     "OID",
     "READ_SHAPES",
@@ -70,6 +75,19 @@ def outside_roots(path, roots):
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 SNAPSHOT_ATTRIBUTES = ("filter", "text", "eol", "ident", "working-tree-encoding", "crlf")
 SNAPSHOT_SOURCE_PREFIX = ("check-attr", "-z", "--stdin", "--source")
+HARDENING_KEEP_HOOKS_PATH = (
+    "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+    "-c", "core.sshCommand=false", "-c", "credential.helper=",
+    "-c", "log.showSignature=false", "-c", f"gpg.program={os.devnull}",
+    "-c", f"gpg.openpgp.program={os.devnull}", "-c", f"gpg.x509.program={os.devnull}",
+)
+DEFAULT_HARDENING = ("-c", f"core.hooksPath={os.devnull}", *HARDENING_KEEP_HOOKS_PATH)
+_LANE_OPTIONS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.splitIndex=false",
+                 "-c", "core.untrackedCache=false", "-c", "core.sparseCheckout=false",
+                 "-c", "merge.renormalize=false", "-c", "commit.gpgsign=false")
+# The transport imports public policy names and retains its existing _LANE_OPTIONS binding.
+LANE_OPTIONS = _LANE_OPTIONS
+_FIXED_CONFIG = frozenset((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2], "core.safecrlf=false", "core.attributesFile="))
 READ_SHAPES = frozenset((
     ("version",), ("read-tree", "--empty"), ("write-tree",),
     ("ls-files", "--cached", "--others", "--exclude-standard", "-z"),
@@ -144,6 +162,43 @@ def read_shape(args):
             rest = rest[1:]
         return len(rest) == 2 and all(full_oid(x) for x in rest)
     return False
+
+
+def _command(argv, cwd, stdin, grant=None):
+    """Prove the closed command grammar before repository discovery can spawn."""
+    position, pairs = 1, set()
+    while position + 1 < len(argv) and argv[position] == "-c":
+        pair = argv[position + 1]
+        if pair not in _FIXED_CONFIG and not re.fullmatch(r"filter\.[A-Za-z0-9_.-]+\.(?:(?:clean|smudge|process)=|required=false)", pair): strict_refuse()
+        pairs.add(pair)
+        position += 2
+    if not set((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2])) <= pairs: strict_refuse()
+    args = tuple(argv[position:])
+    if args == ("update-ref", "--no-deref", "-z", "--stdin"):
+        if grant != (tuple(argv), str(cwd), stdin): strict_refuse()
+    elif not read_shape(args): strict_refuse()
+    if (args[:len(SNAPSHOT_SOURCE_PREFIX)] == SNAPSHOT_SOURCE_PREFIX) != ("core.attributesFile=" in pairs): strict_refuse()
+    return args, pairs
+
+
+def _argv(args, program, hardening, policy):
+    argv = [program, *hardening, *args]
+    if policy is not None:
+        position = len(hardening) + 1
+        while position + 1 < len(argv) and argv[position] == "-c":
+            position += 2
+        extra = _LANE_OPTIONS if policy.strict_lane else ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+        if policy.strict_lane and tuple(argv[position:position + len(SNAPSHOT_SOURCE_PREFIX)]) == SNAPSHOT_SOURCE_PREFIX:
+            extra = (*extra, "-c", "core.attributesFile=")
+        argv[position:position] = ["-c", f"core.hooksPath={os.devnull}", *extra]
+    return argv
+
+
+# Export the two policy entry points under descriptive names without duplicating their bodies.
+build_argv = _argv
+validate_command = _command
+
+
 IDENTITY_ENV = frozenset("GIT_" + role + "_" + field for role in ("AUTHOR", "COMMITTER")
                           for field in ("NAME", "EMAIL", "DATE"))
 _AMBIENT_REDIRECTS = LOCAL_ENV - {"GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
