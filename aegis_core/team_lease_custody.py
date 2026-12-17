@@ -27,6 +27,7 @@ import re
 import stat
 
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, storage_confined
+from aegis_core.errors import AegisValidationError
 
 __all__ = ["custody", "verify", "next_action", "descriptor_supported"]
 
@@ -235,27 +236,64 @@ def _descriptor_facts(directories, tree, stack):
                               for fd in (git_fd, common_fd, root_fd))}
 
 
-def _descriptor_binding(root, stack, environment):
+def _admission_blob(root, oid, limit):
+    """Read one exact blob without the stdin spool used by batch queries."""
+    kind = gitsafe.run(["cat-file", "-t", oid], root)
+    if kind.returncode not in (0, 128):
+        _refuse()
+    if kind.returncode or kind.stdout not in (b"blob\n", b"blob\r\n"):
+        raise gitsafe.GitError("unreadable", code="lease_object_unreadable")
+    size = gitsafe.run(["cat-file", "-s", oid], root)
+    if len(size.stdout) > 12 or not size.stdout.endswith(b"\n"):
+        _refuse()
+    count = size.stdout.removesuffix(b"\n").removesuffix(b"\r")
+    if size.returncode or not 1 <= len(count) <= 10 or not count.isdigit():
+        _refuse()
+    length = int(count)
+    if length > limit:
+        raise gitsafe.GitError("unreadable", code="lease_object_unreadable")
+    blob = gitsafe.run(["cat-file", "blob", oid], root)
+    if blob.returncode or len(blob.stdout) != length or gitsafe.blob_id(blob.stdout, len(oid)) != oid:
+        _refuse()
+    return blob.stdout
+
+
+def _before_scratch(binding, environment, check, *, descriptors):
+    if check is None:
+        return
+    root = Path(binding["root"])
+    # This scope permits only the internal no-stdin read above. Its anchor
+    # supplies the configuration placeholder before scratch has been created.
+    with gitsafe.custody(scratch=root.anchor, env={**environment, **binding["env"]},
+                         stdout_limit=_LIMIT, stderr_limit=_LIMIT):
+        check(root, _admission_blob)
+    _ambient()
+    _verify_binding(binding, descriptors)
+
+
+def _descriptor_binding(root, stack, environment, before_scratch):
     workspace_fd = stack.enter_context(_directory(root))
     directories, tree = _discover(root, str(Path(_fd_prefix()) / str(workspace_fd)), environment)
     facts = _descriptor_facts(directories, tree, stack)
     git_fd, common_fd, root_fd = facts["fds"]
     workspace_identity = _descriptor_workspace(root, workspace_fd, stack)
     _owned_directory(os.fstat(common_fd))
+    prefix = _fd_prefix()
+    paths = [str(Path(prefix) / str(fd)) if fd is not None else None for fd in (git_fd, common_fd, root_fd)]
+    bound_env = dict(GIT_DIR=paths[0], GIT_COMMON_DIR=paths[1])
+    if tree is not None:
+        bound_env["GIT_WORK_TREE"] = paths[2]
+    binding = {"root": root, "tree": tree, "workspace_identity": workspace_identity,
+               "facts": facts, "env": bound_env}
+    _before_scratch(binding, environment, before_scratch, descriptors=True)
     try:
         os.mkdir(_SCRATCH, 0o700, dir_fd=common_fd)
     except FileExistsError:
         pass  # Reuse only after opening and validating the actual directory.
     scratch_fd = _child(common_fd, _SCRATCH, stack)
     _owned_directory(os.fstat(scratch_fd), private=True)
-    prefix = _fd_prefix()
-    paths = [str(Path(prefix) / str(fd)) if fd is not None else None
-             for fd in (git_fd, common_fd, root_fd, scratch_fd)]
-    environment = dict(GIT_DIR=paths[0], GIT_COMMON_DIR=paths[1])
-    if tree is not None:
-        environment["GIT_WORK_TREE"] = paths[2]
-    return {"root": root, "tree": tree, "workspace_identity": workspace_identity,
-            "facts": facts, "scratch": Path(paths[3]), "env": environment}
+    binding["scratch"] = Path(prefix) / str(scratch_fd)
+    return binding
 
 
 def _record(path, limit):
@@ -307,7 +345,7 @@ def _pathname_workspace(root):
     return _identity(info)
 
 
-def _pathname_binding(root, environment):
+def _pathname_binding(root, environment, before_scratch):
     workspace_identity = _pathname_workspace(root)
     directories, tree = _discover(root, root, environment)
     facts = _pathname_facts(directories, tree)
@@ -315,16 +353,18 @@ def _pathname_binding(root, environment):
         _refuse()
     git, common = facts["dirs"]
     scratch = os.path.join(common, _SCRATCH)
+    bound_env = dict(GIT_DIR=git, GIT_COMMON_DIR=common)
+    if tree is not None:
+        bound_env["GIT_WORK_TREE"] = tree
+    binding = {"root": root, "tree": tree, "workspace_identity": workspace_identity,
+               "facts": facts, "scratch": Path(scratch), "env": bound_env}
+    _before_scratch(binding, environment, before_scratch, descriptors=False)
     try:
         os.mkdir(scratch, 0o700)
     except FileExistsError:
         pass
     _owned_directory(os.stat(scratch, follow_symlinks=False), private=True)
-    environment = dict(GIT_DIR=git, GIT_COMMON_DIR=common)
-    if tree is not None:
-        environment["GIT_WORK_TREE"] = tree
-    return {"root": root, "tree": tree, "workspace_identity": workspace_identity,
-            "facts": facts, "scratch": Path(scratch), "env": environment}
+    return binding
 
 
 @contextmanager
@@ -337,7 +377,7 @@ def _resources():
 
 
 @contextmanager
-def custody(root, limit=2 * _LIMIT):
+def custody(root, limit=2 * _LIMIT, *, before_scratch=None):
     """Bind once; nested observations only narrow capture limits, never rebind."""
     with _resources() as stack:
         try:
@@ -348,8 +388,8 @@ def custody(root, limit=2 * _LIMIT):
             if binding is None:
                 environment = _ambient()
                 descriptors = descriptor_supported()
-                binding = (_descriptor_binding(root, stack, environment) if descriptors
-                           else _pathname_binding(root, environment))
+                binding = (_descriptor_binding(root, stack, environment, before_scratch) if descriptors
+                           else _pathname_binding(root, environment, before_scratch))
                 binding["env"] = {**environment, **binding["env"]}
                 binding["descriptors"] = descriptors
                 token = _ACTIVE.set(binding)
@@ -360,6 +400,8 @@ def custody(root, limit=2 * _LIMIT):
             if exc.code == "ambient_git_environment":
                 raise
             _refuse()
+        except AegisValidationError:
+            raise
         except (OSError, ValueError, RuntimeError):
             _refuse()
         try:
@@ -370,6 +412,20 @@ def custody(root, limit=2 * _LIMIT):
             _refuse()
 
 
+def _verify_binding(binding, descriptors):
+    if descriptors:
+        with ExitStack() as stack:
+            workspace_fd = stack.enter_context(_directory(binding["root"]))
+            facts = _descriptor_facts(binding["facts"]["dirs"], binding["tree"], stack)
+            workspace_identity = _identity(os.fstat(workspace_fd))
+            identity = facts["identity"]
+    else:
+        workspace_identity = _pathname_workspace(binding["root"])
+        identity = _pathname_facts(binding["facts"]["dirs"], binding["tree"])["identity"]
+    if identity != binding["facts"]["identity"] or workspace_identity != binding["workspace_identity"]:
+        _refuse()
+
+
 def verify(root):
     """Recheck the original namespace immediately before the CLI's mutation."""
     try:
@@ -377,17 +433,7 @@ def verify(root):
         binding = _ACTIVE.get()
         if binding is None or _absolute(root) != binding["root"]:
             _refuse()
-        if binding["descriptors"]:
-            with ExitStack() as stack:
-                workspace_fd = stack.enter_context(_directory(binding["root"]))
-                facts = _descriptor_facts(binding["facts"]["dirs"], binding["tree"], stack)
-                workspace_identity = _identity(os.fstat(workspace_fd))
-                identity = facts["identity"]
-        else:
-            workspace_identity = _pathname_workspace(binding["root"])
-            identity = _pathname_facts(binding["facts"]["dirs"], binding["tree"])["identity"]
-        if identity != binding["facts"]["identity"] or workspace_identity != binding["workspace_identity"]:
-            _refuse()
+        _verify_binding(binding, binding["descriptors"])
     except gitsafe.GitError as exc:
         if exc.code == "ambient_git_environment":
             raise

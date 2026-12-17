@@ -116,9 +116,9 @@ class PendingResponse(Response):
         return self.code
 
 
-def operation(root, handler, args, now, refused=None):
+def operation(root, handler, args, now, refused=None, *, before_scratch=None):
     """Keep observations, mutation and response preparation inside one custody."""
-    with team.lease_custody(root):
+    with team.lease_custody(root, before_scratch=before_scratch):
         try:
             pending = handler(args, root, now)
         except team.LeaseRefused as exc:
