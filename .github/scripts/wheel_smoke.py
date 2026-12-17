@@ -35,6 +35,7 @@ EXPECTED_MCP_TOOLS = (
     "aegis_report_outcome",
     "aegis_scan",
     "aegis_team_config",
+    "aegis_team_hosts",
     "aegis_team_model",
     "aegis_team_queue",
 )
@@ -56,7 +57,7 @@ EXPECTED_IDENTIFIERS = frozenset(EXPECTED_MCP_TOOLS + (
     "trap-smoke", "aegis.team.claim/v1", "aegis.team.status/v1", "aegis.doctor/v1", "aegis init", "ok", "pass", "workspace-tip",
 ))
 EXPECTED_MODULES = PACKAGES + ("aegis_core.ast.drivers.js", "aegis_core.ast.drivers.rust", "aegis_core.team_status",
-                              "aegis_mcp.queue_role", "aegis_mcp.queue_owner")
+                              "aegis_mcp.queue_role", "aegis_mcp.queue_owner", "aegis_mcp.team_hosts")
 SAFE_EXCEPTION_CLASSES = {
     OSError: "OSError", FileNotFoundError: "FileNotFoundError", PermissionError: "PermissionError",
     ValueError: "ValueError", TypeError: "TypeError", RecursionError: "RecursionError",
@@ -692,7 +693,7 @@ def main():
         fail("PYTHONPATH must be unset for a source-hidden smoke test")
     if not sys.flags.isolated:
         fail("run with python -I so the current directory cannot shadow site-packages")
-    check_module_origins()
+    check_module_origins(PACKAGES + ("aegis_mcp.team_hosts",))
     ws = make_workspace()
     check_native_ast(ws)
     check_cli(ws)

@@ -95,6 +95,22 @@
       }
     },
     {
+      "name": "aegis_team_hosts",
+      "description": "Read effective routes and measured host usage. Uses the bound workspace.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "title": "Team Hosts"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "aegis_team_queue",
       "description": "List queue items. Read-only.",
       "annotations": {
@@ -127,7 +143,7 @@
     },
     {
       "name": "aegis_scan",
-      "description": "Call before editing files: returns the rules for `files` (default: the git diff), ranked by fitness within the token budget, and records this session's scan and rule exposure. Mandatory rules (gates, invariants) take at most two slots (the excess is in `omitted_mandatory`) and are served from the reviewed base, so branch-local edits to them do not bind and are listed in `unreviewed_rules`. Use `aegis_list_rules` to browse without recording and `aegis_report_outcome` after verifying. Fails closed if a rule file cannot be loaded.",
+      "description": "Call before edits to rank rules by fitness within budget and record scan exposure. Reviewed base gates and invariants use at most two slots, with excess in `omitted_mandatory`. See `unreviewed_rules` for branch edits, browse with `aegis_list_rules`, and verify before `aegis_report_outcome`. Unloadable rules fail closed.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -143,7 +159,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Paths you are about to edit; omitted or empty means the files changed in the git work tree and index."
+            "description": "Edit targets. Omit or pass [] to use the git diff."
           },
           "view": {
             "type": "string",
@@ -152,7 +168,7 @@
               "summary",
               "ids"
             ],
-            "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+            "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
           }
         },
         "additionalProperties": false
@@ -184,7 +200,7 @@
           "idempotency_key": {
             "type": "string",
             "maxLength": 256,
-            "description": "Unique per report (scoped by host and session): a retry is a no-op; reuse with another outcome fails."
+            "description": "Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails."
           },
           "scan_ref": {
             "type": "string",
@@ -199,7 +215,7 @@
               "type": "string"
             },
             "minItems": 1,
-            "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit."
+            "description": "Rule IDs from aegis_scan. Credit uses exposure and the tested diff."
           },
           "tests_passed": {
             "type": "boolean",
@@ -229,7 +245,7 @@
               "summary",
               "ids"
             ],
-            "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+            "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
           }
         },
         "required": [
@@ -271,7 +287,7 @@
           },
           "domain": {
             "type": "string",
-            "description": "Domain hint for the draft prompt (security, correctness, efficiency, style, governance)."
+            "description": "Domain hint, e.g. security, correctness, efficiency, style or governance."
           }
         },
         "required": [
@@ -312,7 +328,7 @@
               "summary",
               "ids"
             ],
-            "description": "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+            "description": "Full default. Summary<=_count. Scan full if no larger or over limits."
           }
         },
         "additionalProperties": false

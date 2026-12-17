@@ -111,7 +111,7 @@ def _same_length(raw):
 
 
 def test_ordinary_initialize_and_tools_list_bytes_unchanged():
-    # Captured from 0b0310f4 before the product edit. No git history is needed.
+    # Initialize is pinned to 0b0310f4. The listing includes aegis_team_hosts from TP-6b-e.
     server._start(environ={})
     initialized = rpc("initialize")
     initialized["result"]["serverInfo"]["version"] = "<version>"
@@ -120,10 +120,10 @@ def test_ordinary_initialize_and_tools_list_bytes_unchanged():
     assert hashlib.sha256(raw).hexdigest() == "a80c0f890703c21d02db8d54cbdf628a6d18b6453e37dea45355db5d91004e5e"
     listed = rpc("tools/list")
     raw = json.dumps(listed).encode("utf-8")
-    assert len(listed["result"]["tools"]) == 10
-    assert len(raw) == 11267
+    assert len(listed["result"]["tools"]) == 11
+    assert len(raw) == 11258
     # The scan_ref field is part of RULES-EVIDENCE-ATTRIBUTION-b.
-    assert hashlib.sha256(raw).hexdigest() == "988fac033ecf63635185f9451f4311d020212bbf35a032debb198a3db6db4455"
+    assert hashlib.sha256(raw).hexdigest() == "81810e7b14fa23b333b5114a8bd0bb0d951397b2a76078dd55c3d744819a0388"
 
 
 @pytest.mark.parametrize("count", [1, queue_role.MAX_LANES], ids=["one", "max"])
