@@ -28,6 +28,9 @@ from aegis_core.team_queue_holds import (
     live as _live, release_condition, validate_holds,
 )
 from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_references import (
+    ITEM_FIELDS as _REFERENCE_FIELDS, absorption_targets, audit_references, retain_reference_source, validate_references,
+)
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -148,9 +151,9 @@ def check_capabilities(value):
 
 
 def _item(value):
-    _require(type(value) is dict and len(value) <= 10)
+    _require(type(value) is dict and len(value) <= 10 + len(_REFERENCE_FIELDS))
     required = {"id", "title", "paths", "capabilities"}
-    allowed = required | {"after", "hold", "hold_until", "scope_rulings", "invariants", "brief_paths"}
+    allowed = required | {"after", "hold", "hold_until", "invariants", "brief_paths"} | _REFERENCE_FIELDS
     _require(required <= value.keys() and value.keys() <= allowed)
     _require(valid_key(value["id"]))
     _text(value["title"], 256)
@@ -167,11 +170,11 @@ def _item(value):
     _text(value.get("hold", ""), empty=True)
     validate_holds(value.get("hold_until", []), scope, require=_require, strings=_strings,
                    check_text=_text, valid_key=_key, limit=MAX_FIELDS)
-    for name in ("scope_rulings", "invariants"):
-        values = value.get(name, [])
-        _require(type(values) is array and len(values) <= MAX_FIELDS)
-        for text in values:
-            _text(text)
+    values = value.get("invariants", [])
+    _require(type(values) is array and len(values) <= MAX_FIELDS)
+    for text in values:
+        _text(text)
+    validate_references(value, require=_require, check_text=_text, limit=MAX_FIELDS)
     return value
 
 
@@ -537,11 +540,12 @@ def _lanes(root):
 
 
 def _compact(root, state, caller):
-    # Keep bodies still needed by unfinished work and durable minimal completion
-    # markers for every removed body, including dependencies filed in the future.
+    # Keep referenced bodies and durable completion markers for removed bodies.
     needed = {name for row in state["items"].values() if row["state"] != "done"
               for name in row["item"].get("after", [])}
-    removed = [key for key, row in state["items"].items() if row["state"] == "done" and key not in needed]
+    needed.update(absorption_targets(state["items"]))
+    removed = [key for key, row in state["items"].items() if row["state"] == "done" and key not in needed
+               and not retain_reference_source(row["item"], state["items"], state["completed"])]
     _require(len(state["completed"]) + len(removed) <= MAX_COMPLETED, "queue_history_limit")
     for key in removed:
         state["completed"][key] = True
@@ -694,7 +698,10 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     if include_done and view == "full":
         result["completed_ids"] = sorted(state["completed"])
     if verb == "audit":
-        result["findings"] = findings + _lease_findings(state, found, moment)
+        references, issues = audit_references(state, queue_paths, valid_key=_key, full=view == "full")
+        result["findings"] = findings + _lease_findings(state, found, moment) + issues
+        if references:
+            result.update(reference_schema=1, references=references)
         if view == "findings":
             identifiers = sorted({finding["item_id"] for finding in result["findings"]})
             result.update(
