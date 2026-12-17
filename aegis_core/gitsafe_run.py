@@ -4,6 +4,7 @@ from contextlib import contextmanager, ExitStack
 import contextvars
 from dataclasses import dataclass, replace
 from inspect import CO_VARKEYWORDS as _VAR_KEYWORDS
+import hashlib
 import math
 import os
 import re
@@ -76,7 +77,7 @@ __all__ = ["BASE_ENV", "DEFAULT_HARDENING", "HARDENING_KEEP_HOOKS_PATH", "LOCAL_
            "execute", "memo_context", "output", "path_text", "query_result", "validate_review_preparation",
            "private_headers", "private_object", "private_objects", "scrubbed", "text", "update_once",
            "strict_active", "lane_update_ref", "validate_update_input", "find_executable", "git_path", "bound_metadata_reader",
-           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET"]
+           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET", "BLOB_STREAM_LIMIT", "stream_bounded_object"]
 _SCRUB = contextvars.ContextVar("aegis_git_scrub", default=False)
 _CUSTODY = contextvars.ContextVar("aegis_git_custody", default=None)
 # Mailbox launches require a proved directory. Other custody callers leave this unset.
@@ -85,6 +86,7 @@ REPLACEMENT_UNSET = object()
 _MAX_CAPTURE = 128 * 1024 * 1024
 _MAX_INPUT = 128 * 1024 * 1024
 _CHUNK = 65536
+BLOB_STREAM_LIMIT = 2147483648
 CustodyRefusal = GitError
 @dataclass(frozen=True)
 class _LaneServices:
@@ -521,7 +523,7 @@ def memo_context():
     if replacement is not None:
         return (_SCRUB.get(), tuple(sorted(replacement.items())), True, policy.program)
     return (_SCRUB.get(), tuple(sorted(policy.env.items()))) if policy is not None else _SCRUB.get()
-def _collect_threaded(process, policy, deadline, error):
+def _collect_threaded(process, policy, deadline, error, stdout_sink=None):
     """Blocking Windows pipe readers; a bounded queue applies backpressure."""
     events, stopped = queue.Queue(maxsize=4), Event()
     streams = {process.stdout: (bytearray(), policy.stdout_limit),
@@ -563,11 +565,14 @@ def _collect_threaded(process, policy, deadline, error):
             except queue.Empty:
                 raise error("git custody timed out", code="git_timeout") from None
             if failure: raise error("git custody pipe failed", code=failure)
-            if data:
+            if data and stdout_sink is not None and stream is process.stdout:
+                stdout_sink(data)
+            elif data:
                 streams[stream][0].extend(data)
             else:
                 pending.remove(stream)
-        return bytes(streams[process.stdout][0]), bytes(streams[process.stderr][0])
+        stdout = b"" if stdout_sink is not None else bytes(streams[process.stdout][0])
+        return stdout, bytes(streams[process.stderr][0])
     finally:
         stopped.set()
         failed = _finish(process, stop=True) if pending else False
@@ -575,26 +580,32 @@ def _collect_threaded(process, policy, deadline, error):
             worker.join(timeout=1)
             failed |= worker.is_alive()
         if failed: raise error("git custody cleanup failed", code="git_cleanup_failed")
-def _collect(process, policy, deadline, error):
-    if os.name == "nt": return _collect_threaded(process, policy, deadline, error)
+def _collect(process, policy, deadline, error, stdout_sink=None):
+    if os.name == "nt": return _collect_threaded(process, policy, deadline, error, stdout_sink)
     streams = {process.stdout: (bytearray(), policy.stdout_limit),
                process.stderr: (bytearray(), policy.stderr_limit)}
-    pending = set(streams)
+    pending, accepted = set(streams), 0
     while pending:
         if time.monotonic() >= deadline: raise error("git custody timed out", code="git_timeout")
         ready = select.select(list(pending), [], [], max(0, deadline - time.monotonic()))[0]
         for stream in ready:
             target, cap = streams[stream]
+            streaming = stdout_sink is not None and stream is process.stdout
+            held = accepted if streaming else len(target)
             # At the ceiling, read only one sentinel byte to distinguish EOF
             # from overflow; never allocate a whole chunk beyond the allowance.
-            data = os.read(stream.fileno(), min(_CHUNK, cap - len(target) + 1))
+            data = os.read(stream.fileno(), min(_CHUNK, cap - held + 1))
             if not data:
                 pending.remove(stream)
-            elif len(data) > cap - len(target):
+            elif len(data) > cap - held:
                 raise error("git custody output limit exceeded", code="git_output_limit")
+            elif streaming:
+                accepted += len(data)
+                stdout_sink(data)
             else:
                 target.extend(data)
-    return bytes(streams[process.stdout][0]), bytes(streams[process.stderr][0])
+    stdout = b"" if stdout_sink is not None else bytes(streams[process.stdout][0])
+    return stdout, bytes(streams[process.stderr][0])
 def _finish(process, *, stop):
     failed = False
     try:
@@ -623,7 +634,7 @@ def _capture_limits(policy, timeout, stdin, error):
             or not 0 < timeout <= 300 or not math.isfinite(timeout)):
         raise error("invalid custody capture", code="invalid_custody")
     if stdin is not None and (not isinstance(stdin, bytes) or len(stdin) > _MAX_INPUT): raise error("git custody input limit exceeded", code="git_input_limit")
-def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None):
+def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None):
     replacement = _replacement_environment(env, allow=effect_fds is None and _lane is None and _policy is None, error=error)
     policy = _CUSTODY.get() if _policy is None else _policy
     error = _lane.services.error if _lane is not None else (GitError if policy is not None and policy.strict_lane else error)
@@ -672,7 +683,7 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
             launch, options, bind = stack.enter_context(gitops_fds.holder_recipe(argv, {**options, **effect_kw}, max(0, deadline - time.monotonic()), error=error, timeout_error=subprocess.TimeoutExpired, transport=transport_services(), ssh_index=ssh_index)) if effect_fds is not None else (argv, options, lambda p: p)
             if effect_fds is None and type(env) is Environment: options["executable"] = find_executable({}, env, lambda effective: argv[0], error=error, stack=stack)
             process = bind(subprocess.Popen(launch, **options))
-            stdout, stderr = _collect(process, policy, deadline, error)
+            stdout, stderr = _collect(process, policy, deadline, error, stdout_sink)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             return gitops_fds.git_result(subprocess.CompletedProcess(argv, code, stdout, stderr), result_type=subprocess.CompletedProcess, process=process) if effect_fds is not None else subprocess.CompletedProcess(argv, code, stdout, stderr)
     except error as exc:
@@ -828,3 +839,143 @@ def lane_update_ref(cwd, ref, new, old):
     if policy is None or not policy.strict_lane or services is None: strict_refuse()
     runner = issue_runner(cwd, policy.scratch, services)
     return runner.cas(ref, new, old)
+_STREAM_CODES = {
+    "invalid_object": "bounded object request was refused",
+    "object_missing": "bounded object is missing",
+    "git_object_limit": "bounded object exceeds the limit",
+    "object_mismatch": "bounded object was not proved",
+    "object_incomplete": "bounded object was not proved",
+    "git_timeout": "bounded object timed out",
+    "git_failed": "bounded object read failed",
+    "git_cleanup_failed": "bounded object cleanup failed",
+    "git_custody_refused": "bounded object stream refused",
+}
+_STREAM_KEPT = frozenset(_STREAM_CODES)
+def _monotonic():
+    return time.monotonic()
+def _stream_error(error, code):
+    if code not in _STREAM_CODES:
+        code = "git_failed"
+    raise error(_STREAM_CODES[code], code=code) from None
+def _bounded_request(cwd, oid, kind, sink, max_bytes, timeout, error):
+    text = str(cwd) if isinstance(cwd, (str, Path)) else ""
+    duration = (not isinstance(timeout, bool) and isinstance(timeout, (int, float))
+                and math.isfinite(timeout) and 0 < timeout <= 300)
+    if (kind not in ("blob", "tree") or not full_oid(oid) or not callable(sink)
+            or not text or len(text) > 16384 or any(ch in text for ch in "\0\n\r")
+            or type(max_bytes) is not int or not 0 <= max_bytes <= BLOB_STREAM_LIMIT or not duration):
+        _stream_error(error, "invalid_object")
+def _bounded_size(stdout, oid, kind, limit, error):
+    # One trailing newline only: multi-line preflight is refused, never joined.
+    prefix = ("%s %s " % (oid, kind)).encode("ascii")
+    if type(stdout) is not bytes or stdout.count(b"\n") != 1 or not stdout.endswith(b"\n") or b"\r" in stdout:
+        _stream_error(error, "invalid_object")
+    line = stdout[:-1]
+    if line == ("%s missing" % oid).encode("ascii"):
+        _stream_error(error, "object_missing")
+    raw = line[len(prefix):]
+    if not line.startswith(prefix) or not raw.isdigit() or len(raw) > 10 or len(raw) > 1 and raw.startswith(b"0"):
+        _stream_error(error, "invalid_object")
+    size = int(raw)
+    if size > limit or size > BLOB_STREAM_LIMIT:
+        _stream_error(error, "git_object_limit")
+    return size
+class _ObjectFrame:
+    def __init__(self, oid, kind, size, sink, error):
+        self.header = ("%s %s %d\n" % (oid, kind, size)).encode("ascii")
+        self._size, self._sink, self._oid, self._error = size, sink, oid, error
+        self._mode, self._have = "header", 0
+        # Git's object format dictates SHA-1 here.
+        self._digest = hashlib.sha256() if len(oid) == 64 else hashlib.sha1(usedforsecurity=False)
+        self._digest.update(("%s %d\0" % (kind, size)).encode("ascii"))
+    def __call__(self, chunk):
+        if type(chunk) is not bytes or self._mode == "done" and chunk:
+            _stream_error(self._error, "invalid_object")
+        view = chunk
+        while view and self._mode != "done":
+            view = self._accept(view)
+    def _accept(self, view):
+        if self._mode == "header":
+            need = len(self.header) - self._have
+            take, view = view[:need], view[need:]
+            if take != self.header[self._have:self._have + len(take)]:
+                _stream_error(self._error, "object_mismatch")
+            self._have += len(take)
+            if self._have == len(self.header):
+                self._mode, self._have = ("body" if self._size else "trailer"), 0
+            return view
+        if self._mode == "body":
+            need = self._size - self._have
+            take, view = view[:need], view[need:]
+            self._digest.update(take)
+            self._sink(take)
+            self._have += len(take)
+            if self._have == self._size:
+                self._mode, self._have = "trailer", 0
+            return view
+        if view[:1] != b"\n" or len(view) != 1:
+            _stream_error(self._error, "invalid_object")
+        self._mode = "done"
+        return b""
+    def finish(self):
+        if self._mode != "done":
+            _stream_error(self._error, "object_incomplete")
+        if self._digest.hexdigest() != self._oid:
+            _stream_error(self._error, "object_mismatch")
+        return self._size
+def _bounded_left(deadline, timeout, error):
+    remain = deadline - _monotonic()
+    if not isinstance(remain, (int, float)) or isinstance(remain, bool) or not math.isfinite(remain) or remain <= 0:
+        _stream_error(error, "git_timeout")
+    return min(float(timeout), float(remain))
+def _stream_custody(error):
+    active = _CUSTODY.get()
+    if active is not None and (active.strict_lane or active.replace_env):
+        _stream_error(error, "git_custody_refused")
+    return active
+def _stream_scope(active):
+    # Stdlib temp already exists. capture owns the anonymous stdin file there.
+    scratch = Path(active.scratch) if active is not None else Path(tempfile.gettempdir())
+    scope = dict(active.env) if active is not None and active.env else None
+    return scratch, request_environment(scrub=_SCRUB.get(), scope=scope)
+def _stream_program(resolve, cwd, error):
+    # The facade already owns git resolution. A bad program is a fixed refusal.
+    if not callable(resolve):
+        _stream_error(error, "git_failed")
+    try:
+        program = resolve(cwd=cwd)
+    except (GitError, OSError, ValueError, RuntimeError):
+        _stream_error(error, "git_failed")
+    if type(program) is not str or not program or any(ch in program for ch in "\0\n\r"):
+        _stream_error(error, "git_failed")
+    return program
+def _bounded_invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+    return capture(tuple(argv), cwd=cwd, env=env, stdin=stdin, timeout=timeout, error=error, _policy=policy, stdout_sink=sink)
+def _invoke_bounded(args, cwd, stdin, timeout, policy, sink, env, error, program):
+    try:
+        result = _bounded_invoke(_argv(args, program, DEFAULT_HARDENING, policy), cwd, stdin, timeout, policy, sink, env, error)
+    except GitError as exc:
+        code = "invalid_object" if getattr(exc, "code", None) == "git_output_limit" else getattr(exc, "code", None)
+        _stream_error(error, code if code in _STREAM_KEPT else "git_failed")
+    except (OSError, ValueError, RuntimeError):
+        _stream_error(error, "git_failed")
+    if getattr(result, "returncode", 1) != 0 or type(getattr(result, "stdout", None)) is not bytes:
+        _stream_error(error, "git_failed")
+    return result.stdout
+def stream_bounded_object(cwd, oid, resolve, *, kind, sink, max_bytes=BLOB_STREAM_LIMIT, timeout=60.0, error=GitError):
+    """Credit one blob or tree only after kind, OID, length and the one deadline all hold."""
+    _bounded_request(cwd, oid, kind, sink, max_bytes, timeout, error)
+    active = _stream_custody(error)
+    scratch, env = _stream_scope(active)
+    program = _stream_program(resolve, cwd, error)
+    deadline = _monotonic() + float(timeout)
+    stdin = (oid + "\n").encode("ascii")
+    meta = _Policy(scratch, MappingProxyType({}), 96, 65536, False)
+    checked = _invoke_bounded(("cat-file", "--batch-check"), cwd, stdin, _bounded_left(deadline, timeout, error), meta, None, env, error, program)
+    size = _bounded_size(checked, oid, kind, max_bytes, error)
+    frame = _ObjectFrame(oid, kind, size, sink, error)
+    body = _Policy(scratch, MappingProxyType({}), len(frame.header) + size + 1, 65536, False)
+    _invoke_bounded(("cat-file", "--batch"), cwd, stdin, _bounded_left(deadline, timeout, error), body, frame, env, error, program)
+    if _monotonic() >= deadline:
+        _stream_error(error, "git_timeout")
+    return frame.finish()
