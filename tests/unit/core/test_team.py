@@ -10,10 +10,12 @@ through the claim path. Every test runs real git in temp repositories.
 from __future__ import annotations
 
 import ast
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import errno
 import json
+from itertools import product
 import multiprocessing
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ import pytest
 
 from aegis_core import events, gitsafe, lane_gate, match, storage, storage_confined, team, team_paths, team_queue, team_status
 from aegis_core import team_lease_custody, team_lease_lock, team_writer_binding
+from aegis_core.team_label_ingress import is_opaque_label
 from tests import helpers_teamrace
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -1119,6 +1122,317 @@ def test_an_unreadable_lease_of_the_same_lane_is_taken_never_overwritten(repo: P
 
 # ── claim: validation ────────────────────────────────────────────────────────
 
+def _label_shapes():
+    lengths = (19, 20, 21, 31, 32, 33)
+    spellings = ("lower", "upper", "mixed")
+    placements = ("bare", "embedded", "split", "left-pad", "right-pad")
+    alphabets = ("0123456789abcdef", "0123456789abcde", "0123456789ab", "0123456789a", "09", "a")
+    for alphabet, length, spelling, placement in product(alphabets, lengths, spellings, placements):
+        text = (alphabet * length)[:length]
+        if spelling == "upper":
+            text = text.upper()
+        elif spelling == "mixed":
+            text = "".join(ch.upper() if index % 2 else ch for index, ch in enumerate(text))
+        if placement == "split":
+            text = ".".join(text[index:index + 5] for index in range(0, length, 5))
+        elif placement == "embedded":
+            text = f"g{text}z"
+        elif placement == "left-pad":
+            text = "a" * 5 + text
+        elif placement == "right-pad":
+            text += "a" * 5
+        opaque = length >= 20 or placement in ("embedded", "left-pad", "right-pad")
+        yield pytest.param(text, opaque, id=f"hex-{len(alphabet)}-{length}-{spelling}-{placement}")
+
+    seed = "qmxzkwfvetrjpidhngbcsu"
+    for codec, length, padded, position in product(
+            ("base32", "base64", "base64url"), (19, 20, 21, 32), (False, True), ("flat", "first", "middle", "last")):
+        text = (seed * 2)[:length]
+        longest = length
+        if position != "flat":
+            index = {"first": 0, "middle": length // 2, "last": length - 1}[position]
+            symbol = {"base32": "7", "base64": "+", "base64url": "_"}[codec]
+            text = text[:index] + symbol + text[index + 1:]
+            if codec == "base64url":
+                longest = max(index, length - index - 1)
+        if padded:
+            text += "="
+        yield pytest.param(text, longest >= 20, id=f"{codec}-{length}-{padded}-{position}")
+
+    for size, encode in product((15, 16), (base64.b32encode, base64.b64encode, base64.urlsafe_b64encode)):
+        text = encode(bytes(range(239, 239 + size))).decode("ascii")
+        # These Base64 samples have a slash or dash/underscore within every 20 symbols.
+        opaque = encode is base64.b32encode
+        yield pytest.param(text, opaque, id=f"{encode.__name__}-{size}-bytes")
+        yield pytest.param(text.rstrip("=")[:-1], opaque,
+                           id=f"{encode.__name__}-{size}-truncated")
+
+    split = "qmxza-kwfve-trjpi-248976"
+    for glue in ("-", ".", "_"):
+        yield pytest.param(split.replace("-", glue), False, id=f"split-tail-{ord(glue)}")
+        yield pytest.param("review-" + split.replace("-", glue) + "-notes", False,
+                           id=f"embedded-split-tail-{ord(glue)}")
+        yield pytest.param(glue.join(("review", "qmx", "zak", "wfv", "etr", "jpi", "248976")), False,
+                           id=f"regrouped-split-tail-{ord(glue)}")
+    for name, text, opaque in (
+        ("hex-embedded", "review-aaaaaaaaaa.aaaaaaaaaa-notes", True),
+        ("hex-mixed-separators", "01234.56789-abCDe_fAbCd", True),
+        ("hex-slash-boundary", "0123456789/abcdeffabc", False),
+        ("standard-slash", "qmxzkwfve/trjpidhngb", False),
+        ("url-dash", "qmxzkwfve-trjpidhngb", False),
+        ("dot-joined", "qmxzkwfve.trjpidhngb", False),
+        ("mixed-uneven", "q-mxz.kw_fv-etrjpi_dhn-gbc", False),
+        ("mixed-decimal-tail", "qmxza.kw_fve-trjpi.248976", False),
+        ("ordinary-3-letter", "update-qml-and-web-str", False),
+        ("ordinary-4-letter", "update-qml-and-web-plan", False),
+        ("four-consonants", "update-qml-and-web-zqrt", False),
+        ("ordinary-16-letter", "update-qml-and-web-" + "po" * 8, False),
+        ("word-17", "update-qml-and-web-" + "po" * 8 + "p", False),
+        ("version-1", "update-qml-proxy1-bridge", False),
+        ("version-2", "update-qml-proxy12-bridge", False),
+        ("version-3", "update-qml-proxy123-bridge", False),
+        ("ticket-6", "fix-qml-and-web-proxy-v123456", False),
+        ("ticket-7", "fix-qml-and-web-proxy-v1234567", False),
+        ("padded-compound", "fix-qml-and-web-proxy-v123=", False),
+        ("consecutive-separators", "fix-qml-and-web.-proxy-v123", False),
+        ("atomic-token-in-compound", "review-" + seed + "-notes", True),
+        ("ordinary-slash", "feature/update-python39-xml-bridge", False),
+        ("ordinary-dot", "update.python39-xml-bridge", False),
+        ("ordinary-underscore", "update_python39_xml_bridge", False),
+        ("ordinary-name", "tokenizer", False),
+        ("ordinary-src", "update-python39-src-checks", False),
+        ("ordinary-schema", "update-python39-schema", False),
+        ("ordinary-scripts", "update-python39-scripts", False),
+        ("uniform-owner", "x" * 200, False),
+        ("uniform-case-variant", "xX" * 10, False),
+        ("uniform-with-padding", "x" * 20 + "=", False),
+        ("uniform-in-compound", "docs/" + "xX" * 10 + "-notes", False),
+        ("flat-uniform-with-plus", "x" * 19 + "+", True),
+        ("field-at-cap", "0" * 4096, True),
+        ("field-above-cap", "0" * 4097, False),
+        ("bound-at-sign", seed[:19] + "@host", False),
+        ("bound-whitespace", seed[:19] + " host", False),
+        ("bound-padding", seed[:19] + "=host", False),
+    ):
+        yield pytest.param(text, opaque, id=name)
+    for case, suffix in product(("qml", "QML"), ("123", "v123", "V123")):
+        yield pytest.param(f"fix-{case}-and-web-proxy-{suffix}", False, id=f"ticket-{case}-{suffix}")
+
+
+@pytest.mark.parametrize("label,opaque", _label_shapes())
+def test_shape(label, opaque):
+    assert is_opaque_label(label) is opaque
+
+
+@pytest.mark.parametrize("extra_label", [
+    pytest.param(None, id="original"),
+    pytest.param("0123456789abcdee" * 2, id="repeated-missing-digit"),
+    pytest.param("9c71d5e480a2d6b37e2a9517c0d4e8b6", id="mixed-missing-digit"),
+    pytest.param("9a71a5a480a2a6a37a2a9517a0a4a8a6", id="reduced-alphabet"),
+    pytest.param("01234-56789-abcde-f0123", id="joined-hex"),
+    pytest.param("0" * 20, id="uniform-hex"),
+    pytest.param("qmxzkwfvetrjpidhngbcsu", id="flat-encoding"),
+])
+def test_opaque_lease_labels_are_refused_without_writing(repo: Path, extra_label):
+    split = "01234-56789-abcde-f0123"
+    hex_run = "0123456789abcdef" * 2
+    opaque = (split, hex_run, "01234.56789_abcde-f0123", "qmxzkwfvetrjpidhngbcsu",
+              split.replace("-", "."), split.replace("-", "_"),
+              "a" * 20 + hex_run + "a" * 10)
+    if extra_label is not None:
+        opaque = (extra_label, "a" * 15 + extra_label + "a" * 5)
+
+    def state():
+        event_file = events.events_path(repo)
+        event_bytes = event_file.read_bytes() if event_file.exists() else None
+        return _refs(repo), _git(repo, "count-objects"), event_bytes
+
+    def refuse(operation, *args, **kwargs):
+        with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z") as caught:
+            operation(repo, *args, **kwargs)
+        assert caught.value.code == "opaque_label"
+
+    def check_claims(now):
+        before = state()
+        for value in opaque:
+            refuse(team.claim, "docs", ["docs/**"], owner=value, now=now)
+            refuse(team.claim, "docs", ["docs/**"], owner=value + "@example.org", now=now)
+            refuse(team.claim, "docs", ["docs/**"], branch=value, now=now)
+            refuse(team.claim, "docs", ["docs/**"], branch="feature/" + value, now=now)
+            refuse(team.claim, value, ["docs/**"], now=now)
+        assert state() == before
+
+    check_claims(NOW)
+    ordinary = "update-python39-xml-bridge"
+    lease = team.claim(repo, "docs", ["docs/**"], owner=ordinary + "@example.org",
+                       branch="feature/" + ordinary, ttl_s=1, now=NOW)
+    check_claims(NOW + 2)
+
+    before = state()
+    for value in opaque:
+        refuse(team.transfer, "docs", lease.oid, owner=value, now=NOW)
+    assert state() == before
+    assert not (repo / ".git" / "aegis-writer.lock").exists()
+
+    # A competing accepted write can win normally while invalid retries refuse.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        denied = pool.submit(refuse, team.claim, "docs", ["docs/**"], owner=split, now=NOW + 2)
+        accepted = pool.submit(team.claim, repo, "docs", ["docs/**"], owner=ordinary,
+                               branch=ordinary, now=NOW + 2)
+        denied.result(timeout=10)
+        retry = accepted.result(timeout=10)
+    assert (retry.action, retry.previous, retry.lease.owner, retry.lease.branch) == (
+        "taken_over", lease.oid, ordinary, ordinary)
+    assert _ref(repo, "docs") == retry.oid
+    assert [row["result"] for row in _events(repo, "lease_claimed")] == ["claimed", "taken_over"]
+    assert not _events(repo, "lease_denied")
+
+    # Seed historical bytes directly so reads and replacement writes can be tested independently.
+    for field in ("owner", "branch", "lane"):
+        for value in opaque:
+            lane = value if field == "lane" else "legacy"
+            blob = _valid_blob(lane=lane, ts=NOW, paths=["legacy/**"])
+            blob[field] = value
+            oid = _plant(repo, team.lane_ref(lane), json.dumps(blob).encode())
+            before = state()
+            stored = team.read_leases(repo).get(lane)
+            assert {"lane": stored.lane, "owner": stored.owner, "branch": stored.branch}[field] == value
+            for now in (NOW, NOW + blob["ttl_s"]):
+                refuse(team.renew, lane, oid, now=now)
+            refuse(team.transfer, lane, oid, owner="incoming", now=NOW)
+            assert state() == before
+            assert not (repo / ".git" / "aegis-writer.lock").exists()
+            team.release(repo, lane, oid, caller="keeper")
+
+
+@pytest.mark.parametrize("field", ["lane", "owner", "branch"])
+@pytest.mark.parametrize("label", [
+    pytest.param("update-python39-schema", id="schema"),
+    pytest.param("update-python39-scripts", id="scripts"),
+    pytest.param("qmxza-kwfve-trjpi-248976", id="split-decimal-tail"),
+    pytest.param("review-qmx-zak-wfv-etr-jpi-248976", id="regrouped-split-tail"),
+])
+def test_admission(repo, field, label):
+    lane = label if field == "lane" else "docs"
+    owner = label if field == "owner" else "writer"
+    branch = "refs/heads/" + (label if field == "branch" else "main")
+    for _ in range(2):
+        claimed = team.claim(repo, lane, ["src/**"], owner=owner, branch=branch, ttl_s=1, now=NOW)
+        renewed = team.renew(repo, lane, claimed.oid, now=NOW + 2)
+        transferred = team.transfer(repo, lane, renewed.oid, owner=owner, now=NOW + 2)
+        for change in (claimed, renewed, transferred):
+            assert (change.lease.lane, change.lease.owner, change.lease.branch) == (lane, owner, branch)
+        assert _ref(repo, lane) == transferred.oid
+        team.release(repo, lane, transferred.oid, caller="keeper")
+
+
+@pytest.mark.parametrize("label", ["fix-QML-and-web-proxy-123", "fix-qml-and-web-proxy-v123"])
+def test_ordinary_owner_and_branch_keep_their_bytes_on_replacement(repo, label):
+    for owner, branch in ((label, label), (label + "@example.org", "feature/" + label)):
+        original = team.claim(repo, "docs", ["src/**"], owner=owner, branch=branch, ttl_s=1, now=NOW)
+        assert (original.lease.owner, original.lease.branch) == (owner, branch)
+        renewed = team.renew(repo, "docs", original.oid, now=NOW + 2)
+        moved = team.transfer(repo, "docs", renewed.oid, owner, now=NOW + 2)
+        assert (moved.lease.owner, moved.lease.branch) == (owner, branch)
+        team.release(repo, "docs", moved.oid, caller="keeper")
+
+
+@pytest.mark.parametrize("branch", [
+    pytest.param("refs/heads/topic/docs", id="topic"),
+    pytest.param("refs/heads/feature/login-page", id="feature"),
+    pytest.param("refs/remotes/origin/lane/docs", id="remote"),
+    pytest.param("refs/tags/lane/docs", id="tag"),
+    pytest.param("lane/docs", id="bare"),
+])
+@pytest.mark.parametrize("action", ["claim", "renew", "transfer"])
+def test_lease_preserves_branch_spelling(repo, action, branch):
+    if action == "claim":
+        change = team.claim(repo, "docs", ["docs/**"], owner="writer", branch=branch, now=NOW)
+    else:
+        # Supply the exact persisted spelling independently of the claim path.
+        oid = _plant(repo, team.lane_ref("docs"), json.dumps(_valid_blob(branch=branch)).encode())
+        assert team.read_leases(repo).get("docs").branch == branch
+        if action == "renew":
+            change = team.renew(repo, "docs", oid, now=NOW + 1)
+        else:
+            change = team.transfer(repo, "docs", oid, owner="writer", now=NOW + 1)
+    assert change.lease.branch == _blob(repo, change.oid)["branch"] == branch
+    assert _ref(repo, "docs") == change.oid
+
+
+@pytest.mark.parametrize("prefix", ["refs/heads/", "refs/remotes/", "refs/tags/"],
+                         ids=["local", "remote", "tag"])
+def test_qualified_opaque_branch_refuses_every_write_and_retry(repo, prefix):
+    branch = prefix + "1234567890abcdef" * 2 + "12345678"
+    before = _refs(repo), _git(repo, "count-objects")
+    for _ in range(2):
+        with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z") as caught:
+            team.claim(repo, "docs", ["docs/**"], owner="writer", branch=branch, now=NOW)
+        assert caught.value.code == "opaque_label"
+    assert (_refs(repo), _git(repo, "count-objects")) == before
+    assert not events.events_path(repo).exists()
+
+    oid = _plant(repo, team.lane_ref("docs"), json.dumps(_valid_blob(branch=branch)).encode())
+    before = _refs(repo), _git(repo, "count-objects")
+    for _ in range(2):
+        for operation, kwargs in ((team.renew, {}), (team.transfer, {"owner": "writer"})):
+            with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z") as caught:
+                operation(repo, "docs", oid, now=NOW + 1, **kwargs)
+            assert caught.value.code == "opaque_label"
+    assert (_refs(repo), _git(repo, "count-objects")) == before
+    assert not events.events_path(repo).exists()
+    assert not (repo / ".git" / "aegis-writer.lock").exists()
+
+
+@pytest.mark.parametrize("label", ["qmxzkwfve+trjpidhngb", "qmxzkwfvetrjpidhngbcsu"])
+def test_encoded_owner_and_branch_count_punctuation_before_writing(repo, label):
+    before = _refs(repo), _git(repo, "count-objects")
+    for _ in range(2):
+        for fields in ({"owner": label}, {"owner": "writer", "branch": label}):
+            with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z") as caught:
+                team.claim(repo, "docs", ["src/**"], now=NOW, **fields)
+            assert caught.value.code == "opaque_label"
+    assert (_refs(repo), _git(repo, "count-objects")) == before
+    assert not events.events_path(repo).exists()
+
+    ordinary = team.claim(repo, "docs", ["src/**"], owner="writer", now=NOW)
+    for field in ("owner", "branch"):
+        blob = _valid_blob(lane="legacy", paths=["legacy/**"], ts=NOW)
+        blob[field] = label
+        oid = _plant(repo, team.lane_ref("legacy"), json.dumps(blob).encode())
+        event_path = events.events_path(repo)
+        before = _refs(repo), _git(repo, "count-objects"), event_path.read_bytes()
+        for now in (NOW, NOW + blob["ttl_s"]):
+            with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z"):
+                team.renew(repo, "legacy", oid, now=now)
+            with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z"):
+                team.transfer(repo, "legacy", oid, "writer", now=now)
+            with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z"):
+                team.transfer(repo, "docs", ordinary.oid, label, now=now)
+        assert (_refs(repo), _git(repo, "count-objects"), event_path.read_bytes()) == before
+        assert not (repo / ".git" / "aegis-writer.lock").exists()
+        team.release(repo, "legacy", oid, caller="keeper")
+
+
+@pytest.mark.parametrize("action", ["claim", "renew", "transfer"])
+def test_write_lane_length(repo, action):
+    label = "bcda-efgh-ijkl-mnop-qrsu" + "a" * 4096
+    expect = "a" * 40
+    before = _refs(repo), _git(repo, "count-objects")
+    operations = {
+        "claim": lambda: team.claim(repo, label, ["src/**"], now=NOW),
+        "renew": lambda: team.renew(repo, label, expect, now=NOW),
+        "transfer": lambda: team.transfer(repo, label, expect, "incoming", now=NOW),
+    }
+    for _ in range(2):
+        with pytest.raises(team.TeamUsageError, match=r"\Ainvalid lane name\Z") as caught:
+            operations[action]()
+        assert caught.value.code == "invalid_lane_name"
+    assert (_refs(repo), _git(repo, "count-objects")) == before
+    assert not events.events_path(repo).exists()
+    assert not (repo / ".git" / "aegis-writer.lock").exists()
+
+
 @pytest.mark.parametrize("kwargs, message", [
     ({"lane": "Docs"}, r"\Ainvalid lane name: 'Docs'"),
     ({"paths": []}, r"\Apaths: give at least one glob\Z"),
@@ -1240,9 +1554,11 @@ def test_a_lease_that_vanished_before_the_takeover_is_claimed_afresh(repo: Path,
         return real(cwd, ref, new, old_value)
 
     monkeypatch.setattr(gitsafe, "update_ref", collected_meanwhile)
-    change = team.claim(repo, "docs", ["docs/**"], owner="new@h", now=NOW + 100)
+    branch = "refs/heads/lane/docs"
+    change = team.claim(repo, "docs", ["docs/**"], owner="new@h", branch=branch, now=NOW + 100)
     assert (change.action, change.previous, change.lease.gen) == ("claimed", None, 1)
     assert _ref(repo, "docs") == change.oid
+    assert change.lease.branch == _blob(repo, change.oid)["branch"] == branch
 
 
 # ── renew ────────────────────────────────────────────────────────────────────

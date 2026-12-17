@@ -688,8 +688,11 @@ def run_team(args: argparse.Namespace) -> int:
     root = Path(args.ws.root) if getattr(args, "ws", None) is not None else Path(args.workspace)
     now = int(time.time())
     try:
-        return (lease_output.operation(root, _HANDLERS[action], args, now, _refused) if action in ("renew", "gc")
-                else _HANDLERS[action](args, root, now))
+        if action in ("renew", "gc"):
+            admission = team.renewal_admission(args.lane, args.expect, args.ttl) if action == "renew" else None
+            return lease_output.operation(root, _HANDLERS[action], args, now, _refused,
+                                          before_scratch=admission)
+        return _HANDLERS[action](args, root, now)
     except team.LeaseRefused as exc:
         return _refused(args, root, now, exc)
     except team.TeamUsageError as exc:
