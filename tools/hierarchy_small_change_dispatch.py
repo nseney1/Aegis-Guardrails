@@ -1710,6 +1710,7 @@ class Row:
 @router._request_context
 def project(lifecycle, store, wait=5.0, recipes=None, mutate=False):
     router.preflight_paths(lifecycle.root, store.path)
+    fresh._bind_router_plans(router._operation_guard(), store)
     root, store_path = lifecycle.root, store.path
     reference_cache = {}
 

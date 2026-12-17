@@ -2694,6 +2694,62 @@ def test_conflict_has_no_candidate_or_worktree_effect(rig):
     assert prepare(q, rig, tip) == result
 
 
+def test_prepare_validates_conflicts_without_rendering_paths(rig, monkeypatch):
+    q = queue(rig)
+    pending = prepare(q, rig, rig.other)
+    assert pending.status == "pending" and pending.tree and pending.commit
+    assert prepare(q, rig, rig.other) == pending
+
+    tip = commit(rig.repo, "a", b"conflicting\n")
+    q.restore_target(rig.store, mq.HostedResult(tip, True), read_target=lambda _: tip)
+    before = shared_bytes(rig.repo)
+    checkpoint = rig.backends[q].state
+    paths = (b"z" * 16, b"a")
+    barrier = None
+    rendered = []
+    real_run = gitsafe_run.LaneRunner.run
+    real_redact = team_git.redact_insight_text
+
+    def run(runner, args, *rest, **kwargs):
+        result = real_run(runner, args, *rest, **kwargs)
+        if "merge-tree" not in args:
+            return result
+        assert result.returncode == 1
+        if barrier is not None:
+            barrier.wait(timeout=10)
+        oid = result.stdout.split(b"\0", 1)[0]
+        return subprocess.CompletedProcess(result.args, 1, oid + b"\0" + records, b"")
+
+    def observe_render(text, **kwargs):
+        rendered.append(text)
+        return real_redact(text, **kwargs)
+
+    monkeypatch.setattr(gitsafe_run.LaneRunner, "run", run)
+    monkeypatch.setattr(team_git, "redact_insight_text", observe_render)
+    monkeypatch.setattr(team_git, "MAX_PATHS", 2)
+    monkeypatch.setattr(team_git, "MAX_PATH_BYTES", 16)
+    monkeypatch.setattr(team_git, "MAX_RESPONSE_BYTES", 128)
+
+    for records in (b"secret\0", b"p" * 17 + b"\0\0", b"a\0b\0c\0\0", b"\0" + b"m" * 128):
+        refused("git_failed", lambda: direct_prepare(q, rig, tip))
+        assert not rendered
+        assert rig.backends[q].state == checkpoint
+
+    records = b"\0".join((*paths, b"", b""))
+    result = direct_prepare(q, rig, tip)
+    assert result == mq.Landing("conflict", "a", tip)
+    assert direct_prepare(q, rig, tip) == result
+    assert not rendered
+    with make_store(rig.repo) as public_store, ThreadPoolExecutor(max_workers=2) as pool:
+        barrier = Barrier(2)
+        public = pool.submit(team_git.plan_merge, public_store, tip, rig.head)
+        assert direct_prepare(q, rig, tip) == result
+        plan = public.result(timeout=30)
+    assert plan.status == "conflict" and plan.paths == paths
+    assert plan.conflicts == tuple(rendered) == ("z" * 16, "a")
+    assert rig.backends[q].state == checkpoint and shared_bytes(rig.repo) == before
+
+
 def test_merged_landing_retry_is_exact_and_never_accepts_forged_fields(rig):
     q = queue(rig)
     pending = prepare(q, rig, rig.other)

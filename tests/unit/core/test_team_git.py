@@ -6693,6 +6693,7 @@ def test_planner_refuses_malformed_conflict_output(repo, monkeypatch, bad, code)
 @pytest.mark.parametrize("planner", ["merge", "pick", "revert"])
 @pytest.mark.parametrize("case, code", [
     ("clean", None),
+    ("ordered_conflict", None),
     ("empty_conflict", None),
     ("partial_clean_oid", "invalid_object"),
     ("unterminated_clean_oid", "invalid_object"),
@@ -6719,7 +6720,7 @@ def test_planner_requires_complete_merge_tree_records(repo, monkeypatch, planner
         oid, terminator, tail = result.stdout.partition(b"\0")
         assert terminator and not tail
         framed = oid + b"\0"
-        if not overlay:
+        if case == "ordered_conflict" or not overlay:
             output = framed + b"\0".join((first, last, b"", b""))
             return subprocess.CompletedProcess(result.args, 1, output, b"")
         replies = {
@@ -6751,10 +6752,11 @@ def test_planner_requires_complete_merge_tree_records(repo, monkeypatch, planner
             assert (plan.status, plan.origin, plan.certainty) == ("conflict", "conflict", "confirmed")
             assert plan.paths == () and plan.conflicts == () and plan.tree is None
         else:
-            with pytest.raises(tg.GitRefusal) as caught:
-                operation(store)
-            _assert_provenance(caught.value, code, "absent", "unknown")
-            overlay = False
+            if code is not None:
+                with pytest.raises(tg.GitRefusal) as caught:
+                    operation(store)
+                _assert_provenance(caught.value, code, "absent", "unknown")
+                overlay = False
             plan = operation(store)
             assert (plan.status, plan.origin, plan.certainty) == ("conflict", "conflict", "confirmed")
             assert plan.paths == (first, last) and plan.conflicts == (_ordered_label(first), _ordered_label(last))

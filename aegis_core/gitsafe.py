@@ -78,7 +78,7 @@ __all__ = [
     "diff_entries",
     "export_tree",
     "filter_overrides",
-    "git_executable",
+    "git_executable", "stream_bounded_object",
     "git_path",
     "git_version",
     "head_commit",
@@ -159,16 +159,16 @@ def git_executable(*, environ=None, cwd=None, missing_ok=False) -> Optional[str]
         error=GitError, cwd=cwd, ordinary_git=True, missing_ok=missing_ok)
 
 
-def custody_program(cwd, *, environ=None) -> Optional[str]:
-    """Strict custody resolves Git outside the owner-bound worktree."""
+def custody_program(cwd, *, environ=None) -> Optional[str]:  # Strict custody resolves Git outside the owner-bound worktree.
     return gitsafe_run.find_executable({}, environ, lambda effective: pathlookup.which("git", outside=getattr(effective, "root", cwd), path=effective.get("PATH", os.defpath)), error=GitError, cwd=cwd, profile="strict/effect", missing_ok=True)
 
 
-def lane_runner(cwd, scratch, *, effect_fds=None, environ=None, write_roots=(), worktree_root=None):
-    """Packaged explicit lane runner; Team constructs it only at its operation entry."""
+def lane_runner(cwd, scratch, *, effect_fds=None, environ=None, write_roots=(), worktree_root=None):  # Packaged explicit lane runner; Team constructs it only at its operation entry.
     return gitsafe_run.issue_runner(cwd, scratch,
         gitsafe_run._LaneServices(custody_program, GitError, RefConflict, git_executable), effect_fds, environ=environ, write_roots=write_roots, worktree_root=worktree_root)
 
+def stream_bounded_object(cwd, oid, *, kind, sink, max_bytes=gitsafe_run.BLOB_STREAM_LIMIT, timeout=60.0, error=GitError):
+    return gitsafe_run.stream_bounded_object(cwd, oid, git_executable, kind=kind, sink=sink, max_bytes=max_bytes, timeout=timeout, error=error)
 
 @contextmanager
 def custody(*, scratch: Path, env: Optional[Mapping[str, str]] = None, replace_env=gitsafe_run.REPLACEMENT_UNSET, program: Optional[str] = None,
