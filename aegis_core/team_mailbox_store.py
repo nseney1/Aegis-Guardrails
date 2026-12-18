@@ -20,6 +20,7 @@ except ImportError:
     pwd = None
 
 from aegis_core.workspace.layout import UserLayout
+from aegis_core.storage_confined import ConfinedFileError, open_directory
 from aegis_core.team_mailbox_primitives import (
     BusyError, LockAdvice, LockReleaseWarning, MAX_BYTES, MAX_RECORDS, MAX_RELEASE_WARNINGS, MAX_STATUS_EVIDENCE_BYTES,
     MailboxRefusal, SHA256, SLUG, lock_path, matching, render_mailbox_refusal, require, safe_path, strict_json,
@@ -97,6 +98,17 @@ def _verify_prefix(path, fd, parent, ancestors):
 
 def _open_absolute(path, *, allow_missing=False, relative_to=None, verify_names=False, retry_identity=None):
     """Open from the filesystem root, or take the fixed parent step used by verification."""
+    if not allow_missing and relative_to is None and not verify_names and retry_identity is None:
+        try:
+            with open_directory(os.open, path, leaf_only=True, close_fd=os.close,
+                                stat_fd=os.fstat, stat_entry=os.stat) as held:
+                return held.detach(), path
+        except ConfinedFileError as error:
+            if error.os_error is not None:
+                raise error.os_error from None
+            reason = {"unsupported": "unsupported_platform", "invalid_path": "unsafe_path",
+                      "unsafe": "unsafe_path"}.get(error.reason, "io")
+            raise MailboxRefusal(reason) from None
     ancestors = []
     parent = None
     fd = os.open(path.parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=relative_to)
