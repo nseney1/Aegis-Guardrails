@@ -36,6 +36,8 @@ from aegis_core.team_review_control import (
 __all__ = [
     "DEFAULT_POLICY",
     "EXIT_CODES",
+    "FORMAL_VOTING_ROLES",
+    "FormalReviewRound",
     "GATE_NEXT",
     "NEXT",
     "REFUSALS",
@@ -43,6 +45,7 @@ __all__ = [
     "authorize_vote",
     "authorize_waiver",
     "bind_report",
+    "gate_review_outcome",
     "notify_waiter",
     "release_hold",
     "repair_copy",
@@ -57,6 +60,7 @@ _MAX_ROUNDS = 32
 _MAX_EVENTS = 4 * _MAX_ROUNDS
 _MAX_FINDINGS = 64
 _MAX_UNCHANGED = 10000
+FORMAL_VOTING_ROLES = frozenset(("reviewer.correctness", "reviewer.security"))
 _COVERS = frozenset(("cross_family", "cap", "both"))
 _CANONICAL_DISPOSITIONS = {
     b"VERDICT: ACCEPT": "accept",
@@ -143,6 +147,88 @@ GATE_NEXT = MappingProxyType({
 })
 _USAGE = frozenset(("invalid_input", "limit_exceeded", "multiline_signed_value", "not_provenance_bound"))
 EXIT_CODES = MappingProxyType({code: (2 if code in _USAGE else 1) for code in REFUSALS})
+
+
+@dataclass(frozen=True)
+class FormalReviewRound:
+    """Owner-side snapshot captured at admission. Pass it outside report data."""
+
+    review_object: str
+    round_id: str
+    tree: str
+    owner: str
+    writer_family: str
+    require_cross_family: bool
+    security_family: str = None
+    cap: int = None
+    mode: str = "full"
+    lenses: tuple = ()
+
+    def __post_init__(self):
+        for value in (self.review_object, self.round_id, self.owner, self.writer_family):
+            _identifier(value)
+        _tree_oid(self.tree)
+        _flag(self.require_cross_family)
+        if self.security_family is not None:
+            _identifier(self.security_family)
+        _require(self.cap is None or type(self.cap) is int and 1 <= self.cap <= 1000000)
+        _label(self.mode, ("full", "delta"))
+        _require(type(self.lenses) is tuple and len(self.lenses) <= _MAX_ROUNDS - len(FORMAL_VOTING_ROLES))
+        names = set(FORMAL_VOTING_ROLES) | {"lens.extra"}
+        for lens in self.lenses:
+            _require(type(lens) is tuple and len(lens) == 2)
+            name, voting = lens
+            _identifier(name)
+            _flag(voting)
+            _require(name not in names)
+            names.add(name)
+
+    @property
+    def voting_roles(self):
+        return FORMAL_VOTING_ROLES | {role for role, voting in self.lenses if voting}
+
+    def gate_policy(self, tree, supplied, validated):
+        """Project the frozen policy and check any redundant gate assertions."""
+        names, roles, cross, writers, pin = validated
+        expected = ({name for name, _ in self.lenses}, self.voting_roles, self.require_cross_family,
+                    (self.writer_family,), self.security_family)
+        matches = tree == self.tree and writers in ((), expected[3]) and pin in (None, self.security_family)
+        if supplied is not None:
+            matches &= (("lenses" not in supplied or (names, roles) == expected[:2])
+                        and ("require_cross_family" not in supplied or cross is self.require_cross_family)
+                        and supplied.get("cap", self.cap) == self.cap and supplied.get("mode", self.mode) == self.mode)
+        return matches, expected
+
+
+def gate_review_outcome(groups, policy, *, withdrawal, require_reviews, formal):
+    """Reduce validated review attempts. Each group belongs to one role."""
+    _lenses, required, cross_family, writers, security_pin = policy
+    unavailable, accepted, families, blocked = [], set(), set(), False
+    for role, attempts in groups:
+        latest = max(order for order, _, _ in attempts)
+        current = [(family, verdict) for order, family, verdict in attempts if order == latest]
+        if role in required:
+            pin = security_pin if role == "reviewer.security" else None
+            blocked |= any(verdict == "reject" or (not withdrawal and verdict == "confirmed") for _, verdict in current)
+            served = {family for family, _ in current}
+            if (not formal or len(served) == 1) and all(
+                verdict == "accept" and (family == pin if pin is not None else
+                                         not cross_family or (writers and family not in writers))
+                for family, verdict in current
+            ):
+                accepted.add(role)
+                families.update(served)
+        else:
+            # Only a strictly later decisive verdict can clear a confirmed block.
+            decisive = [(order, verdict == "confirmed") for order, _, verdict in attempts
+                        if verdict in ("confirmed", "accept", "reject")]
+            blocked |= not withdrawal and bool(decisive) and max(decisive)[1]
+            if any(verdict in ("unavailable", "skipped") for _, verdict in current):
+                unavailable.append(role)
+    if blocked or (require_reviews and (required - accepted or (formal and cross_family and len(families) < 2))):
+        return ("review_blocked" if blocked else "review_unavailable"), []
+    return ("review_unavailable" if require_reviews and not (formal or withdrawal) else "ok"), unavailable
+
 
 def _policy_value(value):
     if value is None or value is DEFAULT_POLICY:
@@ -343,6 +429,10 @@ class _Observation:
         return self.payload["launch"]["family"]
 
     @property
+    def vote_key(self):
+        return (self.payload["role"],) if "role" in self.payload else (self.payload["launch"]["lens"], self.family)
+
+    @property
     def expected_sites(self):
         return self.payload.get("expected_sites", ())
 
@@ -353,10 +443,13 @@ class _Observation:
     @property
     def voting(self):
         lens = self.payload["launch"]["lens"]
-        return lens == "gating" or (lens == "second_family" and self.payload["policy"]["second_family_reviewer"])
+        return self.payload.get("voting", lens == "gating" or
+                                (lens == "second_family" and self.payload["policy"]["second_family_reviewer"]))
 
     @property
     def gating(self):
+        if "role" in self.payload:
+            return self.payload["role"] == "reviewer.correctness"
         return self.payload["launch"]["lens"] == "gating"
 
 
@@ -367,11 +460,22 @@ class _Vote:
     sites: tuple
 
 def _prepare(launch, tree, report, review_round, policy, copy_evidence, verified, unchanged_lines, qualification,
-             previous, expected_sites, namespace):
+             previous, expected_sites, namespace, formal, role):
     launch = _launch_value(launch)
     tree = _tree_oid(tree)
     identity = _round_value(review_round)
     expected = identity.pop("expected_generation")
+    if formal is None:
+        _require(role is None)
+    else:
+        _identifier(role)
+        _require((identity["review_object"], tree, identity["owner"]) ==
+                 (formal.review_object, formal.tree, formal.owner), "stale_report")
+        _require(role in formal.voting_roles or role == "lens.extra" or role in dict(formal.lenses), "stale_report")
+        owner_policy = dict(DEFAULT_POLICY, require_cross_family=formal.require_cross_family,
+                            review_cap=formal.cap, mode=formal.mode)
+        _require(policy is None or _policy_value(policy) == owner_policy, "stale_report")
+        policy = owner_policy
     policy = _policy_value(policy)
     _require(type(report) is bytes)
     _require(len(report) <= policy["max_report_bytes"], "limit_exceeded")
@@ -404,6 +508,8 @@ def _prepare(launch, tree, report, review_round, policy, copy_evidence, verified
         **identity, "launch": launch, "tree": tree, "report_sha256": digest, "policy": policy, "copy": copy,
         "verified": verification, "unchanged": unchanged, "qualification": qualification,
     }
+    if formal is not None:
+        payload.update(formal_round_id=formal.round_id, role=role, voting=role in formal.voting_roles)
     if sites:
         payload["expected_sites"] = sites
     if namespace is not None:
@@ -432,9 +538,10 @@ def _row(observation, reason, *, counted=False, obsolete=False):
     }
 
 class _ReviewState:
-    def __init__(self, events, managed):
+    def __init__(self, events, managed, formal):
         self.generation = len(events)
         self.managed = managed
+        self.formal = formal
         self.observations = {event.version: event for event in events if isinstance(event, _Observation)}
         self.authorizations = {event.version: event for event in events if isinstance(event, _Vote)}
         self.rounds = {event.round_id: event for event in self.observations.values()}
@@ -442,7 +549,7 @@ class _ReviewState:
         self.number = self.latest.number if self.latest is not None else 0
         self.active = sorted((row for row in self.rounds.values() if row.number == self.number and row.voting),
                              key=lambda row: row.bound_origin)
-        self.families = {row.family: row for row in self.active}
+        self.by_lens_family = {row.vote_key: row for row in self.active}
         current = [row for row in self.observations.values() if row.number == self.number and row.voting]
         tree = self.latest.payload["tree"] if self.latest is not None else None
         self.refusals = self._unresolved(row for row in current if row.refuses)
@@ -450,7 +557,7 @@ class _ReviewState:
         self.policy_stop = any(row.voting and row.disposition == "content_filter" and row.payload["tree"] == tree
                                for row in self.observations.values())
         self.counted = {
-            row.version for row in self.families.values()
+            row.version for row in self.by_lens_family.values()
             if row.version in self.authorizations and self._can_count(row)
         }
         self.accept_reason = self._accept_reason(current)
@@ -488,13 +595,16 @@ class _ReviewState:
         if self.policy_stop:
             return "policy_stop"
         if self.unread or any(row.payload["launch"]["state"] == "completed" and row.version not in self.authorizations
-                              for row in self.active):
+                              for row in (self.by_lens_family.values() if self.formal else self.active)):
             return "check_incomplete"
-        counted_gating = [row for row in self.families.values() if row.gating and row.version in self.counted]
-        if not counted_gating or self._needs_independent_gating(current, counted_gating):
+        counted_gating = [row for row in self.active if row.gating and row.version in self.counted]
+        if not counted_gating or (self.formal is None and self._needs_independent_gating(current, counted_gating)):
             return "check_incomplete"
-        policy = self.latest.payload["policy"]
-        if policy["require_cross_family"] and len(self.counted) < 2:
+        if self.formal and self.formal.voting_roles - {
+                row.payload["role"] for row in self.active if row.version in self.counted}:
+            return "check_incomplete"
+        if self.latest.payload["policy"]["require_cross_family"] and len({
+                row.family for row in self.active if row.version in self.counted}) < 2:
             return "cross_family"
         return "pass"
 
@@ -510,7 +620,7 @@ class _ReviewState:
             reason = "superseded"
         elif row.voting and self.policy_stop:
             reason = "policy_stop"
-        elif row.version in self.authorizations and self.families.get(row.family) is row:
+        elif row.version in self.authorizations and self.by_lens_family.get(row.vote_key) is row:
             reason = self.accept_reason
         elif copy is not None and not copy["ok"] and row.expected_sites:
             reason = "integrity"
@@ -591,14 +701,16 @@ def _refusal(verb, code):
 class ReviewLedger:
     """An in-memory append-only ledger of review observations."""
 
-    def __init__(self, *, owner_keys=None):
+    def __init__(self, *, owner_keys=None, formal_round=None):
         # Preserve the managed-mode selection without retaining signing keys.
         _require(owner_keys is None or type(owner_keys) is dict and len(owner_keys) <= _MAX_OBJECTS)
         owners = dict(owner_keys or {})
         for owner, key in owners.items():
             _identifier(owner)
             _require(type(key) is bytes and len(key) == 32)
-        self._namespace = secrets.token_hex(32) if owners else None
+        _require(formal_round is None or type(formal_round) is FormalReviewRound)
+        self._namespace = secrets.token_hex(32) if owners or formal_round is not None else None
+        self._formal_round = formal_round
         self._lock = threading.Lock()
         self._objects = {}
 
@@ -626,7 +738,7 @@ class ReviewLedger:
                 _require(current.payload["owner"] == owner, "hold_mismatch")
                 _require(current.number == row.number == state.number, "stale_report")
                 if row.operation == "corrected" and current.voting:
-                    _require(state.families.get(current.family) is current, "stale_report")
+                    _require(state.by_lens_family.get(current.vote_key) is current, "stale_report")
                 if current.version == row.version:
                     _require((current.operation, current.previous, current.payload)
                              == (row.operation, row.previous, row.payload)
@@ -643,7 +755,8 @@ class ReviewLedger:
                     reference = state.latest.payload
                     _require(supplied["tree"] == reference["tree"] and supplied["policy"] == reference["policy"],
                              "stale_report")
-                    _require(not state.managed or not row.voting or row.family not in state.families, "stale_report")
+                    _require(not state.managed or state.formal is not None or not row.voting
+                             or row.vote_key not in state.by_lens_family, "stale_report")
                 _require(len(state.rounds) < _MAX_ROUNDS, "limit_exceeded")
             _require(row.origin == state.generation, "stale_report")
             return self._append("bind", row.operation, review_object, row.round_id, events, row)
@@ -658,15 +771,16 @@ class ReviewLedger:
         return events, state, current
 
     def _state(self, events):
-        return _ReviewState(events, self._namespace is not None)
+        return _ReviewState(events, self._namespace is not None, self._formal_round)
 
-    def _authorize(self, review_object, round_id, owner, vote):
+    def _authorize(self, review_object, round_id, owner, vote, settlement):
         verb = "vote"
         with self._lock:
             events, state, current = self._target(review_object, round_id, owner, verb)
             _require(current.version == vote.version and current.number == state.number, "stale_report", verb)
             _require(current.voting, "incomplete_evidence", verb)
-            _require(state.families.get(current.family) is current, "stale_report", verb)
+            _require(state.by_lens_family.get(current.vote_key) is current, "stale_report", verb)
+            _require(_settlement_matches(current, settlement, self._formal_round), "not_provenance_bound", verb)
             previous = state.authorizations.get(vote.version)
             if previous is not None:
                 _require(previous.sites == vote.sites and vote.origin in (previous.origin, state.generation),
@@ -729,15 +843,17 @@ class ReviewLedger:
 
 def _identity(row, counted):
     launch = row.payload["launch"]
-    return {
+    identity = {
         "family": launch["family"], "model": launch["model"], "host": launch["host"],
         "fallback": deepcopy(launch["fallback"]), "round_id": row.round_id,
         "review_object": row.payload["review_object"], "lens": launch["lens"], "counted": counted,
     }
+    identity.update({key: row.payload[key] for key in ("role", "formal_round_id") if key in row.payload})
+    return identity
 
 
 def bind_report(ledger, launch, tree, report, review_round, policy=None, copy_evidence=None,
-                verified=None, unchanged_lines=None, qualification=None, *, replaces=None, expected_sites=None):
+                verified=None, unchanged_lines=None, qualification=None, *, replaces=None, expected_sites=None, role=None):
     """Bind a report or append a correction naming the current evidence version.
 
     The trusted caller supplies expected sites for this version independently
@@ -748,7 +864,7 @@ def bind_report(ledger, launch, tree, report, review_round, policy=None, copy_ev
     try:
         return ledger._bind(_prepare(
             launch, tree, report, review_round, policy, copy_evidence, verified, unchanged_lines, qualification,
-            replaces, expected_sites, ledger._namespace))
+            replaces, expected_sites, ledger._namespace, ledger._formal_round, role))
     except _Refuse as refused:
         return _refusal(refused.verb, refused.code)
 
@@ -776,10 +892,30 @@ def _signed_control(ledger, verb, target, tree, evidence_version, incarnation, a
     return _refusal(verb, "unauthorized_disposition")
 
 
-def authorize_vote(ledger, review_object, round_id, owner, evidence_version, expected_generation, checked_sites):
+def _settlement_matches(row, settlement, formal):
+    body = row.payload
+    if formal is None:
+        return settlement is None
+    pin = formal.security_family if body["role"] == "reviewer.security" else None
+    if row.disposition == "accept" and (row.family != pin if pin is not None else
+                                        formal.require_cross_family and row.family == formal.writer_family):
+        return False
+    expected = {key: body[key] for key in ("review_object", "tree", "report_sha256", "role")}
+    expected.update(round_id=body["formal_round_id"], attempt=row.round_id)
+    expected.update({key: body["launch"][key] for key in ("family", "host", "model", "lens")})
+    settlement = settlement.copy() if type(settlement) is dict and len(settlement) == len(expected) else None
+    return (type(settlement) is dict and len(settlement) == len(expected)
+            and all(type(key) is str for key in settlement) and settlement.keys() == expected.keys()
+            and all(type(settlement[key]) is str and settlement[key] == value for key, value in expected.items()))
+
+
+def authorize_vote(ledger, review_object, round_id, owner, evidence_version, expected_generation, checked_sites,
+                   *, settlement=None):
     """Record the trusted caller's checks for the exact current observation.
 
     The checked sites must equal the trusted set bound for a canonical verdict.
+    For a formal round, settlement is the independent trusted caller's binding
+    of the attempt (the observation round_id), report digest and served identity.
     A later receipt requires a fresh authorization.
     """
     verb = "vote"
@@ -787,7 +923,7 @@ def authorize_vote(ledger, review_object, round_id, owner, evidence_version, exp
         _validate_control(ledger, review_object, round_id, owner, expected_generation, verb)
         _sha(evidence_version, verb)
         vote = _Vote(expected_generation, evidence_version, _site_set(checked_sites, verb))
-        return ledger._authorize(review_object, round_id, owner, vote)
+        return ledger._authorize(review_object, round_id, owner, vote, settlement)
     except _Refuse as refused:
         return _refusal(verb, refused.code)
 

@@ -36,6 +36,7 @@ EXPECTED_MCP_TOOLS = (
     "aegis_scan",
     "aegis_team_config",
     "aegis_team_hosts",
+    "aegis_team_isolation_report",
     "aegis_team_model",
     "aegis_team_queue",
 )
