@@ -388,6 +388,41 @@ def test_parent_anchor_constructor_failure_closes_descriptors_and_retries(parent
             assert os.fstat(fd).st_ino == parent.stat().st_ino
 
 
+def test_parent_walk_closes_each_descriptor_once_after_close_failure(parent, monkeypatch):
+    live, repeated, failures, released = set(), [], [], []
+
+    def opened(*args, **kwargs):
+        fd = os.open(*args, **kwargs)
+        live.add(fd)
+        return fd
+
+    def closed(fd):
+        if fd not in live:
+            repeated.append(fd)
+            return
+        live.remove(fd)
+        os.close(fd)
+        released.append(fd)
+        if not failures:
+            failures.append(fd)
+            raise OSError(errno.EIO, "injected close failure")
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": opened, "close": closed}))
+    with pytest.raises(MailboxRefusal, match="^mailbox refused: io$"):
+        storage.Store.from_parent(parent)
+    assert failures and not live
+    assert repeated == []
+
+    identity = parent.stat()
+    with storage.Store.from_parent(parent) as store:
+        assert live == {store.fd, store.parent_fd}
+        assert os.path.samestat(os.fstat(store.fd), identity)
+        assert os.path.samestat(os.fstat(store.parent_fd), identity)
+        expected = [store.fd, store.parent_fd]
+    assert not live and not repeated
+    assert released[-2:] == expected
+
+
 def _exact_pending(suffix="ab"):
     return ".pending-" + (suffix * 16)
 
