@@ -249,13 +249,13 @@ def _publish_leaf(directory, data):
 
 @contextmanager
 def _directory(home):
-    """Yield the config directory descriptor. Callers do not create it."""
+    """Lend the named config directory through the lifetime of its owner."""
     try:
         with _confined_file(home, (".config", "aegis", NAME)) as handle:
             info = handle.parent_stat()
             if not stat.S_ISDIR(info.st_mode) or not _owned(info):
                 raise _Refusal("state_unavailable")
-            yield handle._parent
+            yield storage_confined.ConfinedParent(home, (".config", "aegis"), lambda: handle.parent_fd)
     except _Refusal:
         raise
     except Exception:
@@ -454,7 +454,7 @@ def _decision(stored, record):
 
 
 def _bind_locked(directory, workspace, lane, pid):
-    current = _read_map(directory)
+    current = _read_map(directory.lend())
     identity = process_identity(pid)
     if identity is None:
         raise _Refusal("identity_unavailable")
@@ -504,7 +504,7 @@ def bind(user_root, workspace_root, lane, pid):
         # Workspace first, then owner directory: selection and publication must
         # not straddle unclaim's judgement, release, or final queue publication.
         with _workspace_locked(workspace), claim_exclusion(workspace), _directory(home) as directory:
-            with _locked(directory):
+            with _locked(directory.lend()):
                 return _bind_locked(directory, workspace, lane, pid)
     except (_Refusal, BindingLockRefused) as error:
         return _refused(error.code)
@@ -517,7 +517,7 @@ def load(user_root):
     if not descriptor_supported():
         raise _Refusal("unsupported_platform")
     with _directory(_root(user_root)) as directory:
-        return _read_map(directory)
+        return _read_map(directory.lend())
 
 
 def _binding_map(user_root):

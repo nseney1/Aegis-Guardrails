@@ -171,7 +171,7 @@ def _owned_directory(info, *, private=False, owner=True):
 def _directory(path):
     # Storage owns the descriptor and closes it when the confined context exits.
     with storage_confined.confined_file(path, (".git",)) as handle:
-        yield handle.parent_fd
+        yield handle
 
 
 def _child(directory, name, stack):
@@ -214,7 +214,7 @@ def _discover(root, cwd, environment):
 
 
 def _descriptor_workspace(root, workspace_fd, stack):
-    current = stack.enter_context(_directory(root))
+    current = stack.enter_context(_directory(root)).parent_fd
     identity = _identity(os.fstat(workspace_fd))
     if _identity(os.fstat(current)) != identity:
         _refuse()
@@ -223,11 +223,13 @@ def _descriptor_workspace(root, workspace_fd, stack):
 
 def _descriptor_facts(directories, tree, stack):
     git, common = directories
-    git_fd = stack.enter_context(_directory(git))
-    common_fd = stack.enter_context(_directory(common))
-    root_fd = stack.enter_context(_directory(tree)) if tree is not None else None
-    if not _descriptor_record(git_fd, "HEAD", 4096):
+    git_handle = stack.enter_context(_directory(git))
+    git_parent = storage_confined.ConfinedParent(git, (), lambda: git_handle.parent_fd)
+    common_fd = stack.enter_context(_directory(common)).parent_fd
+    root_fd = stack.enter_context(_directory(tree)).parent_fd if tree is not None else None
+    if not _descriptor_record(git_parent, "HEAD", 4096):
         _refuse()
+    git_fd = git_parent.lend()
     _owned_directory(os.fstat(common_fd))
     for name in ("objects", "refs"):
         _child(common_fd, name, stack)
@@ -272,7 +274,7 @@ def _before_scratch(binding, environment, check, *, descriptors):
 
 
 def _descriptor_binding(root, stack, environment, before_scratch):
-    workspace_fd = stack.enter_context(_directory(root))
+    workspace_fd = stack.enter_context(_directory(root)).parent_fd
     directories, tree = _discover(root, str(Path(_fd_prefix()) / str(workspace_fd)), environment)
     facts = _descriptor_facts(directories, tree, stack)
     git_fd, common_fd, root_fd = facts["fds"]
@@ -415,7 +417,7 @@ def custody(root, limit=2 * _LIMIT, *, before_scratch=None):
 def _verify_binding(binding, descriptors):
     if descriptors:
         with ExitStack() as stack:
-            workspace_fd = stack.enter_context(_directory(binding["root"]))
+            workspace_fd = stack.enter_context(_directory(binding["root"])).parent_fd
             facts = _descriptor_facts(binding["facts"]["dirs"], binding["tree"], stack)
             workspace_identity = _identity(os.fstat(workspace_fd))
             identity = facts["identity"]
