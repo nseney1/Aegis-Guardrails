@@ -926,6 +926,164 @@ def test_transfer_uses_live_clock_during_branch_reads(ws: Path, capsys, second_r
             assert err == "branch_changed:\nReconcile the recorded branch before retrying the transfer.\n"
 
 
+def _competing_lease_oid(repo: Path, lease, *, owner: str, gen: int) -> str:
+    """Store a readable lease blob without moving the lane ref."""
+    payload = {
+        "v": 1, "lane": lease.lane, "role": lease.role, "owner": owner, "claim_id": lease.claim_id,
+        "gen": gen, "branch": lease.branch, "paths": list(lease.paths), "ts": lease.ts, "ttl_s": lease.ttl_s,
+    }
+    raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    return rendering_git.write_blob(repo, raw)
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+@pytest.mark.parametrize("restore", ["restored", "io", "winner"])
+def test_transfer_post_publication_read_fault_distinguishes_ref_custody(ws: Path, restore, as_json):
+    """A branch read that fails after publication is not a transfer.
+
+    Invariant: ref transfer distinguishes confirmed restoration, uncertain
+    restoration and a competing winner. The rollback CAS starts from the oid
+    this attempt published. Confirmed restoration reports git_failed with
+    branch evidence unavailable and leaves the prior ref. Restore I/O reports
+    git_failed with lease rollback unavailable and leaves the published ref.
+    A competitor that wins the restore CAS is stale and keeps that ref. None
+    of the three writes a transfer receipt.
+    """
+    _git(ws, "branch", "docs-work")
+    old = team.claim(ws, "docs", ["docs/**"], owner="a@h", branch="docs-work", ttl_s=3600)
+    lane_ref = "refs/aegis/lanes/docs"
+    prior = old.oid
+    kept = (old.lease.branch, old.lease.ts, old.lease.ttl_s, old.lease.claim_id, old.lease.paths)
+    winner = _competing_lease_oid(ws, old.lease, owner="c@h", gen=old.lease.gen + 2)
+    before = events.events_path(ws).read_bytes()
+    published: List[str] = []
+    failed_updates = []
+    transactions = []
+    pre: List[Optional[str]] = []
+    branch_tip = team.branch_tip
+    real_update_ref = rendering_git.update_ref
+    real_git_run = rendering_git.run
+
+    def observe_branch(root, branch):
+        assert branch == "docs-work"
+        holder = _ref(root, "docs")
+        if holder != prior:
+            assert holder and holder != winner
+            published.append(holder)
+            raise rendering_git.GitError("branch evidence unavailable", code="git_failed")
+        tip = branch_tip(root, branch)
+        pre.append(tip)
+        return tip
+
+    def update_ref(root, ref, new, old_oid, **kwargs):
+        if restore == "io" and published and ref == lane_ref:
+            failed_updates.append((ref, new, old_oid))
+            raise rendering_git.GitError("injected restore io", code="git_failed")
+        return real_update_ref(root, ref, new, old_oid, **kwargs)
+
+    def run_git(args, cwd, **kwargs):
+        if published and args[0] == "update-ref":
+            transactions.append((tuple(args), kwargs.get("stdin")))
+            if restore == "winner" and len(transactions) == 1:
+                _git(cwd, "update-ref", lane_ref, winner, published[0])
+        return real_git_run(args, cwd, **kwargs)
+
+    argv = ["transfer", "docs", "--expect", prior, "--owner", "b@h"]
+    if as_json:
+        argv.append("--json")
+    with patch.object(team, "branch_tip", observe_branch), (
+            patch.object(rendering_git, "update_ref", update_ref)), (
+            patch.object(rendering_git, "run", run_git)):
+        code, out, err = _invoke(ws, *argv)
+
+    assert len(pre) == 2 and pre[0] and all(tip == pre[0] for tip in pre)
+    assert len(published) == 1 and published[0] != prior
+    if restore == "io":
+        assert failed_updates == [(lane_ref, prior, published[0])]
+        assert transactions == []
+    else:
+        expected_update = f"update {lane_ref}\0{prior}\0{published[0]}\0".encode("ascii")
+        assert transactions == [(("update-ref", "--no-deref", "-z", "--stdin"), expected_update)]
+    assert events.events_path(ws).read_bytes() == before
+    assert "transferred" not in out + err
+    assert "injected restore io" not in out + err
+    assert "Traceback" not in out + err
+    assert code == 1
+    if as_json:
+        assert err == ""
+        payload = json.loads(out)
+    else:
+        payload = None
+
+    if restore == "restored":
+        assert _ref(ws, "docs") == prior
+        back = team.read_leases(ws).get("docs")
+        assert (back.owner, back.gen, back.oid) == ("a@h", old.lease.gen, prior)
+        assert (back.branch, back.ts, back.ttl_s, back.claim_id, back.paths) == kept
+        if as_json:
+            assert (payload["status"], payload["error"]) == ("error", "branch evidence unavailable")
+            assert "reason" not in payload and "oid" not in payload
+        else:
+            assert (out, err) == ("", "Error: branch evidence unavailable\n")
+        code, out, err = _invoke(ws, "transfer", "docs", "--expect", prior, "--owner", "b@h", "--json")
+        assert (code, err) == (0, "")
+        retried = json.loads(out)
+        moved = team.read_leases(ws).get("docs")
+        assert (retried["status"], retried["previous"], retried["oid"]) == ("transferred", prior, moved.oid)
+        assert _ref(ws, "docs") == moved.oid != prior
+        assert (moved.owner, moved.gen) == ("b@h", old.lease.gen + 1)
+        assert (moved.branch, moved.ts, moved.ttl_s, moved.claim_id, moved.paths) == kept
+        added = events.events_path(ws).read_bytes()[len(before):].splitlines()
+        assert len(added) == 1
+        receipt = json.loads(added[0])
+        assert receipt["result"] == "transferred"
+        assert (receipt["detail"]["previous"], receipt["detail"]["owner"], receipt["detail"]["from_owner"]) == (
+            prior, "b@h", "a@h")
+        return
+
+    if restore == "io":
+        stuck = team.read_leases(ws).get("docs")
+        assert stuck.oid == published[0] == _ref(ws, "docs") != prior
+        assert (stuck.owner, stuck.gen) == ("b@h", old.lease.gen + 1)
+        assert (stuck.branch, stuck.ts, stuck.ttl_s, stuck.claim_id, stuck.paths) == kept
+        if as_json:
+            assert (payload["status"], payload["error"]) == ("error", "lease rollback unavailable")
+            assert "reason" not in payload and "oid" not in payload
+        else:
+            assert (out, err) == ("", "Error: lease rollback unavailable\n")
+        code, out, err = _invoke(ws, "transfer", "docs", "--expect", prior, "--owner", "d@h", "--json")
+        assert (code, err) == (1, "")
+        refused = json.loads(out)
+        assert (refused["status"], refused["reason"], refused["current"]) == ("refused", "stale", published[0])
+        assert "transferred" not in out
+        assert _ref(ws, "docs") == published[0]
+        assert events.events_path(ws).read_bytes() == before
+        return
+
+    held = team.read_leases(ws).get("docs")
+    assert held.oid == winner == _ref(ws, "docs")
+    assert (held.owner, held.gen) == ("c@h", old.lease.gen + 2)
+    assert (held.branch, held.ts, held.ttl_s, held.paths) == (kept[0], kept[1], kept[2], kept[4])
+    assert published[0] not in out + err
+    if as_json:
+        assert (payload["status"], payload["reason"], payload["current"]) == ("refused", "stale", winner)
+        assert payload["message"] == f"stale: lane docs holds {winner}, not {prior}"
+        assert (payload["lease"]["owner"], payload["lease"]["oid"], payload["lease"]["branch"]) == (
+            "c@h", winner, "docs-work")
+    else:
+        assert out == ""
+        assert err.splitlines()[0] == f"stale: lane docs holds {winner}, not {prior}"
+        assert "owner c@h" in err and "b@h" not in err and "a@h" not in err
+    for expect, owner in ((prior, "d@h"), (published[0], "b@h")):
+        code, out, err = _invoke(ws, "transfer", "docs", "--expect", expect, "--owner", owner, "--json")
+        assert (code, err) == (1, "")
+        refused = json.loads(out)
+        assert (refused["status"], refused["reason"], refused["current"]) == ("refused", "stale", winner)
+        assert "transferred" not in out
+        assert _ref(ws, "docs") == winner
+    assert events.events_path(ws).read_bytes() == before
+
+
 @pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
 def test_transfer_expired_refusal_view_is_not_live(ws: Path, capsys, as_json):
     start = int(time.time())
