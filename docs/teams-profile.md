@@ -104,7 +104,11 @@ Objects merge recursively; arrays and scalar values replace. Empty objects do
 not clear prior settings. Policy blocks (`policy.review`, `policy.gates`,
 `policy.landing`, `run_config.autopilot` and `run_config.limits`) are settable
 only in the repository layer. User and flag layers refuse these blocks even
-when they repeat the existing value. Preset selection belongs to the repository; user and
+when they repeat the existing value. `policy.review.require_cross_family` is one
+of those values: it defaults to false, an explicit preset may replace the default,
+and only the repository profile may replace the preset. A user or flag boolean is
+refused as repository-only policy. Any other type is refused as the wrong type and
+is neither applied nor echoed. Preset selection belongs to the repository; user and
 flag layers cannot switch its policy by selecting another preset. The current
 CLI exposes no arbitrary override flag. The Python `resolve` API accepts `repo`,
 `user` and `flags` documents and `live_run=True` for consumers resolving an active
@@ -168,7 +172,7 @@ generic object merge: the repository layer may only narrow them. See
 
 | Section | Area | Fields |
 | --- | --- | --- |
-| `policy` | `review` | `require_cross_family` boolean; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
+| `policy` | `review` | `require_cross_family` boolean, default false, repository profile only; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
@@ -310,12 +314,17 @@ the resolved settings on platforms that support profile loading.
 
 ## Presets
 
+Only the repository profile controls `policy.review.require_cross_family`, which
+defaults off. Resolution applies the built-in default, then the selected preset,
+then the repository profile. User settings and flags cannot set the field. Other
+review settings stay repository-only, and preset selection stays with the repository.
+
 | Preset | Hosts and roles | Policy and runners |
 | --- | --- | --- |
 | solo | One Codex CLI host fills writer, review and research roles | Explicit require_cross_family=false; local runner; full gate |
-| pair | Codex CLI writer, Claude correctness reviewer; security pinned to Codex | Cross-family review; local runner |
-| mixed | Codex CLI writer/security, Claude correctness, declared research chain | Cross-family review; batches up to four; local runner until remote runner settings are supplied |
-| ci-only | No model hosts or reviewers; review by humans | Gates and landing only |
+| pair | Codex CLI writer, Claude correctness reviewer; security pinned to Codex | Explicit require_cross_family=true; repository profile may set false; local runner |
+| mixed | Codex CLI writer/security, Claude correctness, declared research chain | Explicit require_cross_family=true; repository profile may set false; batches up to four; local runner until remote runner settings are supplied |
+| ci-only | No model hosts or reviewers; review by humans | Inherits require_cross_family=false; gates and landing only |
 
 Mixed's optional extra lens has an empty binding until a qualified third registry
 kind exists. Candidate host kinds can be registered without qualifying any role.
@@ -501,15 +510,36 @@ that conflict with repository thresholds are recorded as ignored.
 The repository can set `model_settings.capacity.<host>.window_thresholds` for
 specific durations. Each window inherits the host's thresholds and may override
 any of the three values. The same ordering and clamping rules apply within
-each window.
+each window. Equivalent fixed durations share one effective policy. For
+example, a `hold_pct: 60` override for `1h` applies to adapter readings labeled
+`60m` or `3600s`. A day is 24 hours and a week is seven days. Calendar months
+use their own unit, so `1mo` and `30d` may have different policies. A profile
+refuses equivalent duration keys whose effective thresholds disagree after
+inheritance. User threshold preferences that would create such a conflict
+are recorded as ignored.
 
 With a `windows` snapshot, any measurement that reaches the job's threshold
 before its reset can hold the job or advance its fallback chain. A hold names
 the latest reset among the windows that reached the threshold. At and after its
-reset, a measurement no longer counts toward the decision. With no current
-measurements, or when a configured duration is missing or expired, the usage
-status is `unknown`. A current measurement that reaches the threshold still
-holds or advances the chain when another window's evidence is unknown.
+reset, a measurement no longer counts toward the decision. Equivalent
+readings retain their individual labels, usage and resets. With no current
+measurements, or when a configured duration has no current reading under
+any equivalent label, the usage status is `unknown`. A current measurement
+that reaches the threshold still holds or advances the chain when another
+duration's evidence is unknown.
+
+The host service includes `capacity_evidence` in the usage rows it returns.
+The CLI displays that evidence in `team doctor` and `team hosts status`.
+Supervisor observations carry the same field on each host in `observations.usage`.
+Its `snapshot_form` is `windows`, `window`, `credits`, `disabled` or
+`unavailable`. For plural snapshots, `effective_thresholds` is keyed by the
+adapter's window labels. `missing_windows` lists configured labels with no
+equivalent measurement, and `expired_windows` lists measured labels whose
+individual resets have passed or arrived. Both lists are sorted and bounded
+by the eight-window limit on their source. A legacy snapshot shows its
+effective host thresholds under `window`, with empty gap lists and its original
+single-window semantics. Credits, disabled tracking and unavailable snapshots
+have empty threshold maps and gap lists.
 
 Canonical role-specific fallback keys override generic chains, including empty
 overrides. Aliases resolve before key selection. The first `hold` or `skip`
@@ -555,7 +585,7 @@ and `usage` commands continue to use host-level advice.
 | Key | Meaning |
 | --- | --- |
 | `bindings` | Inline `aegis.model-bindings/v1` registry. Rows use declared host aliases. The model-binding validator checks the registry and each selected tier must reference a selectable row with an admitted effort. |
-| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers require a measured `window`. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
+| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers match current measurements by `window` duration and retain each matching reading's label and reset. Any matching reading at the role threshold holds the tier. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
 | `chains` | Ordered tier names keyed by canonical roles or lenses. The tier hosts follow the existing role plan, including its terminal and pin. A pinned chain considers its first tier only. |
 | `aliases` | Optional names for configured chains. An alias cannot shadow a job name, refer to another alias or redefine a built-in alias. |
 | `overrides` | Optional array of preferences with a canonical `role` and a `tier` already in its chain. A preference applies from `starts_at` through the second before `expires_at`. Both timestamps use integer UTC epoch seconds. |

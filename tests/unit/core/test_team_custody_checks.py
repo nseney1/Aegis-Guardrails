@@ -266,7 +266,10 @@ def test_policy_bound_precedes_scope_concatenation(rig):
 
 def test_secret_lane_does_not_enter_recovery_action(rig):
     lane = "ghp_" + "a" * 36
-    team.claim(rig.repo, lane, ["outside/**"], owner="team-1", branch="other", now=100, ttl_s=60)
+    blob = json.loads(gitsafe.read_object(rig.repo, rig.lease.oid, team.MAX_LEASE_BYTES))
+    blob.update(lane=lane, paths=["outside/**"], branch="other")
+    oid = gitsafe.write_blob(rig.repo, json.dumps(blob).encode())
+    assert gitsafe.update_ref(rig.repo, team.lane_ref(lane), oid, None) is None
     error = refusal(rig, "branch_mismatch", lane=lane)
     assert error.next_action == {"actor": "implementer", "command": "lane resume"}
 

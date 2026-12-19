@@ -708,7 +708,7 @@ def test_an_unknown_insight_id_writes_nothing_and_lists_the_valid_ids(review_ws)
                                  "--insight", "ins-typo", "--json")
     assert rc == 1
     error = json.loads(out)["error"]
-    assert "ins-typo" in error and all(i in error for i in ids)
+    assert "ins-typo" not in error and all(i in error for i in ids)
     assert _decision_rows(ws, home) == []
 
 

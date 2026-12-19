@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path, PureWindowsPath
+import sys
 import shlex
 import shutil
 import signal
@@ -3515,25 +3516,23 @@ def test_claim_publication_failure_after_receipt_retirement(make_store, monkeypa
     def fail_after_write(destination, data, **kwargs):
         write(destination, data, **kwargs)
         if destination == path and data != queue_before:
-            assert not target.exists(), "receipt retirement precedes queue publication"
+            # Publication fails while the receipt is still the original file.
+            assert target.is_file() and target.read_bytes() == receipt_before
             if conflict:
-                with target.open("xb") as stream:
-                    stream.write(competing)
+                target.write_bytes(competing)
             raise OSError("private diagnostic")
 
     monkeypatch.setattr(queue, "atomic_write_bytes", fail_after_write)
     result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
     monkeypatch.setattr(queue, "atomic_write_bytes", write)
     assert result["exit_code"] == 1
+    assert result["reason"] == "queue_io_unavailable", result
     assert path.read_bytes() == queue_before
     assert "private diagnostic" not in json.dumps(result)
     if conflict:
-        assert result["reason"] == "unclaim_event_unavailable", result
-        assert "already exists" in result["blockers"][0]["next_action"]
         assert target.read_bytes() == competing
         target.write_bytes(receipt_before)
     else:
-        assert result["reason"] == "queue_io_unavailable", result
         assert target.read_bytes() == receipt_before
         assert target.stat().st_mode & 0o777 == 0o600
     retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
@@ -3550,9 +3549,9 @@ def test_claim_restores_receipt_before_interrupted_queue_rollback(make_store, mo
 
     def interrupt_rollback(destination, data, **kwargs):
         assert destination == path
+        assert target.is_file() and target.read_bytes() == receipt_before
         if data == queue_before:
             raise KeyboardInterrupt("injected interruption during queue rollback")
-        assert not target.exists(), "receipt retirement precedes queue publication"
         write(destination, data, **kwargs)
         raise OSError("injected claim publication failure")
 
@@ -3608,11 +3607,17 @@ def test_claim_restores_receipt_when_unlink_flush_fails_once(make_store, monkeyp
 
     monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "fsync": fail_once}))
     result = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
-    assert result["exit_code"] == 1 and result["reason"] == "queue_io_unavailable", result
-    assert failed and target.read_bytes() == before and path.read_bytes() == queue_before
+    assert result["exit_code"] == 0, result
+    assert result["warnings"][0]["reason"] == "queue_io_unavailable"
+    assert failed and target.read_bytes() == before
+    claimed = json.loads(path.read_bytes())["items"]["ONE"]
+    assert claimed["state"] == "claimed" and claimed["revision"] != token
     assert "private diagnostic" not in json.dumps(result)
     retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
-    assert retried["exit_code"] == 0 and not target.exists(), retried
+    assert retried["reason"] == "stale_revision", retried
+    assert target.read_bytes() == before
+    listed = queue.list(make_store, now=105)
+    assert listed["exit_code"] == 0 and listed["items"][0]["revision"] == claimed["revision"]
 
 
 def test_claim_reports_commit_when_receipt_descriptor_close_fails(make_store, monkeypatch):
@@ -3626,7 +3631,11 @@ def test_claim_reports_commit_when_receipt_descriptor_close_fails(make_store, mo
         info = os.fstat(fd)
         os.close(fd)
         if (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino):
-            if json.loads(path.read_bytes())["items"]["ONE"]["state"] == "claimed":
+            claimed = json.loads(path.read_bytes())["items"]["ONE"]["state"] == "claimed"
+            # Removal now follows publication, so its parent re-checks close this
+            # directory while the leaf still exists. The injected failure is the
+            # held descriptor close after that leaf is gone.
+            if claimed and not target.exists():
                 closed.append(True)
                 raise OSError("private diagnostic")
 
@@ -3647,6 +3656,157 @@ def test_repeated_final_interruptions_and_claims_leave_no_orphan_receipts(make_s
         assert claimed["exit_code"] == 0, claimed
         assert sorted(target.parent.iterdir()) == []
         revision = claimed["item"]["revision"]
+
+
+# Four traced deaths. Removal is after verify, so the slot that used to follow
+# removal and precede the queue write still has the receipt.
+_CRASH_DEATHS = (
+    "before_removal",
+    "after_removal_before_write",
+    "after_write_before_verify",
+    "after_verify",
+)
+_CRASH_CLAIM = r"""
+import os, signal, sys
+from contextlib import contextmanager
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+phase, root, token = sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+from aegis_core import team, team_claims, team_queue as queue
+original_reconcile = team_claims.reconcile_completed
+original_write = queue.atomic_write_bytes
+original_tip = team.branch_tip
+tips, writes = {"n": 0}, {"n": 0}
+
+@contextmanager
+def reconcile(directory, row, decode):
+    if phase == "before_removal":
+        os.kill(os.getpid(), signal.SIGKILL)
+    with original_reconcile(directory, row, decode):
+        yield
+
+def write(destination, data, **kwargs):
+    if phase == "after_removal_before_write" and writes["n"] == 0:
+        os.kill(os.getpid(), signal.SIGKILL)
+    result = original_write(destination, data, **kwargs)
+    writes["n"] += 1
+    if phase == "after_write_before_verify" and writes["n"] == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+def tip(*args, **kwargs):
+    result = original_tip(*args, **kwargs)
+    tips["n"] += 1
+    if phase == "after_verify" and tips["n"] == 4:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+team_claims.reconcile_completed = reconcile
+queue.atomic_write_bytes = write
+team.branch_tip = tip
+queue.claim(root, "ONE", expect=token, lane="alpha", now=103, caller="owner")
+"""
+
+
+def _crash_pair(root, token):
+    state = json.loads((root / ".aegis/state/team-queue.json").read_bytes())
+    row = state["items"]["ONE"]
+    return row["revision"], row["state"], receipt_path(root, token).is_file()
+
+
+def _queued_crash_prior(root, prior, monkeypatch):
+    if prior == "without_receipt":
+        added = queue.add(root, {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}, now=100)
+        token = added["item"]["revision"]
+        assert not receipt_path(root, token).exists()
+        return token
+    revision, _lease = held(root)
+    token, _target = interrupt_final_publication(root, revision, monkeypatch)
+    assert receipt_path(root, token).is_file()
+    return token
+
+
+def _assert_crash_pair(token, had_receipt, revision, present):
+    """The old revision is never observed without the receipt it had."""
+    assert not (had_receipt and revision == token and not present), (token, revision, present)
+
+
+def _run_crash_child(root, phase, token):
+    if os.name != "posix":
+        pytest.skip("claim crash SIGKILL requires POSIX signals")
+    repo = str(Path(__file__).resolve().parents[3])
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", _CRASH_CLAIM, repo, phase, str(root), token],
+        cwd=root, capture_output=True, timeout=30, check=False,
+    )
+    assert child.returncode == -signal.SIGKILL, child.stderr
+
+
+def _next_after_crash(root, token, operation, now):
+    revision, state, _present = _crash_pair(root, token)
+    if operation == "status":
+        result = queue.list(root, now=now)
+        assert result["exit_code"] == 0, result
+        assert result["items"][0]["revision"] == revision
+        return result
+    if operation == "claim":
+        return queue.claim(root, "ONE", expect=token, lane="alpha", now=now, caller="owner")
+    expect = revision if state == "claimed" else token
+    return queue.unclaim(root, "ONE", expect=expect, lane="alpha", writer_stopped=True,
+                         now=now, caller="owner")
+
+
+@pytest.mark.parametrize("operation", ["claim", "unclaim", "status"])
+@pytest.mark.parametrize("prior", ["with_receipt", "without_receipt"])
+@pytest.mark.parametrize("death", _CRASH_DEATHS)
+def test_claim_crash_window_keeps_receipt_with_old_revision(make_store, monkeypatch, death, prior, operation):
+    """SIGKILL at each traced claim point leaves a legal revision and receipt pair."""
+    if os.name != "posix":
+        pytest.skip("claim crash SIGKILL requires POSIX signals")
+    token = _queued_crash_prior(make_store, prior, monkeypatch)
+    had_receipt = prior == "with_receipt"
+    _run_crash_child(make_store, death, token)
+    revision, state, present = _crash_pair(make_store, token)
+    _assert_crash_pair(token, had_receipt, revision, present)
+    early = death in ("before_removal", "after_removal_before_write")
+    if early:
+        assert (revision, state, present) == (token, "queued", had_receipt)
+    else:
+        assert revision != token and state == "claimed" and present is had_receipt
+    result = _next_after_crash(make_store, token, operation, 104)
+    if operation == "claim" and early:
+        assert result["exit_code"] == 0 and result["item"]["state"] == "claimed", result
+        assert not receipt_path(make_store, token).exists()
+    elif operation == "claim":
+        assert result["reason"] == "stale_revision", result
+        assert receipt_path(make_store, token).is_file() is had_receipt
+    elif operation == "unclaim" and early:
+        assert result["reason"] == "not_claimed" and result["exit_code"] == 1, result
+        assert _crash_pair(make_store, token) == (token, "queued", had_receipt)
+    elif operation == "unclaim":
+        assert result["exit_code"] == 0 and result["item"]["state"] == "queued", result
+        assert receipt_path(make_store, token).is_file() is had_receipt
+    revision, state, present = _crash_pair(make_store, token)
+    _assert_crash_pair(token, had_receipt, revision, present)
+    listed = queue.list(make_store, now=105)
+    assert listed["exit_code"] == 0 and listed["items"][0]["revision"] == revision
+
+
+def test_concurrent_claim_retirement_keeps_a_legal_pair(make_store, passwd_home, monkeypatch):
+    """Two claims of one queued receipt leave the new revision and no receipt."""
+    revision, _lease = held(make_store)
+    token, target = interrupt_final_publication(make_store, revision, monkeypatch)
+    jobs = [(race_completed_claim, (make_store, token, str(passwd_home)))] * 2
+    results = _spawn_claim_race(jobs)
+    assert sorted(row["refused"] for row in results) == [False, True], results
+    assert next(row for row in results if row["refused"])["reason"] == "stale_revision"
+    winner = next(row for row in results if not row["refused"])
+    assert winner["item"]["state"] == "claimed" and winner["item"]["revision"] != token
+    revision, state, present = _crash_pair(make_store, token)
+    assert state == "claimed" and revision == winner["item"]["revision"] and not present
+    listed = queue.list(make_store, now=104)
+    assert listed["exit_code"] == 0 and listed["items"][0]["revision"] == revision
+    assert not target.exists()
 
 
 def test_release_of_claimed_row_ignores_unreadable_receipt_store(make_store):
@@ -3708,14 +3868,20 @@ def test_revision_reconciliation_cleanup_failure_and_missing_retry(make_store, m
     monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{
         **vars(os), "unlink": unlink, "fsync": fsync}))
     failed = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=103, caller="owner")
-    assert failed["reason"] == "queue_io_unavailable" and failed["exit_code"] == 1, failed
-    assert "private-value" not in json.dumps(failed) and path.read_bytes() == before
+    assert failed["exit_code"] == 0, failed
+    assert failed["warnings"][0]["reason"] == "queue_io_unavailable"
+    assert "private-value" not in json.dumps(failed)
+    claimed = json.loads(path.read_bytes())["items"]["ONE"]
+    assert claimed["state"] == "claimed" and claimed["revision"] != token
+    # Unlink never landed, so the original receipt outlives the queued revision.
+    # A flush failure after unlink leaves the receipt absent and the claim committed.
     assert target.exists() is (fault == "unlink")
-    monkeypatch.setattr("aegis_core.storage_confined.os", SimpleNamespace(**{**vars(os), "fsync": lambda fd: calls.append("retry-fsync") or os.fsync(fd)}))
+    monkeypatch.setattr("aegis_core.storage_confined.os", os)
     retried = queue.claim(make_store, "ONE", expect=token, lane="alpha", now=104, caller="owner")
-    assert retried["exit_code"] == 0, retried
-    assert "retry-fsync" in calls, "a missing-file retry must complete parent durability"
-    assert not target.exists()
+    assert retried["reason"] == "stale_revision", retried
+    listed = queue.list(make_store, now=105)
+    assert listed["exit_code"] == 0 and listed["items"][0]["revision"] == claimed["revision"]
+    assert target.exists() is (fault == "unlink")
 
 
 @pytest.mark.parametrize("fault", ["caller", "lane", "reason", "from_revision", "released_lease_ids", "item_id", "extra", "scalar", "oversized", "symlink", "caller-surrogate", "reason-surrogate"])

@@ -20,12 +20,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+from functools import partial
 import os
 from pathlib import Path
 import stat
 import uuid
 
-__all__ = ("ConfinedFile", "ConfinedFileError", "DirectoryAnchor", "confined_file",
+__all__ = ("ConfinedFile", "ConfinedFileError", "ConfinedParent", "DirectoryAnchor", "confined_file",
            "descriptor_supported", "open_directory", "read_checked_file")
 
 
@@ -121,9 +122,9 @@ def _flush(fd):
         raise ConfinedFileError("durability") from None
 
 
-def _parts(relative_parts):
+def _parts(relative_parts, *, allow_empty=False):
     # Bound the container and each spelling before tuple/encoding allocation.
-    if type(relative_parts) not in (tuple, list) or not 1 <= len(relative_parts) <= 128:
+    if type(relative_parts) not in (tuple, list) or not (0 if allow_empty else 1) <= len(relative_parts) <= 128:
         raise ConfinedFileError("invalid_path")
     for part in relative_parts:
         if (type(part) is not str or not 1 <= len(part) <= 255 or part in (".", "..")
@@ -164,7 +165,7 @@ def _close_directories(descriptors, close_fd, stage=None, *, outermost=False):
             raise failure
 
 
-def _directory_fd(name, parent, opener):
+def _directory_fd(name, parent, opener=None):
     if opener is None:
         return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
                        dir_fd=parent)
@@ -173,7 +174,7 @@ def _directory_fd(name, parent, opener):
 
 
 def _walk_directory(given, components=(), create=False, inspect=None, on_missing=None, retain=False,
-                    opener=None, close_fd=None, cleanup_fd=None, cleanup_stage=None):
+                    opener=_directory_fd, close_fd=None, cleanup_fd=None, cleanup_stage=None):
     """One root-anchored walk; inspection and missing-directory policy are optional.
 
     The create branch and a caller's on_missing handler run only when
@@ -187,7 +188,7 @@ def _walk_directory(given, components=(), create=False, inspect=None, on_missing
     steps = (*root_parts[1:], *components)
     descriptors = []
     try:
-        descriptors.append(_directory_fd(given.anchor, None, opener))
+        descriptors.append(opener(given.anchor, None))
         if inspect is not None:
             inspect(descriptors[-1], None, None, not steps)
         for index, component in enumerate(steps):
@@ -200,13 +201,13 @@ def _walk_directory(given, components=(), create=False, inspect=None, on_missing
                     pass
                 _flush(parent)
             try:
-                child = _directory_fd(component, parent, opener)
+                child = opener(component, parent)
             except FileNotFoundError:
                 if on_missing is None:
                     raise
                 _require_descriptor_mkdir()
                 on_missing(parent, component)
-                child = _directory_fd(component, parent, opener)
+                child = opener(component, parent)
             descriptors.append(child)
             if inspect is not None:
                 inspect(child, parent, component, index == len(steps) - 1)
@@ -279,7 +280,8 @@ class DirectoryAnchor:
 
 
 def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancestors=False,
-                   leaf_only=False, close_fd=None, stat_fd=None, stat_entry=None, cleanup_fd=None):
+                   leaf_only=False, close_fd=None, stat_fd=None, stat_entry=None, cleanup_fd=None,
+                   components=()):
     """Walk an absolute root without following any component; no path fallback.
 
     Refuse before any filesystem operation unless descriptor-relative open and
@@ -296,7 +298,9 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
     Descriptor-only callers may request leaf_only=True to observe just the leaf.
     Combining it with retained ancestors or a creation callback refuses with invalid_mode.
     Retain ancestors for check() when needed.
-    opener is the caller's trusted os.open boundary; close_fd, stat_fd and
+    Optional components extend the validated root using the same no-follow walk.
+    opener is the caller's trusted os.open boundary, or None for the shared
+    storage opener. close_fd, stat_fd and
     stat_entry default to this module's os.close, os.fstat and os.stat. Passing
     the caller's boundaries preserves its descriptor ownership instrumentation.
     cleanup_fd defaults to close_fd; a caller may supply its established
@@ -306,6 +310,7 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
     """
     with _refusals("prepare"):
         given = _directory_path(root)
+        components = _parts(components, allow_empty=True)
         if not _walk_supported():
             raise ConfinedFileError("unsupported")
         if leaf_only and (retain_ancestors or on_missing is not None):
@@ -317,12 +322,12 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
     observations = []
     opening = "open"
 
-    def opened(name, flags, *, dir_fd=None):
+    def opened(name, parent):
         nonlocal opening
         try:
-            with _refusals("open_root" if dir_fd is None else opening,
-                           missing_passthrough=dir_fd is not None and opening == "open"):
-                return opener(name, flags, dir_fd=dir_fd)
+            with _refusals("open_root" if parent is None else opening,
+                           missing_passthrough=parent is not None and opening == "open"):
+                return _directory_fd(name, parent, opener)
         finally:
             opening = "open"
 
@@ -353,12 +358,13 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
         opening = "reopen"
 
     with _refusals("open"):
-        descriptors = _walk_directory(given, inspect=inspect,
+        descriptors = _walk_directory(given, components, inspect=inspect,
                                       on_missing=missing if on_missing is not None else None,
                                       retain=retain_ancestors, opener=opened, close_fd=closed,
                                       cleanup_fd=cleanup_fd, cleanup_stage="cleanup")
         try:
-            result = DirectoryAnchor(descriptors, given.parts[1:], observations, close_fd, stat_entry, cleanup_fd)
+            result = DirectoryAnchor(descriptors, given.parts[1:] + components, observations,
+                                     close_fd, stat_entry, cleanup_fd)
             descriptors = []
             return result
         finally:
@@ -367,6 +373,45 @@ def open_directory(opener, root, *, policy=None, on_missing=None, retain_ancesto
 
 def _open_parent(root, components, create):
     return _walk_directory(_directory_path(root), components, create)[0]
+
+
+def _parent_context(root, parts):
+    return partial(open_directory, None, _directory_path(root),
+                   components=_parts(parts, allow_empty=True), retain_ancestors=True)
+
+
+class ConfinedParent:
+    """Borrow one named directory from a live owner without taking close ownership."""
+
+    def __init__(self, root, parts, lend):
+        self._reopen = _parent_context(root, parts)
+        self._lend = lend
+        if not _walk_supported():
+            raise ConfinedFileError("unsupported")
+        with _refusals():
+            self._fd = lend()
+            info = os.fstat(self._fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ConfinedFileError("unsafe")
+            self._identity = info.st_dev, info.st_ino
+
+    def lend(self):
+        """Check the directory identity and return its original open descriptor."""
+        with _refusals():
+            fd = self._lend()
+            if fd != self._fd:
+                raise ConfinedFileError("closed")
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != self._identity:
+                raise ConfinedFileError("closed")
+            return fd
+
+    def __index__(self):
+        """Support fd-only consumers through the same checked borrow."""
+        try:
+            return self.lend()
+        except ConfinedFileError:
+            raise OSError(errno.EBADF, "confined parent is unavailable") from None
 
 
 def _file_generation(info):
@@ -435,16 +480,32 @@ class _ReadDecision:
 
 
 class ConfinedFile:
-    """A file name bound to one held parent; obtain through confined_file."""
+    """A single file name bound to an owned context or a borrowed parent."""
 
-    def __init__(self, parent, name):
+    def __init__(self, parent, name, *, _location=None):
+        self._borrow = parent if isinstance(parent, ConfinedParent) else None
         self._parent = parent
         self._name = name
-        self._location = None
+        self._reopen_parent = None
+        if self._borrow is not None:
+            if (type(name) is not str or not 1 <= len(name) <= 255 or name in (".", "..")
+                    or "/" in name or "\x00" in name):
+                raise ConfinedFileError("invalid_path")
+            try:
+                if len(os.fsencode(name)) > 255:
+                    raise ConfinedFileError("invalid_path")
+            except UnicodeError:
+                raise ConfinedFileError("invalid_path") from None
+            self._parent = parent.lend()
+            self._reopen_parent = parent._reopen
+        elif _location is not None:
+            self._reopen_parent = _parent_context(*_location)
 
     def _check_open(self):
         if self._parent is None:
             raise ConfinedFileError("closed")
+        if self._borrow is not None:
+            self._borrow.lend()
 
     @property
     def parent_fd(self):
@@ -458,26 +519,20 @@ class ConfinedFile:
         with _refusals():
             return os.fstat(self._parent)
 
-    def _check_parent(self):
+    def _check_parent(self, expected):
         """Refuse a moved/replaced parent; removal still uses only the held fd."""
-        if self._location is None:
-            raise ConfinedFileError("unsafe")
         try:
-            current = _open_parent(*self._location, False)
+            held = self.parent_stat()
+            if (held.st_dev, held.st_ino) != expected:
+                raise ConfinedFileError("unsafe")
+            with self._reopen_parent() as current:
+                if current.identity != expected:
+                    raise ConfinedFileError("unsafe")
+                current.check()
         except ConfinedFileError as error:
             if error.reason in ("missing", "unsafe"):
                 raise ConfinedFileError("unsafe") from None
             raise
-        except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                raise ConfinedFileError("unsafe") from None
-            raise
-        try:
-            held, named = os.fstat(self._parent), os.fstat(current)
-            if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
-                raise ConfinedFileError("unsafe")
-        finally:
-            os.close(current)
 
     def remove(self):
         """Unlink a regular child and flush its held parent, including on retry.
@@ -487,15 +542,19 @@ class ConfinedFile:
         can fail after unlink landed. No path is followed by the unlink itself.
         """
         self._check_open()
+        if self._reopen_parent is None:
+            raise ConfinedFileError("unsafe")
         with _refusals():
-            self._check_parent()
+            held = os.fstat(self._parent)
+            expected = held.st_dev, held.st_ino
+            self._check_parent(expected)
             try:
                 info = os.stat(self._name, dir_fd=self._parent, follow_symlinks=False)
             except FileNotFoundError:
                 info = None
             if info is not None and not stat.S_ISREG(info.st_mode):
                 raise ConfinedFileError("unsafe")
-            self._check_parent()
+            self._check_parent(expected)
             outcome = "missing"
             if info is not None:
                 try:
@@ -666,8 +725,7 @@ def confined_file(root, relative_parts, create_parents=False):
         parent = _open_parent(root, parts[:-1], create_parents)
     handle = None
     try:
-        handle = ConfinedFile(parent, parts[-1])
-        handle._location = (root, parts[:-1])
+        handle = ConfinedFile(parent, parts[-1], _location=(root, parts[:-1]))
         yield handle
     finally:
         if handle is not None:
@@ -691,7 +749,7 @@ def read_checked_file(root, relative_parts, max_bytes, *, owner_uid=None, expect
             parent = _walk_directory(_directory_path(root), parts[:-1],
                                      close_fd=decision.close, cleanup_fd=decision.close)[0]
         try:
-            handle = ConfinedFile(parent, parts[-1])
+            handle = ConfinedFile(parent, parts[-1], _location=(root, parts[:-1]))
             if parent_policy is not None:
                 parent_policy(handle.parent_stat())
             result = handle._read_checked(decision, max_bytes, owner_uid, expected, policy)

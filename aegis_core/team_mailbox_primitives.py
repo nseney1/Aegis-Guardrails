@@ -26,7 +26,7 @@ from types import MappingProxyType
 
 from aegis_core.primitives import json_preflight
 from aegis_core.team_mailbox_refusals import (
-    BusyError, MailboxReasonError, MailboxRefusal, MAX_BYTES, OWNER_EVIDENCE_LOCK,
+    BusyError, LockAdvice, MailboxReasonError, MailboxRefusal, MAX_BYTES, OWNER_EVIDENCE_LOCK,
     lock_display, manifest_field as _manifest_field, render_mailbox_refusal, require, safe_path,
 )
 
@@ -35,7 +35,7 @@ __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "Bu
            "bounded_tree", "strict_json", "encoded", "digest", "parse_time", "safe_path",
            "fields", "text", "integer", "matching", "strings", "validation",
            "status_entries", "bounded_inbox", "message_types", "record_types",
-           "reply_reference", "validate_job_receipt", "witness_record", "lock_path", "LockReleaseWarning",
+           "reply_reference", "validate_job_receipt", "witness_record", "lock_path", "LockAdvice", "LockReleaseWarning",
            "OWNER_EVIDENCE_LOCK", "MAX_RELEASE_WARNINGS", "validate_warnings",
            "result_payload", "result_envelope", "checkpoint_payload", "binding_payload", "binding_record"]
 
@@ -75,8 +75,12 @@ class LockReleaseWarning:
     """A lock needs inspection; the operation reports its publication outcome."""
     path: Path
 
-    def as_dict(self):
-        shown = lock_display(self.path)
+    def as_dict(self, *, advice=None):
+        if advice is None:
+            shown = lock_display(self.path)
+        else:
+            require(type(advice) is LockAdvice and advice.path == self.path, reason="unsafe_path")
+            shown = advice.display
         return {"status": "warning", "reason": "lock_release", "code": 0, "lock_path": shown,
                 "next_action": "Inspect the lock at " + shown + " before another write."}
 

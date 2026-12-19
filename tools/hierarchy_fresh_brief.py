@@ -16,7 +16,8 @@ from pathlib import Path
 import re
 import stat
 import sys
-from types import FunctionType
+import threading
+from types import FunctionType, SimpleNamespace
 import uuid
 
 sys.dont_write_bytecode = True
@@ -128,10 +129,14 @@ def _private_paths(value, *, inert=None, paths=None):
 
 
 GLOBAL, ROW_UNKNOWN, ABSENT, QUARANTINE = "global", "row_unknown", "absent", "quarantine"
+PUBLIC_LINK_HOLD = "public symlink in stored path"
 
 
 class _ProofPathError(ValueError):
     """Directory proof failed without establishing a public path."""
+
+    def _proof_disposition(self, **context):
+        return _disposition(self, **context)
 
 
 def _fatal_path_error(error, guard=None):
@@ -218,7 +223,7 @@ class _HopBoundary:
         self.stage = stage
 
 
-def _disposition(error, *, guard, seam, path=None, inert=False):
+def _disposition(error, *, guard, seam, path=None, inert=False, planned=None):
     """Preserve each public seam's contract; private and unproved chains quarantine.
 
     Scope checks accept absent/non-directory paths. Isolated successor trials
@@ -235,6 +240,12 @@ def _disposition(error, *, guard, seam, path=None, inert=False):
         error._path_failure = True
     if isinstance(error, (PrivatePathError, _ProofPathError)):
         return QUARANTINE
+    producer = getattr(error, "_proof_disposition", None)
+    if producer is not None and planned is not None:
+        guard.current()
+        # Preserve the executable's legacy refusal when no plan covers the row.
+        if planned():
+            return producer(guard=guard, seam=seam, path=path, inert=inert, planned=planned)
     classified = getattr(error, "_private_alias_for", None)
     if isinstance(error, SymlinkPathError) or classified is not None:
         guard.current()
@@ -244,7 +255,7 @@ def _disposition(error, *, guard, seam, path=None, inert=False):
             if not isinstance(error, SymlinkPathError):
                 return QUARANTINE
             proof = _private_symlink_target(guard, error.path, candidate)
-            classified = guard, candidate, proof
+            classified = guard, candidate, proof, _disposition
             error._private_alias_for = classified
         if isinstance(classified[2], _LinkLookupFailure):
             proof = classified[2]
@@ -263,6 +274,10 @@ def _disposition(error, *, guard, seam, path=None, inert=False):
                 return QUARANTINE
         elif isinstance(classified[2], _ProofFailure):
             return QUARANTINE
+        elif classified[3] is not _disposition:
+            # The reference guard can load a second copy of this module. Let
+            # the cached proof's producer interpret it at the caller's seam.
+            return classified[3](error, guard=guard, seam=seam, path=path, inert=inert, planned=planned)
         else:
             return QUARANTINE
     if path is not None and seam in {"scope", "readiness", "trial", "consume"}:
@@ -276,6 +291,8 @@ def _disposition(error, *, guard, seam, path=None, inert=False):
         return ABSENT
     if seam == "scope" and inert:
         return ABSENT
+    if planned is not None and isinstance(error, SymlinkPathError) and planned():
+        return PUBLIC_LINK_HOLD
     if seam == "trial" and isinstance(error, (ValueError, TypeError, KeyError)):
         return ROW_UNKNOWN
     return GLOBAL
@@ -735,7 +752,7 @@ def _inert_evidence_reducer(*, _guard):
     checks identity, even when the same pathname also occurs as evidence.
     Per-call refusals are restored in finally; no pinned namespace is changed.
     """
-    refusals, inert_paths = None, set()
+    refusals, planned = None, None
 
     def lexical_path(value):
         path = Path(value)
@@ -747,12 +764,12 @@ def _inert_evidence_reducer(*, _guard):
         try:
             _guard.check(path, scope=True)
         except (ValueError, OSError) as exc:
-            outcome = _disposition(exc, guard=_guard, seam="scope", path=path)
+            outcome = _disposition(exc, guard=_guard, seam="scope", path=path, planned=planned)
             if outcome == ABSENT:
                 return path
-            if refusals is None or outcome != QUARANTINE:
+            if refusals is None or outcome not in {QUARANTINE, PUBLIC_LINK_HOLD}:
                 raise
-            refusal = str(path), str(exc)
+            refusal = str(path), PUBLIC_LINK_HOLD if outcome == PUBLIC_LINK_HOLD else str(exc)
             if refusal not in refusals:
                 refusals.append(refusal)
         return path
@@ -781,15 +798,15 @@ def _inert_evidence_reducer(*, _guard):
                                   original.__name__, original.__defaults__, original.__closure__)
     validate_policy.__kwdefaults__ = original.__kwdefaults__
 
-    def reduce(policy, state, envelope, at, *, _refusals=None, _inert_paths=()):
-        nonlocal refusals, inert_paths
+    def reduce(policy, state, envelope, at, *, _refusals=None, _planned=None):
+        nonlocal refusals, planned
         previous, refusals = refusals, _refusals
-        previous_paths, inert_paths = inert_paths, _inert_paths
+        previous_plan, planned = planned, _planned
         try:
             return namespace["reduce_event"](policy, state, envelope, at)
         finally:
             refusals = previous
-            inert_paths = previous_paths
+            planned = previous_plan
     reduce.validate_policy = validate_policy
     return reduce
 
@@ -1196,6 +1213,78 @@ def _recheck_reference(witness, *, _guard=None):
         mark = _reference_mark(info)
     require(_same_ancestors(ancestors, witness["ancestors"]) and _same_mark(mark, witness["mark"]),
             "captured reference changed before content promotion")
+
+
+def _planned_base(guard, base, team):
+    """Cache the first bounded plan decision and retain any positive witness."""
+    if not _reference_descriptors():
+        return False
+    path = base / hierarchy_hosts.PLAN_FILE
+    key = path, team
+    with guard._snapshot_lock:
+        if key not in guard.host_plan_witnesses:
+            witness = {}
+            try:
+                _, raw = _read_reference(path, limit=MAX_BYTES, capture=True, _witness=witness, _guard=guard)
+                plan = hierarchy_hosts.validate_plan(_bounded_json(raw.decode("utf-8")))
+                require(plan["hierarchy"] == team, "host plan hierarchy mismatch")
+            except (ValueError, OSError) as exc:
+                _raise_global(exc, guard=guard)
+                witness = None
+            guard.host_plan_witnesses[key] = witness
+        return guard.host_plan_witnesses[key] is not None
+
+
+def _verify_host_plans(guard):
+    from hierarchy_router import CapturedPolicyError
+    with guard._snapshot_lock:
+        for witness in filter(None, guard.host_plan_witnesses.values()):
+            try:
+                _recheck_reference(witness, _guard=guard)
+            except (ValueError, OSError) as exc:
+                _raise_global(exc, guard=guard)
+                raise guard._latch_global(CapturedPolicyError("validated host plan changed during capture")) from exc
+
+
+def _router_store(store, operation, *, check_directory=False):
+    from hierarchy_small_change_dispatch import _CapturedStore
+    if check_directory:
+        checked = operation.path_guard.check(store.path)
+        require(checked is None or stat.S_ISDIR(checked[0].st_mode), "workspace store is not initialized")
+    return _CapturedStore(store.path, operation).load()
+
+
+def _bind_router_plans(guard, store=None, *, ledger=None, local=None):
+    if guard.row_planned is not None:
+        return
+
+    attempted = ledger is not None or store is None
+
+    def planned(team):
+        nonlocal attempted, ledger
+        if not _reference_descriptors() or not isinstance(team, str):
+            return False
+        with guard._snapshot_lock:
+            if local is not None and local[0] == team:
+                return _planned_base(guard, local[1], team)
+            if not attempted:
+                attempted = True
+                probe = _Operation(_path_guard=guard)
+                try:
+                    candidate = _router_store(store, probe)
+                    probe.verify()
+                    ledger = candidate
+                except (ValueError, OSError) as exc:
+                    _raise_global(exc, guard=guard)
+            if ledger is None:
+                return False
+            initiative = ledger.initiatives.get(team, {})
+            root = initiative.get("mailbox_root")
+            return root is not None and _planned_base(guard, Path(root).parent, team)
+
+    with guard._snapshot_lock:
+        if guard.row_planned is None:
+            guard.row_planned = planned
 
 
 class CaptureChanged(ValueError):
@@ -1676,9 +1765,20 @@ class _CapturedLifecycle(Lifecycle):
             declared_references.append(dict(ref))
 
         _private_paths(record, inert=declared, paths=scoped_path)
-        inert_paths = {Path(ref["path"]) for ref in declared_references}
+        def planned():
+            predicate = self.operation.path_guard.row_planned
+            if predicate is None:
+                return False
+            if event["type"] == "publish":
+                request = published
+            elif event["type"] in {"disposition", "resolve"} and event["resolution"]["kind"] == "next":
+                request = raw_value(event["resolution"]["request"])
+            else:
+                request = state["requests"][target]["request"]
+            return isinstance(request, dict) and predicate(request.get("team"))
+
         if event["type"] == "publish":
-            reducer(policy, state, envelope, record["at"], _refusals=refusals, _inert_paths=inert_paths)
+            reducer(policy, state, envelope, record["at"], _refusals=refusals, _planned=planned)
         else:
             # Correlate with the pinned actor/custody and raw request checks
             # BEFORE allowing a semantic refusal to be scoped to an existing row.
@@ -1689,7 +1789,7 @@ class _CapturedLifecycle(Lifecycle):
                 # has unknown accounting and cannot be silently omitted. A plan
                 # registration also cannot disappear into an empty projection.
                 require(not self._unknown_for(state, target), "unknown lifecycle accounting dependency")
-                reducer(policy, state, envelope, record["at"], _refusals=refusals, _inert_paths=inert_paths)
+                reducer(policy, state, envelope, record["at"], _refusals=refusals, _planned=planned)
             elif self._unknown_for(state, target):
                 return False
             else:
@@ -1698,7 +1798,7 @@ class _CapturedLifecycle(Lifecycle):
                              meters=copy.deepcopy(state["meters"]))
                 trial["requests"][target] = copy.deepcopy(state["requests"][target])
                 try:
-                    reducer(policy, trial, envelope, record["at"], _refusals=refusals, _inert_paths=inert_paths)
+                    reducer(policy, trial, envelope, record["at"], _refusals=refusals, _planned=planned)
                 except (ValueError, OSError, TypeError, KeyError) as exc:
                     _raise_global(exc, operation=self.operation)
                     if _disposition(exc, guard=self.operation.path_guard, seam="trial") == GLOBAL:
@@ -1849,9 +1949,12 @@ class _CapturedMailbox(Mailbox):
             self.root = Path(root)
             self.manifest = protocol.validate_manifest(self.operation.json(self.root / "manifest.json"))
         self._records = None
+        self._messages_lock = threading.RLock()
         self.message_refusals = {}
+        self.public_link_messages = set()
         self._stored_message_paths = None
         self._stored_message_refusals = None
+        self._stored_message = None
         self._publishing = False
         self._publication = None
         self.before_publication = None
@@ -1903,7 +2006,17 @@ class _CapturedMailbox(Mailbox):
 
     @_operation_context
     def readiness(self, readiness, *, observe=True):
-        private = self._stored_message_paths if self._stored_message_paths is not None else set()
+        stored = not observe and self._stored_message_paths is not None
+        private = self._stored_message_paths if stored else set()
+        guard = self.operation.path_guard
+        message = self._stored_message if stored else None
+
+        def planned():
+            if message is None or guard.row_planned is None:
+                return False
+            sender, recipient = (endpoint_parts(message[key])[0] for key in ("from", "to"))
+            return guard.row_planned(sender) and (sender == recipient or guard.row_planned(recipient))
+
         def path(value):
             candidate = Path(value)
             require(candidate.is_absolute() and ".." not in candidate.parts, "path must be absolute without traversal")
@@ -1913,11 +2026,13 @@ class _CapturedMailbox(Mailbox):
                 self.operation.path_guard.check(candidate, scope=True)
                 return candidate
             except (ValueError, OSError) as exc:
-                if (self._stored_message_paths is None or _disposition(exc, guard=self.operation.path_guard,
-                        seam="readiness", path=candidate) != QUARANTINE):
+                if not stored:
                     raise
-                self._stored_message_paths.add(candidate)
-                self._stored_message_refusals.append(str(exc))
+                outcome = _disposition(exc, guard=guard, seam="readiness", path=candidate, planned=planned)
+                if outcome not in {QUARANTINE, PUBLIC_LINK_HOLD}:
+                    raise
+                private.add(candidate)
+                self._stored_message_refusals.append(PUBLIC_LINK_HOLD if outcome == PUBLIC_LINK_HOLD else str(exc))
                 return candidate
         original = Mailbox.readiness
         function = FunctionType(original.__code__, dict(original.__globals__, safe_path=path),
@@ -1949,6 +2064,9 @@ class _CapturedMailbox(Mailbox):
 
     @_operation_context
     def dispatch_history(self, records):
+        held = self.public_link_messages
+        if held:
+            records = {key: record for key, record in records.items() if key not in held}
         history = super().dispatch_history(records)
         if self._publishing:
             # Last virtual call before the pinned dispatch/job_request commit. Reply publication is not borrowed.
@@ -2027,9 +2145,13 @@ class _CapturedMailbox(Mailbox):
 
     @_operation_context
     def messages(self):
+        with self._messages_lock:
+            return self._messages()
+
+    def _messages(self):
         if self._records is not None:
             return dict(self._records)
-        records = {}
+        records, message_refusals, public_links = {}, {}, set()
         folders = {self.root / endpoint.split("/")[0] / endpoint.split("/")[1]
                    for endpoint in self.manifest["endpoints"]}
         folders |= {self.root / "across" / role for role in protocol.ACROSS_ROLES}
@@ -2058,29 +2180,43 @@ class _CapturedMailbox(Mailbox):
                     _private_paths(message, paths=declared_path)
                     self._stored_message_paths = private
                     self._stored_message_refusals = refusals
+                    self._stored_message = message
                     try:
                         destination = self.validate_message(message, stored=True)
                     finally:
                         self._stored_message_paths = None
                         self._stored_message_refusals = None
+                        self._stored_message = None
                     require(destination == folder, "message is in the wrong routing folder")
                     require(message["message_id"] not in records, "duplicate message_id in history")
                     records[message["message_id"]] = {"path": str(path), "message": message}
                     if refusals:
-                        self.message_refusals[message["message_id"]] = [
-                            "malformed mailbox message: " + str(path) + ": " + error for error in refusals]
+                        if PUBLIC_LINK_HOLD in refusals:
+                            public_links.add(message["message_id"])
+                        message_refusals[message["message_id"]] = [
+                            error if error == PUBLIC_LINK_HOLD else "malformed mailbox message: " + str(path) + ": " + error
+                            for error in refusals]
                 except (ValueError, TypeError, KeyError) as exc:
                     _raise_global(exc, operation=self.operation)
                     raise ValueError("malformed mailbox message: " + str(path) + ": " + str(exc)) from exc
-        for record in records.values():
+        replies = {}
+        for identifier, record in records.items():
             message = record["message"]
             if "in_reply_to" in message:
                 self.reply(message, records)
+                if public_links:
+                    replies.setdefault(message["in_reply_to"], []).append(identifier)
+        pending = list(public_links)
+        while pending:
+            for reply in replies.get(pending.pop(), ()):
+                if reply not in public_links:
+                    public_links.add(reply)
+                    pending.append(reply)
         for record in records.values():
             path = Path(record["path"])
             ref, _raw, witness = self.operation.files[path]
             self.operation.files[path] = ref, None, witness
-        self._records = records
+        self._records, self.message_refusals, self.public_link_messages = records, message_refusals, public_links
         return dict(records)
 
     @_operation_context
@@ -2295,6 +2431,14 @@ def role_contract(brief, mailbox, base, setup, endpoint):
     plan_path = base / hierarchy_hosts.PLAN_FILE
     plan = hierarchy_hosts.validate_plan(brief.operation.json(plan_path)) if brief.operation.exists(plan_path) else None
     require(plan is None or plan["hierarchy"] == endpoint_parts(endpoint)[0], "host plan hierarchy mismatch")
+    guard = brief.operation.path_guard
+    with guard._snapshot_lock:
+        if guard.row_planned is None:
+            team = endpoint_parts(endpoint)[0]
+            witness = brief.operation.files[plan_path][2] if plan is not None else None
+            guard.host_plan_witnesses.setdefault((plan_path, team), witness if _reference_descriptors() else None)
+            store = SimpleNamespace(path=Path(setup["store"])) if plan is not None and setup and "store" in setup else None
+            _bind_router_plans(guard, store, local=(team, base))
     host, _ = hierarchy_hosts.plan_host(plan, endpoint)
     family = hierarchy_hosts.family(host) if host is not None else "codex"
     source = safe_path(setup["source"]) if setup else Path(__file__).resolve().parents[1]
@@ -2378,11 +2522,14 @@ def lifecycle_records(brief, directory, at, *, request_id=None):
         require(bool(matches), "lifecycle mark has no journal provenance")
         return matches[-1]
 
+    link_holds = set()
     for identifier, row in sorted(status["requests"].items()):
         if selected is not None and identifier not in selected:
             continue
         refusals = lifecycle.refusals_for(identifier)
         if refusals:
+            if any(detail == PUBLIC_LINK_HOLD for _, detail in refusals):
+                link_holds.add(identifier)
             # Keep the row visible, without promoting a refused declaration into
             # another row's approved scope or a reference the inspector will open.
             brief.add("Open obligations", "lifecycle_hold", reference(latest[identifier]),
@@ -2441,10 +2588,11 @@ def lifecycle_records(brief, directory, at, *, request_id=None):
             if row[kind]:
                 add_event(provenance(row[kind], kind, identifier))
     for obligation in status["obligations"]:
-        if selected is not None and obligation["request_id"] not in selected:
+        identifier = obligation["request_id"]
+        if identifier in link_holds or selected is not None and identifier not in selected:
             continue
         # Owner, next decision and the blocker stay in their validated lifecycle record.
-        brief.add("Open obligations", "lifecycle_obligation", reference(latest[obligation["request_id"]]),
+        brief.add("Open obligations", "lifecycle_obligation", reference(latest[identifier]),
                   **{key: obligation[key] for key in ("request_id", "request_sha256", "state", "owner", "next_decision")})
 
 
@@ -2601,11 +2749,12 @@ def unread_records(brief, mailbox, endpoint, delivery, records, generation):
     brief.notes["Unread work"].append("Reads were applied for target generation %s. Predecessor-only reads are aggregated; "
                                       "never-read messages are listed individually." % generation)
     unread, after = set(), None
+    held = getattr(mailbox, "public_link_messages", ())
     while True:
         page = mailbox.inbox(endpoint, limit=100, after=after)
         for record in page["messages"]:
             identifier = record["message"]["message_id"]
-            if identifier not in read_ids:
+            if identifier not in read_ids and identifier not in held:
                 unread.add(identifier)
                 details = {"wake_ref": brief.reference(wakes[identifier])} if identifier in wakes else {}
                 brief.add("Unread work", "message", brief.reference(record["path"]), message_id=identifier,
@@ -2634,7 +2783,8 @@ def mailbox_records(brief, mailbox, endpoint, initiative, delivery, at, generati
     relevant = {key: row for key, row in records.items()
                 if initiative in (endpoint_parts(row["message"]["from"])[0], endpoint_parts(row["message"]["to"])[0])}
     refused = mailbox.message_refusals
-    usable = {k: r for k, r in records.items() if k not in refused and r["message"].get("in_reply_to") not in refused}
+    usable = {k: r for k, r in records.items() if k not in refused and k not in mailbox.public_link_messages
+              and r["message"].get("in_reply_to") not in refused}
     closed, accepted = mailbox.dispatch_history(usable)
     if binding:
         origin = brief.reference(mailbox.root / "bindings" / endpoint / ("%06d.json" % binding["generation"]))

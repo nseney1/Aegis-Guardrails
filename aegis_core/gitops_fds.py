@@ -21,6 +21,7 @@ import time
 
 from aegis_core import storage_confined
 from aegis_core.errors import AegisError
+from aegis_core.storage_confined import ConfinedParent
 
 _ENVIRON_TYPE = type(os.environ)
 # Snapshot the parent's co-located module once, when effect support is imported.
@@ -293,9 +294,10 @@ def git_result(result, *, result_type, process=None):
         position += 2
     if process is not None and not result.returncode and tuple(result.args[position:]) in (("rev-parse", "--git-common-dir"), ("rev-parse", "--git-path", "index")):
         for fd in process.directories["fds"]:
-            prefix = f"/proc/{process.pid}/fd/{fd}".encode("ascii")
+            number = _lend(fd)
+            prefix = f"/proc/{process.pid}/fd/{number}".encode("ascii")
             if result.stdout.startswith((prefix + b"/", prefix + b"\n")):
-                result = result_type(result.args, result.returncode, os.fsencode(os.readlink(f"/proc/self/fd/{fd}")) + result.stdout[len(prefix):], result.stderr)
+                result = result_type(result.args, result.returncode, os.fsencode(os.readlink(f"/proc/self/fd/{number}")) + result.stdout[len(prefix):], result.stderr)
                 break
     if result.returncode and result.args[position:position + 1] in (["push"], ["fetch"]):
         detail = result.stderr.lower() if len(result.stderr) <= 65536 else b""
@@ -396,6 +398,58 @@ def effect_inputs(args, stdin, timeout, effect_fds, *, error, hardening=None, en
 
 
 
+class _LaneFD:
+    """One borrowed parent or one owned child, checked again at every use."""
+
+    __slots__ = ("handle", "number", "dev", "ino")
+
+    def __init__(self, number, dev, ino, handle=None):
+        self.handle, self.number, self.dev, self.ino = handle, number, dev, ino
+
+    def lend(self):
+        # parent_fd repeats the owner's closed check. Never close a borrow.
+        if self.handle is None:
+            current = self.number
+        else:
+            try:
+                current = self.handle.parent_fd
+            except storage_confined.ConfinedFileError:
+                raise OSError() from None
+        info = os.fstat(current)
+        if current != self.number or (info.st_dev, info.st_ino) != (self.dev, self.ino):
+            raise OSError()
+        return current
+
+
+def _lane_fd(number, handle=None):
+    info = os.fstat(number)
+    return _LaneFD(number, info.st_dev, info.st_ino, handle)
+
+
+def _lend(fd):
+    """Descriptor number after the open-handle identity check. Raw ints stay raw."""
+    return fd if type(fd) is int else fd.lend()
+
+
+def _identity(fd):
+    info = os.fstat(_lend(fd))
+    return info.st_dev, info.st_ino
+
+
+def _own(stack, fd):
+    """Own a child descriptor and close it on every path, including a failed fstat."""
+    try:
+        owned = _lane_fd(fd)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    stack.callback(os.close, fd)
+    return owned
+
+
 @contextmanager
 def _directory(path):
     if type(path) not in (str, type(Path())) or not 0 < len(str(path)) <= 16384 or any(c in str(path) for c in "\0\r\n") or str(path).count(os.sep) > 128:
@@ -405,17 +459,17 @@ def _directory(path):
         raise ValueError()
     try:
         with storage_confined.confined_file(path, (".git",)) as handle:
-            # Same-package borrowing, as in team_gitops: the storage context
-            # owns the directory descriptor and keeps it open across the yield.
-            yield handle._parent
+            # The storage context owns this borrow until the context exits.
+            yield _lane_fd(handle.parent_fd, handle)
     except storage_confined.ConfinedFileError:
         raise OSError() from None
 
 
-def _read_record(directory, name, limit):
-    # The enclosing directory context owns this borrowed parent descriptor.
+def _read_record(directory, root, name, limit):
+    # Re-check the borrowed parent at the read boundary; do not keep a detached copy.
     try:
-        return storage_confined.ConfinedFile(directory, name).read_bytes(limit)
+        parent = ConfinedParent(root, (), lambda: _lend(directory))
+        return storage_confined.ConfinedFile(parent, name).read_bytes(limit)
     except storage_confined.ConfinedFileError as exc:
         if exc.reason == "missing":
             raise FileNotFoundError() from None
@@ -438,43 +492,39 @@ def _root_facts(root, cwd, stack, expected):
         raise ValueError()
     root_fd = stack.enter_context(_directory(root))
     canonical = str(Path(root).resolve(strict=True))
-    identity = lambda fd: (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
-    if identity(root_fd) != identity(stack.enter_context(_directory(canonical))):
+    if _identity(root_fd) != _identity(stack.enter_context(_directory(canonical))):
         raise ValueError()
     cwd = canonical if cwd is None else os.path.normpath(str(cwd))
     if os.path.commonpath((canonical, cwd)) != canonical:
         raise ValueError()
     current = root_fd
     # Confined storage has no directory-open API accepting a held parent fd.
-    # These child opens must retain that anchor across concurrent path renames.
+    # Each child open re-checks that borrowed anchor across concurrent renames.
     for part in Path(cwd).relative_to(canonical).parts:
-        current = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
-        stack.callback(os.close, current)
+        current = _own(stack, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_lend(current)))
         try:
-            marker = os.stat(".git", dir_fd=current, follow_symlinks=False)
+            marker = os.stat(".git", dir_fd=_lend(current), follow_symlinks=False)
             if stat.S_ISREG(marker.st_mode) and marker.st_size == 0: continue
         except FileNotFoundError:
             continue
         raise ValueError()  # An intervening marker never changes root authority.
     git_path = os.path.join(canonical, ".git")
     try:
-        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
-        stack.callback(os.close, git_fd)
+        git_fd = _own(stack, os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_lend(root_fd)))
     except NotADirectoryError:
-        git_path = _record_path(_read_record(root_fd, ".git", 16384), canonical, b"gitdir:")
+        git_path = _record_path(_read_record(root_fd, canonical, ".git", 16384), canonical, b"gitdir:")
         git_fd = stack.enter_context(_directory(git_path))
-    if not _read_record(git_fd, "HEAD", 4096):
+    if not _read_record(git_fd, git_path, "HEAD", 4096):
         raise ValueError()
     try:
-        common_path = _record_path(_read_record(git_fd, "commondir", 16384), git_path)
+        common_path = _record_path(_read_record(git_fd, git_path, "commondir", 16384), git_path)
         common_fd = stack.enter_context(_directory(common_path))
     except FileNotFoundError:
         common_path, common_fd = git_path, git_fd
     for directory in ("objects", "refs"):
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=common_fd)
-        stack.callback(os.close, fd)
-    identities = (identity(root_fd), identity(git_fd), identity(common_fd))
-    if expected is not None and identities[1:] != tuple(identity(stack.enter_context(_directory(p))) for p in expected):
+        _own(stack, os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_lend(common_fd)))
+    identities = (_identity(root_fd), _identity(git_fd), _identity(common_fd))
+    if expected is not None and identities[1:] != tuple(_identity(stack.enter_context(_directory(p))) for p in expected):
         raise ValueError()
     return {"root": canonical, "identity": identities, "dirs": (git_path, common_path), "cwd_fd": current,
             "fds": (git_fd, common_fd, root_fd)}
@@ -616,9 +666,13 @@ def holder_recipe(argv, options, timeout, *, error, timeout_error, kind="git", t
         if kind == "git":
             facts = directories.enter_context(_root_binding(env.root, options["cwd"], error=error))
             if facts["identity"] != env.repository["identity"]: refuse(error, "effect_environment_unavailable")
-            cwd_fd, descriptors = facts["cwd_fd"], facts["fds"]
+            try:
+                cwd_fd = _lend(facts["cwd_fd"])
+                descriptors = tuple(_lend(fd) for fd in facts["fds"])
+            except OSError:
+                refuse(error, "effect_environment_unavailable")
         else:
-            cwd_fd = directories.enter_context(_directory(options["cwd"]))
+            cwd_fd = _lend(directories.enter_context(_directory(options["cwd"])))
         options = {**options, "cwd": f"/proc/self/fd/{cwd_fd}"}
         read_fd, write_fd = os.pipe()
         process = None

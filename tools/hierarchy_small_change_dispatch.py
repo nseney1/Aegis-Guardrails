@@ -644,7 +644,7 @@ class _CapturedStore:
     @fresh._operation_context
     def load(self):
         ledger, count = workspace.Ledger(), 0
-        self.private_refusals = {}
+        self.declaration_refusals = {}
         try:
             paths = self.operation.entries(self.path / "events")
         except NotADirectoryError as exc:
@@ -694,14 +694,23 @@ class _CapturedStore:
                 raise ValueError("malformed workspace event: " + _display(path) + ": " + detail) from exc
         require(ledger.limits is not None, "workspace store is not initialized")
         for team, initiative in ledger.initiatives.items():
-            declarations = [*initiative["checkouts"], *(initiative[k] for k in ("mailbox_root", "delivery_dir") if k in initiative)]
-            for declaration in declarations:
+            declarations = [(path, True) for path in initiative["checkouts"]]
+            declarations.extend((initiative[key], key == "delivery_dir")
+                                for key in ("mailbox_root", "delivery_dir") if key in initiative)
+            for declaration, check_identity in declarations:
                 try:
-                    self.operation.path_guard.refuse(declaration)
+                    if check_identity:
+                        self.operation.path_guard.check(declaration)
+                    else:
+                        self.operation.path_guard.refuse(declaration)
                 except router.PrivatePathError as exc:
-                    self.private_refusals.setdefault(team, []).append(str(exc))
+                    fresh._raise_global(exc, operation=self.operation)
+                    self.declaration_refusals.setdefault(team, str(exc))
                 except (ValueError, OSError) as exc:
-                    raise _Refusal(_store_read_detail(exc, self.operation), displayed=True) from exc
+                    fresh._raise_global(exc, operation=self.operation)
+                    if not check_identity:
+                        raise _Refusal(_store_read_detail(exc, self.operation), displayed=True) from exc
+                    self.declaration_refusals.setdefault(team, "cannot determine workspace declaration directory identity")
         return ledger
 
 
@@ -823,8 +832,8 @@ class Row:
     def inputs(self):
         checked_path(self.lifecycle.root)
         store = checked_path(self.store.path)
-        failures = self.store.private_refusals.get(self.team, [])
-        check(not failures, "small_change_configuration", failures[0] if failures else "")
+        refusal = self.store.declaration_refusals.get(self.team)
+        check(refusal is None, "small_change_configuration", refusal)
         output = checked_path(self.mailbox.root.parent / "briefs")
         require(output != store and store not in output.parents and output not in store.parents,
                 "output directory overlaps coordination store: " + str(store))
@@ -1710,6 +1719,7 @@ class Row:
 @router._request_context
 def project(lifecycle, store, wait=5.0, recipes=None, mutate=False):
     router.preflight_paths(lifecycle.root, store.path)
+    fresh._bind_router_plans(router._operation_guard(), store)
     root, store_path = lifecycle.root, store.path
     reference_cache = {}
 

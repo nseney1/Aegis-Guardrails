@@ -11,10 +11,11 @@ _VIEW_PROPERTY = {
     "type": "string",
     "enum": ["full", "summary", "ids"],
     "description": (
-        "Full default; summary<=_count; scan full if no larger, rule cap or metadata over budget."
+        "Full default. Summary<=_count. Scan full if no larger or over limits."
     ),
 }
 _RULE_TYPE_PROPERTY = {"type": "string", "enum": list(CANONICAL_RULE_TYPES)}
+_ISOLATION_ID = {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}
 # tests_passed, rework_count and notes stay in the schema: additionalProperties is false, so
 # dropping them would fail v4.2 clients that still send them.
 _IGNORED = "Accepted for compatibility; ignored, never stored."
@@ -65,6 +66,26 @@ TOOL_DEFINITIONS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "aegis_team_hosts",
+        "description": "Read effective routes and measured host usage. Uses the bound workspace.",
+        "annotations": _read("Team Hosts"),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "aegis_team_isolation_report",
+        "description": "Read owner-configured isolation capabilities. Select one role and host.",
+        "annotations": _read("Team Isolation Report"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "role": dict(_ISOLATION_ID, description="Installed Teams role ID."),
+                "host_kind": dict(_ISOLATION_ID, description="Admitted Teams host ID."),
+            },
+            "required": ["role", "host_kind"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "aegis_team_queue",
         "description": "List queue items. Read-only.",
         "annotations": _read("Team Queue"),
@@ -79,12 +100,9 @@ TOOL_DEFINITIONS = [
     {
         "name": "aegis_scan",
         "description": (
-            "Call before editing files: returns the rules for `files` (default: the git diff), ranked by "
-            "fitness within the token budget, and records this session's scan and rule exposure. Mandatory "
-            "rules (gates, invariants) take at most two slots (the excess is in `omitted_mandatory`) and are "
-            "served from the reviewed base, so branch-local edits to them do not bind and are listed in "
-            "`unreviewed_rules`. Use `aegis_list_rules` to browse without recording and `aegis_report_outcome` "
-            "after verifying. Fails closed if a rule file cannot be loaded."
+            "Before editing, rank rules and record exposure. "
+            "Reviewed gates/invariants: at most two slots; see omitted_mandatory and unreviewed_rules. "
+            "Browse with aegis_list_rules; verify before aegis_report_outcome. Unloadable rules fail closed."
         ),
         "annotations": _read("Scan JIT Rules"),
         "inputSchema": {
@@ -93,10 +111,7 @@ TOOL_DEFINITIONS = [
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "Paths you are about to edit; omitted or empty means the files changed in the git "
-                        "work tree and index."
-                    ),
+                    "description": "Edit targets. Omit or pass [] to use the git diff.",
                 },
                 "view": _VIEW_PROPERTY,
             },
@@ -118,17 +133,13 @@ TOOL_DEFINITIONS = [
                     "type": "string",
                     "enum": list(VALID_OUTCOMES),
                     "description": (
-                        "'success', 'tp' and 'pass' claim a true positive (credited only after CI); the "
-                        "others read as a neutral trigger, never a false positive."
+                        "Claim success with success, tp or pass; others are a neutral trigger, never a false positive."
                     ),
                 },
                 "idempotency_key": {
                     "type": "string",
                     "maxLength": 256,
-                    "description": (
-                        "Unique per report (scoped by host and session): a retry is a no-op; reuse with "
-                        "another outcome fails."
-                    ),
+                    "description": "Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails.",
                 },
                 "scan_ref": {
                     "type": "string",
@@ -141,7 +152,7 @@ TOOL_DEFINITIONS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "Rule IDs from aegis_scan. Exposure and the tested diff determine credit.",
+                    "description": "Scanned rule IDs; credit needs exposure and tested diff.",
                 },
                 "tests_passed": {"type": "boolean", "description": _IGNORED},
                 "rework_count": {"type": "integer", "default": 0, "description": _IGNORED},
@@ -149,10 +160,7 @@ TOOL_DEFINITIONS = [
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "Paths edited in this change, for scan-before-edit compliance only (at most one "
-                        "'edit' event per report); never affects credit."
-                    ),
+                    "description": "Edited paths for scan-before-edit tracking; no credit.",
                 },
                 "view": _VIEW_PROPERTY,
             },
@@ -163,8 +171,8 @@ TOOL_DEFINITIONS = [
     {
         "name": "aegis_create_rule",
         "description": (
-            "Draft a rule prompt from `description` with up to three active workspace rules (500 chars each); writes nothing. "
-            "Save to `.aegis/rules/<type_dir>/<id>.md` per `instruction`. First check `aegis_list_rules`."
+            "Draft from description using up to 3 active rules (500 chars each). "
+            "See aegis_list_rules; save to .aegis/rules/<type_dir>/<id>.md per instruction."
         ),
         "annotations": _read("Create Rule"),
         "inputSchema": {
@@ -172,14 +180,12 @@ TOOL_DEFINITIONS = [
             "properties": {
                 "description": {
                     "type": "string",
-                    "description": "The defect, anti-pattern or invariant the rule should codify.",
+                    "description": "Defect, anti-pattern or invariant.",
                 },
                 "rule_type": dict(_RULE_TYPE_PROPERTY, description="Rule type, passed to the draft prompt as a hint."),
                 "domain": {
                     "type": "string",
-                    "description": (
-                        "Domain hint for the draft prompt (security, correctness, efficiency, style, governance)."
-                    ),
+                    "description": "Draft domain hint.",
                 },
             },
             "required": ["description"],
@@ -189,9 +195,8 @@ TOOL_DEFINITIONS = [
     {
         "name": "aegis_list_rules",
         "description": (
-            "List rules, metadata and ledger fitness: `_error` unloadable, `_expired` retired; "
-            "`stale_rules` changed since `aegis sync`; `ignored` non-rule files. "
-            "No scan/exposure recorded; call `aegis_scan` before edits."
+            "List rules, metadata and fitness; _error unloadable, _expired retired, stale_rules changed "
+            "since aegis sync, ignored non-rule files. Use aegis_scan before edits to record exposure."
         ),
         "annotations": _read("List Rules"),
         "inputSchema": {
@@ -206,11 +211,9 @@ TOOL_DEFINITIONS = [
     {
         "name": "aegis_capture_insight",
         "description": (
-            "Appends a user correction or preference to `~/.aegis/insights/` for rule curation; use "
-            "`aegis_report_outcome` to report whether rules helped. Secrets are redacted, `quote` is cut to "
-            "300 characters and `paths` default to the dirty git paths. Agent captures stay at "
-            "`level: 'suggestion'`: invisible to `aegis_scan`, never counted by `aegis rule insight review`, "
-            "never upgraded. Capped at 50 captures per session and rate-limited to 5 calls per 60 seconds."
+            "Save corrections/preferences to ~/.aegis/insights/; use aegis_report_outcome. "
+            "Redact secrets; keep 300 quote chars; default to dirty paths. Agent suggestions stay outside "
+            "aegis_scan and aegis rule insight review. Limits: 50 captures per session and 5 calls per 60 seconds."
         ),
         "annotations": _write("Capture Insight"),
         "inputSchema": {
@@ -219,18 +222,13 @@ TOOL_DEFINITIONS = [
                 "quote": {
                     "type": "string",
                     "maxLength": 1024,
-                    "description": (
-                        "The user's verbatim correction (1-1024 chars); secrets are redacted and 300 chars stored."
-                    ),
+                    "description": "Verbatim correction; redact and store 300 chars.",
                 },
                 "paths": {
                     "type": "array",
                     "items": {"type": "string", "maxLength": 512},
                     "maxItems": 20,
-                    "description": (
-                        "Paths it applies to (psrc 'explicit'; at most 20 of 512 chars); default: up to 20 "
-                        "dirty git paths (psrc 'dirty')."
-                    ),
+                    "description": "Up to 20 explicit paths; default to 20 dirty paths.",
                 },
             },
             "required": ["quote"],

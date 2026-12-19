@@ -13,7 +13,8 @@ import re
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from aegis_core.insights.capture import (
-    JOIN_WINDOW_S, _corroborating_hook, _row_source, clean_insight_row,
+    JOIN_WINDOW_S, CaptureRefusal, _corroborating_hook, _row_source, capture_refusal_message,
+    clean_insight_row,
 )
 from aegis_core.insights.keys import (
     COUNTABLE_LEVELS,
@@ -23,7 +24,7 @@ from aegis_core.insights.keys import (
     read_insight_rows,
 )
 from aegis_core.insights.records import DECISIONS, MAX_INSIGHT_ITEMS
-from aegis_core.primitives import parse_utc, utc_stamp
+from aegis_core.primitives import parse_utc, sanitize_display, utc_stamp
 from aegis_core.redaction import redact_insight_text
 from aegis_core.workspace.layout import WorkspaceLayout
 
@@ -222,6 +223,63 @@ class _RuleMatch(NamedTuple):
     similarity: float
 
 
+def bounded_review_ids(values: Sequence[str]) -> List[str]:
+    """Deduplicate CLI selections in input order within the existing decision limit."""
+    ids: Dict[str, None] = {}
+    for value in values:
+        if type(value) is not str or len(value) > 128:
+            raise CaptureRefusal("invalid", "identity")
+        if value not in ids:
+            if len(ids) == MAX_INSIGHT_ITEMS:
+                raise CaptureRefusal("too_large", "identity", MAX_INSIGHT_ITEMS)
+            ids[value] = None
+    return list(ids)
+
+
+def review_identity_advice(
+    reason: str, *, label: str = "", groups: Sequence[Sequence[Mapping[str, Any]]] = (),
+) -> str:
+    """Render shared identity advice and, for a selection, list valid stored IDs."""
+    advice = capture_refusal_message(CaptureRefusal("invalid", "identity"))
+    message = f"{reason}. {advice.partition('. ')[2]}"
+    if not label:
+        return message
+    listed: List[str] = []
+    length, limit = 0, 400
+    for row in (row for group in groups for row in group):
+        try:
+            value = clean_insight_row({"id": row.get("id")}, workspace=None)["id"]
+        except CaptureRefusal:
+            continue
+        length += len(value) + (2 if listed else 0)
+        listed.append(value)
+        if length > limit:
+            break
+    return f"{message} {label}: {sanitize_display(', '.join(listed), limit) or 'none'}"
+
+
+def review_refusal_message(exc: Exception) -> str:
+    from aegis_core.errors import LockTimeoutError, PathTraversalError, WorkspaceNotFoundError
+    from aegis_core.git_path_codec import git_path_recovery
+    from aegis_core.proposals.model import ProposalError
+
+    if isinstance(exc, ProposalError):
+        message = str(ProposalError(exc.code))
+        if isinstance(exc.__cause__, CaptureRefusal):
+            advice = capture_refusal_message(exc.__cause__)
+            return f"{message}. {advice.partition('. ')[2]}"
+        if exc.code in ("insight_id", "insight_counted"):
+            return review_identity_advice(message)
+        return message
+    if isinstance(exc, PathTraversalError):
+        return "ERR_PATH_TRAVERSAL. Check insight storage and retry."
+    if isinstance(exc, LockTimeoutError):
+        return "LOCK_TIMEOUT. Check insight storage and retry."
+    if isinstance(exc, WorkspaceNotFoundError):
+        return "ERR_WORKSPACE_NOT_FOUND. Select an Aegis workspace and retry."
+    return capture_refusal_message(exc) or git_path_recovery(exc) or "review_unavailable. Check insight storage and retry."
+
+
 def record_decision(
     workspace: Any,
     *,
@@ -231,9 +289,12 @@ def record_decision(
     rule_id: Optional[str] = None,
     kind: Optional[str] = None,
     home: Optional[Path] = None,
+    proposal_id: Optional[str] = None,
+    summary_bullets: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """A human decision on the insights it names; ``confirm`` names the suggestions a human
-    confirms (and their ``kind``)."""
+    confirms (and their ``kind``). A proposed draft is published after decision validation
+    and before the decision hides its insights."""
     decision = clean_insight_row({"decision": decision}, workspace=workspace)["decision"]
     if (type(insight_ids) in (tuple, list) and len(insight_ids) <= MAX_INSIGHT_ITEMS and
             all(type(item) is str and not item.strip() for item in insight_ids)):
@@ -246,10 +307,15 @@ def record_decision(
         row["reason"] = str(reason)
     if rule_id is not None:
         row["rule_id"] = rule_id
-    # The id list is checked once, inside this clean. A refusal returns before append.
+    draft = None
+    if proposal_id is not None and decision == "propose":
+        draft = _prepare_insight_proposal(workspace, proposal_id=proposal_id, insight_ids=insight_ids,
+                                          summary_bullets=summary_bullets, kind=kind, home=home)
+    # The decision policy checks the id list once. Validate before either write.
     row = clean_insight_row(row, workspace=workspace)
+    proposal_path = _publish_insight_proposal(*draft) if draft is not None else None
     _append_user_insights(insights_path(workspace, home=home), [row])
-    return row
+    return dict(row, proposal_path=str(proposal_path)) if proposal_path is not None else row
 
 
 def _match_insights_to_rules(
@@ -424,6 +490,15 @@ def _proposal_targets(members: Sequence[Sequence[str]], rows: Sequence[Mapping[s
     return [c + "**" if c.endswith("/") else c for c in chosen]
 
 
+def _clean_proposal_text(value: str, limit: int) -> str:
+    from aegis_core.proposals.model import MAX_TEXT, ProposalError, clean_text
+
+    try:
+        return clean_text(value, limit)
+    except ProposalError as exc:
+        raise exc from CaptureRefusal(exc.code, "text", MAX_TEXT)
+
+
 def _insight_proposal(
     workspace: Any,
     *,
@@ -443,6 +518,8 @@ def _insight_proposal(
         clean_id = checked_id(proposal_id)
     except ValueError:
         raise ProposalError("insight_id") from None
+    if type(insight_ids) in (tuple, list) and len(insight_ids) > 256:
+        raise ProposalError("insight_counted") from CaptureRefusal("too_large", "identity", 256)
     try:
         ids = list(bounded_tuple(insight_ids, 256, checked_insight_id))
     except ProposalError:
@@ -450,13 +527,13 @@ def _insight_proposal(
     if type(summary_bullets) not in (tuple, list) or len(summary_bullets) > 64:
         raise ProposalError("insight_summary")
     for bullet in summary_bullets:
-        clean_text(bullet, 200)
+        _clean_proposal_text(bullet, 200)
     if kind is None:
         typed_kind = ""
     else:
         if type(kind) is not str or "\r" in kind or "\n" in kind:
-            raise ProposalError("invalid")
-        typed_kind = clean_text(kind, 64)
+            raise ProposalError("invalid") from CaptureRefusal("invalid", "text")
+        typed_kind = _clean_proposal_text(kind, 64)
     # Only human text is protected: an agent capture must not be able to veto a proposal. A
     # short prompt ("no", "revert") protects only a bullet equal to it.
     rows = read_insight_rows(workspace, home=home)
@@ -533,14 +610,27 @@ def write_proposal(
     summary_bullets: Sequence[str] = (), kind: Optional[str] = None, home: Optional[Path] = None,
 ) -> Path:
     """Keep insight eligibility/verbatim checks; publish through the proposal store."""
+    draft = _prepare_insight_proposal(workspace, proposal_id=proposal_id, insight_ids=insight_ids,
+                                      summary_bullets=summary_bullets, kind=kind, home=home)
+    return _publish_insight_proposal(*draft)
+
+
+def _prepare_insight_proposal(workspace, *, proposal_id, insight_ids, summary_bullets, kind, home):
     from aegis_core.proposals import store as proposal_store
-    from aegis_core.proposals.model import ProposalError, legacy_insight_text
-    from aegis_core.storage import atomic_write_text
 
     root = _proposal_root(workspace)
     store = proposal_store.ProposalStore(root, home=home)
     proposal, legacy_retry = _insight_proposal(root, proposal_id=proposal_id, insight_ids=insight_ids,
-                                summary_bullets=summary_bullets, kind=kind, home=store.home)
+                                               summary_bullets=summary_bullets, kind=kind, home=store.home)
+    return store, proposal, legacy_retry
+
+
+def _publish_insight_proposal(store, proposal, legacy_retry) -> Path:
+    from aegis_core.proposals import store as proposal_store
+    from aegis_core.proposals.model import ProposalError, legacy_insight_text
+    from aegis_core.storage import atomic_write_text
+
+    root = store.root
     if proposal_store.descriptor_supported():
         store.write(proposal, legacy_retry=legacy_retry)
         return WorkspaceLayout(root).aegis_dir / "proposals" / (proposal.id + ".md")

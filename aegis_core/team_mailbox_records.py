@@ -23,6 +23,7 @@ from aegis_core.diagnostic_messages import clip_rendered_text, guidance_value
 from aegis_core.message_codec_format import escape_char, neutral_text
 from aegis_core.message_codec_store import store_supported
 from aegis_core.message_codec_views import Renderer
+from aegis_core.storage_confined import ConfinedFileError, open_directory
 from aegis_core.team_mailbox import Mailbox
 from aegis_core.team_mailbox_primitives import (
     render_mailbox_refusal,
@@ -126,7 +127,7 @@ class Records:
         mailbox = self.mailbox
         mailbox.roles.authorize(mailbox.caller_role, "publish")
         # Acquire the owner reservation once before polling the mailbox reservation.
-        with mailbox.store.evidence_transaction(), self._wait(lambda: mailbox.store.lock(mailbox.root)):
+        with mailbox.store.evidence_transaction(), self._wait(mailbox.store.lock_reservation(mailbox.root)):
             mailbox.refresh()
             mailbox.fence(self.sender)
             result = publish(_RecordCodec, mailbox, self.sender, arguments, wait=self._wait)
@@ -160,9 +161,8 @@ def _wait_for_lock(lock, *, monotonic=time.monotonic, sleep=time.sleep):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise
+                # Retry acquisition after the final sleep, even at the deadline.
                 sleep(min(LOCK_POLL_SECONDS, remaining))
-                if monotonic() >= deadline:
-                    raise
             else:
                 break
         yield lease
@@ -179,11 +179,7 @@ def record_store(codec, root, *, write=False, state=None, wait=_wait_for_lock):
     path = _store_path(codec, root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        parent = os.open(path.anchor, flags)
-        stack.callback(os.close, parent)
-        for component in path.parent.parts[1:]:
-            parent = os.open(component, flags, dir_fd=parent)
-            stack.callback(os.close, parent)
+        parent = stack.enter_context(_directory(codec, path.parent))
         lease = stack.enter_context(wait(lambda: _publication_lock(codec, parent, ".records-store.lock"))) if write else None
         created = False
         created_identity = identity = rootfd = None
@@ -298,14 +294,14 @@ def _directory(codec, path):
     codec.require(supported(), "E_AUTH")
     path = Path(path)
     codec.require(path.is_absolute() and ".." not in path.parts, "E_AUTH")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        fd = os.open(path.anchor, flags)
-        stack.callback(os.close, fd)
-        for component in path.parts[1:]:
-            fd = os.open(component, flags, dir_fd=fd)
-            stack.callback(os.close, fd)
-        yield fd
+    try:
+        with open_directory(os.open, path, retain_ancestors=True, close_fd=os.close,
+                            stat_fd=os.fstat, stat_entry=os.stat) as held:
+            yield held.fd
+    except ConfinedFileError as error:
+        if error.os_error is not None:
+            raise error.os_error from None
+        raise codec.CodecError("E_AUTH") from None
 
 
 def _root_token(codec, directory):

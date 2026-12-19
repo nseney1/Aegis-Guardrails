@@ -684,6 +684,103 @@ def measured_windows(short=10, long=75):
                         "7d": {"used_pct": long, "resets_at": WEEK_RESET}}}
 
 
+def test_equivalent_windows_use_one_policy_and_keep_each_measurement_reset():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
+        "usage_source": "subscription-window", "window_thresholds": {
+            "1h": {"hold_pct": 60}, "1w": {"hold_pct": 90}, "1mo": {"hold_pct": 35},
+        },
+    }}}})
+    first_reset = "2026-11-16T20:00:00Z"
+    snapshot = {"windows": {
+        "3600s": {"used_pct": 70, "resets_at": first_reset},
+        "60m": {"used_pct": 65, "resets_at": RESET},
+        "168h": {"used_pct": 20, "resets_at": first_reset},
+        "30d": {"used_pct": 75, "resets_at": WEEK_RESET},
+    }}
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    service = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET)
+    start = Barrier(2)
+
+    def read(check):
+        start.wait(timeout=5)
+        return check()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        direct = workers.submit(read, lambda: service.check("primary", "writer"))
+        observed = workers.submit(read, service.writer_capacity)
+        held, [(row, state)] = direct.result(timeout=5), observed.result(timeout=5)
+    assert held["decision"] == "hold"
+    assert state == "at_limit" and row == held["usage"]
+    assert held["next_action"] == f"Wait for the window reset at {RESET}; rerun this check."
+    assert row["usage"] == snapshot
+    assert row["usage_status"] == "unknown"
+    assert row["capacity_evidence"] == {
+        "snapshot_form": "windows",
+        "effective_thresholds": {
+            "3600s": {"hold_pct": 60, "route_pct": 60, "flex_route_pct": 60},
+            "60m": {"hold_pct": 60, "route_pct": 60, "flex_route_pct": 60},
+            "168h": {"hold_pct": 90, "route_pct": 90, "flex_route_pct": 80},
+            "30d": profile.CAPACITY_DEFAULTS,
+        },
+        "missing_windows": ["1mo"], "expired_windows": ["168h", "3600s"],
+    }
+    assert reader.calls == [("primary", "subscription-window")]
+    row["capacity_evidence"]["effective_thresholds"]["60m"].clear()
+    assert service.usage()[0]["capacity_evidence"]["effective_thresholds"]["60m"]["hold_pct"] == 60
+    later = hosts.HostCapacity(config, adapter=reader, now=datetime.fromisoformat(RESET[:-1] + "+00:00"))
+    assert later.check("primary", "writer")["decision"] == "go"
+    assert later.writer_capacity()[0][1] == "unknown"
+    assert later.usage()[0]["capacity_evidence"]["expired_windows"] == ["168h", "3600s", "60m"]
+
+
+def test_route_tiers_match_duration_without_discarding_equivalent_readings():
+    doc, measurements, attempt, now = queued_route_fixture()
+    settings = doc["model_settings"]
+    settings["roles"]["writer"] = {"hosts": ["birch"], "pinned_family": True}
+    settings["route_policy"]["chains"]["writer"] = ["swift"]
+    settings["route_policy"].pop("overrides")
+    settings["capacity"]["birch"]["window_thresholds"] = {"300m": {"hold_pct": 65}}
+    measurements["swift"]["windows"]["18000s"] = {"used_pct": 65, "resets_at": WEEK_RESET}
+    body = profile.resolve(repo=doc)
+
+    held = hosts.queued_route(body, "writer", measurements, attempt, session="active-17", now=now)
+    assert held["decision"] == "hold"
+    assert held["measurement"] == measurements["swift"]
+    measurements["swift"]["windows"].pop("5h")
+    measurements["swift"]["windows"]["18000s"]["used_pct"] = 64
+    go = hosts.queued_route(body, "writer", measurements, attempt, session="active-17", now=now)
+    assert go["decision"] == "route"
+    assert go["measurement"] == measurements["swift"]
+
+
+def test_timed_override_uses_current_headroom_from_every_equivalent_window():
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document, usage
+
+    doc = document()
+    settings = doc["model_settings"]
+    settings["route_policy"]["overrides"] = [
+        {"role": ROLE, "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10},
+    ]
+    settings["capacity"]["maple"]["window_thresholds"] = {"168h": {"route_pct": 80}}
+    expires = datetime.fromtimestamp(NOW + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reader = hosts.FakeUsageAdapter({"birch": usage("5h", 30), "maple": {"windows": {
+        "168h": {"used_pct": 79, "resets_at": WEEK_RESET},
+        "604800s": {"used_pct": 85, "resets_at": expires},
+    }}})
+    body = profile.resolve(repo=doc)
+
+    before = hosts.HostCapacity(body, adapter=reader, now=datetime.fromtimestamp(NOW, timezone.utc))
+    ordinary = before.check("birch", ROLE)
+    assert ordinary["decision"] == "go" and ordinary["override"]["applied"] is False
+    after = hosts.HostCapacity(body, adapter=reader, now=datetime.fromtimestamp(NOW + 1, timezone.utc))
+    preferred = after.check("birch", ROLE)
+    assert preferred["decision"] == "fallback:maple" and preferred["override"]["applied"] is True
+    assert preferred["headroom"] == {"windows": {"168h": {"remaining_pct": 1, "resets_at": WEEK_RESET}}}
+
+
 def test_nested_capacity_views_cannot_change_later_decisions():
     config = profile.resolve(repo={"model_settings": {"capacity": {"primary": {
         "usage_source": "subscription-window", "window_thresholds": {

@@ -81,7 +81,7 @@ def _state_directory(home):
         info = handle.parent_stat()
         if info.st_uid != os.getuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             raise _Refusal("state_unavailable")
-        yield handle.parent_fd
+        yield storage_confined.ConfinedParent(root, (".config", "aegis"), lambda: handle.parent_fd)
 
 
 @contextmanager
@@ -112,7 +112,7 @@ def _decode(data):
 
 
 def _read(directory, name, default):
-    data = read_owned_leaf(directory, name)
+    data = read_owned_leaf(directory.lend(), name)
     return default if data is None else _decode(data)
 
 
@@ -139,7 +139,7 @@ def _records(value):
 
 def _publish(directory, name, value):
     # Recheck the destination through the same parent before atomic replacement.
-    read_owned_leaf(directory, name)
+    read_owned_leaf(directory.lend(), name)
     data = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(data) > STATE_MAX_BYTES:
         raise _Refusal("state_unavailable")
@@ -286,7 +286,7 @@ def start(resolved, commands, *, user_root, now, timeout=1):
         if type(timeout) not in (int, float) or not 0 < timeout <= 30:
             raise _Refusal("invalid_timeout")
         commands = _commands(commands)
-        with _state_directory(user_root) as directory, _locked(directory):
+        with _state_directory(user_root) as directory, _locked(directory.lend()):
             _reap_children()
             return _run(directory, resolved, commands, now, timeout, attempts)
     except _Refusal as error:

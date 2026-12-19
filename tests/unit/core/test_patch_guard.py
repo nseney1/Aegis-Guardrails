@@ -6981,6 +6981,65 @@ def test_b(monkeypatch): monkeypatch.setattr(os, "getpid", os.getpid)
     assert "shared module patch count 2 exceeds 1" in output
 
 
+def test_terminal_summary_controls_attribution_without_hiding_violations(tmp_path):
+    body = r'''
+import sys
+from types import SimpleNamespace
+
+def test_first(monkeypatch):
+    for _ in range(2):
+        with monkeypatch.context() as local:
+            local.setitem(vars(sys.modules[__name__]), "first_owned", 1)
+            assert first_owned == 1
+        assert "first_owned" not in globals()
+
+def test_second(monkeypatch):
+    name = "second_owned\x1b[31m\n" + "x" * 460 + " --token=" + "summary-canary" * 45 + " " + "tail" * 40
+    with monkeypatch.context() as local:
+        local.setitem(vars(sys.modules[__name__]), name, 1)
+        if REFUSED:
+            local.setattr(SimpleNamespace(), name, 1, raising=False)
+    assert name not in globals()
+'''
+    for workers in (0, 2):
+        parallel = ("-p", "xdist.plugin", "-n", "2") if workers else ()
+        for refused in (False, True):
+            for verbose in (False, True):
+                # _session adds -q. Cancel it to exercise pytest verbosity zero.
+                options = ("-vv" if verbose else "-v", *parallel)
+                case = (workers, refused, verbose)
+                code, output = _session(tmp_path / ("%s-%s-%s" % case),
+                    body.replace("REFUSED", repr(refused)), options=options)
+                evidence = (case, output)
+                assert code == (1 if refused else 0), evidence
+                assert "2 passed" in output, evidence
+                assert "INTERNALERROR" not in output, evidence
+                assert "summary-canary" not in output, evidence
+                assert "\x1b[31m" not in output, evidence
+
+                rows = [line for line in output.splitlines()
+                        if line.startswith("runtime patch guard attribution: ")]
+                if verbose:
+                    assert len(rows) == 2, evidence
+                    assert any(line.endswith(".first_owned") for line in rows), evidence
+                    targets = [line.split(":", 3)[3] for line in rows if ".second_owned" in line]
+                    assert len(targets) == 1, evidence
+                    assert "--token=REDACTED " in targets[0], evidence
+                    assert len(targets[0]) == 512, evidence
+                else:
+                    assert not rows, evidence
+                    assert "2 attribution(s) (use -v to show all)" in output, evidence
+
+                violations = [line for line in output.splitlines()
+                              if ":permits a missing target:" in line]
+                assert len(violations) == int(refused), evidence
+                if refused:
+                    target = violations[0].split(":permits a missing target:", 1)[1]
+                    assert target.startswith("None.second_owned"), evidence
+                    assert "--token=REDACTED " in target, evidence
+                    assert len(target) == 512, evidence
+
+
 def test_fixture_finalizer_is_inside_the_restoration_boundary(tmp_path):
     code, output = _session(tmp_path, '''
 import json
@@ -7262,7 +7321,7 @@ def test_a(monkeypatch):
 def test_b_retry():
     assert COUNTER == 0
     assert SIDE_COUNTER == 0
-'''.replace("OPERATION", operation))
+'''.replace("OPERATION", operation), options=("-vv",))
     assert code == 1, output
     assert "2 passed, 1 error" in output, output
     assert "unrestored namespace: test_probe.SIDE_COUNTER" in output, output
@@ -7325,7 +7384,7 @@ def test_b_retry():
     module, original = loaded[0]
     assert module.HELPER is original
     assert module.COUNTER == 0
-''', files={"tests/extra/conftest.py": "COUNTER = 0\nHELPER = object()\n"})
+''', files={"tests/extra/conftest.py": "COUNTER = 0\nHELPER = object()\n"}, options=("-vv",))
     assert code == 1, output
     assert "2 passed, 1 error" in output, output
     assert "unrestored namespace: rf11c_late_conftest.COUNTER" in output, output
@@ -7664,7 +7723,7 @@ def test_b_retry():
     assert name not in sys.modules
     assert held[0].target == 1
     assert held[0].configuration == 2
-'''.replace("OPERATION", operation))
+'''.replace("OPERATION", operation), options=("-vv",))
     assert code == 1, output
     assert ".target" in output, output
     assert "2 passed, 1 error" in output
@@ -7806,7 +7865,7 @@ def test_b_retry():
     assert held[0].VALUE == 1
     patch.stopall()
 '''.replace("RESTORE", "patcher.stop()" if restored else "pass"),
-        files={"tests/late/conftest.py": "VALUE = 1\n"})
+        files={"tests/late/conftest.py": "VALUE = 1\n"}, options=("-vv",))
     assert code == (0 if restored else 1), output
     assert "runtime patch guard attribution:" in output
     assert "rf11c_late_dictionary.VALUE" in output
