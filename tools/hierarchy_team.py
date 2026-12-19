@@ -729,9 +729,9 @@ def last_json(stdout):
     return value if isinstance(value, dict) else {"output": value}
 
 def tool(run, name, *arguments, payload=None):
+    arguments, options = hierarchy_provision.prepare_root_consumer(run, name, arguments, payload)
     argv = [run.orchestration_python, "-I", "-B", str(HERE / ("hierarchy_%s.py" % name)), *map(str, arguments)]
-    source = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
-    proc = subprocess.run(argv, capture_output=True, text=True, env=child_env(run), **source)
+    proc = subprocess.run(argv, capture_output=True, text=True, env=child_env(run), **options)
     answer = last_json(proc.stdout)
     if payload is not None and proc.returncode == REFUSED:
         if answer.get("error") == hierarchy_provision.REQUIRED_HOST_PLAN_CHANGED:
@@ -742,13 +742,11 @@ def tool(run, name, *arguments, payload=None):
     return proc.returncode, answer, proc
 
 def dispatch_request(run, name, filename, request, *arguments, team_config=None):
-    if run.plan_sha256 is None:
-        return tool(run, name, *arguments, "--request", request_file(run, filename, request))
-    payload = request if team_config is None else {**request, "team_config": team_config}
-    result = tool(run, name, *arguments, "--request", "-", "--required-host-plan", run.plan_sha256,
-                  payload=as_json(payload).decode("utf-8"))
-    request_file(run, filename, request)
-    return result
+    try:
+        return hierarchy_provision.finish_dispatched_request(
+            run, name, filename, request, arguments, team_config, tool, request_file, as_json)
+    finally:
+        hierarchy_provision.release_root_request(run)
 
 def checked(run, label, name, *arguments, ok=(0,)):
     return checked_result(label, tool(run, name, *arguments), ok)
