@@ -28,6 +28,7 @@ NEXT_ACTIONS = {
     "queue_live_limit": "Complete unfinished work before adding more than 256 unfinished items.",
     "queue_lock_timeout": "Wait for the workspace writer to finish, then list and retry with its current revision.",
     "queue_io_unavailable": "Check the trusted workspace and queue paths, then list before retrying a mutation.",
+    "claim_restore_unconfirmed": "Claim restoration is unconfirmed. List the queue and reconcile the actual item state with the coordinator before retrying.",
     "profile_unavailable": "Correct the layered team profile before claiming work.",
     "claim_inputs_changed": "List the queue and reconcile its policy, leases and branch before retrying.",
     "registry_conflict": "Exclude shared registry files from the write scope and submit reviewed rows separately.",
