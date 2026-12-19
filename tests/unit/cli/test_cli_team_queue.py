@@ -1308,6 +1308,89 @@ def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, mon
     assert queue_file.read_bytes() == changed
 
 
+@pytest.mark.parametrize("fault,cleanup", [
+    pytest.param("before", "none", id="before"),
+    pytest.param("restored", "none", id="restored"),
+    pytest.param("failed", "none", id="failed"),
+    pytest.param("unconfirmed", "none", id="unconfirmed"),
+    pytest.param("failed", "workspace", id="workspace"),
+    pytest.param("failed", "common", id="common"),
+    pytest.param("failed", "both", id="both"),
+])
+def test_cli_claim_restoration_outcome(workspace, capsys, monkeypatch, fault, cleanup):
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    revision = added["item"]["revision"]
+    path = storage.state_dir(workspace) / "team-queue.json"
+    original = path.read_bytes()
+    event_path = events.events_path(workspace)
+    before_events = event_path.read_bytes()
+    publish = team_queue.atomic_write_bytes
+    workspace_lock = team_queue.locked
+    exits = []
+    attempted = []
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with workspace_lock(*args, **kwargs) as held:
+            try:
+                yield held
+            finally:
+                exits.append("workspace")
+                if cleanup in ("workspace", "both"):
+                    raise OSError("private-cleanup")
+
+    @contextmanager
+    def exclusion(*args, **kwargs):
+        with binding.claim_exclusion(*args, **kwargs):
+            try:
+                yield
+            finally:
+                exits.append("common")
+                if cleanup in ("common", "both"):
+                    raise OSError("private-cleanup")
+
+    def faulted(target, raw, **kwargs):
+        attempted.append(raw)
+        if raw == original:
+            if fault == "restored":
+                publish(target, raw, **kwargs)
+                return
+            if fault == "unconfirmed":
+                return
+        elif fault != "before":
+            publish(target, raw, **kwargs)
+        raise OSError("private-value")
+
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", faulted)
+    monkeypatch.setattr(team_queue, "locked", locked)
+    monkeypatch.setattr(team_queue, "team_writer_binding", SimpleNamespace(
+        claim_exclusion=exclusion, BindingLockRefused=binding.BindingLockRefused))
+    args = ("claim", "ONE", "--expect", revision, "--lane", "writer")
+    code, refused = run(capsys, workspace, *args)
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", publish)
+    monkeypatch.setattr(team_queue, "locked", workspace_lock)
+    monkeypatch.setattr(team_queue, "team_writer_binding", binding)
+    assert exits == ["common", "workspace"]
+    clean = fault in ("before", "restored")
+    assert code == 1 and refused["refused"]
+    assert refused["reason"] == ("queue_io_unavailable" if clean else "claim_restore_unconfirmed")
+    assert "private-value" not in json.dumps(refused) and "private-cleanup" not in json.dumps(refused)
+    assert event_path.read_bytes() == before_events
+    code, listed = run(capsys, workspace, "list")
+    assert code == 0
+    row, = listed["items"]
+    if clean:
+        assert path.read_bytes() == original and row["revision"] == revision and row["state"] == "queued"
+        assert run(capsys, workspace, *args)[0] == 0
+    else:
+        assert refused["next_action"] == "Claim restoration is unconfirmed. List the queue and reconcile the actual item state with the coordinator before retrying."
+        assert path.read_bytes() == attempted[0] and row["revision"] != revision and row["state"] == "claimed"
+        assert run(capsys, workspace, *args)[1]["reason"] == "stale_revision"
+        assert event_path.read_bytes() == before_events
+
+
 def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
     root = workspace
     scope = "tiles/ridge.txt"

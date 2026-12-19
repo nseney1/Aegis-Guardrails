@@ -592,7 +592,15 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
         if write_started == "committed":
             return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
         if write_started:
-            _publish(root, state, raw=original)
+            try:
+                # The publisher can fail before or after replacement. The
+                # original image was validated under the queue lock, so byte
+                # equality also confirms its revision.
+                if _queue_bytes(root) != original:
+                    _publish(root, state, raw=original)
+                    _require(_queue_bytes(root) == original, "claim_restore_unconfirmed")
+            except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+                raise QueueRefusal("claim_restore_unconfirmed") from None
         raise
     return None
 
@@ -847,6 +855,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
     payload = primitives.envelope("aegis team queue " + verb, {}, schema="aegis.team.queue." + verb + "/v1",
                                   now=moment if valid_clock else 0)
     payload.update(refused=False, status="done", exit_code=0)
+    restoration_error = None
     try:
         include_done, capabilities, write, caller, view = _arguments(verb, valid_clock, caller, arguments)
         if verb == "unclaim":
@@ -895,13 +904,19 @@ def _run(root, verb, now=None, caller=None, **arguments):
                          next_action="Read the route already recorded for this claim revision and attempt.")
                 return _project({**payload, "route": routes.get(attempt)})
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, row=row, **arguments))
+                try:
+                    payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, row=row, **arguments))
+                except QueueRefusal as error:
+                    if error.reason == "claim_restore_unconfirmed":
+                        # Keep the determined outcome through both lock exits.
+                        restoration_error = error
+                    raise
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
             OSError, ValueError, RuntimeError, gitsafe.GitError) as error:
-        return _project(payload, error)
-    return _project(payload)
+        return _project(payload, restoration_error or error)
+    return _project(payload, restoration_error)
 
 
 def add(root, item, *, now=None, caller=None):
