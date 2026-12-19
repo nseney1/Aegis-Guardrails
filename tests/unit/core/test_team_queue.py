@@ -2085,6 +2085,110 @@ def test_refused_claim_preserves_completed_unclaim_receipt(make_store):
     assert not receipt.exists()
 
 
+@pytest.mark.parametrize("fault,cleanup,automatic", [
+    pytest.param("before", "none", False, id="before"),
+    pytest.param("restored", "none", False, id="restored"),
+    pytest.param("failed", "none", False, id="failed"),
+    pytest.param("unconfirmed", "none", False, id="unconfirmed"),
+    pytest.param("failed", "workspace", False, id="workspace"),
+    pytest.param("failed", "common", False, id="common"),
+    pytest.param("failed", "both", False, id="both"),
+    pytest.param("failed", "workspace", True, id="next-workspace"),
+    pytest.param("failed", "common", True, id="next-common"),
+    pytest.param("failed", "both", True, id="next-both"),
+])
+def test_claim_restoration_outcome(make_store, fault, cleanup, automatic):
+    from aegis_core import events
+
+    root = make_store
+    revision = add(root)
+    path = storage.state_dir(root) / "team-queue.json"
+    path.write_text(json.dumps(json.loads(path.read_bytes()), indent=2), encoding="utf-8")
+    original = path.read_bytes()
+    event_path = events.events_path(root)
+    before_events = event_path.read_bytes()
+    publish = queue.atomic_write_bytes
+    attempted = []
+    workspace_lock = queue.locked
+    binding = queue.team_writer_binding
+    exits = []
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with workspace_lock(*args, **kwargs) as held:
+            try:
+                yield held
+            finally:
+                exits.append("workspace")
+                if cleanup in ("workspace", "both"):
+                    raise OSError("private-cleanup")
+
+    @contextmanager
+    def exclusion(*args, **kwargs):
+        with binding.claim_exclusion(*args, **kwargs):
+            try:
+                yield
+            finally:
+                exits.append("common")
+                if cleanup in ("common", "both"):
+                    raise OSError("private-cleanup")
+
+    def faulted(target, raw, **kwargs):
+        attempted.append(raw)
+        if raw == original:
+            if fault in ("before", "failed"):
+                raise OSError("private-value")
+            if fault == "restored":
+                publish(target, raw, **kwargs)
+            return
+        if fault != "before":
+            publish(target, raw, **kwargs)
+        raise OSError("private-value")
+
+    binding_proxy = SimpleNamespace(claim_exclusion=exclusion, BindingLockRefused=binding.BindingLockRefused)
+    with queue_patch.object(queue, "atomic_write_bytes", faulted), \
+            queue_patch.object(queue, "locked", locked), \
+            queue_patch.object(queue, "team_writer_binding", binding_proxy):
+        refused = (queue.claim_next(root, lane="alpha", capabilities=["core"], now=101,
+                                    ttl_s=10, branch="lane/alpha") if automatic else claim(root, revision))
+    assert exits == ["common", "workspace"]
+    clean = fault in ("before", "restored")
+    assert refused["refused"] and refused["exit_code"] == 1
+    assert refused["reason"] == ("queue_io_unavailable" if clean else "claim_restore_unconfirmed"), refused
+    assert "private-value" not in json.dumps(refused) and "private-cleanup" not in json.dumps(refused)
+    assert event_path.read_bytes() == before_events
+    listed = queue.list(root, now=102)
+    assert not listed["refused"], listed
+    row, = listed["items"]
+    if clean:
+        assert path.read_bytes() == original and row["revision"] == revision
+        assert row["state"] == "queued"
+        assert len(attempted) == (1 if fault == "before" else 2)
+    else:
+        assert refused["next_action"] == "Claim restoration is unconfirmed. List the queue and reconcile the actual item state with the coordinator before retrying."
+        assert path.read_bytes() == attempted[0] and row["revision"] != revision
+        assert row["state"] == "claimed" and row["lane"] == "alpha"
+        assert len(attempted) == 2
+
+    # Concurrent retries against the original revision can only claim a clean refusal.
+    barrier = threading.Barrier(2, timeout=5)
+
+    def retry():
+        barrier.wait()
+        return claim(root, revision, now=103)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(retry) for _ in range(2)]
+        results = [future.result(timeout=15) for future in pending]
+    assert sum(not result["refused"] for result in results) == int(clean)
+    assert all(result["reason"] == "stale_revision" for result in results if result["refused"])
+    if clean:
+        claims = [row["detail"] for row in events.read(root).rows if row["detail"].get("action") == "claim"]
+        assert len(claims) == 1
+    else:
+        assert event_path.read_bytes() == before_events
+
+
 def test_transfer_rechecks_expiry_after_branch_reads(make_store):
     from aegis_core import events, gitsafe
 

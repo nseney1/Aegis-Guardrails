@@ -407,21 +407,25 @@ class Grant:
     def _mutate(self, root, chain, arguments, session):
         from aegis_core import team_queue
 
+        result = None
         try:
             # The queue service's lock is reentrant. Acquire it before the final
             # authority/expiry check, retaining authority -> queue lock order.
             with storage.locked(self.workspace, timeout=5.0):
                 self._check(root, chain, session)
                 lane = self.policy["lanes"][arguments["lane"]]
-                return team_queue.claim(self.workspace, arguments["id"], expect=arguments["expect"],
+                result = team_queue.claim(self.workspace, arguments["id"], expect=arguments["expect"],
                                         lane=arguments["lane"], capabilities=lane["capabilities"],
                                         branch=lane["branch"], ttl_s=self.policy["ttl_s"],
                                         caller="mcp-queue:" + self.session)
-        except storage.LockTimeoutError:
-            return team_queue.refusal("queue_lock_timeout", verb="claim")
-        except RoleRefusal:
-            raise
-        except (OSError, ValueError, RuntimeError):
+                return result
+        except (storage.LockTimeoutError, RoleRefusal, OSError, ValueError, RuntimeError) as error:
+            if result is not None and result.get("reason") == "claim_restore_unconfirmed":
+                return result
+            if isinstance(error, storage.LockTimeoutError):
+                return team_queue.refusal("queue_lock_timeout", verb="claim")
+            if isinstance(error, RoleRefusal):
+                raise
             return refusal("queue_io_unavailable")
 
     def claim(self, arguments, session):
@@ -432,6 +436,7 @@ class Grant:
         if invalid is not None:
             return invalid
         record_refused = False
+        result = None
         try:
             require(not self.stale, "role_stale")
             with authority() as (root, chain):
@@ -461,8 +466,10 @@ class Grant:
                     result["next_action"] = advice + " with the original arguments."
             return result
         except RoleRefusal as exc:
-            if record_refused or exc.reason in ("role_missing", "role_invalid", "role_foreign"):
+            stale = record_refused or exc.reason in ("role_missing", "role_invalid", "role_foreign")
+            if stale:
                 self.invalidate()
-                return refusal("role_stale")
-            return refusal(exc.reason)
+            if not record_refused and result is not None and result.get("reason") == "claim_restore_unconfirmed":
+                return result
+            return refusal("role_stale" if stale else exc.reason)
 
