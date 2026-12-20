@@ -478,7 +478,15 @@ def _restore_receipt(handle, raw, retired):
 
 @contextmanager
 def reconcile_completed(root, row, decode):
-    """Retire a completed receipt after validation and keep it through publication."""
+    """Validate a queued receipt and retire it only after publication.
+
+    Removing a present receipt before the queue write lets a crash observe the
+    old revision without that receipt. The caller publishes and verifies during
+    the yield; removal of a present leaf runs only after that yield returns.
+    A missing leaf still flushes its parent before the yield so an interrupted
+    unlink cannot reappear after the revision moves. Readers accept one
+    operation where a receipt outlives the queued revision it named.
+    """
     if row is None or row["state"] != "queued":
         yield
         return
@@ -494,16 +502,21 @@ def reconcile_completed(root, row, decode):
         raw, detail = _read_receipt_image(handle, decode)
         if detail is not None:
             _completed_intent(row, detail)
-        retired = False
+        # "hold" keeps the bytes through publication. "retire" has started removal.
+        stage = "flush" if raw is None else "hold"
         try:
-            # Even when the leaf is absent, finish any interrupted unlink's
-            # parent flush before the queue loses its reference to this receipt.
-            handle.remove()
-            retired = True
+            if raw is None:
+                handle.remove()
+            stage = "publish"
             yield
-        except (OSError, ValueError, RuntimeError, gitsafe.GitError):
             if raw is not None:
-                _restore_receipt(handle, raw, retired)
+                stage = "retire"
+                handle.remove()
+        except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+            # Removal did not finish. An existing leaf is still the original
+            # file, so a conflict is not reported from this incomplete unlink.
+            if stage == "retire":
+                _restore_receipt(handle, raw, False)
             raise
 
 

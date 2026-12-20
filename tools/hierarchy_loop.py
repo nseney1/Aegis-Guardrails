@@ -862,6 +862,8 @@ def report(args):
 
 
 def as_text(result):
+    from hierarchy_loop_subscriptions import subscription_backlog_text
+
     last = result["last"]
     head = "loop: " + result["state"]
     if last is not None and last.get("finished_at"):
@@ -873,6 +875,9 @@ def as_text(result):
             head += " running for %ds" % result["step_age_seconds"]
         head += " since %s" % last["step_started_at"]
     lines = [head]
+    backlog = subscription_backlog_text(last or {})
+    if backlog is not None:
+        lines.append("subscription backlog: " + backlog)
     for act in ("root", "owner", "router"):
         rows = [row for row in (last or {}).get("holds", []) if row["act"] == act]
         if not rows:

@@ -454,7 +454,7 @@ def _policy(path):
     except storage.ConfinedFileError as error:
         return (), "absent" if error.reason == "missing" else "unreadable"
     try:
-        lanes = team.parse_team(raw).lanes
+        lanes = team.parse_team(raw, historical=True).lanes
     except (team.TeamFileError, ValueError):
         return (), "unreadable"
     if lanes is None:

@@ -110,6 +110,58 @@ def notices(root, endpoint="a/orchestrator"):
             if row["message"]["message_id"].startswith("notice-")]
 
 
+def test_cli_usage_refusal_has_fixed_guidance():
+    from concurrent.futures import ThreadPoolExecutor
+
+    marker = "SYNTHETIC_SUBSCRIPTION_ARGUMENT"
+    commands = ([marker], ["notify", "--subscriptions", "--" + marker])
+
+    def run(args):
+        return subprocess.run([sys.executable, "-I", "-B", str(TOOL), *args],
+                              capture_output=True, text=True, timeout=20)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(run, commands))
+    for result in results:
+        assert result.returncode == 2
+        assert result.stderr == ""
+        assert marker not in result.stdout
+        assert json.loads(result.stdout) == {
+            "code": "SUBSCRIPTIONS_USAGE",
+            "error": ("Invalid subscription arguments. See hierarchy_subscriptions.py --help "
+                      "or hierarchy_subscriptions.py notify --help."),
+        }
+
+    help_result = run(["notify", "--help"])
+    assert help_result.returncode == 0
+    assert help_result.stderr == ""
+    assert help_result.stdout.startswith("usage:")
+    assert "--subscriptions" in help_result.stdout
+
+
+def test_cli_configuration_and_cursor_refusals_keep_distinct_codes(tmp_path, bound_mailbox):
+    store = make_store(tmp_path, bound_mailbox)
+    root, state, config = store
+    valid_config = config.read_bytes()
+    config.write_bytes(b'{"SYNTHETIC_CONFIGURATION":')
+    assert notify(store, ok=False) == {
+        "code": "SUBSCRIPTIONS_INVALID", "error": "invalid subscriptions configuration"}
+
+    config.write_bytes(valid_config)
+    publish(root, "usage-state-control")
+    assert notify(store)["published"] == 1
+    cursor, = state.glob("*.json")
+    valid_cursor = cursor.read_bytes()
+    invalid_cursor = b'{"schema":"SYNTHETIC_CURSOR"}'
+    cursor.write_bytes(invalid_cursor)
+    assert notify(store, ok=False) == {
+        "code": "SUBSCRIPTIONS_STATE", "error": "invalid subscription cursor"}
+    assert cursor.read_bytes() == invalid_cursor
+
+    cursor.write_bytes(valid_cursor)
+    assert notify(store)["published"] == 0
+
+
 @pytest.mark.parametrize("endpoint", ["a/orchestrator", "a/root"])
 def test_hm_accepts_fixed_body_router_notice_with_reference_attachment(tmp_path, bound_mailbox, endpoint):
     root, state, _ = make_store(tmp_path, bound_mailbox)

@@ -1,6 +1,7 @@
 """Mailbox refusal families, fixed recovery advice and wire rendering."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ __all__ = [
     "BusyError", "MailboxReasonError", "MailboxRefusal", "RecordRefusal",
     "render_mailbox_refusal", "manifest_field", "cursor_repair_refusal", "error_result",
     "MAX_BYTES", "MAX_CHARS", "NEXT_ACTIONS", "OWNER_EVIDENCE_LOCK",
-    "lock_display", "require", "safe_path",
+    "LockAdvice", "lock_display", "require", "safe_path",
 ]
 
 MAX_BYTES = 262144
@@ -169,14 +170,8 @@ def _refusal_values(state, table, contract):
             allowed = (action == _CURSOR_REPAIR_ACTIONS.get(reason)
                        or (reason in {"invalid_record", "too_large"}
                            and action in _MANIFEST_REPAIR_ACTIONS.values()))
-        if not allowed and contract == "busy":
-            path = state.get("_busy_path")
-            if type(path) is type(Path()):
-                try:
-                    expected = _busy_action(path)
-                except MailboxRefusal:
-                    _refusal_error(reason, consumption=True)
-                allowed = action == expected
+        if contract == "busy" and (advice := state.get("_busy_advice")) is not None:
+            allowed = type(advice) is LockAdvice and action == advice.busy_action
         if not allowed:
             _refusal_error(reason, consumption=True)
     return {"status": status, "reason": reason, "next_action": action, "code": code}, record, contract
@@ -208,7 +203,7 @@ def render_mailbox_refusal(error, *, record=False, reraise=False):
         if contract == "record_codec":
             refusal.record_error = envelope
         if contract == "busy":
-            refusal._busy_path = state.get("_busy_path")
+            refusal._busy_advice = state.get("_busy_advice")
         ValueError.__init__(refusal, _refusal_message(payload, contract))
         raise refusal from None
     return envelope if record and contract == "record_codec" else payload
@@ -303,9 +298,9 @@ class BusyError(MailboxRefusal):
 
     def __init__(self, path=None):
         super().__init__("busy")
-        self._busy_path = safe_path(path) if path is not None else None
         if path is not None:
-            self.next_action = _busy_action(self._busy_path)
+            self._busy_advice = path if type(path) is LockAdvice else LockAdvice(path)
+            self.next_action = self._busy_advice.busy_action
 
 
 class RecordRefusal(MailboxRefusal):
@@ -424,7 +419,10 @@ def safe_path(value):
 
 
 def lock_display(path):
-    path = safe_path(path)
+    return _lock_display(safe_path(path))
+
+
+def _lock_display(path):
     # Generated lock names are public identifiers, separate from the untrusted parent.
     structured = path.name in {".write.lock", OWNER_EVIDENCE_LOCK} or re.fullmatch(r"\.witness-[0-9a-f]{64}\.lock", path.name)
     limit = 1023 - len(path.name) if structured else 1024
@@ -433,6 +431,20 @@ def lock_display(path):
     return shown.rstrip("/") + "/" + path.name if structured else shown
 
 
-def _busy_action(path):
-    return ("Inspect the current writer or abandoned lock at " + lock_display(path)
-            + "; retry only after release.")
+@dataclass(frozen=True)
+class LockAdvice:
+    """Prepare output from a validated lock path for one reservation."""
+
+    __slots__ = ("path", "display")
+    path: Path
+    display: str
+
+    def __init__(self, path):
+        path = safe_path(path)
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "display", _lock_display(path))
+
+    @property
+    def busy_action(self):
+        return ("Inspect the current writer or abandoned lock at " + self.display
+                + "; retry only after release.")

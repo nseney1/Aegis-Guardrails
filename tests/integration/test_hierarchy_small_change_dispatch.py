@@ -100,6 +100,61 @@ def test_round13_row_target_error_retains_its_baseline_hold(tmp_path,planned):
 JOBS = ROOT / "tools/hierarchy_jobs.py"
 
 
+@pytest.mark.parametrize("entry", ["dispatch", "refresh"])
+@pytest.mark.parametrize("planned", [True, False], ids=["valid", "absent"])
+def test_project_scopes_stored_public_link_to_its_team(tmp_path, entry, planned):
+    from types import SimpleNamespace
+    from tests.conftest import symlink_or_skip
+    from tests.integration.test_hierarchy_host_plan import write_plan
+    import hierarchy_fresh_brief as fresh
+    import hierarchy_loop as loop
+
+    if not fresh._descriptor_capabilities() or fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    world = DispatchWorld(tmp_path)
+    affected_mailbox = world.team("docs")
+    linked, target = tmp_path / "linked-scope", tmp_path / "ordinary-scope"
+    linked.mkdir()
+    source = linked / "note.py"
+    source.touch()
+    affected = SmallChange(world.ledger, request("linked-row", team="docs", paths=[str(source)]))
+    affected.plan["plan"].update(projects=["docs"], path_scopes=[[str(source)]])
+    affected.register()
+    if planned:
+        for team, root in world.mailboxes.items():
+            write_plan(SimpleNamespace(base=root.parent), hierarchy=team, stand_ins={})
+    linked.rename(target)
+    symlink_or_skip(target, linked, target_is_directory=True)
+    before = world.ledger.files(), mailbox_snapshot(affected_mailbox)
+    refusal = "symlink paths are not supported: " + str(linked)
+
+    if entry == "dispatch":
+        result = world.dispatch(expect=0 if planned else 2)
+        if not planned:
+            assert result["error"] == refusal
+            assert not world.messages()
+            assert (world.ledger.files(), mailbox_snapshot(affected_mailbox)) == before
+            return
+        rows = result["small_changes"]
+        assert len(world.messages("dispatch")) == 1
+    else:
+        work = loop.Pass(SimpleNamespace(dispatcher_host_plan=world.dispatcher_plan,
+            lifecycle=world.ledger.path, store=world.workspace.store, recipes=world.recipes_path))
+        assert work.refresh_planning() is planned, work.holds
+        if not planned:
+            assert [(hold["kind"], hold["detail"]) for hold in work.holds] == [
+                ("planning_exclusions_unavailable", refusal)]
+            assert (world.ledger.files(), mailbox_snapshot(affected_mailbox)) == before
+            return
+        rows = work.small_changes
+        assert world.ledger.files() == before[0] and not world.messages()
+    by_id = {row["request_id"]: row for row in rows}
+    held = by_id[affected.value["id"]]
+    assert (held["state"], held["detail"]) == ("held", "public symlink in stored path")
+    assert by_id[world.change.value["id"]]["state"] == ("writer_sent" if entry == "dispatch" else "writer_ready")
+    assert mailbox_snapshot(affected_mailbox) == before[1]
+
+
 @pytest.mark.parametrize("entry", ["prove", "project", "plan", "refresh", "path", "store"])
 def test_round6_dispatch_request_owns_all_helper_probes(tmp_path, monkeypatch, entry):
     from types import SimpleNamespace
@@ -7363,6 +7418,121 @@ def test_r15_private_checkout_declaration_holds_its_initiative_without_metadata_
         '--evidence-only', '--wait', '0.1'])
     assert answer['small_changes'][0]['state'] == 'held'
     assert (world.ledger.files(), mailbox_snapshot(world.root)) == before
+
+
+def _exercise_store_declaration_identity(tmp_path, monkeypatch, capsys, *, portable=False):
+    from types import SimpleNamespace
+    import hierarchy_fresh_brief as fresh
+    import hierarchy_router as router
+
+    private = tmp_path / "home/.codex"
+    private.mkdir()
+    private_identity = private.stat()
+    native = fresh._reference_descriptors()
+    for field in ("checkouts", "delivery_dir"):
+        directory = tmp_path / field
+        directory.mkdir()
+        world = DispatchWorld(directory)
+        parent = directory / "declaration-parent"
+        candidate = parent / "declaration-leaf"
+        candidate.mkdir(parents=True)
+        registration = next(path for path in sorted((world.workspace.store / "events").glob("*.json"))
+                            if json.loads(path.read_bytes())["data"].get("id") == "engine")
+        event = json.loads(registration.read_bytes())
+        assert event["kind"] == "register"
+        argv = ["--lifecycle", str(world.ledger.path), "--store", str(world.workspace.store)]
+        outcomes = ["direct", "alias", "unreadable"]
+        if native:
+            outcomes.append("changed-ancestor")
+        for outcome in [*outcomes, "public"]:
+            declared = private / "private-child" if outcome == "direct" else candidate
+            event["data"][field] = [str(world.checkout), str(declared)] if field == "checkouts" else str(declared)
+            registration.write_text(json.dumps(event), encoding="utf-8")
+            before = snapshot_v1_unchanged(world)
+            seen = []
+            parent_fds = set()
+
+            def observe(path):
+                path_value = Path(path)
+                if path_value in (candidate, Path(candidate.name)):
+                    seen.append(outcome)
+                    if outcome == "alias":
+                        return private_identity
+                    if outcome == "unreadable":
+                        raise PermissionError(13, "fixture identity unavailable", str(candidate))
+
+            def stated(path, *args, **kwargs):
+                return observe(path) or os.stat(path, *args, **kwargs)
+
+            def lstated(path):
+                if Path(path) == declared:
+                    portable_lookups.append(path)
+                return observe(path) or os.lstat(path)
+
+            def opened(path, *args, **kwargs):
+                fd = os.open(path, *args, **kwargs)
+                if Path(path) == Path(parent.name):
+                    parent_fds.add(fd)
+                return fd
+
+            def fstated(fd):
+                if fd in parent_fds and outcome == "changed-ancestor":
+                    seen.append(outcome)
+                    return private_identity
+                return os.fstat(fd)
+
+            def closed(fd):
+                parent_fds.discard(fd)
+                return os.close(fd)
+
+            monkeypatch.setattr("hierarchy_fresh_brief.os", SimpleNamespace(**{
+                **vars(os), "stat": stated, "lstat": lstated, "open": opened, "fstat": fstated, "close": closed}))
+            for command in ("status", "dispatch"):
+                flags = ["--evidence-only"] if command == "dispatch" else []
+                portable_lookups = []
+                code = router.main([*argv, command, "--recipes", str(world.recipes_path), "--wait", "0.1", *flags])
+                output = capsys.readouterr()
+                assert code == 0 and not output.err, (field, outcome, command, output)
+                if portable:
+                    assert bool(portable_lookups) == (outcome != "direct"), (field, outcome, command)
+                row, = json.loads(output.out)["small_changes"]
+                if outcome == "public":
+                    assert row["state"] == ("writer_ready" if command == "status" else "writer_sent"), row
+                else:
+                    detail = ("cannot determine workspace declaration directory identity" if outcome == "unreadable"
+                              else PRIVATE_INPUT_ERROR)
+                    assert (row["state"], row.get("reason"), row.get("detail")) == (
+                        "held", "small_change_configuration", detail), (field, outcome, command, row)
+                    assert str(declared) not in output.out, output.out
+                assert not parent_fds
+                if outcome != "public" or command == "status":
+                    assert snapshot_v1_unchanged(world) == before
+                    assert not list(candidate.iterdir())
+            assert bool(seen) == (outcome != "direct"), (field, outcome, seen)
+        assert len(world.messages("dispatch")) == 1
+
+
+def test_dispatch_store_declaration_identity(tmp_path, monkeypatch, capsys):
+    _exercise_store_declaration_identity(tmp_path, monkeypatch, capsys)
+
+
+def test_dispatch_store_declaration_identity_without_descriptors(tmp_path, monkeypatch, capsys):
+    import hierarchy_fresh_brief as fresh
+    import hierarchy_router as router
+
+    native_reference_support = fresh._reference_descriptors
+
+    def portable_reference_support():
+        # Match PORTABLE_REFERENCE_PROBE for the in-process CLI.
+        frame = sys._getframe()
+        while frame is not None:
+            if frame.f_code.co_name == "writer_lock" and frame.f_code.co_filename == router.__file__:
+                return native_reference_support()
+            frame = frame.f_back
+        return False
+
+    monkeypatch.setattr("hierarchy_fresh_brief._reference_descriptors", portable_reference_support)
+    _exercise_store_declaration_identity(tmp_path, monkeypatch, capsys, portable=True)
 
 
 def test_r15_stored_mailbox_root_is_preflighted_before_constructor_metadata(tmp_path):

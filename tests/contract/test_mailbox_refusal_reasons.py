@@ -203,7 +203,6 @@ OTHER_REVIEWED_HANDLERS = {
         "DiagnosticStore.listing", "DiagnosticStore.probe", "DiagnosticStore.read", "DiagnosticStore.verify_admission",
         "briefs", "briefs", "checked_path", "index_report", "inspect_store", "lock_report", "messages", "messages",
     ),
-    REFUSALS: ("_refusal_values",),
     "aegis_core/team_native_bridge.py": (
         "ProcessBridge._execute", "ProcessBridge._existing_evidence", "_anchor", "_boundary", "_directory_check",
         "_evidence_child",

@@ -28,8 +28,9 @@ import tokenize
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-RECORD = Path(__file__).with_name("legacy_ratchet.json")
+SCANNER_DIR = Path(__file__).resolve().parent
+REPO = SCANNER_DIR.parents[1]
+RECORD = SCANNER_DIR / "legacy_ratchet.json"
 REQUIRED_WORDS = (
     "soma", "cell", "genome", "enzyme", "wall", "membrane", "vacuole", "organ", "organelle",
     "telomere", "chloroplast", "plasmodesmata", "immune", "phylogeny", "mitosis", "apoptosis",
@@ -255,6 +256,7 @@ def _ordinary_key(entry):
 
 def _mask_history(source, rel, history):
     lines = source.split("\n")
+    records = {}
     for entry in history:
         if entry["file"] != rel:
             continue
@@ -270,7 +272,9 @@ def _mask_history(source, rel, history):
             for index, line in enumerate(lines):
                 if not line.strip():
                     continue
-                record = json.loads(line)
+                if index not in records:
+                    records[index] = json.loads(line)
+                record = records[index]
                 key = record.get("id") if isinstance(record, dict) else None
                 if remaining[key]:
                     remaining[key] -= 1
@@ -285,7 +289,7 @@ def _mask_history(source, rel, history):
             start = lines.index(entry["start"])
             end = lines.index(entry["end"], start + 1)
             lines[start:end] = [""] * (end - start)
-    return "\n".join(lines)
+    return lines, records
 
 
 def _regular_bytes(path, before):
@@ -305,7 +309,7 @@ def _regular_bytes(path, before):
         os.close(fd)
 
 
-def _tracked_text(path, root, tracked=True, expected_type=None):
+def _tracked_text(path, root, tracked=True, expected_type=None, *, encoding=None):
     """One read boundary for both counters, including every post-listing touch."""
     import codecs
 
@@ -330,11 +334,12 @@ def _tracked_text(path, root, tracked=True, expected_type=None):
         raise ValueError("mutation scratch present in repository")
     if link:
         return raw, True
-    encoding = "utf-8-sig"
-    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-        encoding = "utf-32"
-    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        encoding = "utf-16"
+    if encoding is None:
+        encoding = "utf-8-sig"
+        if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+            encoding = "utf-32"
+        elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
     try:
         source = raw.decode(encoding)
     except UnicodeDecodeError:
@@ -346,21 +351,37 @@ def _tracked_text(path, root, tracked=True, expected_type=None):
 
 def file_counts(path, root, words, ordinary=(), history=(), patterns=None, *, content=None):
     rel = path.relative_to(root).as_posix()
-    patterns = DEFAULT_ENGLISH_PATTERNS if patterns is None else patterns
     content = _tracked_text(path, root) if content is None else content
     if content is None:
         return dict.fromkeys(words, 0)
+    return _content_counts(rel, path.suffix, content, words, ordinary, history, patterns)
+
+
+def _content_counts(rel, suffix, content, words, ordinary, history, patterns, *, tree=None, policy=None):
+    patterns = DEFAULT_ENGLISH_PATTERNS if patterns is None else patterns
     source, link = content
     if link:
         return _filtered_counts([rel, source], words, patterns)
     if rel == "tests/contract/test_legacy_ratchet.py":
-        source = _without_word_list(source)
-    source = _mask_history(source, rel, history)
-    lines = source.split("\n")
-    texts = _python_texts(source) if path.suffix == ".py" else lines
+        tree = ast.parse(source) if tree is None else tree
+        source = _without_word_list(source, tree)
+    lines, records = _mask_history(source, rel, history)
+    texts = lines
+    if suffix == ".py":
+        if tree is None or any(entry["file"] == rel for entry in history):
+            masked = "\n".join(lines)
+            if tree is not None and masked != source:
+                raise ValueError("historical text masks cannot apply to parsed Python source")
+            source = masked
+        texts = _python_texts(source, tree)
     counts = _filtered_counts(texts, words, patterns)
-    if path.suffix in (".json", ".jsonl"):
-        values = [json.loads(source)] if path.suffix == ".json" else [json.loads(line) for line in lines if line.strip()]
+    if suffix in (".json", ".jsonl"):
+        if suffix == ".json":
+            masked = "\n".join(lines)
+            values = [policy if policy is not None and masked == source else json.loads(masked)]
+        else:
+            values = [records[index] if index in records else json.loads(line)
+                      for index, line in enumerate(lines) if line.strip()]
         decoded = _filtered_counts([text for value in values for text in _json_texts(value)], words, patterns)
         counts = {word: max(counts[word], decoded[word]) for word in words}
     names = _filtered_counts([rel], words, patterns)
@@ -377,8 +398,13 @@ def file_counts(path, root, words, ordinary=(), history=(), patterns=None, *, co
     return counts
 
 
+def _policy_text():
+    return _tracked_text(RECORD, REPO, expected_type=stat.S_IFREG, encoding="utf-8")
+
+
 def _data():
-    return json.loads(RECORD.read_text(encoding="utf-8"))
+    source, _ = _policy_text()
+    return json.loads(source)
 
 
 def check_exclusion_keys(data):
@@ -463,18 +489,21 @@ def repository_files(root):
     return dict(sorted(listed.items()))
 
 
-def _without_word_list(text):
+def _without_word_list(text, tree):
     lines = text.splitlines(keepends=True)
-    node = next(n for n in ast.parse(text).body if isinstance(n, ast.Assign)
+    node = next(n for n in tree.body if isinstance(n, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "REQUIRED_WORDS" for t in n.targets))
+    tree.body.remove(node)
     lines[node.lineno - 1:node.end_lineno] = ["\n"] * (node.end_lineno - node.lineno + 1)
     return "".join(lines)
 
 
-def _python_texts(source):
-    # Invalid bytes remain visible to the text counter without preventing AST
-    # parsing when they appear in a comment or string.
-    source = source.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+def _python_texts(source, tree):
+    if tree is None:
+        # Preserve the standalone counter's handling of supplied surrogate bytes.
+        source = source.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        tree = ast.parse(source)
+
     class FoldText(ast.NodeTransformer):
         def visit_BinOp(self, node):
             node = self.generic_visit(node)
@@ -484,7 +513,7 @@ def _python_texts(source):
                 return ast.copy_location(ast.Constant(value=node.left.value + node.right.value), node)
             return node
 
-    tree = FoldText().visit(ast.parse(source))
+    tree = FoldText().visit(tree)
     texts = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
@@ -522,46 +551,119 @@ def _json_texts(value):
     return []
 
 
+def _count_python_rows(tree, total):
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            total[ZERO_ROWS[0]] += sum(name.startswith(REQUIRED_WORDS[0] + "_") for name in names)
+        if isinstance(node, ast.ClassDef):
+            total[ZERO_ROWS[1]] += node.name.startswith(REQUIRED_WORDS[0].capitalize())
+        elif isinstance(node, ast.Assign):
+            total[ZERO_ROWS[1]] += sum(isinstance(t, ast.Name) and t.id.startswith(REQUIRED_WORDS[0].capitalize())
+                                     for t in node.targets)
+
+
+def _defer_count_failure(failures, phase, error):
+    if phase not in failures:
+        # Keep the refusal without retaining the counting frames or their source.
+        if isinstance(error, json.JSONDecodeError):
+            # The message and coordinates are already recorded on the exception.
+            error.doc = ""
+        error.__context__ = None
+        failures[phase] = error.with_traceback(None)
+
+
+def _listed_counts(rel, suffix, content, data, history, total, failures, *, policy=None):
+    if content is None or "vocabulary" in failures:
+        return None
+    source, link = content
+    exempt = rel in data.get("exempt_files", {}) or any(
+        fnmatch.fnmatchcase(rel, pattern) for pattern in data.get("exempt_patterns", {})
+    )
+    tree = None
+    if suffix == ".py" and not link:
+        try:
+            tree = ast.parse(source)
+        except Exception as error:
+            _defer_count_failure(failures, "structural" if exempt else "vocabulary", error)
+            return None
+    if tree is not None and "structural" not in failures:
+        try:
+            _count_python_rows(tree, total)
+        except Exception as error:
+            _defer_count_failure(failures, "structural", error)
+    if exempt:
+        return None
+    try:
+        return _content_counts(rel, suffix, content, REQUIRED_WORDS, data.get("ordinary_english", ()),
+                               history, data.get("ordinary_patterns"), tree=tree, policy=policy)
+    except Exception as error:
+        _defer_count_failure(failures, "vocabulary", error)
+        return None
+
+
 def tree_counts(data=None, root=None):
-    data = _data() if data is None else data
     root = REPO if root is None else root
-    total = dict.fromkeys(REQUIRED_WORDS, 0)
+    if data is None:
+        return _scan_policy(root)[1]
+    return _tree_counts(data, root)
+
+
+def _scan_policy(root, *, check=False):
+    policy_path = root / RECORD.relative_to(REPO) if root.resolve() == REPO.resolve() else RECORD
+    try:
+        observed = {policy_path: _policy_text()}
+    except ValueError as error:
+        error.__context__ = None
+        policy_error = error.with_traceback(None)
+    else:
+        data = json.loads(observed[policy_path][0])
+        if check:
+            check_exclusion_keys(data)
+        return data, _tree_counts(data, root, observed=observed)
+
+    # Validate the listed prefix before raising the held policy read error.
+    for path, membership in repository_files(root).items():
+        if path == policy_path:
+            break
+        _tracked_text(path, root, *membership)
+    raise policy_error
+
+
+def _tree_counts(data, root, *, observed=None):
+    total = dict.fromkeys((*REQUIRED_WORDS, *ZERO_ROWS), 0)
     deferred = {rel: dict.fromkeys(REQUIRED_WORDS, 0) for rel in data.get("deferred", {})}
     files = {}
-    all_paths = repository_files(root)
-    contents = {}
-    for path, (tracked, expected_type) in all_paths.items():
-        content = _tracked_text(path, root, tracked, expected_type)
-        if content is not None:
-            contents[path] = content
-    for path, content in contents.items():
+    history = [*data.get("historical_sections", ()), *data.get("documented_removals", ())]
+    observed = {} if observed is None else observed
+    failures = {}
+    for path, membership in repository_files(root).items():
+        content = observed.pop(path, None)
+        is_policy = content is not None
+        if is_policy:
+            if membership[1] not in (None, stat.S_IFREG):
+                raise ValueError("cannot read listed text file")
+        else:
+            content = _tracked_text(path, root, *membership)
         rel = path.relative_to(root).as_posix()
-        if rel in data.get("exempt_files", {}) or any(fnmatch.fnmatchcase(rel, p) for p in data.get("exempt_patterns", {})):
+        counts = _listed_counts(rel, path.suffix, content, data, history, total, failures,
+                                policy=data if is_policy else None)
+        del content
+        if counts is None:
             continue
-        counts = file_counts(path, root, REQUIRED_WORDS, data.get("ordinary_english", ()),
-                             [*data.get("historical_sections", ()), *data.get("documented_removals", ())],
-                             data.get("ordinary_patterns", DEFAULT_ENGLISH_PATTERNS), content=content)
         if rel in data.get("deferred", {}):
             deferred[rel] = counts
         else:
             files[rel] = counts
             for word, count in counts.items():
                 total[word] += count
-    total.update(dict.fromkeys(ZERO_ROWS, 0))
+    # The original passes refused all listed read errors before vocabulary errors,
+    # then checked structural rows. Each delayed refusal is the first in its pass.
+    for phase in ("vocabulary", "structural"):
+        if phase in failures:
+            raise failures[phase]
     total[SNAPSHOT_ROW] = sum(sum(counts.values()) for rel, counts in files.items()
                               if rel in ("tests/contract/cli_tree.json", "tests/contract/mcp_tools.json"))
-    for path, (source, link) in contents.items():
-        if path.suffix != ".py" or link:
-            continue
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
-                total[ZERO_ROWS[0]] += sum(name.startswith(REQUIRED_WORDS[0] + "_") for name in names)
-            if isinstance(node, ast.ClassDef):
-                total[ZERO_ROWS[1]] += node.name.startswith(REQUIRED_WORDS[0].capitalize())
-            elif isinstance(node, ast.Assign):
-                total[ZERO_ROWS[1]] += sum(isinstance(t, ast.Name) and t.id.startswith(REQUIRED_WORDS[0].capitalize())
-                                         for t in node.targets)
     total[ZERO_ROWS[2]] = sum(total[word] for word in (REQUIRED_WORDS[6], REQUIRED_WORDS[10], REQUIRED_WORDS[11]))
     return total, deferred, files
 
@@ -922,6 +1024,350 @@ def test_python_count_and_ast_share_one_read(tmp_path, monkeypatch):
     assert counts[ZERO_ROWS[0]] == 1
 
 
+def test_tree_counts_reads_and_parses_each_source_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    word = REQUIRED_WORDS[0]
+    own_path = "tests/contract/test_legacy_ratchet.py"
+    queue_path = "governance/debrief_queue.jsonl"
+    exempt_path = "exempt.py"
+    historical = json.dumps(dict(id="old", text=word))
+    current = json.dumps(dict(id="new", text=word))
+    sources = {
+        own_path: f"REQUIRED_WORDS = ({word!r},)\nimport {word}_one\n",
+        exempt_path: f"class {word.capitalize()}Example: pass\n",
+        "sample.py": f"import {word}_two\n",
+        queue_path: f"{historical}\n{current}\n",
+    }
+    for rel, source in sources.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    subprocess.run(["git", "add", own_path, exempt_path], cwd=tmp_path, check=True)
+    replacement = tmp_path / ".git" / "replacement.py"
+    replacement.write_text("pass\n", encoding="utf-8")
+
+    reads, python_parses, json_parses = Counter(), [], []
+    original_read, original_parse, original_loads = _tracked_text, ast.parse, json.loads
+
+    def read_then_replace(path, *args, **kwargs):
+        content = original_read(path, *args, **kwargs)
+        reads[path.relative_to(tmp_path).as_posix()] += 1
+        if path == tmp_path / "sample.py" and replacement.exists():
+            replacement.replace(path)
+        return content
+
+    def parse(source, *args, **kwargs):
+        python_parses.append(source)
+        return original_parse(source, *args, **kwargs)
+
+    def loads(source):
+        json_parses.append(source)
+        return original_loads(source)
+
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet._tracked_text", read_then_replace)
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.ast", SimpleNamespace(**{**vars(ast), "parse": parse}))
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.json", SimpleNamespace(**{**vars(json), "loads": loads}))
+    data = {"exempt_files": {exempt_path: {}}, "historical_sections": [dict(file=queue_path, record_ids=["old"])]}
+    counts, _, files = tree_counts(data, tmp_path)
+
+    assert set(files) == {own_path, "sample.py", queue_path}
+    assert all(files[rel][word] == 1 for rel in files)
+    assert counts[word] == 3
+    assert counts[ZERO_ROWS[0]] == 2
+    assert counts[ZERO_ROWS[1]] == 1
+    assert reads == Counter(dict.fromkeys(sources, 1))
+    assert Counter(python_parses) == Counter(sources[rel] for rel in sources if rel.endswith(".py"))
+    assert json_parses == [historical, current]
+
+    retried, _, _ = tree_counts(data, tmp_path)
+    assert retried[word] == 2
+    assert retried[ZERO_ROWS[0]] == 1
+
+
+@pytest.mark.parametrize("name,source,error,match", [
+    ("sample.py", "def broken(:\n", SyntaxError, "^invalid syntax"),
+    ("sample.json", "{\n", json.JSONDecodeError, "^Expecting property name enclosed in double quotes"),
+    ("sample.jsonl", "{\n", json.JSONDecodeError, "^Expecting property name enclosed in double quotes"),
+])
+def test_tree_counts_malformed_source_is_refused_then_retried(tmp_path, name, source, error, match):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    subprocess.run(["git", "add", name], cwd=tmp_path, check=True)
+    with pytest.raises(error, match=match):
+        tree_counts({}, tmp_path)
+    path.write_text("{}\n", encoding="utf-8")
+    assert not any(tree_counts({}, tmp_path)[0].values())
+
+
+@pytest.mark.parametrize("route", ["document", "row", "historical-row"])
+def test_deferred_json_releases_input(tmp_path, monkeypatch, route):
+    from types import SimpleNamespace
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if route == "document":
+        path = tmp_path / "a.json"
+        invalid = '{\n  "label": 1,\n  ]\n}\n'
+        source = invalid
+    else:
+        path = tmp_path / "a.jsonl"
+        invalid = '{"label": ]}'
+        source = '{"id": "old"}\n' + invalid + "\n"
+    data = {}
+    if route == "historical-row":
+        data["historical_sections"] = [dict(file=path.name, record_ids=["old"])]
+    later = tmp_path / "z.txt"
+    path.write_text(source, encoding="utf-8")
+    later.write_text("sample\n", encoding="utf-8")
+    subprocess.run(["git", "add", path.name, later.name], cwd=tmp_path, check=True)
+
+    with pytest.raises(json.JSONDecodeError) as reference:
+        json.loads(invalid)
+    original_loads, original_read = json.loads, _tracked_text
+    captured = []
+    released = []
+
+    def observe_loads(value):
+        try:
+            return original_loads(value)
+        except json.JSONDecodeError as error:
+            captured.append(error)
+            raise
+
+    def observe_read(candidate, *args, **kwargs):
+        if candidate == later and captured:
+            error = captured[-1]
+            released.append((error.doc == "", error.__traceback__ is None, error.__context__ is None))
+        return original_read(candidate, *args, **kwargs)
+
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.json",
+                        SimpleNamespace(**{**vars(json), "loads": observe_loads}))
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet._tracked_text", observe_read)
+    with pytest.raises(json.JSONDecodeError) as caught:
+        tree_counts(data, tmp_path)
+    actual, expected = caught.value, reference.value
+    assert captured == [actual]
+    assert type(actual) is type(expected)
+    assert (str(actual), actual.msg, actual.pos, actual.lineno, actual.colno) == (
+        str(expected), expected.msg, expected.pos, expected.lineno, expected.colno,
+    )
+    assert released == [(True, True, True)]
+
+    path.write_text("{}\n", encoding="utf-8")
+    captured.clear()
+    assert not any(tree_counts(data, tmp_path)[0].values())
+    assert not captured
+
+
+def test_tree_counts_preserves_refusal_precedence(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    regular = {
+        "a.py": "def first(:\n",
+        "b.py": "def exempt_first(:\n",
+        "c.py": "def exempt_second(:\n",
+        "d.json": "{\n",
+        "e.json": "[\n",
+        "y.txt": "\x00",
+        "z.txt": "present\n",
+    }
+    for name, source in regular.items():
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    subprocess.run(["git", "add", *regular], cwd=tmp_path, check=True)
+    policy = {"exempt_files": {"b.py": {}, "c.py": {}}}
+    original_list = repository_files
+
+    def list_then_remove(root):
+        paths = original_list(root)
+        (tmp_path / "z.txt").unlink()
+        return paths
+
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.repository_files", list_then_remove)
+    try:
+        with pytest.raises(ValueError, match=r"^cannot decode tracked text file: y\.txt$"):
+            tree_counts(policy, tmp_path)
+        (tmp_path / "y.txt").write_text("repaired\n", encoding="utf-8")
+        (tmp_path / "z.txt").write_text("restored\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="^cannot read listed text file$"):
+            tree_counts(policy, tmp_path)
+    finally:
+        monkeypatch.setattr("tests.contract.test_legacy_ratchet.repository_files", original_list)
+    (tmp_path / "z.txt").write_text("restored\n", encoding="utf-8")
+    with pytest.raises(SyntaxError, match="^invalid syntax") as first:
+        tree_counts(policy, tmp_path)
+    assert first.value.text.rstrip("\r\n") == regular["a.py"].rstrip("\r\n")
+    (tmp_path / "a.py").write_text("pass\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError, match="^Expecting property name enclosed in double quotes"):
+        tree_counts(policy, tmp_path)
+    (tmp_path / "d.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError, match="^Expecting value"):
+        tree_counts(policy, tmp_path)
+    (tmp_path / "e.json").write_text("[]\n", encoding="utf-8")
+    for name in ("b.py", "c.py"):
+        with pytest.raises(SyntaxError, match="^invalid syntax") as exempt:
+            tree_counts(policy, tmp_path)
+        assert exempt.value.text.rstrip("\r\n") == regular[name].rstrip("\r\n")
+        (tmp_path / name).write_text("pass\n", encoding="utf-8")
+    assert not any(tree_counts(policy, tmp_path)[0].values())
+
+
+def test_scan_entrypoints_reuse_validated_policy_observation(tmp_path, monkeypatch):
+    policy = _data()
+    policy["deferred"] = {}
+    policy["exempt_files"] = {RECORD.relative_to(REPO).as_posix(): "Reviewed count record."}
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    record_path = tmp_path / RECORD.relative_to(REPO)
+    record_path.parent.mkdir(parents=True)
+    reads = []
+
+    class ObservedRecord(type(tmp_path)):
+        def read_text(self, *args, **kwargs):
+            reads.append("direct")
+            return super().read_text(*args, **kwargs)
+
+    record = ObservedRecord(record_path)
+    original_read = _regular_bytes
+    replacement = tmp_path / ".git" / "replacement.json"
+
+    def read_then_replace(path, before):
+        raw = original_read(path, before)
+        if path == record:
+            reads.append("validated")
+            if replacement.exists():
+                replacement.replace(record)
+        return raw
+
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.REPO", tmp_path)
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.RECORD", record)
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet._regular_bytes", read_then_replace)
+    for entrypoint in (
+        lambda: tree_counts(),
+        lambda: current_counts(REQUIRED_WORDS),
+        test_all_counts_match_their_nonincreasing_records,
+        write_record,
+    ):
+        record.write_text(json.dumps(policy), encoding="utf-8")
+        subprocess.run(["git", "add", str(record)], cwd=tmp_path, check=True)
+        replacement.write_text("{\n", encoding="utf-8")
+        reads.clear()
+        entrypoint()
+        assert reads == ["validated"]
+        if entrypoint is write_record:
+            assert json.loads(record_path.read_text(encoding="utf-8")) == policy
+            record.write_text("{\n", encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError, match="^Expecting property name enclosed in double quotes"):
+            entrypoint()
+        assert reads == ["validated", "validated"]
+        assert record_path.read_text(encoding="utf-8") == "{\n"
+
+
+@pytest.mark.parametrize("entrypoint", ["tree_counts", "current_counts", "write_record"])
+@pytest.mark.parametrize("record_state", ["symlink", "missing"])
+def test_policy_read_refusal_follows_listing_order(tmp_path, monkeypatch, entrypoint, record_state):
+    from tests.conftest import symlink_or_skip
+
+    record = tmp_path / RECORD.relative_to(REPO)
+    earlier = tmp_path / "docs" / "notes.md"
+    later = tmp_path / "z.txt"
+    policy = _data()
+    policy["deferred"] = {}
+    policy["exempt_files"] = {record.relative_to(tmp_path).as_posix(): "Reviewed count record."}
+    encoded_policy = json.dumps(policy)
+
+    record.parent.mkdir(parents=True)
+    earlier.parent.mkdir()
+    record.write_text(encoded_policy, encoding="utf-8")
+    earlier.write_bytes(b"\xff")
+    later.write_bytes(b"\xff")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "add", "docs", "tests", "z.txt"], cwd=tmp_path, check=True)
+    record.unlink()
+    if record_state == "symlink":
+        target = tmp_path / ".git" / "record.json"
+        target.write_text(encoded_policy, encoding="utf-8")
+        symlink_or_skip(target, record)
+
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.REPO", tmp_path)
+    monkeypatch.setattr("tests.contract.test_legacy_ratchet.RECORD", record)
+    scan = {
+        "tree_counts": tree_counts,
+        "current_counts": lambda: current_counts(REQUIRED_WORDS),
+        "write_record": write_record,
+    }[entrypoint]
+
+    with pytest.raises(ValueError, match=r"^cannot decode tracked text file: docs/notes\.md$") as refused:
+        scan()
+    assert type(refused.value) is ValueError
+
+    earlier.write_text("repaired\n", encoding="utf-8")
+    if record_state == "missing":
+        with pytest.raises(ValueError, match=r"^cannot decode tracked text file: z\.txt$"):
+            scan()
+        later.write_text("repaired\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="^cannot read listed text file$") as refused:
+        scan()
+    assert type(refused.value) is ValueError
+
+    if record_state == "symlink":
+        assert record.is_symlink()
+        assert target.read_text(encoding="utf-8") == encoded_policy
+        record.unlink()
+        later.write_text("repaired\n", encoding="utf-8")
+    else:
+        assert not record.exists()
+    record.write_text(encoded_policy, encoding="utf-8")
+    scan()
+    assert json.loads(record.read_text(encoding="utf-8")) == policy
+
+
+@pytest.mark.parametrize("launch", ["direct", "relative", "symlink"])
+def test_policy_anchor_across_launch_paths(tmp_path, launch):
+    from tests.conftest import symlink_or_skip
+
+    root = tmp_path / "checkout"
+    source = Path(__file__).resolve()
+    scanner = root / "tests" / "contract" / source.name
+    scanner.parent.mkdir(parents=True)
+    scanner.write_bytes(source.read_bytes())
+    record = scanner.with_name(RECORD.name)
+    policy = _data()
+    policy["deferred"] = {}
+    policy["exempt_files"] = {record.relative_to(root).as_posix(): "Reviewed count record."}
+    record.write_text(json.dumps(policy), encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "add", "tests"], cwd=root, check=True)
+
+    entry = scanner.relative_to(root).as_posix()
+    if launch == "direct":
+        command = [sys.executable, entry, "--write"]
+    elif launch == "relative":
+        run_as_main = 'import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+        command = [sys.executable, "-c", run_as_main, entry, "--write"]
+    else:
+        external = tmp_path / "launch.py"
+        symlink_or_skip(scanner, external)
+        decoy = external.with_name(record.name)
+        decoy.write_text("untouched\n", encoding="utf-8")
+        command = [sys.executable, str(external), "--write"]
+
+    done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=20)
+    assert done.returncode == 0, done.stdout + done.stderr
+    expected = json.dumps(policy, indent=2, ensure_ascii=False) + "\n"
+    assert record.read_text(encoding="utf-8") == expected
+
+    if launch == "symlink":
+        assert decoy.read_text(encoding="utf-8") == "untouched\n"
+        decoy.write_text(expected, encoding="utf-8")
+        record.unlink()
+        symlink_or_skip(decoy, record)
+        refused = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=20)
+        assert refused.returncode == 1
+        assert refused.stderr == "cannot read listed text file\n"
+        assert record.is_symlink()
+        assert decoy.read_text(encoding="utf-8") == expected
+
+
 def test_present_mutation_scratch_is_refused(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     path = tmp_path / "aegis-mutants-example" / "_aegis_mutant_swap.py"
@@ -1028,8 +1474,7 @@ def test_symlink_read_failure_is_classified_then_retried(tmp_path, monkeypatch, 
 
 
 def test_all_counts_match_their_nonincreasing_records():
-    data = _data()
-    counts, deferred, files = tree_counts(data)
+    data, (counts, deferred, files) = _scan_policy(REPO)
     offenders = {rel: {k: v for k, v in count.items() if v} for rel, count in files.items() if any(count.values())}
     assert counts == data["counts"], offenders
     assert deferred == {rel: entry["counts"] for rel, entry in data["deferred"].items()}
@@ -1244,9 +1689,7 @@ def test_retired_ledger_keys_are_unusable():
 
 
 def write_record():
-    data = _data()
-    check_exclusion_keys(data)
-    counts, deferred, _ = tree_counts(data)
+    data, (counts, deferred, _) = _scan_policy(REPO, check=True)
     data["counts"] = lowered(data["counts"], counts)
     for rel, entry in data["deferred"].items():
         entry["counts"] = lowered(entry["counts"], deferred.get(rel, {}))

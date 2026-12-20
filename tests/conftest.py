@@ -3501,12 +3501,17 @@ class _PatchGuard:
 
     def pytest_terminal_summary(self, terminalreporter):
         permissive = len({row[:3] for row in self.calls if row[3] in {"setattr", "mock"} and row[6]})
-        terminalreporter.write_line("runtime patch guard observed %s shared site(s), %s permissive attribute site(s)" %
-                                   (len(self.sites), permissive))
+        verbose = self.config.getoption("verbose") > 0
+        summary = ("runtime patch guard observed %s shared site(s), %s permissive attribute site(s)" %
+                   (len(self.sites), permissive))
+        if not verbose:
+            summary += ", %s attribution(s) (use -v to show all)" % len(self.owned_calls)
+        terminalreporter.write_line(summary)
         terminalreporter.write_line("runtime patch guard metrics: " + repr(dict(sorted(self.metrics.items()))))
-        for row in sorted(self.owned_calls):
-            terminalreporter.write_line("runtime patch guard attribution: " + ":".join(
-                _patch_display(value) for value in row))
+        if verbose:
+            for row in sorted(self.owned_calls):
+                terminalreporter.write_line("runtime patch guard attribution: " + ":".join(
+                    _patch_display(value) for value in row))
         if self.violations:
             terminalreporter.section("runtime patch guard", red=True)
             for row in sorted(self.violations):

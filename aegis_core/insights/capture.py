@@ -7,9 +7,10 @@ import os
 from pathlib import Path, PurePath
 import re
 import secrets
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Set, Tuple
 
 from aegis_core import gitsafe, rule_inventory, storage
+from aegis_core.errors import PathTraversalError
 from aegis_core.insights.keys import (
     INSIGHT_SCHEMA_VERSION,
     SUPPORTED_INSIGHT_HOSTS,
@@ -28,10 +29,12 @@ from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
     "CaptureLimitReached",
+    "CaptureRefusal",
     "INSIGHT_HOOK_MARKER",
     "JOIN_WINDOW_S",
     "MAX_CAPTURES_PER_SESSION",
     "add_insight",
+    "capture_refusal_message",
     "capture_suggestion",
     "dirty_paths",
     "effective_capture",
@@ -58,6 +61,14 @@ JOIN_WINDOW_S = 1800
 MAX_CAPTURES_PER_SESSION = 50
 MAX_CAPTURE_PATHS = 20
 MAX_CAPTURE_PATH_CHARS = 512
+_FieldClass = Literal["record", "text", "path", "identity", "unknown"]
+_FIELD_ADVICE = {
+    "record": ("the insight record", "Provide a valid insight record."),
+    "text": ("insight text", "Provide valid insight text."),
+    "path": ("insight paths", "Provide a list of workspace file paths."),
+    "identity": ("insight identity fields", "Provide a valid insight identity."),
+    "unknown": ("insight fields", "Use only supported insight fields."),
+}
 _IDENTITY_ENUMS = {
     "event": ("insight", "heartbeat", "inventory", "decision"),
     "level": ("H", "cli", "W2", "suggestion"), "psrc": ("explicit", "dirty"),
@@ -71,6 +82,45 @@ _IDENTITY_PATTERNS = {
     # Same bounded rule-id form as adjudication, without adding its import path.
     "rule_id": r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",
 }
+
+
+class CaptureRefusal(RedactionRefusal):
+    """A policy refusal carrying only a field class and the applicable item bound."""
+
+    def __init__(self, code: Literal["invalid", "too_large"], field: _FieldClass, bound: Optional[int] = None):
+        super().__init__(code)
+        self.field = field
+        self.bound = bound
+
+
+class CaptureLimitReached(ValueError):
+    """A bound of capture_suggestion: the session's capture cap, or ``paths`` over its size."""
+
+
+class _CapturePathLimit(CaptureRefusal, CaptureLimitReached):
+    """The capture-specific path count or individual path length limit."""
+
+
+class _InvalidInsightPath(PathTraversalError):
+    """A supplied path failed insight confinement or its shape checks."""
+
+
+def capture_refusal_message(exc: BaseException) -> Optional[str]:
+    """Render a closed refusal for CLI and MCP, with the code first and a fixed repair sentence.
+
+    Keep transport framing with the caller. The field labels and bounds come from
+    validation, and no submitted name or value is part of the wording contract.
+    """
+    if isinstance(exc, _InvalidInsightPath):
+        return "ERR_PATH_TRAVERSAL. Provide valid workspace file paths."
+    if isinstance(exc, _CapturePathLimit):
+        return f"too_large. Provide at most {MAX_CAPTURE_PATHS} paths of at most {MAX_CAPTURE_PATH_CHARS} characters."
+    if isinstance(exc, CaptureRefusal):
+        label, advice = _FIELD_ADVICE[exc.field]
+        if exc.code == "too_large" and exc.field != "unknown":
+            advice = f"Keep {label} within the item limit of {exc.bound}."
+        return f"{exc.code}. {advice}"
+    return None
 
 
 def _insight_identity(name, value):
@@ -101,12 +151,12 @@ def _insight_identity(name, value):
 
 def _insight_text(value):
     if type(value) is not str:
-        raise RedactionRefusal("invalid")
+        raise CaptureRefusal("invalid", "text")
     shown = redact_insight_text(value)
     try:
         shown.encode("utf-8")
     except UnicodeError:
-        raise RedactionRefusal("invalid") from None
+        raise CaptureRefusal("invalid", "text") from None
     return shown
 
 
@@ -116,23 +166,25 @@ def clean_insight_row(row, *, workspace):
     The workspace is the writer's trusted root. Paths use its existing
     confinement flow; all string parsing/encoding follows bounded preflights.
     """
-    if type(row) is not dict or len(row) > len(INSIGHT_FIELD_POLICIES):
-        raise RedactionRefusal("invalid")
+    if type(row) is not dict:
+        raise CaptureRefusal("invalid", "record")
+    if len(row) > len(INSIGHT_FIELD_POLICIES):
+        raise CaptureRefusal("invalid", "record", len(INSIGHT_FIELD_POLICIES))
     cleaned = {}
     for name, value in row.items():
+        policy = INSIGHT_FIELD_POLICIES.get(name, "unknown") if type(name) is str else "unknown"
         if type(value) in (list, tuple, dict) and len(value) > MAX_INSIGHT_ITEMS:
-            raise RedactionRefusal("too_large")
-        policy = INSIGHT_FIELD_POLICIES.get(name)
+            raise CaptureRefusal("too_large", policy, MAX_INSIGHT_ITEMS)
         if policy == "text":
             cleaned[name] = _insight_text(value)
         elif policy == "path":
             if type(value) not in (tuple, list):
-                raise RedactionRefusal("invalid")
+                raise CaptureRefusal("invalid", "path")
             cleaned[name] = _confine_paths(workspace, value)
         elif policy == "identity" and _insight_identity(name, value):
             cleaned[name] = dict(value) if name == "revs" else list(value) if name == "insight_ids" else value
         else:
-            raise RedactionRefusal("invalid")
+            raise CaptureRefusal("invalid", policy)
     return cleaned
 
 
@@ -175,7 +227,7 @@ def _served_rule_revs(workspace: Any) -> Dict[str, str]:
     except Exception:
         return {}
     if len(served) > MAX_INSIGHT_ITEMS:
-        raise RedactionRefusal("too_large")
+        raise CaptureRefusal("too_large", "identity", MAX_INSIGHT_ITEMS)
     return {r.id: r.digest[:16] for r in served}
 
 
@@ -193,7 +245,7 @@ def _known_inventory_revs(path: Path, inv: str) -> Optional[Dict[str, str]]:
     for row in read_jsonl(path, contains=b'"event":"inventory"').rows:
         if row.get("event") == "inventory" and row.get("inv") == inv and isinstance(row.get("revs"), dict):
             if len(row["revs"]) > MAX_INSIGHT_ITEMS:
-                raise RedactionRefusal("too_large")
+                raise CaptureRefusal("too_large", "identity", MAX_INSIGHT_ITEMS)
             return dict(row["revs"])
     return None
 
@@ -221,20 +273,19 @@ def _confine_paths(root: Any, paths: Sequence[str]) -> List[str]:
     if not paths:
         return []
     from aegis_core.workspace.confinement import confine_path_internal
-    from aegis_core.errors import PathTraversalError
 
     if len(paths) > MAX_INSIGHT_ITEMS:
-        raise RedactionRefusal("too_large")
+        raise CaptureRefusal("too_large", "path", MAX_INSIGHT_ITEMS)
     if any(type(path) is not str or len(path) > MAX_CAPTURE_PATH_CHARS or any(
             ord(char) < 32 or 127 <= ord(char) <= 159 for char in path) for path in paths):
-        raise PathTraversalError("invalid insight path")
+        raise _InvalidInsightPath("invalid insight path")
     try:
         for path in paths:
             path.encode("utf-8")
         base = Path(os.fspath(root))
         return sorted({PurePath(confine_path_internal(base, p)[1]).as_posix() for p in paths if p.strip()})
     except (UnicodeError, PathTraversalError):
-        raise PathTraversalError("invalid insight path") from None
+        raise _InvalidInsightPath("invalid insight path") from None
 
 
 def _resolve_paths(workspace: Any, paths: Optional[Sequence[str]]) -> Tuple[List[str], str]:
@@ -243,17 +294,16 @@ def _resolve_paths(workspace: Any, paths: Optional[Sequence[str]]) -> Tuple[List
     return _confine_paths(workspace, dirty_paths(workspace)), "dirty"
 
 
-class CaptureLimitReached(ValueError):
-    """A bound of capture_suggestion: the session's capture cap, or ``paths`` over its size."""
-
-
 def _capture_paths(workspace: Any, paths: Optional[Sequence[str]]) -> Tuple[List[str], str, int]:
     """(paths, psrc, dropped). Paths the caller chose that exceed the bounds fail the call; the
     derived dirty-path default is cut to its first MAX_CAPTURE_PATHS and the rest counted."""
     if paths is not None and len(paths) > 0:
-        if len(paths) > MAX_CAPTURE_PATHS or any(len(str(p)) > MAX_CAPTURE_PATH_CHARS for p in paths):
-            raise CaptureLimitReached(
-                f"'paths' takes at most {MAX_CAPTURE_PATHS} paths of at most {MAX_CAPTURE_PATH_CHARS} characters")
+        if len(paths) > MAX_CAPTURE_PATHS:
+            raise _CapturePathLimit("too_large", "path", MAX_CAPTURE_PATHS)
+        if any(type(path) is not str for path in paths):
+            raise CaptureRefusal("invalid", "path")
+        if any(len(path) > MAX_CAPTURE_PATH_CHARS for path in paths):
+            raise _CapturePathLimit("too_large", "path", MAX_CAPTURE_PATH_CHARS)
         return _confine_paths(workspace, paths), "explicit", 0
     found = dirty_paths(workspace)
     return found[:MAX_CAPTURE_PATHS], "dirty", max(0, len(found) - MAX_CAPTURE_PATHS)
@@ -345,7 +395,7 @@ def add_insight(
     # No session identity: it comes from the host (record_hook_prompt, capture_suggestion),
     # never from a typed argument, so CLI rows cannot forge distinct recurrence episodes.
     if not isinstance(text, str) or not text.strip():
-        raise ValueError("insight text must be a non-empty string")
+        raise CaptureRefusal("invalid", "text")
     norm_paths, psrc = _resolve_paths(workspace, paths)
     # The human signs the hash of what they typed; only the redacted text is stored.
     approved, approval_code = _human_approval(workspace, commit, base_ref, text)
@@ -370,14 +420,14 @@ def capture_suggestion(
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if not isinstance(quote, str) or not quote.strip():
-        raise ValueError("quote must be a non-empty string")
+        raise CaptureRefusal("invalid", "text")
     raw_host = host or "mcp"
     host = _insight_text(raw_host)
-    redacted = redact_insight_text(quote)
+    redacted = _insight_text(quote)
     norm_paths, psrc, dropped = _capture_paths(workspace, paths)
-    hs = _ensure_hs(host, session, home)
     path = insights_path(workspace, home=home)
     revs = _served_rule_revs(workspace)
+    hs = _ensure_hs(host, session, home)
     _ensure_private_dir(path.parent.parent)
     _ensure_private_dir(path.parent)
     # One read under the log's lock serves the hook match and the cap, so concurrent captures

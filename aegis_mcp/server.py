@@ -103,7 +103,7 @@ def fresh_state() -> Dict[str, Any]:
         "_client_version": "",
         "_session_id": None,
         "_workspace_error": None,
-        "_workspace_pin": None,
+        "_workspace_pin": None, "_isolation_report_workspace": None,
         "_server_cwd": None,
         "_claude_project_dir": None,
         "_roots_capable": False,
@@ -428,7 +428,7 @@ def _client_tool_result(req_id, params):
         if supplied is not None and (not isinstance(supplied, dict) or
                                      any(k not in TOOL_ARGUMENTS[params["name"]] for k in supplied)):
             return _message_refusal(req_id, "E_FORMAT")
-    return None
+    return _isolation_report_call(req_id, params) or _host_repository_result(req_id, params)
 
 
 def _start_queue(registration):
@@ -640,13 +640,13 @@ def _handle_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return _repository_call(req_id, params, name, args)
 
 
-def _repository_call(req_id, params, name, args):
+def _repository_call(req_id, params, name, args, *, finish=None):
     # The client never chooses the workspace or the attribution of what it reports.
     args = strip_server_owned(args)
     binding = _bind(params, args)
     ordinary_scope = _arm_ordinary_root(binding)
     with ordinary_scope:
-        return _finish_repository_call(req_id, name, args, binding)
+        return (finish or _finish_repository_call)(req_id, name, args, binding)
 
 
 def _finish_repository_call(req_id, name, args, binding):
@@ -749,7 +749,7 @@ def _manager_call(req_id, params):
 def _start(environ: Optional[Dict[str, str]] = None, *, queue_registration=None) -> None:
     """Reset the connection state and read what the process was started with."""
     global _canonical_workspace, _workspace_error, _workspace_pin, _server_cwd, _claude_project_dir
-    global _manager_config, _manager_digest, _manager_error
+    global _manager_config, _manager_digest, _manager_error, _isolation_report_workspace
     _retire_session()
     for attr, value in fresh_state().items():
         globals()[attr] = value
@@ -791,7 +791,7 @@ def _start(environ: Optional[Dict[str, str]] = None, *, queue_registration=None)
             _workspace_error = checked
             print(f"aegis-mcp: {_unbound_result(checked)['error']}", file=sys.stderr)
         else:
-            _canonical_workspace = pin
+            _canonical_workspace, _isolation_report_workspace = pin, str(checked.root) if checked.bound else None
 
 
 def harden_process() -> bool:
@@ -903,3 +903,38 @@ def _tool_failure_message(name, exc):
     message = project(str(exc))
     print(f"aegis-mcp: {message}", file=sys.stderr)
     return message
+
+
+_isolation_report_workspace: Optional[str] = None
+
+
+def _isolation_report_call(req_id, params):
+    """Dispatch raw arguments using the owner launch binding."""
+    name = "aegis_team_isolation_report"
+    if not isinstance(params, dict) or params.get("name") != name:
+        return None
+    result = execute_tool(name, params.get("arguments"), isolation_workspace=_isolation_report_workspace)
+    return _json_tool_result(req_id, result, result["status"] == "refused")
+
+
+def _host_repository_result(req_id, params):
+    if not isinstance(params, dict) or params.get("name") != "aegis_team_hosts":
+        return None
+    from .tools import host_argument_refusal, host_profile_unavailable
+
+    # Validate the original object before reserved keys disappear during binding.
+    args = params.get("arguments", {})
+    invalid = host_argument_refusal(args)
+    if invalid is not None:
+        return _json_tool_result(req_id, invalid, True)
+    try:
+        return _repository_call(req_id, params, "aegis_team_hosts", args, finish=_finish_host_repository_call)
+    except Exception:
+        return _json_tool_result(req_id, host_profile_unavailable(), True)
+
+
+def _finish_host_repository_call(req_id, name, args, binding):
+    if binding.bound:
+        args["workspace"] = _workspace_for(binding)
+    result = execute_tool(name, args)
+    return _json_tool_result(req_id, result, result["status"] == "refused", strict=True)

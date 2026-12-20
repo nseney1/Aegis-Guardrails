@@ -382,21 +382,20 @@ class Board:
 
     @contextmanager
     def lock(self):
-        """Wait for board exclusion before entering the write or its guard."""
+        """Retry board exclusion before entering the owner and writer guards."""
         deadline = self.monotonic() + LOCK_WAIT_SECONDS
         with ExitStack() as stack:
             while True:
                 try:
                     stack.enter_context(self.store.lock(self.path))
-                    break
                 except BusyError:
-                    # The sleep may land on the deadline. Retry once before raising,
-                    # so a release inside the budget is not missed.
-                    now = self.monotonic()
-                    if now >= deadline:
+                    # Attempt acquisition once more when the final poll reaches the deadline.
+                    remaining = deadline - self.monotonic()
+                    if remaining <= 0:
                         raise
-                    self.sleep(min(LOCK_POLL_SECONDS, deadline - now))
-                    continue
+                    self.sleep(min(LOCK_POLL_SECONDS, remaining))
+                else:
+                    break
             with self.store.creation("mailbox"), self.store.evidence_transaction(), self.writer_guard():
                 yield
 

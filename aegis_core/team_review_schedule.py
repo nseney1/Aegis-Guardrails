@@ -17,6 +17,7 @@ from typing import Optional
 
 from aegis_core import model_select, team_hosts, team_profile, team_route_policy
 from aegis_core.diagnostic_messages import receipt_value
+from aegis_core.team_review import FormalReviewRound
 from aegis_core.team_review_control import ReviewRefusal, identifier, label, require, sha, tree_oid, whole
 from aegis_core.team_profile_schema import MAX_ROUTE_TIERS, MAX_ROUTE_TIMESTAMP
 
@@ -169,6 +170,7 @@ class Effect:
     comparison: Optional[Comparison] = None
     next_action: str = ""
     disposition: str = ""
+    formal_round: Optional[FormalReviewRound] = None
 
     @property
     def route(self):
@@ -229,6 +231,7 @@ class _State:
     runs: tuple[_Run, ...] = ()
     findings: tuple[FindingPass, ...] = ()
     assessments: tuple[_Assessment, ...] = ()
+    target: Optional[ReviewTarget] = None
 
 
 @dataclass(frozen=True)
@@ -325,8 +328,8 @@ def _route_generation(resolved):
     return hashlib.sha256(json.dumps(resolved, sort_keys=True).encode("ascii")).hexdigest()
 
 
-def create_schedule(resolved):
-    """Bind immutable scheduling policy to a validated resolved profile."""
+def create_schedule(resolved, *, target=None):
+    """Bind scheduling policy and, if given a target, admit one formal round."""
     try:
         team_profile.validate_resolved(resolved)
         profile = resolved["profile"]
@@ -347,9 +350,20 @@ def create_schedule(resolved):
             review.get("recurrence_threshold", _DEFAULT_RECURRENCE_THRESHOLD),
             _route_generation(resolved),
         )
+        formal = None
+        if target is not None:
+            _target(target)
+            require(target.writer_family in writer_families, "writer_family_mismatch")
+            pin = next((route for route in routes if route.name == _SECURITY and route.pinned), None)
+            security_family = families[_route_hosts(pin)[0]] if pin is not None else None
+            formal = FormalReviewRound(target.review_object, target.round_id, target.tree, target.owner,
+                                       target.writer_family, policy.cross_family, security_family, policy.review_cap,
+                                       review["mode"], tuple((lens["name"], lens["voting"]) for lens in review["lenses"]))
     except team_profile.ProfileError:
         return _refused(None, "invalid_profile")
-    return Transition(_State(policy), Effect("ready"))
+    except ReviewRefusal as refused:
+        return _refused(None, refused.code)
+    return Transition(_State(policy, target=target), Effect("ready", formal_round=formal))
 
 
 def _route_hosts(route):
@@ -394,6 +408,7 @@ def _known_votes(state):
 
 
 def _admit_attempt(state, vote, known):
+    require(state.target is None or vote.target == state.target, "round_mismatch")
     require(_route(state, vote.role) is not None, "unknown_role")
     require(vote.target.writer_family in state.policy.writer_families, "writer_family_mismatch")
     if vote.retry_of is not None:

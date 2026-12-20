@@ -10,9 +10,11 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
+from tests.helpers_process_custody import BackgroundRequestWorker, ProcessCustody, background_request_client
 from tests.integration.test_hierarchy_delivery import BODY_SENTINEL, HELPER, TARGET, WAKE, Pilot, posix_only
 from tests.integration.test_hierarchy_provision import setup  # noqa: F401  (fixture)
 
@@ -45,70 +47,30 @@ wake.stop_background = stop_background
 sys.exit(wake.main(sys.argv[4:]))
 '''
 
-STUB = r'''
-import json, os, signal, subprocess, sys, time
-state, words = sys.argv[1], sys.argv[2:]
+def background_stub():
+    return r'''
+import json, os, stat, subprocess, sys, time, uuid
+from pathlib import Path
+
+state, words = Path(sys.argv[1]), sys.argv[2:]
 
 
 def rows():
-    found = []
-    for name in sorted(os.listdir(state)):
-        if name.endswith(".row"):
-            with open(os.path.join(state, name), encoding="utf-8") as stream:
-                found.append(json.load(stream))
-    return found
+    return [json.loads(path.read_text()) for path in sorted(state.glob("*.row"))]
 
 
 def save(row):
-    path = os.path.join(state, row["id"] + ".row")
-    with open(path + ".tmp", "w", encoding="utf-8") as stream:
-        json.dump(row, stream)
-    os.replace(path + ".tmp", path)
+    path = state / (row["id"] + ".row")
+    temporary = path.with_suffix(".turn-tmp")
+    temporary.write_text(json.dumps(row))
+    temporary.replace(path)
 
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-
-
-if words[0] == "control":
-    with open(os.path.join(state, "calls.log"), "a", encoding="utf-8") as log:
-        log.write(json.dumps(words[1:]) + "\n")
-    if words[1] == "agents":
-        # A host list can briefly leave out a session that is still running; "hide-next" makes one look do that.
-        hide = os.path.join(state, "hide-next")
-        hidden = os.path.exists(hide)
-        if hidden:
-            os.remove(hide)
-        # The real row's fields; waitingFor appears only while the session waits, e.g. at a dialog.
-        print(json.dumps([{key: row[key] for key in ("cwd", "id", "kind", "name", "pid", "sessionId", "startedAt",
-                                                    "state", "status", "waitingFor") if key in row}
-                          for row in rows() if row["status"] != "stopped" and alive(row["pid"]) and not hidden]))
-    elif words[1] == "stop":
-        for row in rows():
-            if row["id"] == words[2] and not os.path.exists(os.path.join(state, "ignore-stop")):
-                try:
-                    os.killpg(row["pid"], signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                row["status"] = "stopped"
-                save(row)
-            if row["id"] == words[2] and os.path.exists(os.path.join(state, "hide-on-stop")):
-                open(os.path.join(state, "hide-next"), "w").close()
-    elif words[1] == "logs":
-        print("terminal output of " + words[2])
-        extra = os.path.join(state, "logs-extra")
-        if os.path.exists(extra):
-            with open(extra, encoding="utf-8") as stream:
-                print(stream.read())
-    sys.exit(0)
 
 if words[0] == "turn":
     # Like a real background session, the turn's process does not carry its session ID in argv.
     identifier, mode, helper, root, endpoint, host, delivery = words[1:8]
+    if sys.stdin.buffer.read(1) != b"1":
+        sys.exit(7)
     session = os.environ["STUB_SESSION"]
     if mode in ("reader", "flicker", "exits"):
         frames = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -135,40 +97,102 @@ if words[0] == "turn":
     while True:  # a background session stays alive after its turn until it is stopped
         time.sleep(1)
 
-mode, helper, root, endpoint, host, session, delivery, record = words[:8]
-with open(record, "w", encoding="utf-8") as stream:
-    json.dump({"argv": words}, stream)
-if mode == "launch-fails":
-    sys.exit(7)
-identifier = session[:8]  # the real host lists the first 8 characters of the session ID
-if mode == "unlisted":  # the launcher reports success, but the host never lists the session
-    print(identifier)
-    sys.exit(0)
-save({"cwd": os.getcwd(), "id": identifier, "kind": "background", "name": words[words.index("--name") + 1], "pid": -1,
-      "sessionId": session, "startedAt": int(time.time() * 1000), "state": "working", "status": "busy"})
-child = subprocess.Popen([sys.executable, __file__, state, "turn", identifier, mode, helper, root, endpoint, host,
-                          delivery], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, env={**os.environ, "STUB_SESSION": session})
-row = next(row for row in rows() if row["id"] == identifier)
-row["pid"] = child.pid
-save(row)
-if os.path.exists(os.path.join(state, "hide-after-launch")):
-    open(os.path.join(state, "hide-next"), "w").close()  # the host's first look after the launch misses the session
-print(identifier)
-if mode == "orphan":
-    sys.exit(7)  # the launcher fails after it has already started the session
-'''
+''' + background_request_client()
 
 
-class Background:
-    def __init__(self, tmp_path):
+class Background(BackgroundRequestWorker):
+    def __init__(self, tmp_path, *, use_pidfd=None, signal_group=None):
+        super().__init__(tmp_path / "background-state")
         self.pilot = Pilot(tmp_path, host="claude-code")
-        self.state = tmp_path / "background-state"
         self.state.mkdir()
+        (self.state / "requests").mkdir()
         self.stub = tmp_path / "claude_stub.py"
-        self.stub.write_text(STUB, encoding="utf-8")
+        self.stub.write_text(background_stub(), encoding="utf-8")
         self.home = tmp_path / "home"
         self.home.mkdir()
+        self.custody = ProcessCustody(signal_group, use_pidfd=use_pidfd)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.cleanup()
+
+    def row(self, identifier, status, **extra):
+        return {"cwd": str(self.pilot.tmp), "id": identifier, "kind": "background", "name": TARGET + "-g1",
+                "sessionId": self.pilot.session, "startedAt": 1793635000000, "state": "blocked", "status": status,
+                **extra, "pid": self.custody.status(identifier).pid}
+
+    def launch(self, words):
+        if len(words) < 8:
+            return {"code": 7, "stdout": ""}
+        mode, helper, root, endpoint, host, session, delivery = words[:7]
+        expected = [str(HELPER), str(self.pilot.root), TARGET, self.pilot.host, self.pilot.session,
+                    str(self.pilot.delivery), str(self.pilot.record)]
+        if words[1:8] != expected or "--name" not in words or words[-1] == "--name":
+            return {"code": 7, "stdout": ""}
+        self.write_json(self.pilot.record, {"argv": words})
+        if mode == "launch-fails":
+            return {"code": 7, "stdout": ""}
+        identifier = session[:8]
+        if mode == "unlisted":
+            return {"code": 0, "stdout": identifier + "\n"}
+        with self.custody.lock:
+            if not self.custody.exited(identifier):
+                return {"code": 7, "stdout": ""}
+            self.custody.start(identifier, [sys.executable, str(self.stub), str(self.state), "turn", identifier,
+                                           mode, helper, root, endpoint, host, delivery],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               cwd=self.pilot.tmp, env={**os.environ, "HOME": str(self.home),
+                                                        "PYTHONDONTWRITEBYTECODE": "1", "STUB_SESSION": session})
+            try:
+                name = words[words.index("--name") + 1]
+                self.save(self.row(identifier, "busy", cwd=str(self.pilot.tmp), name=name,
+                                   startedAt=time.time_ns() // 1_000_000, state="working"))
+                self.custody.release_turn(identifier)
+            except BaseException:
+                self.custody.stop(identifier)
+                raise
+        if (self.state / "hide-after-launch").exists():
+            (self.state / "hide-next").touch()
+        return {"code": 7 if mode == "orphan" else 0, "stdout": identifier + "\n"}
+
+    def dispatch(self, words):
+        if words[0] != "control":
+            return self.launch(words)
+        if len(words) < 2:
+            return {"code": 7, "stdout": ""}
+        with (self.state / "calls.log").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(words[1:]) + "\n")
+        command = words[1]
+        if command == "agents":
+            hide = self.state / "hide-next"
+            if hide.exists():
+                hide.unlink()
+                return {"code": 0, "stdout": "[]"}
+            keys = ("cwd", "id", "kind", "name", "pid", "sessionId", "startedAt", "state", "status", "waitingFor")
+            with self.custody.lock:
+                rows = [{key: row[key] for key in keys if key in row} for row in self.rows()
+                        if row["status"] != "stopped" and not self.custody.exited(row["id"])]
+            return {"code": 0, "stdout": json.dumps(rows)}
+        if command == "stop" and len(words) == 3:
+            identifier = words[2]
+            with self.custody.lock:
+                if self.custody.status(identifier) is not None:
+                    if not (self.state / "ignore-stop").exists():
+                        rows = [row for row in self.rows() if row["id"] == identifier]
+                        self.custody.stop(identifier, signal.SIGTERM)
+                        for row in rows:
+                            self.save(dict(row, status="stopped"))
+                    if (self.state / "hide-on-stop").exists():
+                        (self.state / "hide-next").touch()
+            return {"code": 0, "stdout": ""}
+        if command == "logs" and len(words) == 3 and self.custody.status(words[2]) is not None:
+            extra = self.state / "logs-extra"
+            details = extra.read_text(encoding="utf-8") + "\n" if extra.exists() else ""
+            return {"code": 0, "stdout": "terminal output of " + words[2] + "\n" + details}
+        return {"code": 7, "stdout": ""}
 
     def profile(self, stub_mode="reader", **changes):
         pilot = self.pilot
@@ -210,30 +234,32 @@ class Background:
         assert interval["elapsed_seconds"] >= 15.0
 
     def rows(self):
-        return [json.loads(path.read_text()) for path in sorted(self.state.glob("*.row"))]
+        rows = [self.read_json(path) for path in sorted(self.state.glob("*.row"))]
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+               or not isinstance(row.get("status"), str) for row in rows):
+            raise ValueError("invalid background fixture row")
+        return rows
 
-    def plant(self, status, **extra):
+    def save(self, row):
+        self.write_json(self.state / (row["id"] + ".row"), row)
+
+    def plant(self, status, *, identifier="old00000", **extra):
         """A background session for the same ID that is already alive, as the host would list it."""
-        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
-        (self.state / "old00000.row").write_text(json.dumps({
-            "cwd": str(self.pilot.tmp), "id": "old00000", "kind": "background", "name": TARGET + "-g1", "pid": holder.pid,
-            "sessionId": self.pilot.session, "startedAt": 1793635000000, "state": "blocked", "status": status, **extra}))
-        return holder
+        self.custody.start(identifier, [sys.executable, "-c", "import time; time.sleep(60)"])
+        self.save(self.row(identifier, status, **extra))
+        return identifier
 
     def cleanup(self):
-        for row in self.rows():
-            if row["pid"] > 0:
-                try:
-                    os.killpg(row["pid"], signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+        if self.thread.ident is not None:
+            self.stop_worker()
+        self.custody.close()
+        assert not self.errors, self.errors
 
 
 @pytest.fixture
 def background(tmp_path):
-    built = Background(tmp_path)
-    yield built
-    built.cleanup()
+    with Background(tmp_path) as built:
+        yield built
 
 
 def test_a_background_turn_is_waited_for_then_stopped_and_its_mail_reported_read(background):
@@ -260,8 +286,7 @@ def test_a_busy_background_session_is_not_woken_again(background):
     try:
         code, result = background.wake(background.profile())
     finally:
-        holder.kill()
-        holder.wait(timeout=5)
+        background.custody.stop(holder)
     assert code == 2 and "still working" in result["error"]
     assert not background.pilot.record.exists(), "nothing may launch while the session works"
     assert ["stop", "old00000"] not in background.calls()
@@ -273,8 +298,7 @@ def test_an_idle_background_session_is_stopped_before_its_next_turn(background):
     try:
         code, result = background.wake(background.profile())
     finally:
-        holder.kill()
-        holder.wait(timeout=5)
+        background.custody.stop(holder)
     assert code == 0 and result["state"] == "read", result
     assert result["stopped_idle"] == "old00000"
     calls = background.calls()
@@ -347,8 +371,7 @@ def test_a_busy_session_missing_from_one_look_is_still_not_woken_again(backgroun
     try:
         code, result = background.wake(background.profile())
     finally:
-        holder.kill()
-        holder.wait(timeout=5)
+        background.custody.stop(holder)
     assert code == 2 and "still working" in result["error"], result
     assert not background.pilot.record.exists(), "one missing look is not proof that nothing runs"
 
@@ -391,8 +414,7 @@ def test_a_session_waiting_on_its_owner_is_neither_stopped_nor_woken_again(backg
     try:
         code, result = background.wake(background.profile())
     finally:
-        holder.kill()
-        holder.wait(timeout=5)
+        background.custody.stop(holder)
     assert code == 2 and "waiting on its owner" in result["error"], result
     assert not background.pilot.record.exists() and ["stop", "old00000"] not in background.calls()
 
@@ -409,16 +431,15 @@ REAL_ROW = {"cwd": "/home/owner/workspace", "id": "e07ab3e2", "kind": "backgroun
 def test_a_row_in_the_real_host_shape_drives_the_idle_stop_and_the_owner_wait(background, extra):
     background.pilot.publish()
     session = background.pilot.session
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
-    row = {**REAL_ROW, **extra, "sessionId": session, "id": session[:8], "pid": holder.pid}
+    row = {**REAL_ROW, **extra, "sessionId": session, "id": session[:8]}
+    holder = background.plant(**{key: value for key, value in row.items() if key not in {"pid", "id"}},
+                              identifier=row["id"])
     assert row["id"] == row["sessionId"][:8] and sorted(REAL_ROW) == [
         "cwd", "id", "kind", "name", "pid", "sessionId", "startedAt", "state", "status"]
-    (background.state / (row["id"] + ".row")).write_text(json.dumps(row))
     try:
         code, result = background.wake(background.profile())
     finally:
-        holder.kill()
-        holder.wait(timeout=5)
+        background.custody.stop(holder)
     if extra:
         assert code == 2 and "waiting on its owner" in result["error"], result
         assert ["stop", session[:8]] not in background.calls() and not background.pilot.record.exists()

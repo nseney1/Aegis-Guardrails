@@ -20,7 +20,8 @@ from aegis_mcp.server import handle_request
 _HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 _READ_HINTS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 READ = {"aegis_scan": "Scan JIT Rules", "aegis_list_rules": "List Rules", "aegis_create_rule": "Create Rule",
-        "aegis_msg_read": "Read Message", "aegis_team_config": "Team Config", "aegis_team_queue": "Team Queue"}
+        "aegis_msg_read": "Read Message", "aegis_team_config": "Team Config", "aegis_team_queue": "Team Queue",
+        "aegis_team_hosts": "Team Hosts", "aegis_team_isolation_report": "Team Isolation Report"}
 WRITE = {"aegis_report_outcome": "Report Outcome", "aegis_capture_insight": "Capture Insight",
          "aegis_msg_write": "Write Message", "aegis_team_model": "Team Model"}
 
@@ -102,7 +103,7 @@ def test_read_only_tools_are_never_destructive(tools):
 
 def test_every_input_schema_property_has_a_short_description(tools):
     for name, tool in tools.items():
-        if name == "aegis_team_config":
+        if name in ("aegis_team_config", "aegis_team_hosts"):
             assert tool["inputSchema"] == {"type": "object", "properties": {}, "additionalProperties": False}
             continue
         props = tool.get("inputSchema", {}).get("properties", {})
@@ -119,6 +120,19 @@ def test_tools_list_declares_no_output_schema(tools):
     """D-mcp-schema: no tool declares an outputSchema, so a result key needs no schema edit."""
     assert [name for name, tool in tools.items() if "outputSchema" in tool] == []
     assert len(json.dumps(list(tools.values()))) <= 11_500  # MR-3b adds the selector schema.
+
+
+def test_isolation_report_requires_exact_role_and_host_ids(tools):
+    identifier = {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"}
+    assert tools["aegis_team_isolation_report"]["inputSchema"] == {
+        "type": "object",
+        "properties": {
+            "role": dict(identifier, description="Installed Teams role ID."),
+            "host_kind": dict(identifier, description="Admitted Teams host ID."),
+        },
+        "required": ["role", "host_kind"],
+        "additionalProperties": False,
+    }
 
 
 def test_queue_connection_annotations_and_budget():
@@ -211,6 +225,8 @@ SIBLINGS = {
     "aegis_msg_read": ("aegis_msg_write",),
     "aegis_msg_write": ("aegis_msg_read",),
     "aegis_team_config": (),
+    "aegis_team_hosts": (),
+    "aegis_team_isolation_report": (),
     "aegis_team_model": (),
     "aegis_team_queue": (),
 }
@@ -242,7 +258,7 @@ def test_the_report_description_states_the_limits_the_code_enforces(tools):
 
 
 def test_tools_list_fits_the_handshake_budget(tools):
-    # MR-3b: ninth tool; compact selector schema measured with json.dumps.
+    # Measure the complete repository listing, including both Teams read reports.
     budget = 11_235
     assert budget <= 11_500
     assert len(json.dumps(list(tools.values()))) <= budget

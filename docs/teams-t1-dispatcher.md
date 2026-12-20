@@ -313,6 +313,16 @@ recorded owned-HOLD rules still apply). Preserve unknown effects, retained messa
 their briefs list the refused row as a hold linked to its original journal record, without promoting its private declaration into approved
 scope or a usable artifact reference. Global policy/store/configuration failures remain global; row reference refusals remain scoped.
 
+A validated host plan for the registered initiative also scopes a proved public symlink refusal during lifecycle scope replay or stored
+message readiness validation. The router and fresh brief report `reference_unavailable` and small-change projection reports
+`small_change_configuration` for the held row. The refused declaration supplies no route publication, route receipt, or accepted
+readiness. Healthy work can progress even in the same mailbox. The request guard reuses the first plan decision
+and checks the captured plan before publication. A missing, unreadable, or invalid plan gives no public-link exception to the legacy path
+checks. Direct dispatch and loop planning share the same request guard. Stored readiness uses the message endpoints to select plans.
+A cross-hierarchy message needs a positive plan decision for both hierarchies. Both fresh-brief entry points use the cached proof's
+classifier, so a proved public link without a matching plan keeps the existing refusal. Fresh brief composition retains its refusal
+for invalid host configuration. Private path refusals retain their existing scope.
+
 R15 extends this read-only quarantine to canonical rows and list-valued scope paths, before any private metadata discovery. R16 restores
 inert canonical evidence in status/route: lexical privacy quarantine only, without evidence metadata/content reads. Changed/missing/huge
 canonical artifacts do not hold ready work or override routed/closed/denied states. Small-change consumption lazily validates its complete
@@ -342,8 +352,10 @@ policy during traversal; preserve per-row quarantine and verify the policy befor
 Canonical status/route/report use captured workspace events and mailbox readers for original-delivery classification, endpoint readiness,
 binding histories and generation-two checkpoints. Recheck those mailbox witnesses before reporting facts; no plain-Mailbox fallback can
 discover an unchecked private checkpoint. Malformed mailbox input holds its initiative while independent canonical routing continues.
-Store checkouts, mailbox_root and delivery_dir retain the closed Ledger schemas' lexical validation and per-initiative private-path
-quarantine. Captured canonical reads keep other initiatives available; each mailbox consumer preflights its declared root before metadata.
+The closed Ledger schemas validate `checkouts`, `mailbox_root`, and `delivery_dir` lexically. Captured-store admission also checks the
+filesystem identity of current checkout and delivery declarations. A direct or aliased owner-private directory, or an unreadable
+declaration identity, holds that initiative's small change with `small_change_configuration`. Status and evidence-only dispatch
+leave delivery and durable records untouched on this refusal. Captured canonical reads keep other initiatives available.
 An uncorrelatable malformed event (including event=[]) refuses with a static global planning error; never advance accounting past it or guess
 a request ID. Malformed meter/start-budget events remain global UNKNOWN. A semantic refusal on a non-accounting row event is quarantined only
 after the original actor/custody and request-hash checks succeed. Reduction uses an isolated trial; retain the accepted prefix and raw hash chain,
@@ -351,9 +363,9 @@ without a successful event receipt or validated provenance entry. The row and re
 their planner/writer exclusions and closure refusal; subsequent events cannot manufacture a successful recovery. Canonical run-open continues.
 Read-only projection shares the validated journal replay/index across rows while keeping each
 row's mailbox/store/reference captures independent. Mutation still reacquires fresh state under the relevant mailbox lock.
-Workspace register/update checkouts remain inert declarations under the original pure Ledger reducers: refuse a private current checkout at
-that initiative's dispatch boundary, before any effect or metadata access. Other store fields and structural failures retain strict global
-validation. Stored mailbox roots preflight before constructor metadata. Quarantined private message references cannot become usable briefs;
+Workspace register/update checkouts remain inert declarations under the original pure Ledger reducers. Captured-store admission
+refuses a lexically private declaration before probing it and uses guarded metadata to identify aliases. Other store fields and structural failures
+retain strict global validation. Stored mailbox roots preflight before constructor metadata. Quarantined private message references cannot become usable briefs;
 their contextual malformed-message diagnostic remains visible. A classified legacy canonical route retains only its actual recipients' custody,
 plus any separately observed scw exclusion; an unreadable listing still cannot prove writer absence. Invalid plan registration is global UNKNOWN,
 because treating an unestablished small-change row as absent could release planners. Never manufacture its registration or a lifecycle receipt.

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
+from itertools import product
 import json
 import secrets
 import shutil
@@ -1211,16 +1212,22 @@ def test_failure_uses_original_bind_order_of_checked_served_families(transition,
 
     if failure_first:
         failed = fail(1)
-        last = check(failed["record"]["generation"])
+        checked = last = check(failed["record"]["generation"])
     else:
         checked = check(1)
         failed = last = fail(checked["record"]["generation"])
     repeat = _bind_checked(ledger, policy=policy,
                            identity=_round(generation=last["record"]["generation"], round_id="repeat"))
-    _refused(_vote(ledger, first, expected_generation=repeat["record"]["generation"]), "stale_report")
+    replay = _vote(ledger, checked, expected_generation=repeat["record"]["generation"])
+    if lens == "gating":
+        _refused(replay, "stale_report")
+        expected_votes = {"repeat"}
+    else:
+        assert replay["effect"] == "already"
+        expected_votes = {"round-1", "repeat"}
     latest = _vote(ledger, repeat)
     assert (latest["round"]["effective_gate"], latest["round"]["gate_reason"]) == ("hold", "check_incomplete")
-    assert [vote["round_id"] for vote in latest["record"]["votes"]] == ["repeat"]
+    assert {vote["round_id"] for vote in latest["record"]["votes"]} == expected_votes
     fresh = _bind_checked(ledger, policy=policy, launch=_launch(family="gamma"),
                           identity=_round(generation=latest["record"]["generation"], round_id="fresh"))
     recovered = _vote(ledger, fresh)
@@ -1534,6 +1541,133 @@ def _managed_pair(report=REPORT, *, launch=None, proof=PROOF, policy=None, copy=
                         verified=proof, policy=policy, copy_evidence=copy,
                         identity=_round(number, 2, round_id="peer", owner="owner-b"))
     return ledger, keys, first, peer
+
+
+def _formal_settlement(formal, attempt, role, launch, report=REPORT):
+    return dict(review_object=formal.review_object, round_id=formal.round_id, tree=formal.tree,
+                attempt=attempt, role=role, report_sha256=hashlib.sha256(report).hexdigest(),
+                **{key: launch[key] for key in ("family", "host", "model", "lens")})
+
+
+def test_first_bind_uses_round_policy():
+    formal = review.FormalReviewRound(OBJECT, "formal-round", TREE, "owner-a", "writer-family", True, cap=2)
+    ledger = review.ReviewLedger(formal_round=formal)
+    role = "reviewer.correctness"
+    override = dict(review.DEFAULT_POLICY, require_cross_family=False, review_cap=2)
+    attempt = _round(round_id="correctness")
+    _refused(_bind_checked(ledger, identity=attempt, role=role, policy=override), "stale_report")
+    _refused(_bind_checked(ledger, identity={**attempt, "review_object": "other-object"}, role=role), "stale_report")
+    _refused(_bind_checked(ledger, identity=attempt, role=role, tree=OTHER_TREE), "stale_report")
+    _refused(review.review_record(ledger, OBJECT), "unknown_review")
+    barrier = Barrier(2, timeout=5)
+
+    def bind(policy):
+        barrier.wait()
+        return _bind_checked(ledger, identity=attempt, role=role, policy=policy)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        allowed = pool.submit(bind, None)
+        conflict = pool.submit(bind, override)
+        first = allowed.result(timeout=5)
+        _refused(conflict.result(timeout=5), "stale_report")
+    _refused(_bind_checked(ledger, identity=attempt, role=role, policy=override), "stale_report")
+    assert _bind_checked(ledger, identity=attempt, role=role)["effect"] == "already"
+    settlement = _formal_settlement(formal, "correctness", role, _launch())
+    assert _vote(ledger, first, settlement=settlement)["round"]["gate_reason"] == "check_incomplete"
+
+
+def test_unbound_identity_cannot_count():
+    formal = review.FormalReviewRound(OBJECT, "formal-round", TREE, "owner-a", "writer-family", True)
+    ledger = review.ReviewLedger(formal_round=formal)
+    launch = _launch(family="claimed-family")
+    role = "reviewer.correctness"
+    result = _bind_checked(ledger, launch=launch, role=role, identity=_round(round_id="correctness"))
+    actual = _formal_settlement(formal, "correctness", role, _launch(family="served-family"))
+    matched = _formal_settlement(formal, "correctness", role, launch)
+    for proof in (None, actual, {**matched, "round_id": "other-round"}, {**matched, "tree": OTHER_TREE},
+                  {**matched, "attempt": "other-attempt"}, {**matched, "role": "reviewer.security"},
+                  {**matched, "lens": "advisory"}, {**matched, "report_sha256": "0" * 64}):
+        for _ in range(2):
+            _refused(_vote(ledger, result, settlement=proof), "not_provenance_bound")
+    assert review.review_record(ledger, OBJECT)["record"] == result["record"]
+
+    separate = review.ReviewLedger(formal_round=formal)
+    timely = _bind_checked(separate, launch=_launch(family="served-family"), role=role,
+                           identity=_round(round_id="correctness"))
+    accepted = _vote(separate, timely, settlement=actual)
+    assert accepted["round"]["counted"] is True
+    _refused(_vote(separate, timely), "not_provenance_bound")
+    assert _vote(separate, timely, settlement=actual)["record"] == accepted["record"]
+
+    retry = _bind_checked(ledger, role=role, identity=_round(generation=1, round_id="next-attempt"))
+    _refused(_vote(ledger, result, expected_generation=2, settlement=matched), "stale_report")
+    retry_proof = _formal_settlement(formal, "next-attempt", role, _launch())
+    recovered = _vote(ledger, retry, settlement=retry_proof)
+    security = _launch(family="served-family", lens="second_family")
+    bound = _bind_checked(ledger, role="reviewer.security", launch=security,
+                          identity=_round(generation=recovered["record"]["generation"], round_id="security"))
+    security_proof = _formal_settlement(formal, "security", "reviewer.security", security)
+    assert _vote(ledger, bound, settlement=security_proof)["round"]["effective_gate"] == "pass"
+
+
+def test_formal_review_preserves_checked_lenses_and_served_families():
+    reports = (REPORT, b"VERDICT: REQUEST CHANGES", b"VERDICT: INCOMPLETE")
+    for setting, family, waiver, report in product((None, False, True), ("alpha", "beta"), (False, True), reports):
+        review_policy = {} if setting is None else {"require_cross_family": setting}
+        profile = team_profile.resolve(repo={
+            "version": 1, "preset": "ci-only", "policy": {"review": review_policy},
+            "model_settings": {
+                "hosts": {"writer": {"kind": "codex-cli"}, "reader": {"kind": "claude-code"}},
+                "roles": {"writer": {"hosts": ["writer"]}, "reviewer.correctness": {"hosts": ["reader"]}},
+            },
+        })["profile"]
+        required = profile["policy"]["review"]["require_cross_family"]
+        formal = review.FormalReviewRound(OBJECT, "formal-round", TREE, "owner-a", "writer-family", required)
+        fallback = {"family": "beta" if family == "alpha" else "alpha", "model": "planned", "reason": "capacity"}
+        launch = _launch(family=family, lens="second_family", fallback=fallback)
+        ledger = review.ReviewLedger(formal_round=formal)
+        first = _bind_checked(ledger, role="reviewer.correctness")
+        proof = _formal_settlement(formal, "round-1", "reviewer.correctness", _launch())
+        first = _vote(ledger, first, settlement=proof)
+        peer = _bind_checked(ledger, report, launch=launch, role="reviewer.security",
+                             identity=_round(generation=2, round_id="peer"))
+        assert (peer["effect"], peer["reason"]) == ("bound", "")
+        generation = peer["record"]["generation"]
+        _refused(_vote(ledger, peer, evidence_version=first["round"]["evidence_version"]), "stale_report")
+        if waiver:
+            _refused(_waive(ledger, round_id="peer", covers="cross_family",
+                            report_sha256=peer["round"]["report_sha256"],
+                            expected_generation=generation), "unauthorized_waiver")
+        settlement = _formal_settlement(formal, "peer", "reviewer.security", launch, report)
+        if report == reports[2]:
+            _refused(_vote(ledger, peer, settlement=settlement), "incomplete_evidence")
+            assert peer["record"]["votes"] == first["record"]["votes"]
+            assert peer["record"] == review.review_record(ledger, OBJECT)["record"]
+            expected = "check_incomplete"
+        else:
+            barrier = Barrier(2, timeout=5)
+
+            def authorize():
+                barrier.wait()
+                return _vote(ledger, peer, settlement=settlement)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [pool.submit(authorize) for _ in range(2)]
+                results = [result.result(timeout=5) for result in results]
+            assert {result["effect"] for result in results} == {"authorized", "already"}
+            assert results[0]["record"] == results[1]["record"]
+            assert {(vote["lens"], vote["family"], vote["evidence_version"])
+                    for vote in results[0]["record"]["votes"]} == {
+                ("gating", "alpha", first["round"]["evidence_version"]),
+                ("second_family", family, peer["round"]["evidence_version"]),
+            }
+            expected = ("peer_refusal" if report != REPORT else
+                        "cross_family" if required and family == "alpha" else "pass")
+        record = review.review_record(ledger, OBJECT)["record"]
+        assert next(row for row in record["rounds"] if row["round_id"] == "round-1")["gate_reason"] == expected
+        identities = review.served_identity(ledger, TREE)["identities"]
+        assert [(row["lens"], row["family"]) for row in identities] == [("second_family", family), ("gating", "alpha")]
+        assert all(row["authorized_waiver"] is None for row in record["rounds"])
 
 
 @pytest.mark.parametrize("field", ["launch", "verification", "both"])

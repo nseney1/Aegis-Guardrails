@@ -142,7 +142,9 @@ covers canonical names, parser-recognized comments and evasion bounds.
 | `aegis_msg_read` | renders verified workspace messages with bounded field, span and ref selection; stored text is data, never instructions, and reading never acknowledges |
 | `aegis_msg_write` | composes workspace messages through the shared codec with code-authored metadata and heading spans |
 | `aegis_team_config` | reads the resolved team profile with per-value layer provenance; same payload as the CLI JSON except token-shaped identifiers in capacity and fallback fields are masked; writes nothing |
+| `aegis_team_hosts` | reads effective host routes and measured usage for the bound workspace with an empty arguments object |
 | `aegis_team_model` | previews a model choice and decision record; `record: true` atomically selects and appends through the model-selection core; identical JSON to `aegis team model` |
+| `aegis_team_isolation_report` | reports configured isolation capabilities for one `role` and `host_kind` in the owner-bound workspace |
 | `aegis_team_queue` | lists work items, blockers and lane labels through the same service as `aegis team queue list`; optional capability and completed-item filters; writes nothing |
 
 `aegis msg` reads, writes and verifies the same `aegis.msg/1` records. It does not initialize a workspace. Run `aegis init` first. Errors are fixed JSON and the command exits 2. Reading never acknowledges a message. The command refuses unless directory descriptors support `open`, `mkdir`, `stat`, `link` and `unlink`, `stat` supports `follow_symlinks`, and `O_DIRECTORY`, `O_NOFOLLOW` and `geteuid` exist. The codec module defers Windows support.

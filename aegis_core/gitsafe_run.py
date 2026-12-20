@@ -4,6 +4,7 @@ from contextlib import contextmanager, ExitStack
 import contextvars
 from dataclasses import dataclass, replace
 from inspect import CO_VARKEYWORDS as _VAR_KEYWORDS
+import hashlib
 import math
 import os
 import re
@@ -25,8 +26,13 @@ from aegis_core.redaction import redact_insight_text
 from aegis_core import gitsafe_policy, pathlookup
 from aegis_core.gitsafe_policy import (
     BASE_ENV,
+    DEFAULT_HARDENING,
+    HARDENING_KEEP_HOOKS_PATH,
+    LANE_OPTIONS as _LANE_OPTIONS,
     LOCAL_ENV,
     GitError,
+    build_argv as _argv,
+    validate_command as _command,
     outside_roots,
     OID,
     READ_SHAPES,
@@ -36,7 +42,6 @@ from aegis_core.gitsafe_policy import (
     strict_environment,
     full_oid,
     ref_name,
-    read_shape,
     IDENTITY_ENV,
     ENVIRON_TYPE,
     classify_ambient,
@@ -53,43 +58,8 @@ from aegis_core.gitsafe_policy import (
 )
 # Existing ChangingEnvironment tests patch the facade's ambient-type boundary.
 _ENVIRON_TYPE = ENVIRON_TYPE
-HARDENING_KEEP_HOOKS_PATH = (
-    "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
-    "-c", "core.sshCommand=false", "-c", "credential.helper=",
-    "-c", "log.showSignature=false", "-c", f"gpg.program={os.devnull}",
-    "-c", f"gpg.openpgp.program={os.devnull}", "-c", f"gpg.x509.program={os.devnull}",
-)
-DEFAULT_HARDENING = ("-c", f"core.hooksPath={os.devnull}", *HARDENING_KEEP_HOOKS_PATH)
-_LANE_OPTIONS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.splitIndex=false",
-                 "-c", "core.untrackedCache=false", "-c", "core.sparseCheckout=false",
-                 "-c", "merge.renormalize=false", "-c", "commit.gpgsign=false")
-_FIXED_CONFIG = frozenset((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2], "core.safecrlf=false", "core.attributesFile="))
-def _command(argv, cwd, stdin, grant=None):
-    """Prove the closed command grammar before repository discovery can spawn."""
-    position, pairs = 1, set()
-    while position + 1 < len(argv) and argv[position] == "-c":
-        pair = argv[position + 1]
-        if pair not in _FIXED_CONFIG and not re.fullmatch(r"filter\.[A-Za-z0-9_.-]+\.(?:(?:clean|smudge|process)=|required=false)", pair): strict_refuse()
-        pairs.add(pair)
-        position += 2
-    if not set((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2])) <= pairs: strict_refuse()
-    args = tuple(argv[position:])
-    if args == ("update-ref", "--no-deref", "-z", "--stdin"):
-        if grant != (tuple(argv), str(cwd), stdin): strict_refuse()
-    elif not read_shape(args): strict_refuse()
-    if (args[:len(gitsafe_policy.SNAPSHOT_SOURCE_PREFIX)] == gitsafe_policy.SNAPSHOT_SOURCE_PREFIX) != ("core.attributesFile=" in pairs): strict_refuse()
-    return args, pairs
-def _argv(args, program, hardening, policy):
-    argv = [program, *hardening, *args]
-    if policy is not None:
-        position = len(hardening) + 1
-        while position + 1 < len(argv) and argv[position] == "-c":
-            position += 2
-        extra = _LANE_OPTIONS if policy.strict_lane else ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
-        if policy.strict_lane and tuple(argv[position:position + len(gitsafe_policy.SNAPSHOT_SOURCE_PREFIX)]) == gitsafe_policy.SNAPSHOT_SOURCE_PREFIX:
-            extra = (*extra, "-c", "core.attributesFile=")
-        argv[position:position] = ["-c", f"core.hooksPath={os.devnull}", *extra]
-    return argv
+
+
 def request_environment(source=None, *, profile="ordinary", scope=None, overrides=None, base=None,
                         roots=(), root=None, repository=None, bindings=None, error=GitError, scrub=False, allowed=None, kind=None):
     """Snapshot the facade's ambient source; all request rules live below transport."""
@@ -107,7 +77,7 @@ __all__ = ["BASE_ENV", "DEFAULT_HARDENING", "HARDENING_KEEP_HOOKS_PATH", "LOCAL_
            "execute", "memo_context", "output", "path_text", "query_result", "validate_review_preparation",
            "private_headers", "private_object", "private_objects", "scrubbed", "text", "update_once",
            "strict_active", "lane_update_ref", "validate_update_input", "find_executable", "git_path", "bound_metadata_reader",
-           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET"]
+           "LaneRunner", "hashed_blob", "check_ref_name", "CustodyRefusal", "request_environment", "Environment", "outside_roots", "AMBIENT_ENV", "custody_inputs", "merge_inputs", "transport_services", "REPLACEMENT_UNSET", "BLOB_STREAM_LIMIT", "stream_bounded_object"]
 _SCRUB = contextvars.ContextVar("aegis_git_scrub", default=False)
 _CUSTODY = contextvars.ContextVar("aegis_git_custody", default=None)
 # Mailbox launches require a proved directory. Other custody callers leave this unset.
@@ -116,6 +86,7 @@ REPLACEMENT_UNSET = object()
 _MAX_CAPTURE = 128 * 1024 * 1024
 _MAX_INPUT = 128 * 1024 * 1024
 _CHUNK = 65536
+BLOB_STREAM_LIMIT = 2147483648
 CustodyRefusal = GitError
 @dataclass(frozen=True)
 class _LaneServices:
@@ -125,6 +96,15 @@ class _LaneServices:
     executable: object
 def _program_supported():
     return os.name == "posix" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and {"open", "readlink", "stat"} <= {f.__name__ for f in os.supports_dir_fd} and os.path.isdir("/proc/self/fd")
+def _borrowed_parent(parent, lent):
+    """Return parent_fd while its number and inode stay the lent pair."""
+    fd = parent.parent_fd
+    info = os.fstat(fd)
+    identity = (fd, info.st_dev, info.st_ino)
+    if lent[0] is not None and identity != lent[0]:
+        raise OSError()
+    lent[0] = identity
+    return fd
 def _pin_program(path, roots, error, stack):
     """Walk links from held parents; retain the no-follow regular executable fd."""
     import stat
@@ -141,9 +121,10 @@ def _pin_program(path, roots, error, stack):
             candidate = os.path.normpath(os.path.join(directory, component))
             if any(key_within(candidate, root) for root in roots): environment_refusal(error, "effect_command_refused")
             with storage_confined.confined_file(directory, ("aegis-program",)) as parent:
-                info = os.stat(component, dir_fd=parent._parent, follow_symlinks=False)
+                lent = [None]
+                info = os.stat(component, dir_fd=_borrowed_parent(parent, lent), follow_symlinks=False)
                 if stat.S_ISLNK(info.st_mode):
-                    target = os.readlink(component, dir_fd=parent._parent)
+                    target = os.readlink(component, dir_fd=_borrowed_parent(parent, lent))
                     if len(target) > 16384 or len(pending) + target.count("/") + 1 > 512: environment_refusal(error, "effect_command_refused")
                     pending = target.split("/") + pending
                     directory = "/" if target.startswith("/") else directory
@@ -151,7 +132,7 @@ def _pin_program(path, roots, error, stack):
                 if pending:
                     directory = candidate
                     continue
-                fd = os.open(component, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=parent._parent)
+                fd = os.open(component, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=_borrowed_parent(parent, lent))
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode) or not os.access(f"/proc/self/fd/{fd}", os.X_OK): environment_refusal(error, "effect_command_refused")
                 if os.pread(fd, 4, 0) != b"\x7fELF": environment_refusal(error, "effect_command_refused", path)
@@ -552,7 +533,7 @@ def memo_context():
     if replacement is not None:
         return (_SCRUB.get(), tuple(sorted(replacement.items())), True, policy.program)
     return (_SCRUB.get(), tuple(sorted(policy.env.items()))) if policy is not None else _SCRUB.get()
-def _collect_threaded(process, policy, deadline, error):
+def _collect_threaded(process, policy, deadline, error, stdout_sink=None):
     """Blocking Windows pipe readers; a bounded queue applies backpressure."""
     events, stopped = queue.Queue(maxsize=4), Event()
     streams = {process.stdout: (bytearray(), policy.stdout_limit),
@@ -594,11 +575,14 @@ def _collect_threaded(process, policy, deadline, error):
             except queue.Empty:
                 raise error("git custody timed out", code="git_timeout") from None
             if failure: raise error("git custody pipe failed", code=failure)
-            if data:
+            if data and stdout_sink is not None and stream is process.stdout:
+                stdout_sink(data)
+            elif data:
                 streams[stream][0].extend(data)
             else:
                 pending.remove(stream)
-        return bytes(streams[process.stdout][0]), bytes(streams[process.stderr][0])
+        stdout = b"" if stdout_sink is not None else bytes(streams[process.stdout][0])
+        return stdout, bytes(streams[process.stderr][0])
     finally:
         stopped.set()
         failed = _finish(process, stop=True) if pending else False
@@ -606,26 +590,32 @@ def _collect_threaded(process, policy, deadline, error):
             worker.join(timeout=1)
             failed |= worker.is_alive()
         if failed: raise error("git custody cleanup failed", code="git_cleanup_failed")
-def _collect(process, policy, deadline, error):
-    if os.name == "nt": return _collect_threaded(process, policy, deadline, error)
+def _collect(process, policy, deadline, error, stdout_sink=None):
+    if os.name == "nt": return _collect_threaded(process, policy, deadline, error, stdout_sink)
     streams = {process.stdout: (bytearray(), policy.stdout_limit),
                process.stderr: (bytearray(), policy.stderr_limit)}
-    pending = set(streams)
+    pending, accepted = set(streams), 0
     while pending:
         if time.monotonic() >= deadline: raise error("git custody timed out", code="git_timeout")
         ready = select.select(list(pending), [], [], max(0, deadline - time.monotonic()))[0]
         for stream in ready:
             target, cap = streams[stream]
+            streaming = stdout_sink is not None and stream is process.stdout
+            held = accepted if streaming else len(target)
             # At the ceiling, read only one sentinel byte to distinguish EOF
             # from overflow; never allocate a whole chunk beyond the allowance.
-            data = os.read(stream.fileno(), min(_CHUNK, cap - len(target) + 1))
+            data = os.read(stream.fileno(), min(_CHUNK, cap - held + 1))
             if not data:
                 pending.remove(stream)
-            elif len(data) > cap - len(target):
+            elif len(data) > cap - held:
                 raise error("git custody output limit exceeded", code="git_output_limit")
+            elif streaming:
+                accepted += len(data)
+                stdout_sink(data)
             else:
                 target.extend(data)
-    return bytes(streams[process.stdout][0]), bytes(streams[process.stderr][0])
+    stdout = b"" if stdout_sink is not None else bytes(streams[process.stdout][0])
+    return stdout, bytes(streams[process.stderr][0])
 def _finish(process, *, stop):
     failed = False
     try:
@@ -654,7 +644,7 @@ def _capture_limits(policy, timeout, stdin, error):
             or not 0 < timeout <= 300 or not math.isfinite(timeout)):
         raise error("invalid custody capture", code="invalid_custody")
     if stdin is not None and (not isinstance(stdin, bytes) or len(stdin) > _MAX_INPUT): raise error("git custody input limit exceeded", code="git_input_limit")
-def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None):
+def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None):
     replacement = _replacement_environment(env, allow=effect_fds is None and _lane is None and _policy is None, error=error)
     policy = _CUSTODY.get() if _policy is None else _policy
     error = _lane.services.error if _lane is not None else (GitError if policy is not None and policy.strict_lane else error)
@@ -703,7 +693,7 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
             launch, options, bind = stack.enter_context(gitops_fds.holder_recipe(argv, {**options, **effect_kw}, max(0, deadline - time.monotonic()), error=error, timeout_error=subprocess.TimeoutExpired, transport=transport_services(), ssh_index=ssh_index)) if effect_fds is not None else (argv, options, lambda p: p)
             if effect_fds is None and type(env) is Environment: options["executable"] = find_executable({}, env, lambda effective: argv[0], error=error, stack=stack)
             process = bind(subprocess.Popen(launch, **options))
-            stdout, stderr = _collect(process, policy, deadline, error)
+            stdout, stderr = _collect(process, policy, deadline, error, stdout_sink)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             return gitops_fds.git_result(subprocess.CompletedProcess(argv, code, stdout, stderr), result_type=subprocess.CompletedProcess, process=process) if effect_fds is not None else subprocess.CompletedProcess(argv, code, stdout, stderr)
     except error as exc:
@@ -859,3 +849,143 @@ def lane_update_ref(cwd, ref, new, old):
     if policy is None or not policy.strict_lane or services is None: strict_refuse()
     runner = issue_runner(cwd, policy.scratch, services)
     return runner.cas(ref, new, old)
+_STREAM_CODES = {
+    "invalid_object": "bounded object request was refused",
+    "object_missing": "bounded object is missing",
+    "git_object_limit": "bounded object exceeds the limit",
+    "object_mismatch": "bounded object was not proved",
+    "object_incomplete": "bounded object was not proved",
+    "git_timeout": "bounded object timed out",
+    "git_failed": "bounded object read failed",
+    "git_cleanup_failed": "bounded object cleanup failed",
+    "git_custody_refused": "bounded object stream refused",
+}
+_STREAM_KEPT = frozenset(_STREAM_CODES)
+def _monotonic():
+    return time.monotonic()
+def _stream_error(error, code):
+    if code not in _STREAM_CODES:
+        code = "git_failed"
+    raise error(_STREAM_CODES[code], code=code) from None
+def _bounded_request(cwd, oid, kind, sink, max_bytes, timeout, error):
+    text = str(cwd) if isinstance(cwd, (str, Path)) else ""
+    duration = (not isinstance(timeout, bool) and isinstance(timeout, (int, float))
+                and math.isfinite(timeout) and 0 < timeout <= 300)
+    if (kind not in ("blob", "tree") or not full_oid(oid) or not callable(sink)
+            or not text or len(text) > 16384 or any(ch in text for ch in "\0\n\r")
+            or type(max_bytes) is not int or not 0 <= max_bytes <= BLOB_STREAM_LIMIT or not duration):
+        _stream_error(error, "invalid_object")
+def _bounded_size(stdout, oid, kind, limit, error):
+    # One trailing newline only: multi-line preflight is refused, never joined.
+    prefix = ("%s %s " % (oid, kind)).encode("ascii")
+    if type(stdout) is not bytes or stdout.count(b"\n") != 1 or not stdout.endswith(b"\n") or b"\r" in stdout:
+        _stream_error(error, "invalid_object")
+    line = stdout[:-1]
+    if line == ("%s missing" % oid).encode("ascii"):
+        _stream_error(error, "object_missing")
+    raw = line[len(prefix):]
+    if not line.startswith(prefix) or not raw.isdigit() or len(raw) > 10 or len(raw) > 1 and raw.startswith(b"0"):
+        _stream_error(error, "invalid_object")
+    size = int(raw)
+    if size > limit or size > BLOB_STREAM_LIMIT:
+        _stream_error(error, "git_object_limit")
+    return size
+class _ObjectFrame:
+    def __init__(self, oid, kind, size, sink, error):
+        self.header = ("%s %s %d\n" % (oid, kind, size)).encode("ascii")
+        self._size, self._sink, self._oid, self._error = size, sink, oid, error
+        self._mode, self._have = "header", 0
+        # Git's object format dictates SHA-1 here.
+        self._digest = hashlib.sha256() if len(oid) == 64 else hashlib.sha1(usedforsecurity=False)
+        self._digest.update(("%s %d\0" % (kind, size)).encode("ascii"))
+    def __call__(self, chunk):
+        if type(chunk) is not bytes or self._mode == "done" and chunk:
+            _stream_error(self._error, "invalid_object")
+        view = chunk
+        while view and self._mode != "done":
+            view = self._accept(view)
+    def _accept(self, view):
+        if self._mode == "header":
+            need = len(self.header) - self._have
+            take, view = view[:need], view[need:]
+            if take != self.header[self._have:self._have + len(take)]:
+                _stream_error(self._error, "object_mismatch")
+            self._have += len(take)
+            if self._have == len(self.header):
+                self._mode, self._have = ("body" if self._size else "trailer"), 0
+            return view
+        if self._mode == "body":
+            need = self._size - self._have
+            take, view = view[:need], view[need:]
+            self._digest.update(take)
+            self._sink(take)
+            self._have += len(take)
+            if self._have == self._size:
+                self._mode, self._have = "trailer", 0
+            return view
+        if view[:1] != b"\n" or len(view) != 1:
+            _stream_error(self._error, "invalid_object")
+        self._mode = "done"
+        return b""
+    def finish(self):
+        if self._mode != "done":
+            _stream_error(self._error, "object_incomplete")
+        if self._digest.hexdigest() != self._oid:
+            _stream_error(self._error, "object_mismatch")
+        return self._size
+def _bounded_left(deadline, timeout, error):
+    remain = deadline - _monotonic()
+    if not isinstance(remain, (int, float)) or isinstance(remain, bool) or not math.isfinite(remain) or remain <= 0:
+        _stream_error(error, "git_timeout")
+    return min(float(timeout), float(remain))
+def _stream_custody(error):
+    active = _CUSTODY.get()
+    if active is not None and (active.strict_lane or active.replace_env):
+        _stream_error(error, "git_custody_refused")
+    return active
+def _stream_scope(active):
+    # Stdlib temp already exists. capture owns the anonymous stdin file there.
+    scratch = Path(active.scratch) if active is not None else Path(tempfile.gettempdir())
+    scope = dict(active.env) if active is not None and active.env else None
+    return scratch, request_environment(scrub=_SCRUB.get(), scope=scope)
+def _stream_program(resolve, cwd, error):
+    # The facade already owns git resolution. A bad program is a fixed refusal.
+    if not callable(resolve):
+        _stream_error(error, "git_failed")
+    try:
+        program = resolve(cwd=cwd)
+    except (GitError, OSError, ValueError, RuntimeError):
+        _stream_error(error, "git_failed")
+    if type(program) is not str or not program or any(ch in program for ch in "\0\n\r"):
+        _stream_error(error, "git_failed")
+    return program
+def _bounded_invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+    return capture(tuple(argv), cwd=cwd, env=env, stdin=stdin, timeout=timeout, error=error, _policy=policy, stdout_sink=sink)
+def _invoke_bounded(args, cwd, stdin, timeout, policy, sink, env, error, program):
+    try:
+        result = _bounded_invoke(_argv(args, program, DEFAULT_HARDENING, policy), cwd, stdin, timeout, policy, sink, env, error)
+    except GitError as exc:
+        code = "invalid_object" if getattr(exc, "code", None) == "git_output_limit" else getattr(exc, "code", None)
+        _stream_error(error, code if code in _STREAM_KEPT else "git_failed")
+    except (OSError, ValueError, RuntimeError):
+        _stream_error(error, "git_failed")
+    if getattr(result, "returncode", 1) != 0 or type(getattr(result, "stdout", None)) is not bytes:
+        _stream_error(error, "git_failed")
+    return result.stdout
+def stream_bounded_object(cwd, oid, resolve, *, kind, sink, max_bytes=BLOB_STREAM_LIMIT, timeout=60.0, error=GitError):
+    """Credit one blob or tree only after kind, OID, length and the one deadline all hold."""
+    _bounded_request(cwd, oid, kind, sink, max_bytes, timeout, error)
+    active = _stream_custody(error)
+    scratch, env = _stream_scope(active)
+    program = _stream_program(resolve, cwd, error)
+    deadline = _monotonic() + float(timeout)
+    stdin = (oid + "\n").encode("ascii")
+    meta = _Policy(scratch, MappingProxyType({}), 96, 65536, False)
+    checked = _invoke_bounded(("cat-file", "--batch-check"), cwd, stdin, _bounded_left(deadline, timeout, error), meta, None, env, error, program)
+    size = _bounded_size(checked, oid, kind, max_bytes, error)
+    frame = _ObjectFrame(oid, kind, size, sink, error)
+    body = _Policy(scratch, MappingProxyType({}), len(frame.header) + size + 1, 65536, False)
+    _invoke_bounded(("cat-file", "--batch"), cwd, stdin, _bounded_left(deadline, timeout, error), body, frame, env, error, program)
+    if _monotonic() >= deadline:
+        _stream_error(error, "git_timeout")
+    return frame.finish()

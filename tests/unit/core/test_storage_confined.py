@@ -2897,3 +2897,348 @@ def test_concurrent_confined_removers_and_closed_handle(tmp_path):
     with pytest.raises(storage.ConfinedFileError) as refused:
         handle.remove()
     assert refused.value.reason == "closed"
+
+
+def test_session_census_direct_handle_can_remove_a_verified_record(tmp_path, monkeypatch):
+    import json
+    from contextlib import contextmanager
+    from aegis_core import team_session_wake as wake
+
+    home = make_store(tmp_path)
+    if not wake.descriptor_supported():
+        pytest.skip("requires descriptor-relative session census")
+    folder = home / "owner" / "sessions"
+    folder.mkdir(parents=True)
+    path = folder / "record.json"
+    path.write_text(json.dumps({"sessionId": "session-one", "pid": 42}), encoding="utf-8")
+    observed = []
+    confined = wake.confined_file
+
+    @contextmanager
+    def owner(root, parts, **kwargs):
+        with confined(root, parts, **kwargs) as handle:
+            observed.append(handle.parent_fd)
+            yield handle
+            assert os.path.samestat(os.fstat(observed[-1]), folder.stat())
+
+    class InspectRecord(wake.ConfinedFile):
+        def read_bytes(self, limit):
+            assert self.parent_fd == observed[-1]
+            assert not os.get_inheritable(self.parent_fd)
+            raw = super().read_bytes(limit)
+            assert self.remove() == "removed"
+            assert self.remove() == "missing"
+            return raw
+
+    monkeypatch.setattr("aegis_core.team_session_wake.confined_file", owner)
+    monkeypatch.setattr("aegis_core.team_session_wake.ConfinedFile", InspectRecord)
+    monkeypatch.setattr("aegis_core.team_session_wake.os", ModuleOS(kill=lambda pid, signal: None))
+    assert wake.claude_table_lists_session("session-one", home=home,
+                                           host_entry={"home": {"owner_folder": "owner"}})
+    assert not path.exists()
+    with pytest.raises(OSError) as closed:
+        os.fstat(observed[0])
+    assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["anonymous", "named"])
+@pytest.mark.parametrize("change", ["none", "missing", "replacement", "symlink"])
+@pytest.mark.parametrize("boundary", ["before", "after-inspection"])
+def test_direct_parent_removal_rechecks_and_retries(tmp_path, monkeypatch, named, change, boundary):
+    from aegis_core import storage_confined as confined
+    from conftest import symlink_or_skip
+
+    root = make_store(tmp_path)
+    parent, parked = root / "parent", root / "parked"
+    parent.mkdir()
+    (parent / "value").write_bytes(b"held")
+
+    def change_parent():
+        if change == "none" or parked.exists():
+            return
+        parent.rename(parked)
+        if change == "replacement":
+            parent.mkdir()
+            (parent / "value").write_bytes(b"replacement")
+        elif change == "symlink":
+            symlink_or_skip(parked, parent, target_is_directory=True)
+
+    def check(name, *args, **kwargs):
+        info = os.stat(name, *args, **kwargs)
+        if boundary == "after-inspection" and name == "value" and kwargs.get("dir_fd") == fd:
+            change_parent()
+        return info
+
+    live = set()
+    opened, closed = _tracked_directory_io(live)
+    with confined.confined_file(root, ("parent", "anchor")) as owner:
+        fd = owner.parent_fd
+        parent_ref = confined.ConfinedParent(root, ("parent",), lambda: owner.parent_fd) if named else fd
+        handle = confined.ConfinedFile(parent_ref, "value")
+        assert handle.parent_fd == fd
+        assert not os.get_inheritable(fd)
+        if boundary == "before":
+            change_parent()
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(stat=check, open=opened, close=closed))
+        try:
+            if named and change == "none":
+                assert handle.remove() == "removed"
+                assert handle.remove() == "missing"
+            else:
+                for _ in range(2):
+                    with pytest.raises(confined.ConfinedFileError) as error:
+                        handle.remove()
+                    assert error.value.code == "CONFINED_UNSAFE"
+        finally:
+            monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert not live
+        # Anonymous removal never inspects the file, even when the interleaving
+        # requests a rename at that boundary.
+        if not named and boundary == "after-inspection":
+            assert not parked.exists()
+            change_parent()
+        changed = parked.exists()
+        held = parked if changed else parent
+        if not named or changed:
+            assert handle.read_bytes(32) == b"held"
+        handle.publish_bytes(b"new", replace=True)
+        assert handle.read_bytes(32) == b"new"
+        assert (held / "value").read_bytes() == b"new"
+        assert os.path.samestat(os.fstat(fd), held.stat())
+        if changed:
+            if change == "replacement":
+                assert (parent / "value").read_bytes() == b"replacement"
+                (parent / "value").unlink()
+                parent.rmdir()
+            elif change == "symlink":
+                parent.unlink()
+            parked.rename(parent)
+        if named:
+            assert handle.remove() == "removed"
+            assert handle.remove() == "missing"
+        else:
+            with pytest.raises(confined.ConfinedFileError) as error:
+                handle.remove()
+            assert error.value.code == "CONFINED_UNSAFE"
+            assert (parent / "value").read_bytes() == b"new"
+
+    with pytest.raises(OSError) as error:
+        os.fstat(fd)
+    assert error.value.errno == errno.EBADF
+    if named:
+        with pytest.raises(confined.ConfinedFileError) as error:
+            handle.read_bytes(32)
+        assert error.value.code == "CONFINED_CLOSED"
+
+
+def test_named_borrow_unsupported_refuses_before_lending(tmp_path, monkeypatch):
+    from aegis_core import storage_confined as confined
+
+    def lend():
+        pytest.fail("unsupported platform must refuse before lending")
+
+    monkeypatch.setattr("aegis_core.storage_confined._walk_supported", lambda: False)
+    with pytest.raises(confined.ConfinedFileError) as error:
+        confined.ConfinedParent(tmp_path, (), lend)
+    assert error.value.code == "CONFINED_UNSUPPORTED"
+    assert str(error.value) == "unsupported platform: confined file operations unavailable"
+
+
+def test_direct_named_handle_requires_a_single_bounded_leaf(tmp_path):
+    from aegis_core import storage_confined as confined
+
+    root = make_store(tmp_path)
+    names = ("../value", "path/value", "/path", "a\x00b", "\ud800", "a" * 256, "é" * 128)
+    with confined.confined_file(root, ("anchor",)) as owner:
+        parent = confined.ConfinedParent(root, (), lambda: owner.parent_fd)
+        for name in names:
+            with pytest.raises(confined.ConfinedFileError) as error:
+                confined.ConfinedFile(parent, name)
+            assert error.value.code == "CONFINED_INVALID_PATH"
+            assert str(error.value) == "invalid confined file path"
+
+
+def direct_consumer(root, monkeypatch, caller):
+    """Configure the public entry and its disposable OS or Git boundary."""
+    import json
+    import subprocess
+    from aegis_core import gitops_fds, gitsafe, gitsafe_run, team_lease_custody, team_profile
+    from aegis_core import team_session_wake, team_supervisor_start, team_writer_binding
+    from tests.helpers_writer_binding import lease
+
+    if caller in ("git", "custody"):
+        git = root / ".git"
+        (git / "objects").mkdir(parents=True)
+        (git / "refs").mkdir()
+        (git / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        if caller == "git":
+            def run():
+                gitops_fds.effect_environment({}, root, error=gitsafe.GitError, worktree_root=root,
+                                              transport=gitsafe_run.transport_services())
+                return "ok"
+            return git, run, "effect_environment_unavailable"
+
+        if not team_lease_custody.descriptor_supported():
+            pytest.skip("requires descriptor-relative Git custody")
+        lines = (os.fsencode(git), os.fsencode(git), b"false", os.fsencode(root))
+
+        def discovery(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=b"\n".join(lines) + b"\n")
+
+        monkeypatch.setattr("aegis_core.team_lease_custody.os", ModuleOS(environ={}))
+        monkeypatch.setattr("aegis_core.team_lease_custody.gitsafe",
+                            SimpleNamespace(**{**vars(gitsafe), "run": discovery}))
+
+        def run():
+            with team_lease_custody.custody(root):
+                return "ok"
+        return git, run, "git_failed"
+
+    if caller == "wake":
+        module = team_session_wake
+        if not module.descriptor_supported():
+            pytest.skip("requires descriptor-relative session census")
+        folder = root / "owner/sessions"
+        folder.mkdir(parents=True)
+        record = {"sessionId": "session-one", "pid": 42}
+        (folder / "record.json").write_text(json.dumps(record), encoding="utf-8")
+        monkeypatch.setattr("aegis_core.team_session_wake.os", ModuleOS(kill=lambda pid, sig: None))
+
+        def run():
+            listed = module.claude_table_lists_session("session-one", home=root,
+                                                       host_entry={"home": {"owner_folder": "owner"}})
+            return "ok" if listed else "missing"
+        return folder, run, "closed"
+
+    module = team_supervisor_start if caller == "supervisor" else team_writer_binding
+    if not module.descriptor_supported():
+        pytest.skip("requires Linux owner process identity and descriptor locks")
+    folder = root / ".config/aegis"
+    folder.mkdir(parents=True, mode=0o700)
+    if caller == "supervisor":
+        profile = team_profile.resolve(user={"supervisor": {
+            "components": {"writer": {"enabled": True}}}})["profile"]
+
+        def unavailable(argv, **kwargs):
+            raise FileNotFoundError(errno.ENOENT, "fixture executable unavailable", argv[0])
+
+        monkeypatch.setattr("aegis_core.team_supervisor_start.subprocess",
+                            SimpleNamespace(**{**vars(subprocess), "Popen": unavailable}))
+
+        def run():
+            result = module.start(profile, {"writer": [str(root / "executable")]}, user_root=root, now=0)
+            if result["status"] == "ok":
+                assert result["attempts"] == [{"id": "writer", "outcome": "start_failed"}]
+            return result.get("code", result["status"])
+    else:
+        workspace, common = root / "workspace", root / "common"
+        workspace.mkdir()
+        common.mkdir()
+        monkeypatch.setattr("aegis_core.team_writer_binding.gitsafe", SimpleNamespace(common_dir=lambda _: common))
+        monkeypatch.setattr("aegis_core.team_writer_binding._selected_lease", lambda *args: lease())
+
+        def run():
+            result = module.bind(root, workspace, "writer", os.getpid())
+            return result.get("code", result["status"])
+    return folder, run, "state_unavailable"
+
+
+@pytest.mark.parametrize("caller", ["git", "custody", "supervisor", "writer", "wake"])
+def test_direct_consumer_lends_original_descriptor_through_operation_and_retry(tmp_path, monkeypatch, caller):
+    from aegis_core import gitsafe, storage_confined as confined, team_session_wake
+
+    root = make_store(tmp_path)
+    directory, run, refusal = direct_consumer(root, monkeypatch, caller)
+    owners = {}
+    substitutes = {}
+    used = []
+    substitute = True
+
+    class ObservedParent(confined.ConfinedParent):
+        def __init__(self, root, parts, lend):
+            def observed_lend():
+                return substitutes[self] if self in substitutes else lend()
+
+            super().__init__(root, parts, observed_lend)
+            owners[self] = lend()
+
+    class ObservedFile(confined.ConfinedFile):
+        def __init__(self, parent, name):
+            super().__init__(parent, name)
+            self.owner = parent
+
+        def observe(self, operation, *args, **kwargs):
+            fd = owners[self.owner]
+            assert self.parent_fd == fd
+            assert not os.get_inheritable(fd)
+            assert os.path.samestat(os.fstat(fd), directory.stat())
+            used.append(fd)
+            if substitute:
+                decoy = os.dup(fd)
+                try:
+                    assert decoy != fd
+                    assert os.path.samestat(os.fstat(decoy), os.fstat(fd))
+                    substitutes[self.owner] = decoy
+                    return operation(*args, **kwargs)
+                finally:
+                    del substitutes[self.owner]
+                    os.close(decoy)
+                    os.fstat(fd)
+            probe = confined.ConfinedFile(self.owner, "descriptor-probe")
+            probe.publish_bytes(b"probe")
+            assert probe.read_bytes(5) == b"probe"
+            assert probe.remove() == "removed"
+            assert probe.remove() == "missing"
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                os.fstat(fd)
+
+        def read_bytes(self, *args, **kwargs):
+            return self.observe(super().read_bytes, *args, **kwargs)
+
+        def publish_bytes(self, *args, **kwargs):
+            return self.observe(super().publish_bytes, *args, **kwargs)
+
+    boundary = SimpleNamespace(**{
+        **vars(confined), "ConfinedParent": ObservedParent, "ConfinedFile": ObservedFile,
+    })
+    if caller == "wake":
+        monkeypatch.setattr("aegis_core.team_session_wake.ConfinedParent", ObservedParent)
+        monkeypatch.setattr("aegis_core.team_session_wake.ConfinedFile", ObservedFile)
+    elif caller == "git":
+        monkeypatch.setattr("aegis_core.gitops_fds.ConfinedParent", ObservedParent)
+        monkeypatch.setattr("aegis_core.gitops_fds.storage_confined", boundary)
+    elif caller == "custody":
+        monkeypatch.setattr("aegis_core.team_lease_custody.storage_confined", boundary)
+    elif caller == "supervisor":
+        monkeypatch.setattr("aegis_core.team_supervisor_start.storage_confined", boundary)
+    else:
+        monkeypatch.setattr("aegis_core.team_writer_binding.storage_confined", boundary)
+
+    def verify_closed():
+        assert used
+        for fd in set(used):
+            with pytest.raises(OSError) as error:
+                os.fstat(fd)
+            assert error.value.errno == errno.EBADF
+        used.clear()
+
+    before = sorted(path.name for path in directory.iterdir())
+    for _ in range(2):
+        if caller in ("git", "custody"):
+            with pytest.raises(gitsafe.GitError) as error:
+                run()
+            assert error.value.code == refusal
+        elif caller == "wake":
+            with pytest.raises(team_session_wake.WakeRefusal) as error:
+                run()
+            assert str(error.value) == "wake refused: closed"
+        else:
+            assert run() == refusal
+        assert sorted(path.name for path in directory.iterdir()) == before
+        verify_closed()
+    substitute = False
+    assert run() == "ok"
+    assert not (directory / "descriptor-probe").exists()
+    verify_closed()

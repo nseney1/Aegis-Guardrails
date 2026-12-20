@@ -30,6 +30,7 @@ import tools as jobs2_tools
 from tools import hierarchy_jobs as jobs2_module
 import hierarchy_mailbox as jobs2_mailbox
 import hierarchy_fresh_brief as jobs2_fresh_brief
+import hierarchy_router
 
 from tests.integration.test_hierarchy_mailbox import ROOT, git, invoke
 from tests.integration import test_hierarchy_provision as provision_fixtures
@@ -3162,6 +3163,233 @@ def test_a_busy_store_leaves_a_heavy_job_waiting_and_loses_nothing(shop):
     lock.unlink()
     assert shop.run_open()["rows"][0]["state"] == "completed"
     assert shop.heavy()["used"] == 0
+
+
+def probe_job_lock_contention(shop, capsys, sleeps, release_on_retry):
+    shop.request_job("checked-job", "heavy")
+    store_lock = shop.workspace.store / ".write.lock"
+    mailbox_lock = shop.root / ".write.lock"
+
+    def run(wait, census=()):
+        sleeps.clear()
+        code = jobs2_module.main(shop.argv("run-open", "--max-jobs", "1", lock_wait=wait, census=census)[3:])
+        return code, json.loads(capsys.readouterr().out), len(sleeps)
+
+    damaged_event = shop.workspace.store / "events" / "busy-fixture.json"
+    enqueue = jobs2_module.enqueue
+
+    def enqueue_with_invalid_event(*args, **kwargs):
+        damaged_event.write_text("{}", encoding="utf-8")
+        return enqueue(*args, **kwargs)
+
+    with jobs2_patch.object(jobs2_module, "enqueue", enqueue_with_invalid_event):
+        event_refusals = []
+        for wait in (0, 1):
+            event_refusals.append(run(wait))
+            damaged_event.unlink()
+
+    prior = shop.workspace.ask("pilot", "heavy", "job:pilot/busy-prior")
+    assert shop.workspace.grant("heavy")["request_id"] == prior
+    invalid_claim = shop.workspace.store / "jobs" / "pilot" / "busy-prior" / "claim.json"
+    invalid_claim.parent.mkdir(parents=True)
+    invalid_claim.write_text("{}", encoding="utf-8")
+    claim_refusals = [run(wait, census=None) for wait in (0, 1)]
+    assert shop.states("checked-job") == []
+    assert list(requests_of(shop, "heavy", holder="job:pilot/checked-job").values()) == ["queued"]
+    invalid_claim.unlink()
+    shop.workspace.release(prior)
+
+    store_lock.touch()
+    try:
+        assert run(0) == (3, {"rows": [
+            {"job": "pilot/checked-job", "state": "waiting", "kind": "heavy", "reason": "store_busy"}
+        ]}, 0)
+        assert shop.states("checked-job") == []
+        mailbox_lock.touch()
+        release_on_retry.extend((store_lock, mailbox_lock))
+        code, answer, retries = run(1)
+    finally:
+        store_lock.unlink(missing_ok=True)
+        mailbox_lock.unlink(missing_ok=True)
+    assert code == 0 and retries == 2 and release_on_retry == []
+    result = shop.workspace.store / "jobs" / "pilot" / "checked-job" / "result.json"
+    assert answer == {"rows": [
+        {"job": "pilot/checked-job", "state": "completed", "exit_code": 0, "result": str(result),
+         "removed": ["scratch", "tmp", "home", "cargo-target", "ruff-cache", "hypothesis"]}
+    ]}
+    assert shop.states("checked-job") == ["started", "completed"]
+    assert run(0) == (0, {"rows": []}, 0)
+
+    shop.request_job("terminal-receipt", "ok")
+    settle = jobs2_module.settle
+
+    def settle_with_occupied_mailbox(*args, **kwargs):
+        mailbox_lock.touch()
+        return settle(*args, **kwargs)
+
+    try:
+        with jobs2_patch.object(jobs2_module, "settle", settle_with_occupied_mailbox):
+            assert run(0) == (3, {"rows": [{
+                "job": "pilot/terminal-receipt", "state": "settle_pending",
+                "error": "mailbox writer is busy; inspect an abandoned lock before retrying",
+            }]}, 0)
+        assert shop.states("terminal-receipt") == ["started"]
+    finally:
+        mailbox_lock.unlink(missing_ok=True)
+    code, answer, retries = run(0)
+    settled, = answer["rows"]
+    assert (code, retries, settled["job"], settled["state"]) == (0, 0, "pilot/terminal-receipt", "completed")
+    assert shop.states("terminal-receipt") == ["started", "completed"]
+    return event_refusals, claim_refusals
+
+
+def probe_router_lock_contention(tmp_path, capsysbinary, sleeps, release_on_retry):
+    from tests.integration.test_hierarchy_lifecycle import request
+    from tests.integration.test_hierarchy_router import Loop
+
+    tmp_path.mkdir()
+    space = Loop(tmp_path)
+    mailbox = space.team("engine")
+    value = space.approved(request("checked-route"))
+
+    def run(wait):
+        sleeps.clear()
+        code = hierarchy_router.main(["--lifecycle", str(space.ledger.path), "--store", str(space.workspace.store),
+                                      "route", "--actor", "router-1", "--evidence-only", "--wait", str(wait)])
+        return code, json.loads(capsysbinary.readouterr().out), len(sleeps)
+
+    damaged_event = space.ledger.path / "events" / "busy-fixture.json"
+    damaged_event.write_text("{}", encoding="utf-8")
+    refusals = [run(wait) for wait in (0, 1)]
+    damaged_event.unlink()
+    assert space.inbox("engine") == []
+    original_publish = hierarchy_router.Mailbox.publish
+    journal_lock = space.ledger.path / ".write.lock"
+    team_lock = mailbox / ".write.lock"
+
+    class MailboxWithOccupiedJournal(hierarchy_router.Mailbox):
+        def publish(self, message):
+            published = original_publish(self, message)
+            journal_lock.touch()
+            return published
+
+    team_lock.touch()
+    compat = "mailbox writer is busy; inspect an abandoned lock before retrying"
+    try:
+        code, answer, retries = run(0)
+        assert (code, retries, answer["routed"]) == (0, 0, [])
+        held, = answer["requests"]
+        assert (held["request_id"], held["state"], held["reason"], held["detail"]) == (
+            value["id"], "held", "delivery_error", compat)
+        assert space.inbox("engine") == []
+        release_on_retry.extend((team_lock, journal_lock))
+        with jobs2_patch.object(hierarchy_router, "Mailbox", MailboxWithOccupiedJournal):
+            code, answer, retries = run(1)
+    finally:
+        team_lock.unlink(missing_ok=True)
+        journal_lock.unlink(missing_ok=True)
+    assert code == 0 and retries == 2 and release_on_retry == []
+    routed, = answer.pop("routed")
+    row, = answer.pop("requests")
+    assert answer == {"schema": "aegis.router-run/v1", "actor": "router-1", "execution_enabled": False,
+                      "identity": "configured", "authenticated": False}
+    delivered, = space.inbox("engine")
+    assert (routed["request_id"], routed["delivered"], routed["message_id"]) == (
+        value["id"], True, delivered["message"]["message_id"])
+    assert row["request_id"] == value["id"] and row["state"] == "routed"
+    assert space.row(value)["routed"]["actor"] == "router-1"
+    assert run(0)[1]["routed"] == []
+
+    deferred = space.approved(request("deferred-route"))
+    try:
+        with jobs2_patch.object(hierarchy_router, "Mailbox", MailboxWithOccupiedJournal):
+            code, answer, retries = run(0)
+        assert (code, retries, answer["routed"], answer["requests"], answer["report_error"]) == (0, 0, [], None, compat)
+        assert answer["held"] == {deferred["id"]: {"reason": "delivery_error", "detail": compat}}
+    finally:
+        journal_lock.unlink(missing_ok=True)
+    code, answer, retries = run(0)
+    recovered, = answer["routed"]
+    assert (code, retries, recovered["request_id"], recovered["delivered"]) == (0, 0, deferred["id"], False)
+    assert len(space.inbox("engine")) == 2 and space.row(deferred)["routed"]["actor"] == "router-1"
+    return refusals
+
+
+def test_lock_contention_retries_without_replaying_integrity_failures(
+        fresh_shop, tmp_path, monkeypatch, capsysbinary):
+    if not jobs2_fresh_brief._reference_descriptors():
+        pytest.skip("routing requires directory descriptors")
+    assert not (fresh_shop.source / "aegis_core").exists()
+    for entry in ("hierarchy_jobs.py", "hierarchy_router.py"):
+        exported = subprocess.run([sys.executable, "-ISB", str(fresh_shop.source / "tools" / entry), "--help"],
+                                  capture_output=True, text=True, timeout=15)
+        assert exported.returncode == 0 and not exported.stderr, exported.stderr
+        assert "usage:" in exported.stdout
+    sleeps, release_on_retry = [], []
+
+    def sleep(delay):
+        sleeps.append(delay)
+        if release_on_retry:
+            release_on_retry.pop(0).unlink()
+
+    def monotonic():
+        return time.monotonic() + 2 * len(sleeps)
+
+    clock = SimpleNamespace(**{**vars(time), "sleep": sleep, "monotonic": monotonic})
+    monkeypatch.setattr(jobs2_module, "time", clock)
+    monkeypatch.setattr(hierarchy_router, "time", clock)
+    jobs_events, jobs_claims = probe_job_lock_contention(fresh_shop, capsysbinary, sleeps, release_on_retry)
+    route_events = probe_router_lock_contention(tmp_path / "route", capsysbinary, sleeps, release_on_retry)
+    assert (jobs_events, jobs_claims, route_events) == (
+        [(2, {"error": "unexpected workspace store entry: busy-fixture.json"}, 0)] * 2,
+        [(2, {"error": "invalid runner claim: pilot/busy-prior"}, 0)] * 2,
+        [(2, {"state": "hold", "execution_enabled": False,
+              "error": "journal gap or uncommitted entry: busy-fixture.json"}, 0)] * 2,
+    )
+
+
+@pytest.mark.parametrize("entry", ["hierarchy_router", "hierarchy_jobs"])
+def test_busy_retry_keeps_isolated_tool_imports_core_free(entry):
+    program = """
+import importlib
+import sys
+
+entry, tools, root = sys.argv[1:]
+sys.path.insert(0, tools)
+search_path = set(sys.path)
+import_hooks = list(sys.meta_path)
+module = importlib.import_module(entry)
+assert not any(name == "aegis_core" or name.startswith("aegis_core.") for name in sys.modules)
+assert set(sys.path) == search_path
+assert sys.meta_path == import_hooks
+
+from hierarchy_router import BusyError, lock_contention
+assert lock_contention(BusyError())
+assert not any(name == "aegis_core" or name.startswith("aegis_core.") for name in sys.modules)
+
+# The embedding process can supply the real core exception after loading the tool.
+sys.path.insert(0, root)
+from aegis_core.team_mailbox_refusals import BusyError as CoreBusyError
+
+attempts = []
+def action():
+    attempts.append(None)
+    if len(attempts) == 1:
+        raise CoreBusyError()
+    return "recovered"
+
+assert module.patient(action, 5) == "recovered"
+assert len(attempts) == 2
+try:
+    raise ValueError("legacy diagnostic") from CoreBusyError()
+except ValueError as error:
+    assert lock_contention(error)
+lookalike = type("BusyError", (ValueError,), {})
+assert not lock_contention(lookalike("invalid busy event"))
+"""
+    result = subprocess.run([sys.executable, "-ISB", "-c", program, entry, str(ROOT / "tools"), str(ROOT)],
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
 
 
 MAKES_WORK = ("import os, sys, stat\n"

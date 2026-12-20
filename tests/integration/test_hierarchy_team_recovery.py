@@ -1,6 +1,7 @@
 """Team teardown retains custody when job completion or configuration is uncertain."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,10 +9,13 @@ import types
 
 import pytest
 
+from aegis_core import storage_confined
+from tests.conftest import symlink_or_skip
 from tests.integration.test_hierarchy_team import (
     REVIEWER, TEAM, Run, cli_json, command_bytes, expect_cli, expect_receipts, git, historical_prefix,
-    in_process, no_plan_cli, no_plan_main, no_plan_tool, prepare_no_plan,
+    in_process, no_plan_cli, no_plan_main, no_plan_tool, prepare_no_plan, role_turn_result,
 )
+from tests.integration.test_hierarchy_team_homes import CLAUDE, CODEX, cli_environment, files, make, refresh_run
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the team runner reads /proc")
@@ -163,6 +167,195 @@ def test_owner_turn_retains_its_marker_after_a_lost_reply(run, monkeypatch, caps
     assert code == 2
     assert answer["error"] == "a wake is running for %s (%s); try again after it ends" % (REVIEWER, marker)
     assert len(executed) == 1
+
+
+@pytest.mark.parametrize("command", ["approve", "turn"])
+@pytest.mark.parametrize("host", [CODEX, CLAUDE])
+@pytest.mark.parametrize("initial", ["absent", "complete", "partial", "absent-write-failure", "no-plan"])
+def test_fix13_incomplete_turn_log_refuses_before_any_model_effect(make, request, capsys, monkeypatch,
+                                                                 command, host, initial):
+    if not storage_confined.descriptor_supported():
+        pytest.skip("requires descriptor-relative opens without symlink following")
+    if initial == "no-plan" and host == CLAUDE:
+        pytest.skip("the historical planless runner supports Codex")
+    if host == CLAUDE and command == "approve" and initial != "partial":
+        pytest.skip("Claude ROOT binding is unavailable at this entry point")
+    run = request.getfixturevalue("refresh_run") if host == CLAUDE and command == "turn" else make(
+        host, CODEX, v1=host == CODEX)
+    if host == CODEX or command == "approve":
+        run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+        run.config["preflight"] = {"recipes": [], "expect": {}}
+        run.save()
+    if host == CLAUDE and command == "approve":
+        run.team("init")
+        before = command_bytes(run)
+        assert run.team("root", "--session", "root-session", expect=2) == {
+            "error": "this team command binds a claude-code ROOT from T2(a) PR 6"}
+        expect_receipts(run, before)
+        assert not run.claude_calls()
+        return
+    if initial == "no-plan":
+        prepare_no_plan(run, capsys)
+    elif host == CODEX:
+        run.ready("--no-loop")
+    endpoint = "pilot/root" if command == "approve" else REVIEWER
+    words = ("approve", "feature-1", "--reason", "agreed") if command == "approve" else ("turn", endpoint, "Check in.")
+    published = None
+    if command == "approve":
+        draft = run.request(paths=[str(run.project / "src")])
+        published = run.team("request", "feature-1", "--file", str(run.write("draft.json", draft)))
+    name = "root-turns.jsonl" if command == "approve" else "role-turns-pilot%2Flane%2Freview.jsonl"
+    log, marker = run.evidence / name, run.mailbox().wake_marker(endpoint)
+    partial, complete = b'{"historical_partial":', b'{"historical":true}\n'
+    if initial in ("partial", "no-plan", "complete"):
+        log.write_bytes(complete if initial == "complete" else partial)
+    before = command_bytes(run)
+    launches, output = [], []
+    tool = no_plan_tool()
+    cli_environment(run)
+    write_failure = initial in ("complete", "absent-write-failure")
+    retained = log.with_suffix(".retained")
+
+    def execute(argv, **kwargs):
+        if argv[0] not in ("codex", "claude") or not ("resume" in argv or "--resume" in argv):
+            return subprocess.run(argv, **kwargs)
+        launches.append(marker.exists())
+        if write_failure and marker.exists():
+            assert no_plan_cli(run, *words).returncode == 2
+            expect_receipts(run, before, *([("turn", 2)] if command == "turn" else []))
+        result = subprocess.run(argv, **kwargs, timeout=30)
+        assert result.returncode == 0, result.stderr
+        output.append(result.stdout)
+        if write_failure:
+            if log.exists():
+                log.rename(retained)
+            log.mkdir()
+        return result
+
+    tool.subprocess = types.SimpleNamespace(**{**vars(subprocess), "run": execute})
+    if initial == "partial":
+        snapshot = files(run.run)
+        expected = {"error": f"turn log has an incomplete final line: {name}; preserve or repair its trailing bytes "
+                             "before starting another turn"}
+        for _ in range(2):
+            assert no_plan_main(tool, run, capsys, *words) == (2, cli_json(expected), b"")
+            assert not launches and not marker.exists() and log.read_bytes() == partial
+            assert files(run.run) == snapshot
+            expect_receipts(run, before)
+        log.write_bytes(complete)
+        descriptor_supported = storage_confined.descriptor_supported
+        monkeypatch.setattr(storage_confined, "descriptor_supported", lambda: False)
+        try:
+            assert no_plan_main(tool, run, capsys, *words) == (
+                2, cli_json({"error": "cannot verify this run's host plan history"}), b"")
+        finally:
+            monkeypatch.setattr(storage_confined, "descriptor_supported", descriptor_supported)
+        parked = run.run / "parked-evidence"
+
+        def rename_after_read(fd, size):
+            tail = os.read(fd, size)
+            assert size == 1 and not marker.exists()
+            run.evidence.rename(parked)
+            symlink_or_skip(parked, run.evidence, target_is_directory=True)
+            return tail
+
+        tool.os = types.SimpleNamespace(**{**vars(os), "read": rename_after_read})
+        try:
+            assert no_plan_main(tool, run, capsys, *words) == (
+                2, cli_json({"error": "cannot verify the turn log; inspect the evidence directory before retrying"}), b"")
+        finally:
+            tool.os = os
+            if parked.exists():
+                run.evidence.unlink(missing_ok=True)
+                parked.rename(run.evidence)
+        assert not launches and not marker.exists() and log.read_bytes() == complete
+        expect_receipts(run, before)
+        if command == "turn":
+            expect_role_refuses_a_late_wake(run, tool, capsys, words, log, marker, complete, partial)
+            assert not launches
+            before = command_bytes(run)
+
+    observed = no_plan_main(tool, run, capsys, *words)
+    if write_failure:
+        expected = {"error": "could not append the turn log; preserve it and inspect the retained wake before retrying"}
+        assert observed == (3, cli_json(expected), b"")
+        assert launches == [True] and marker.exists() and log.is_dir()
+        assert (retained.read_bytes() if retained.exists() else None) == (complete if initial == "complete" else None)
+        expect_receipts(run, before, *([("turn", 2)] if command == "turn" else []), (command, 3))
+        busy = ("a ROOT wake is retained; inspect it before retrying" if command == "approve" else
+                f"a wake is running for {endpoint} ({marker}); try again after it ends")
+        expect_cli(no_plan_cli(run, *words), 2, {"error": busy})
+        assert len(output) == 1 and marker.exists()
+        return
+
+    assert len(output) == 1 and not marker.exists()
+    prefix = {"partial": complete, "no-plan": partial}.get(initial, b"")
+    assert log.read_bytes() == prefix + output[0]
+    if command == "approve":
+        answer = {"request_id": "feature-1", "decision": "approve", "request_sha256": published["sha256"],
+                  "event_id": "root-feature-1-approve", "root_last_message": "Recorded."}
+    else:
+        answer = role_turn_result(run, text=None if host == CLAUDE else "DONE")
+    assert observed == (0, cli_json(answer), b"")
+    expect_receipts(run, before, (command, 0))
+    if initial == "no-plan" and command == "approve":
+        expect_approval_refuses_a_newly_issued_plan(run, tool, capsys, log, partial)
+        assert len(launches) == 1
+
+
+def expect_approval_refuses_a_newly_issued_plan(run, tool, capsys, log, partial):
+    draft = run.request("feature-2", paths=[str(run.project / "src")])
+    run.team("request", "feature-2", "--file", str(run.write("another-draft.json", draft)))
+    log.write_bytes(partial)
+    before = command_bytes(run)
+    plan_path = run.base_dir / tool.hierarchy_hosts.PLAN_FILE
+    assert not plan_path.exists()
+    plan = tool.hierarchy_hosts.plan_record(
+        hierarchy="pilot", root=CODEX, team=CODEX, stand_ins={"pilot/front-door": CLAUDE},
+        config_sha256=hashlib.sha256(run.config_path.read_bytes()).hexdigest())
+    child_env = tool.child_env
+
+    def issue_plan(owner):
+        env = child_env(owner)
+        plan_path.write_bytes(cli_json(plan))
+        return env
+
+    tool.child_env = issue_plan
+    expected = {"error": "a host plan appeared during approval; retry with the issued plan"}
+    assert no_plan_main(tool, run, capsys, "approve", "feature-2", "--reason", "agreed") == (2, cli_json(expected), b"")
+    assert log.read_bytes() == partial and not run.mailbox().wake_marker("pilot/root").exists()
+    expect_receipts(run, before)
+
+
+def expect_role_refuses_a_late_wake(run, tool, capsys, words, log, marker, complete, partial):
+    before = command_bytes(run)
+    child_env = tool.child_env
+    wake = cli_json({"pid": os.getpid(), "created_at": "2026-01-02T03:04:05Z"})
+
+    def claim_while_preparing(owner):
+        env = child_env(owner)
+        marker.write_bytes(wake)
+        return env
+
+    def finish_after_inspection(path, **options):
+        info = os.stat(path, **options)
+        if path == log.name and options.get("dir_fd") is not None:
+            with log.open("ab") as stream:
+                stream.write(partial)
+            marker.unlink()
+        return info
+
+    tool.child_env = claim_while_preparing
+    tool.os = types.SimpleNamespace(**{**vars(os), "stat": finish_after_inspection})
+    try:
+        expected = {"error": "a wake is already in progress for this endpoint; inspect the lock before retrying"}
+        assert no_plan_main(tool, run, capsys, *words) == (2, cli_json(expected), b"")
+        assert log.read_bytes() == complete and marker.read_bytes() == wake
+        expect_receipts(run, before, ("turn", 2))
+    finally:
+        tool.child_env = child_env
+        tool.os = os
+        marker.unlink(missing_ok=True)
 
 
 def test_no_plan_parser_bytes(tmp_path):

@@ -132,11 +132,11 @@ CLI_BYTE_GOLDENS = {'team model/text/help': '532200670f8b5b09d6cb0987738defddab0
  'team config init/json/malformed': 'ec61e69a2071684446d63ca7f3e396c08b49dff19ad3cba9b8bd46d2ed6494ec',
  'team config init/json/oversized': 'ec61e69a2071684446d63ca7f3e396c08b49dff19ad3cba9b8bd46d2ed6494ec',
  'team doctor/text/help': '5191bdfdacc3884d9c9257a3be95786642a9c2894a83679c971dc8b6a19569f0',
- 'team doctor/text/missing': '209bbb280f78b966ae6b85182af89972b7c4edd42c42bfab9900c562ef062510',
+ 'team doctor/text/missing': '4e4d7a2e5b33ef39f1c73342af5f1f5d43d112c138c9bee92e2c48b276f9fde3',
  'team doctor/text/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team doctor/text/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'team doctor/json/help': '5191bdfdacc3884d9c9257a3be95786642a9c2894a83679c971dc8b6a19569f0',
- 'team doctor/json/missing': '209bbb280f78b966ae6b85182af89972b7c4edd42c42bfab9900c562ef062510',
+ 'team doctor/json/missing': '4e4d7a2e5b33ef39f1c73342af5f1f5d43d112c138c9bee92e2c48b276f9fde3',
  'team doctor/json/malformed': 'ab3ce0306fdf22b1defb7ef22f3b6102177138d008ea9ec1499a4058db91d65a',
  'team doctor/json/oversized': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'team hosts/text/help': '1d2913a9b1948a527d1da022cab3a1c638eb16c3fda307e8884ea19c5a64c66c',
@@ -1308,6 +1308,89 @@ def test_cli_claim_drift_screens_advice_once_per_response(workspace, capsys, mon
     assert queue_file.read_bytes() == changed
 
 
+@pytest.mark.parametrize("fault,cleanup", [
+    pytest.param("before", "none", id="before"),
+    pytest.param("restored", "none", id="restored"),
+    pytest.param("failed", "none", id="failed"),
+    pytest.param("unconfirmed", "none", id="unconfirmed"),
+    pytest.param("failed", "workspace", id="workspace"),
+    pytest.param("failed", "common", id="common"),
+    pytest.param("failed", "both", id="both"),
+])
+def test_cli_claim_restoration_outcome(workspace, capsys, monkeypatch, fault, cleanup):
+    item = {"id": "ONE", "title": "Work", "paths": ["src/**"], "capabilities": []}
+    code, added = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    revision = added["item"]["revision"]
+    path = storage.state_dir(workspace) / "team-queue.json"
+    original = path.read_bytes()
+    event_path = events.events_path(workspace)
+    before_events = event_path.read_bytes()
+    publish = team_queue.atomic_write_bytes
+    workspace_lock = team_queue.locked
+    exits = []
+    attempted = []
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with workspace_lock(*args, **kwargs) as held:
+            try:
+                yield held
+            finally:
+                exits.append("workspace")
+                if cleanup in ("workspace", "both"):
+                    raise OSError("private-cleanup")
+
+    @contextmanager
+    def exclusion(*args, **kwargs):
+        with binding.claim_exclusion(*args, **kwargs):
+            try:
+                yield
+            finally:
+                exits.append("common")
+                if cleanup in ("common", "both"):
+                    raise OSError("private-cleanup")
+
+    def faulted(target, raw, **kwargs):
+        attempted.append(raw)
+        if raw == original:
+            if fault == "restored":
+                publish(target, raw, **kwargs)
+                return
+            if fault == "unconfirmed":
+                return
+        elif fault != "before":
+            publish(target, raw, **kwargs)
+        raise OSError("private-value")
+
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", faulted)
+    monkeypatch.setattr(team_queue, "locked", locked)
+    monkeypatch.setattr(team_queue, "team_writer_binding", SimpleNamespace(
+        claim_exclusion=exclusion, BindingLockRefused=binding.BindingLockRefused))
+    args = ("claim", "ONE", "--expect", revision, "--lane", "writer")
+    code, refused = run(capsys, workspace, *args)
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", publish)
+    monkeypatch.setattr(team_queue, "locked", workspace_lock)
+    monkeypatch.setattr(team_queue, "team_writer_binding", binding)
+    assert exits == ["common", "workspace"]
+    clean = fault in ("before", "restored")
+    assert code == 1 and refused["refused"]
+    assert refused["reason"] == ("queue_io_unavailable" if clean else "claim_restore_unconfirmed")
+    assert "private-value" not in json.dumps(refused) and "private-cleanup" not in json.dumps(refused)
+    assert event_path.read_bytes() == before_events
+    code, listed = run(capsys, workspace, "list")
+    assert code == 0
+    row, = listed["items"]
+    if clean:
+        assert path.read_bytes() == original and row["revision"] == revision and row["state"] == "queued"
+        assert run(capsys, workspace, *args)[0] == 0
+    else:
+        assert refused["next_action"] == "Claim restoration is unconfirmed. List the queue and reconcile the actual item state with the coordinator before retrying."
+        assert path.read_bytes() == attempted[0] and row["revision"] != revision and row["state"] == "claimed"
+        assert run(capsys, workspace, *args)[1]["reason"] == "stale_revision"
+        assert event_path.read_bytes() == before_events
+
+
 def test_cli_expired_foreign_branch_holds_dirty_checkout(workspace, capsys, monkeypatch):
     root = workspace
     scope = "tiles/ridge.txt"
@@ -1370,6 +1453,41 @@ def test_cli_queue_branch_evidence_is_explicit(workspace, capsys, branch):
     code, audited = run(capsys, workspace, "audit")
     assert code == 0
     assert [row["code"] for row in audited["findings"]] == (["CLAIM-BRANCH-UNKNOWN"] if branch is None else [])
+
+
+def test_cli_queue_audit_reference_views(workspace, capsys):
+    item = {"id": "MARSH", "title": "Review the marsh plan", "paths": ["src/**"],
+            "capabilities": [], "scope_rulings": ["follow_up_item:ESTUARY", "follow_up_item:-"]}
+    code, _ = run(capsys, workspace, "add", "--item", json.dumps(item))
+    assert code == 0
+    path = workspace / ".aegis" / "state" / "team-queue.json"
+    saved = path.read_bytes()
+    code, full = run(capsys, workspace, "audit", "--view", "full")
+    assert code == 0 and [row["id"] for row in full["items"]] == ["MARSH"]
+    code, findings = run(capsys, workspace, "audit", "--view", "findings")
+    assert code == 0 and "items" not in findings
+    assert full["findings"] == findings["findings"]
+    finding, = findings["findings"]
+    assert finding["item_id"] == "MARSH" and finding["reason"] == "dangling_follow_up"
+    assert findings["counts"] == {"items": 1, "findings": 1, "affected_items": 1}
+    assert path.read_bytes() == saved
+
+
+def test_cli_queue_audit_keeps_lesson_revision_on_unresolved_promise(workspace, capsys):
+    value = {"id": "ORCHARD", "title": "Track proposed harvest report", "paths": ["src/**"],
+             "capabilities": [], "product_absorption": [{"target": "HARVEST", "revision": "Criterion-2"}]}
+    assert run(capsys, workspace, "add", "--item", json.dumps(value))[0] == 0
+    value = {"id": "HARVEST", "title": "Implement harvest report", "paths": ["src/**"], "capabilities": []}
+    assert run(capsys, workspace, "add", "--item", json.dumps(value))[0] == 0
+    path = workspace / ".aegis" / "state" / "team-queue.json"
+    before = path.read_bytes()
+    code, audit = run(capsys, workspace, "audit", "--view", "findings")
+    assert code == 0
+    finding, = audit["findings"]
+    assert (finding["item_id"], finding["target_id"], finding["lesson_revision"], finding["reason"]) == (
+        "ORCHARD", "HARVEST", "Criterion-2", "name_only")
+    assert finding["raw"] == {"target": "HARVEST", "revision": "Criterion-2"}
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("branch,accepted", [
@@ -2177,16 +2295,16 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'profile/config init/exists/json': '88bc158b2ded2a06a142d4543bd7ec30f8df8209a783462cc99734b840226da3',
  'profile/config init/invalid_preset/text': '0a81ed15e94b1fac347b32f7aa5bbeb1431871e56cc3015d9ac6cd6803352f0f',
  'profile/config init/invalid_preset/json': 'f49bffa1cbfd61c5eaed3492327b845ba675dc5c994b274122ca20b1bf373854',
- 'profile/doctor/valid/text': '85cd792c30c6e66b5147e48315d3edbccf24a3eca38dee1cf5607d4ba0653df8',
- 'profile/doctor/valid/json': '85cd792c30c6e66b5147e48315d3edbccf24a3eca38dee1cf5607d4ba0653df8',
+ 'profile/doctor/valid/text': 'bd04062be82018e032206fb648412106fb3680893483deb87743dc9cd2d35f80',
+ 'profile/doctor/valid/json': 'bd04062be82018e032206fb648412106fb3680893483deb87743dc9cd2d35f80',
  'profile/doctor/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/doctor/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/doctor/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
  'profile/doctor/invalid_profile/json': '1cac099d0a2537980f3585919c9e4221094125e641c3d6b27caca620825027e5',
  'profile/doctor/missing_cli/text': 'e96173f1ebc174bded29f78c818aa8ff414b18635b5b137083c70004ea72eec7',
- 'profile/doctor/missing_cli/json': '4b9139b8b2741c2040ee71f95a8b8fd10419d6ad0b57fd4c780ebcd02f392777',
- 'profile/hosts status/valid/text': '9a23c9a3d57b8612c9d897be57c55d86a1245f5f612f05acbd877031e5e6bbcb',
- 'profile/hosts status/valid/json': '9a23c9a3d57b8612c9d897be57c55d86a1245f5f612f05acbd877031e5e6bbcb',
+ 'profile/doctor/missing_cli/json': '1d6f147c14969b51074fa2e1c5947127d99d2862daf55864ea8ac5676246afc3',
+ 'profile/hosts status/valid/text': '5d6338735d76db63710704ec521e316f6f9e8ed24ba9d527e4877efad6f8f4d7',
+ 'profile/hosts status/valid/json': '5d6338735d76db63710704ec521e316f6f9e8ed24ba9d527e4877efad6f8f4d7',
  'profile/hosts status/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts status/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts status/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
