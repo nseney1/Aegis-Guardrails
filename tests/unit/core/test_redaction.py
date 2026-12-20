@@ -28,11 +28,11 @@ import pytest
 
 import tests.helpers_reviewed_sources as reviewed_helper
 from tests.conftest import symlink_or_skip
+from tests.helpers_census_cache import CENSUS_SOURCES
 from tests.helpers_reviewed_sources import (
     census_guard, check_census_rows, run_census_fixture,
     git_environment as _git_environment, reviewed_python_paths, run_isolated_test as _run_isolated,
 )
-
 from aegis_cli.hooks.redaction import redact_secrets
 from aegis_core.redaction import redact_command_secrets
 from aegis_core import insights as insight_module
@@ -381,7 +381,7 @@ def census_source_variant(caller, replacement, extra="", prelude=""):
     original = "_python_sources() if sources is None else sources"
     assert body.count(original) == 1
     body = body.replace(original, replacement)
-    body = body.replace("    real_parse = ast.parse", prelude + "    real_parse = ast.parse", 1)
+    body = body.replace("    parse_count = 0", prelude + "    parse_count = 0", 1)
     return ("".join(lines[:function.lineno - 1]) + body
             + "".join(lines[function.end_lineno:]) + extra)
 
@@ -1597,30 +1597,30 @@ def is_redaction_importer(tree, label: str) -> bool:
     return False
 
 
-def private_imports(sources: Iterable[Tuple[str, str]]) -> List[str]:
+def private_imports(sources: Iterable[Tuple[str, str]], *, parse=None) -> List[str]:
     """``label:line: aegis_core.redaction._name`` for each import of an underscore name of the module."""
     found = []
     for label, text in check_census_rows(sources):
         if not redaction_candidate(text):
             continue
-        for node in ast.walk(ast.parse(text, filename=label)):
+        tree = (CENSUS_SOURCES.parse if parse is None else parse)(text, label)
+        for node in tree.census_nodes:
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "aegis_core.redaction":
                 found += [f"{label}:{node.lineno}: aegis_core.redaction.{a.name}" for a in node.names
                           if a.name.startswith("_")]
     return found
-
 
 _REVIEWED_PYTHON_PATHS = reviewed_python_paths(REPO)
 
 
 def _python_sources(root: Path = REPO) -> tuple:
     # Freeze membership, not contents: edited or missing reviewed sources still fail.
-    return tuple((name, (root / name).read_text(encoding="utf-8")) for name in _REVIEWED_PYTHON_PATHS)
+    return tuple((name, CENSUS_SOURCES.snapshot(root / name, allow_oversize=True)) for name in _REVIEWED_PYTHON_PATHS)
 
 
 @census_guard(REPO, module_file=__file__)
 def test_no_module_imports_a_private_name_of_redaction(monkeypatch: pytest.MonkeyPatch, sources=None):
-    real_parse = ast.parse
+    # Record selected files on cache hits as well as misses.
     parse_count = 0
     parsed = []
     importers = set()
@@ -1629,15 +1629,15 @@ def test_no_module_imports_a_private_name_of_redaction(monkeypatch: pytest.Monke
         nonlocal parse_count
         parse_count += 1
         parsed.append(filename)
-        tree = real_parse(text, filename=filename)
+        # The guard validated the same snapshot that passed the token filter.
+        tree = CENSUS_SOURCES.parse(text, filename)
         if is_redaction_importer(tree, filename):
             importers.add(filename)
         return tree
 
-    counted_ast = SimpleNamespace(**vars(ast))
-    counted_ast.parse = counted_parse
+    counted_ast = SimpleNamespace(**dict(vars(ast), parse=counted_parse))
     monkeypatch.setattr(sys.modules[__name__], "ast", counted_ast)
-    assert private_imports(_python_sources() if sources is None else sources) == []
+    assert private_imports(_python_sources() if sources is None else sources, parse=ast.parse) == []
     assert importers == REVIEWED_REDACTION_IMPORTERS, (
         "redaction parse census: unreviewed importer paths.\nAdded:\n"
         + "\n".join(sorted(importers - REVIEWED_REDACTION_IMPORTERS))
@@ -1681,9 +1681,9 @@ def test_private_import_census_ignores_files_created_after_collection(tmp_path: 
     during_scan = tmp_path / "tests" / "created_during_scan.py"
 
     class InterleavedPath(type(tmp_path)):
-        def read_text(self, *args, **kwargs):
+        def open(self, *args, **kwargs):
             during_scan.write_text("from aegis_core.redaction import _late\n", encoding="utf-8")
-            return super().read_text(*args, **kwargs)
+            return super().open(*args, **kwargs)
 
     assert scan(InterleavedPath(tmp_path)) == initial
     assert during_scan.is_file()
@@ -1979,15 +1979,15 @@ def test_private_name_census_parses_each_candidate_once_and_skips_literal_mentio
 
 
 def test_private_name_census_never_underselects_frozen_importers():
-    """Independent oracle: parse every frozen source, then expand AST import targets."""
+    """Independently expand AST import targets for every frozen source."""
     from importlib.util import resolve_name
 
     importers, missed = set(), []
-    for label, text in _python_sources():
-        tree = ast.parse(text, filename=label)
+    for label in _REVIEWED_PYTHON_PATHS:
+        tree = CENSUS_SOURCES.read(REPO / label, label, allow_oversize=True)
         package = ".".join(Path(label).parts[:-1])
         targets = set()
-        for node in ast.walk(tree):
+        for node in tree.census_nodes:
             if isinstance(node, ast.Import):
                 targets.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
@@ -2000,10 +2000,85 @@ def test_private_name_census_never_underselects_frozen_importers():
                 targets.update(module + "." + alias.name for alias in node.names)
         if any(target == "aegis_core.redaction" or target.startswith("aegis_core.redaction.") for target in targets):
             importers.add(label)
-            if not redaction_candidate(text):
+            if not redaction_candidate(tree.census_source):
                 missed.append(label)
     assert missed == [], "importers escaped token selection: " + ", ".join(missed)
     assert importers == REVIEWED_REDACTION_IMPORTERS
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["below", "at", "above"])
+def test_redaction_size_policy(tmp_path, delta):
+    name = "aegis_core/probe.py"
+    first = "import aegis_core.redaction\n"
+    text = first + "#" + "x" * (2 * 1024 * 1024 + delta - len(first) - 2) + "\n"
+    checkout = tmp_path / "checkout"
+    reviewed_helper.freeze_fixture_sources(checkout, [(name, text)])
+    (checkout / name).write_bytes(text.encode("utf-8"))
+    extra = f"""
+REVIEWED_REDACTION_IMPORTERS = frozenset(({name!r},))
+_size_policy_compiles = []
+def _observe_size_policy(event, args):
+    if event == 'compile' and args[1] == {name!r}:
+        _size_policy_compiles.append(args[1])
+sys.addaudithook(_observe_size_policy)
+def round4_after_census():
+    test_private_name_census_never_underselects_frozen_importers()
+    assert _size_policy_compiles == [{name!r}] * {2 if delta > 0 else 1}, _size_policy_compiles
+"""
+    source = census_source_variant(
+        "test_redaction.py", "_python_sources() if sources is None else sources", extra)
+    result = run_census_variant(tmp_path, "test_redaction.py", source, checkout=checkout)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+def test_redaction_snapshot_parse_parity(tmp_path):
+    label = "aegis_core/probe.py"
+    reviewed_helper.freeze_fixture_sources(tmp_path, [
+        (label, "from aegis_core.redaction import _old\n"),
+        ("tests/ignored.py", "# redaction\ninvalid syntax\n"),
+    ])
+    module = tmp_path / "tests" / "unit" / "core" / "test_redaction.py"
+    module.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__), module)
+    program = (
+        "from pathlib import Path\n"
+        "import runpy\n"
+        "import pytest\n"
+        "module = Path(sys.argv[2])\n"
+        "label = 'aegis_core/probe.py'\n"
+        "path = module.parents[3] / label\n"
+        "scope = runpy.run_path(str(module))\n"
+        "scan, findings = scope['_python_sources'], scope['private_imports']\n"
+        "events = []\n"
+        "def record(event, args):\n"
+        "    if event == 'compile' and args[1] in {label, 'tests/ignored.py'}:\n"
+        "        events.append(args[1])\n"
+        "sys.addaudithook(record)\n"
+        "original = scan()\n"
+        "assert findings(original) == [label + ':1: aegis_core.redaction._old']\n"
+        "assert findings(scan()) == findings(original) and events == [label], events\n"
+        "changed = b'from aegis_core.redaction import _new\\n'\n"
+        "path.write_bytes(changed)\n"
+        "assert findings(original) == [label + ':1: aegis_core.redaction._old']\n"
+        "assert findings(scan()) == [label + ':1: aegis_core.redaction._new']\n"
+        "assert events == [label, label], events\n"
+        "path.write_bytes(changed.replace(b'\\n', b'\\r\\n'))\n"
+        "assert findings(scan()) == [label + ':1: aegis_core.redaction._new']\n"
+        "assert events == [label, label, label], events\n"
+        "path.write_bytes(b'from aegis_core.redaction import (\\n')\n"
+        "for _ in range(2):\n"
+        "    with pytest.raises(SyntaxError) as exc:\n"
+        "        findings(scan())\n"
+        "    assert exc.value.filename == label\n"
+        "path.unlink()\n"
+        "with pytest.raises(FileNotFoundError):\n"
+        "    scan()\n"
+        "path.write_bytes(changed)\n"
+        "assert findings(scan()) == [label + ':1: aegis_core.redaction._new']\n"
+        "assert events == [label] * 5, events\n"
+    )
+    result = _run_isolated(program, module)
+    assert result.returncode == 0, result.stderr.decode()
 
 
 def test_private_name_census_concurrent_failures_and_retries_are_independent():
