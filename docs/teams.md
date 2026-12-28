@@ -187,7 +187,7 @@ caller assertions, not authenticated identities or OS permissions.
 Read the top-level `reason` and `next_action` in the JSON response. When
 `blockers` includes a recovery command, resolve the reported cause and use
 the recorded caller, item, lane and revision. The command can include an
-explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L2885).
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L3003).
 
 | State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -498,7 +498,7 @@ If the claim returns `claim_inputs_changed`, follow `next_action` for the first
 changed input in the publication check. The action directs you to reload the
 queue revision, inspect the lane configuration or team profile, or reconcile
 Git custody for changed lease refs or a branch tip before retrying.
-[Claim publication checks](../aegis_core/team_queue.py#L620-L626) ·
+[Claim publication checks](../aegis_core/team_queue.py#L628-L634) ·
 [Recovery actions](../aegis_core/team_queue_next.py#L5-L11).
 
 If the registration or session record becomes unreadable at either authority

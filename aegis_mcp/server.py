@@ -428,7 +428,7 @@ def _client_tool_result(req_id, params):
         if supplied is not None and (not isinstance(supplied, dict) or
                                      any(k not in TOOL_ARGUMENTS[params["name"]] for k in supplied)):
             return _message_refusal(req_id, "E_FORMAT")
-    return _host_repository_result(req_id, params)
+    return _isolation_report_call(req_id, params) or _host_repository_result(req_id, params)
 
 
 def _start_queue(registration):
@@ -909,9 +909,11 @@ _isolation_report_workspace: Optional[str] = None
 
 
 def _isolation_report_call(req_id, params):
-    """Developer-only repository dispatch until the tool is publicly registered."""
-    args = params.get("arguments") if type(params) is dict else None
-    result = execute_tool("aegis_team_isolation_report", args, isolation_workspace=_isolation_report_workspace)
+    """Dispatch raw arguments using the owner launch binding."""
+    name = "aegis_team_isolation_report"
+    if not isinstance(params, dict) or params.get("name") != name:
+        return None
+    result = execute_tool(name, params.get("arguments"), isolation_workspace=_isolation_report_workspace)
     return _json_tool_result(req_id, result, result["status"] == "refused")
 
 

@@ -377,6 +377,11 @@ AUDIT_FORWARDER_OPERATIONS = {
 # These operations do not own a mutation in the approving frame: read-only I/O
 # or delegation to an independently registered writer/storage boundary.
 AUDIT_READ_ONLY_OPERATIONS = {
+    ('aegis_core/team_mailbox_store.py', 'Store.owner_lock', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing read-only owner-directory binding releases the transferred leaf after the reservation.',
+    ('aegis_core/team_mailbox_store.py', 'Store._initialize', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing constructor acquires owned leaf descriptors and closes them on failure or store close.',
+    ('aegis_core/team_mailbox_store.py', 'Store.directory_name_status', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing read-only name verification compares the held directory identity and closes its temporary leaf.',
+    ('aegis_core/team_mailbox_store.py', '_open_prefix', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing bounded prefix retry preserves the sampled ancestor identity.',
+    ('aegis_core/team_mailbox_store.py', '_verify_prefix', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing fixed parent step during name verification consumes the newly returned parent descriptor.',
     ("aegis_core/gitsafe_bound.py", "_Namespace.__init__", "os.open"): "Read-only descriptor for the trusted Linux root.",
     ("aegis_core/gitsafe_bound.py", "_Namespace.directory", "os.open"): "Read-only descriptor for the observed directory identity.",
     ("aegis_core/gitsafe_bound.py", "_Namespace.regular_marker", "os.open"): "Read-only descriptor for bounded inspection of the observed Git marker.",
@@ -582,6 +587,7 @@ FORWARDING_OPENERS = dict.fromkeys(_ATOMIC_WRAPPERS, None) | {
     "aegis_core.team.load_team": None,
     "aegis_core.team_mailbox_records._directory": None,
     "aegis_core.team_mailbox_records.record_store": None,
+    "aegis_core.team_mailbox_store._open_absolute": None,
     "aegis_core.team_writer_binding._observed_config": None,
     "aegis_core.testexec._inspect_junit": None,
     "aegis_core.verification.runner._identical_work_file": None,
@@ -602,6 +608,8 @@ _CAPABILITY_PROBE = ast.dump(ast.parse(
     mode="eval",
 ).body)
 CALLBACK_EXCEPTIONS = {
+    ('aegis_core/team_mailbox_store.py', '_open_absolute', 'os.open', 'open_directory'): (1, 'Slice 5 fixed read-only no-follow flags supplied by the shared leaf-only directory walk.'),
+    ('aegis_core/team_mailbox_records.py', '_directory', 'os.open', 'open_directory'): (1, 'Slice 5 fixed read-only no-follow flags supplied by the shared retained directory walk.'),
     ('aegis_core/manager_config.py', 'public_file', 'os.open', 'open_directory'): (1, 'trusted opener receives fixed read-only no-follow directory flags while the bounded leaf open stays in public_file'),
     ("aegis_core/credit_memo.py", "_snapshot", "os.open", "open_directory"): (
         1, "RF-32: trusted opener receives fixed read-only no-follow directory flags from storage_confined",
@@ -645,6 +653,11 @@ CALLBACK_EXCEPTIONS = {
 # (file, scope, operation) -> (exact call sites, reason). No scope-wide bypass:
 # another call in an already reviewed function still requires explicit review.
 REVIEWED_DESCRIPTOR_OPERATIONS = {
+    ('aegis_core/team_mailbox_store.py', 'Store.owner_lock', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing read-only owner-directory binding releases the transferred leaf after the reservation.'),
+    ('aegis_core/team_mailbox_store.py', 'Store._initialize', 'aegis_core.team_mailbox_store._open_absolute'): (2, 'Existing constructor acquires owned leaf descriptors and closes them on failure or store close.'),
+    ('aegis_core/team_mailbox_store.py', 'Store.directory_name_status', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing read-only name verification compares the held directory identity and closes its temporary leaf.'),
+    ('aegis_core/team_mailbox_store.py', '_open_prefix', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing bounded prefix retry preserves the sampled ancestor identity.'),
+    ('aegis_core/team_mailbox_store.py', '_verify_prefix', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing fixed parent step during name verification consumes the newly returned parent descriptor.'),
     ('aegis_core/team_board.py', 'Board._replace_position', 'os.replace'): (1, 'BOARD-CURSOR-ENCODING: replace or restore a validated cursor by basename within the held positions directory under board exclusion.'),
     ("aegis_core/gitsafe_bound.py", "_Namespace.__init__", "os.open"): (1, "Open the trusted Linux root read-only with directory and no-follow flags. ExitStack closes it."),
     ("aegis_core/gitsafe_bound.py", "_Namespace.directory", "os.open"): (1, "Bind an observed directory relative to its held parent. Reuse descriptors by identity and close through ExitStack."),
@@ -746,7 +759,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_mailbox_records.py", "_commit_record", "aegis_core.team_mailbox_records._directory"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_commit_record", "aegis_core.team_mailbox_records.record_store"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_commit_record", "os.open"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
-    ("aegis_core/team_mailbox_records.py", "_directory", "os.open"): (2, "TA-1c: anchored record storage; closes owned descriptors"),
+    ("aegis_core/team_mailbox_records.py", "_directory", "os.open"): (1, "Slice 5 retained shared directory callback with fixed read-only no-follow flags and anchor-owned ancestors."),
     ("aegis_core/team_mailbox_records.py", "_grant_entry", "os.open"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_link_message", "os.link"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_link_message", "os.open"): (2, "TA-1c: anchored record storage; closes owned descriptors"),
@@ -755,16 +768,16 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_mailbox_records.py", "_reference_store", "aegis_core.team_mailbox_records.record_store"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_root_identity", "aegis_core.team_mailbox_records._directory"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
     ("aegis_core/team_mailbox_records.py", "_root_token", "os.open"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
-    ("aegis_core/team_mailbox_records.py", "record_store", "aegis_core.team_mailbox_records._directory"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
+    ("aegis_core/team_mailbox_records.py", "record_store", "aegis_core.team_mailbox_records._directory"): (2, "Slice 5 retains the store parent and publication root through their existing lifetimes."),
     ("aegis_core/team_mailbox_records.py", "record_store", "os.link"): (1, "TA-1c: anchored record storage; closes owned descriptors"),
-    ("aegis_core/team_mailbox_records.py", "record_store", "os.open"): (4, "TA-1c: anchored record storage; closes owned descriptors"),
+    ("aegis_core/team_mailbox_records.py", "record_store", "os.open"): (2, "Slice 5 retains the sibling record leaf and exclusive marker staging opens relative to held parents."),
     ("aegis_core/team_mailbox_store.py", "Store._initialize", "os.open"): (1, "STORE-PARENT-ANCHOR: read-only no-follow mailbox root under held parent; shared constructor closes both descriptors on failure or context/finalizer."),
     ("aegis_core/team_mailbox_store.py", "Store.directory", "os.open"): (1, "TA-1a: read-only no-follow child directory relative to held root/parent; closed on every path."),
     ("aegis_core/team_mailbox_store.py", "Store.lock", "os.open"): (1, "TA-1a: exclusive no-follow 0600 lock under held parent; raw descriptor closed before yield; unlink on exit."),
     ("aegis_core/team_mailbox_store.py", "Store.publish", "os.link"): (1, "TA-1a: same-held-parent no-replace publication; temporary removed."),
     ("aegis_core/team_mailbox_store.py", "Store.publish", "os.open"): (1, "TA-1a: exclusive 0600 temporary beneath held parent; bounded write; always closed."),
     ("aegis_core/team_mailbox_store.py", "Store.read", "os.open"): (1, "TA-1a: nonblocking no-follow regular single-link leaf; fstat size before read; always closed."),
-    ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): (2, "TA-1a: read-only no-follow root/ancestor walk; all descriptors closed."),
+    ("aegis_core/team_mailbox_store.py", "_open_absolute", "os.open"): (3, "Slice 5 counts one shared leaf-only callback and the existing two prefix-verification directory opens."),
     ("aegis_core/team_mailbox_store.py", "initialize_store", "os.open"): (3, "TA-1a / MAILBOX-INIT-ONE-WALK: three no-follow opens for the claimed root under Store.from_parent, its child directories and the exclusive private manifest. All descriptors close on success and failure."),
     ("aegis_core/team_meter.py", "_opened", "os.open"): (3, "TA-4e: O_RDONLY no-follow anchor, parent-component and regular-leaf opens under retained descriptors; no create or mutation; every fd closed in finally or parent turnover."),
     ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): (2, "TA-3c round 1b: fixed root and descriptor-relative directory opens use O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC. The ExitStack closes the held chain."),

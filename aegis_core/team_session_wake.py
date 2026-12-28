@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 
-from aegis_core.storage_confined import confined_file, ConfinedFile, ConfinedFileError
+from aegis_core.storage_confined import confined_file, ConfinedFile, ConfinedFileError, ConfinedParent
 from aegis_core.team_mailbox import Mailbox
 from aegis_core.team_mailbox_store import descriptor_supported
 from aegis_core.team_mailbox_primitives import (
@@ -269,15 +269,16 @@ def claude_table_lists_session(session, *, home=None, host_entry=None):
         try:
             with _file(folder / ".wake-census") as handle:
                 opened = True
+                parent = ConfinedParent(folder, (), lambda: handle.parent_fd)
                 names = []
-                with os.scandir(handle.parent_fd) as entries:
+                with os.scandir(parent.lend()) as entries:
                     for entry in entries:
                         require(len(names) < MAX_RECORDS, reason="too_large")
                         names.append(entry.name)
                 for name in names:
                     if not name.endswith(".json"):
                         continue
-                    record = strict_json(ConfinedFile(handle.parent_fd, name).read_bytes(MAX_BYTES))
+                    record = strict_json(ConfinedFile(parent, name).read_bytes(MAX_BYTES))
                     require(type(record) is dict)
                     text(record.get("sessionId"), "session record id", 256)
                     if record["sessionId"] != session:

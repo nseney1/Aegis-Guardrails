@@ -111,7 +111,7 @@ def _same_length(raw):
 
 
 def test_ordinary_initialize_and_tools_list_bytes_unchanged():
-    # Initialize is pinned to 0b0310f4. The listing includes aegis_team_hosts from TP-6b-e.
+    # Initialize is pinned to 0b0310f4. The listing includes both Teams read reports.
     server._start(environ={})
     initialized = rpc("initialize")
     initialized["result"]["serverInfo"]["version"] = "<version>"
@@ -120,10 +120,9 @@ def test_ordinary_initialize_and_tools_list_bytes_unchanged():
     assert hashlib.sha256(raw).hexdigest() == "a80c0f890703c21d02db8d54cbdf628a6d18b6453e37dea45355db5d91004e5e"
     listed = rpc("tools/list")
     raw = json.dumps(listed).encode("utf-8")
-    assert len(listed["result"]["tools"]) == 11
-    assert len(raw) == 11258
-    # The scan_ref field is part of RULES-EVIDENCE-ATTRIBUTION-b.
-    assert hashlib.sha256(raw).hexdigest() == "81810e7b14fa23b333b5114a8bd0bb0d951397b2a76078dd55c3d744819a0388"
+    assert len(listed["result"]["tools"]) == 12
+    assert len(raw) == 11282
+    assert hashlib.sha256(raw).hexdigest() == "e81594e17313ac9095659b496e5c6205c578e0e4ac283b4fcbd06dbb99a86c67"
 
 
 @pytest.mark.parametrize("count", [1, queue_role.MAX_LANES], ids=["one", "max"])
@@ -1575,6 +1574,100 @@ def test_queue_lock_io_allows_retry_on_the_same_grant(owner_factory, monkeypatch
     assert retry["reason"] == "queue_io_unavailable"
     assert retry["next_action"] == "Check the trusted workspace and queue paths, then list before retrying a mutation."
     assert grant.stale is False and server._queue_grant is grant and queue_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault,cleanup", [
+    pytest.param("before", "none", id="before"),
+    pytest.param("restored", "none", id="restored"),
+    pytest.param("failed", "none", id="failed"),
+    pytest.param("unconfirmed", "none", id="unconfirmed"),
+    pytest.param("failed", "workspace", id="workspace"),
+    pytest.param("failed", "authority", id="authority"),
+    pytest.param("failed", "both", id="both"),
+])
+def test_mcp_claim_restoration_outcome(owner_factory, monkeypatch, fault, cleanup):
+    from aegis_core import events, gitsafe
+
+    if shutil.which("git") is None:
+        pytest.skip("requires git")
+    role, _, _, workspace, _ = owner_factory()
+    gitsafe.run_checked(["init", "-q"], workspace, timeout=10)
+    added = team_queue.add(workspace, {
+        "id": "ONE", "title": "Queue work", "paths": ["src/**"], "capabilities": ["core"],
+    }, caller="owner")
+    assert not added["refused"], added
+    revision = added["item"]["revision"]
+    path = workspace / ".aegis/state/team-queue.json"
+    original = path.read_bytes()
+    event_path = events.events_path(workspace)
+    before_events = event_path.read_bytes()
+    start_owner()
+    publish = team_queue.atomic_write_bytes
+    real = role.storage
+    grant = server._queue_grant
+    exits = []
+    attempted = []
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with real.locked(*args, **kwargs) as held:
+            try:
+                yield held
+            finally:
+                exits.append("workspace")
+                if cleanup in ("workspace", "both"):
+                    raise OSError("private-cleanup")
+
+    @contextmanager
+    def file_lock(*args, **kwargs):
+        with real.file_lock(*args, **kwargs):
+            try:
+                yield
+            finally:
+                exits.append("authority")
+                if cleanup in ("authority", "both"):
+                    raise OSError("private-cleanup")
+
+    def faulted(target, raw, **kwargs):
+        attempted.append(raw)
+        if raw == original:
+            if fault == "restored":
+                publish(target, raw, **kwargs)
+                return
+            if fault == "unconfirmed":
+                return
+        elif fault != "before":
+            publish(target, raw, **kwargs)
+        raise OSError("private-value")
+
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", faulted)
+    monkeypatch.setattr(queue_role, "storage", SimpleNamespace(
+        locked=locked, file_lock=file_lock, LockTimeoutError=real.LockTimeoutError))
+    arguments = {"id": "ONE", "expect": revision, "lane": "alpha"}
+    response = rpc("tools/call", arguments)
+    assert response["result"]["isError"] is True
+    refused = json.loads(response["result"]["content"][0]["text"])
+    monkeypatch.setattr(team_queue, "atomic_write_bytes", publish)
+    monkeypatch.setattr(queue_role, "storage", real)
+    assert exits == ["workspace", "authority"]
+    assert server._queue_grant is grant and not grant.stale
+    clean = fault in ("before", "restored")
+    assert refused["refused"] and refused["exit_code"] == 1
+    assert refused["reason"] == refused["error"] == ("queue_io_unavailable" if clean else "claim_restore_unconfirmed")
+    assert "private-value" not in json.dumps(refused) and "private-cleanup" not in json.dumps(refused)
+    assert event_path.read_bytes() == before_events
+    response = rpc("tools/call", {}, name="aegis_team_queue")
+    assert response["result"]["isError"] is False
+    listed = json.loads(response["result"]["content"][0]["text"])
+    row, = listed["items"]
+    if clean:
+        assert path.read_bytes() == original and row["revision"] == revision and row["state"] == "queued"
+        assert not claim(arguments)["refused"]
+    else:
+        assert refused["next_action"] == "Claim restoration is unconfirmed. List the queue and reconcile the actual item state with the coordinator before retrying."
+        assert path.read_bytes() == attempted[0] and row["revision"] != revision and row["state"] == "claimed"
+        assert claim(arguments)["reason"] == "stale_revision"
+        assert event_path.read_bytes() == before_events
 
 
 @pytest.mark.parametrize("missing_expiry", [False, True], ids=["wait", "hold"])

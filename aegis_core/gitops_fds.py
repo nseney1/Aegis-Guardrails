@@ -21,6 +21,7 @@ import time
 
 from aegis_core import storage_confined
 from aegis_core.errors import AegisError
+from aegis_core.storage_confined import ConfinedParent
 
 _ENVIRON_TYPE = type(os.environ)
 # Snapshot the parent's co-located module once, when effect support is imported.
@@ -464,10 +465,11 @@ def _directory(path):
         raise OSError() from None
 
 
-def _read_record(directory, name, limit):
+def _read_record(directory, root, name, limit):
     # Re-check the borrowed parent at the read boundary; do not keep a detached copy.
     try:
-        return storage_confined.ConfinedFile(_lend(directory), name).read_bytes(limit)
+        parent = ConfinedParent(root, (), lambda: _lend(directory))
+        return storage_confined.ConfinedFile(parent, name).read_bytes(limit)
     except storage_confined.ConfinedFileError as exc:
         if exc.reason == "missing":
             raise FileNotFoundError() from None
@@ -510,12 +512,12 @@ def _root_facts(root, cwd, stack, expected):
     try:
         git_fd = _own(stack, os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_lend(root_fd)))
     except NotADirectoryError:
-        git_path = _record_path(_read_record(root_fd, ".git", 16384), canonical, b"gitdir:")
+        git_path = _record_path(_read_record(root_fd, canonical, ".git", 16384), canonical, b"gitdir:")
         git_fd = stack.enter_context(_directory(git_path))
-    if not _read_record(git_fd, "HEAD", 4096):
+    if not _read_record(git_fd, git_path, "HEAD", 4096):
         raise ValueError()
     try:
-        common_path = _record_path(_read_record(git_fd, "commondir", 16384), git_path)
+        common_path = _record_path(_read_record(git_fd, git_path, "commondir", 16384), git_path)
         common_fd = stack.enter_context(_directory(common_path))
     except FileNotFoundError:
         common_path, common_fd = git_path, git_fd

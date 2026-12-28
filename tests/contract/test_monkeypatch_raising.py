@@ -14,13 +14,16 @@ through containers or return values. RF-11c (runtime guard) owns that coverage;
 this census does not assert completeness for those forms.
 """
 import ast
+from copy import copy, deepcopy
 from functools import lru_cache
 import hashlib
 from pathlib import Path
 
 import pytest
 
-from tests.contract.test_process_ratchets import ScopedNames
+from tests.contract.test_process_ratchets import ScopedNames, census_nodes
+from tests.helpers_census_cache import CENSUS_SOURCES
+from tests.helpers_reviewed_sources import run_isolated_test
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -756,10 +759,11 @@ class PatchNames(ScopedNames):
         self.bindings = {}
         self.labels = {}
         self.cache = {}
+        self.reflect_literals = False
         self.proven = {}
         bindings = {}
         forbidden = set()
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for alias in node.names:
                     local = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
@@ -819,7 +823,7 @@ class PatchNames(ScopedNames):
         # A conditional deletion or exception-alias cleanup can remove a global.
         # Neither is proof that the attribute will exist when the test runs.
         module_scope = self.at[id(tree)]
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             if self.at.get(id(node)) is module_scope:
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
                     self.module_fields.discard(node.id)
@@ -837,7 +841,7 @@ class PatchNames(ScopedNames):
                 for index, part in enumerate(target.elts):
                     bind(part, values[index] if len(values) == len(target.elts) else None)
 
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     bind(target, node.value)
@@ -884,6 +888,13 @@ class PatchNames(ScopedNames):
                 return False
             scope = scope.parent
         return True
+
+    def namespace_view(self):
+        """Resolve literal reflection without rebuilding the lexical index."""
+        view = copy(self)
+        view.cache = {}
+        view.reflect_literals = True
+        return view
 
     def possible(self, node, seen=frozenset()):
         if seen:
@@ -933,26 +944,19 @@ class PatchNames(ScopedNames):
                 return {node.slice.value}
         if isinstance(node, ast.Call):
             functions = self.possible(node.func, seen)
+            if self.reflect_literals and len(node.args) >= 2:
+                attribute = node.args[1]
+                if (("builtins.getattr" in functions
+                     or isinstance(node.func, ast.Name) and node.func.id == "getattr")
+                        and isinstance(attribute, ast.Constant) and isinstance(attribute.value, str)):
+                    values = {owner + "." + attribute.value if owner != UNKNOWN else UNKNOWN
+                              for owner in self.possible(node.args[0], seen)}
+                    if functions != {"builtins.getattr"}:
+                        values.add(UNKNOWN)
+                    return values
             if functions <= {"pytest.MonkeyPatch", "pytest.MonkeyPatch.context", FIXTURE + ".context"}:
                 return {FIXTURE}
         return {UNKNOWN}
-
-
-class NamespaceNames(PatchNames):
-    """Normalize literal reflection for namespace checks, without changing patch-owner proof."""
-    def _possible(self, node, seen):
-        if isinstance(node, ast.Call) and len(node.args) >= 2:
-            functions = self.possible(node.func, seen)
-            attribute = node.args[1]
-            if (("builtins.getattr" in functions
-                 or isinstance(node.func, ast.Name) and node.func.id == "getattr")
-                    and isinstance(attribute, ast.Constant) and isinstance(attribute.value, str)):
-                values = {owner + "." + attribute.value if owner != UNKNOWN else UNKNOWN
-                          for owner in self.possible(node.args[0], seen)}
-                if functions != {"builtins.getattr"}:
-                    values.add(UNKNOWN)
-                return values
-        return super()._possible(node, seen)
 
 
 class PatchSites(list):
@@ -1950,10 +1954,9 @@ GENERATED_NAMESPACE_SCOPES = {'tests/integration/test_hierarchy_background.py': 
  'tests/unit/cli/test_hook_run.py': ('test_the_cli_loads_command_parsing_only_for_shell_routes',)}
 
 
-def _namespace_uses(tree, names, *, generated=True):
+def _namespace_uses(tree, names, parents, *, generated=True):
     """Recognize honest-code namespace forms; RF-11c owns dynamic acquisition."""
-    names = NamespaceNames(tree, names.rel)
-    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    names = names.namespace_view()
 
     def exposed(target):
         if target is None:
@@ -1963,7 +1966,7 @@ def _namespace_uses(tree, names, *, generated=True):
             candidate == module or candidate.endswith("." + module)
             for candidate in possible for module in PROCESS_MODULES)
 
-    for node in ast.walk(tree):
+    for node in census_nodes(tree):
         kind = None
         if isinstance(node, ast.Import) and any(alias.name == "builtins" for alias in node.names):
             kind = "namespace_builtin_import"
@@ -2042,9 +2045,9 @@ def _namespace_uses(tree, names, *, generated=True):
             yield node, kind, _complete_operation(node, parents)
 
 
-    if generated:
-        scopes = GENERATED_NAMESPACE_SCOPES.get(names.rel, ())
-        for node in ast.walk(tree):
+    scopes = GENERATED_NAMESPACE_SCOPES.get(names.rel) if generated else None
+    if scopes:
+        for node in census_nodes(tree):
             if (not isinstance(node, ast.Constant) or not isinstance(node.value, str)
                     or names.labels[id(node)] not in scopes):
                 continue
@@ -2052,21 +2055,22 @@ def _namespace_uses(tree, names, *, generated=True):
             # shape classification only; the registry pins the untouched outer AST.
             text = node.value.replace("%%", "%").replace("%r", "None").replace("%s", "None")
             try:
-                inner = ast.parse("import types\nfrom types import SimpleNamespace\n" + text)
+                inner = CENSUS_SOURCES.parse("import types\nfrom types import SimpleNamespace\n" + text,
+                                             names.rel + ":generated")
             except SyntaxError:
                 # Ordinary prose/fragments in these scopes are not executable
                 # source. Changing a registered template leaves its old key stale.
                 continue
+            inner_parents = _parent_nodes(inner)
             inner_names = PatchNames(inner, names.rel + ":generated")
-            for _, kind, _ in _namespace_uses(inner, inner_names, generated=False):
+            for _, kind, _ in _namespace_uses(inner, inner_names, inner_parents, generated=False):
                 yield node, "namespace_generated_" + kind.removeprefix("namespace_"), _complete_operation(node, parents)
 
 
-def _syntactic_bans(tree):
+def _syntactic_bans(tree, parents):
     """Recognize source spellings and AST writes; do not follow runtime values."""
-    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     annotations = set()
-    for node in ast.walk(tree):
+    for node in census_nodes(tree):
         annotation = (node.annotation if isinstance(node, (ast.arg, ast.AnnAssign))
                       else node.returns if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else None)
         if annotation is not None:
@@ -2079,7 +2083,7 @@ def _syntactic_bans(tree):
     builtins_names = {"builtins"}
     namespace_names = {name: name for name in ("globals", "locals", "vars")}
     attribute_writes = {"setattr", "delattr", "setitem", "delitem"}
-    for node in ast.walk(tree):
+    for node in census_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "sys":
@@ -2131,7 +2135,7 @@ def _syntactic_bans(tree):
                    for family in ("unittest.mock", "mock", "pytest"))
 
     mutators = {"update", "setdefault", "clear", "pop", "popitem", "__setitem__", "__delitem__", "__ior__"}
-    for node in ast.walk(tree):
+    for node in census_nodes(tree):
         if (id(node) not in annotations
                 and (isinstance(node, ast.Name) and node.id in constructors
                      or isinstance(node, ast.Attribute) and node.attr == "MonkeyPatch")):
@@ -6081,9 +6085,8 @@ PROOF_REGISTRATIONS = {
 }
 
 
-def _proof_uses(tree, names):
+def _proof_uses(tree, names, parents):
     """Accept a small syntax, rather than trying to interpret dynamic dispatch."""
-    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
     def context(node):
         # Pin the complete expression/statement, including the context of
@@ -6093,7 +6096,7 @@ def _proof_uses(tree, names):
             node = parents[id(node)]
         return ASTSyntax(node)
 
-    for node in ast.walk(tree):
+    for node in census_nodes(tree):
         parent = parents.get(id(node))
         if isinstance(node, ast.Call) and node.args:
             functions = names.possible(node.func)
@@ -6189,6 +6192,10 @@ def _canonical(target):
     return target, False
 
 
+def _parent_nodes(tree):
+    return {id(child): node for node in census_nodes(tree) for child in ast.iter_child_nodes(node)}
+
+
 def patch_sites(source, filename="<fixture>", *, dynamic=None, owners=None, proofs=None, bans=None):
     """Accept provable patch syntax and require exact registrations for the rest.
 
@@ -6196,14 +6203,19 @@ def patch_sites(source, filename="<fixture>", *, dynamic=None, owners=None, proo
     possibly shared; reviewed classifications cannot suppress a known shared
     candidate or a global/nonlocal declaration. Target modules are never imported.
     """
-    tree = ast.parse(source, filename=filename)
+    tree = CENSUS_SOURCES.parse(source, filename)
+    return _patch_tree_sites(tree, filename, dynamic=dynamic, owners=owners, proofs=proofs, bans=bans)
+
+
+def _patch_tree_sites(tree, filename, *, dynamic=None, owners=None, proofs=None, bans=None):
     sites = PatchSites()
     keys = SiteKeys(tree, filename)
     ban_registry = {_ban_identity(key): reason
                     for key, reason in (BAN_REGISTRATIONS if bans is None else bans).items()}
     names = PatchNames(tree, filename)
-    uses = [(node, kind, node) for node, kind in _syntactic_bans(tree)]
-    uses.extend(_namespace_uses(tree, names))
+    parents = _parent_nodes(tree)
+    uses = [(node, kind, node) for node, kind in _syntactic_bans(tree, parents)]
+    uses.extend(_namespace_uses(tree, names, parents))
     for node, kind, operation in sorted(uses, key=lambda use: (use[0].lineno, use[0].col_offset, use[1])):
         key = keys.key(node, kind, ASTSyntax(operation))
         sites.bans.add(key)
@@ -6215,9 +6227,8 @@ def patch_sites(source, filename="<fixture>", *, dynamic=None, owners=None, proo
                       (PROOF_REGISTRATIONS if proofs is None else proofs).items()}
     registry = {_ban_identity(key): value for key, value in
                 (UNRESOLVED_TARGETS if dynamic is None else dynamic).items()}
-    uses = sorted(_proof_uses(tree, names), key=lambda use: (use[0].lineno, use[0].col_offset, use[1]))
-    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    for node in ast.walk(tree):
+    uses = sorted(_proof_uses(tree, names, parents), key=lambda use: (use[0].lineno, use[0].col_offset, use[1]))
+    for node in census_nodes(tree):
         if (isinstance(node, ast.Call) and node.args
                 and (names.possible(node.func) & {"builtins.getattr"}
                      or isinstance(node.func, ast.Name) and node.func.id == "getattr")):
@@ -6243,7 +6254,7 @@ def patch_sites(source, filename="<fixture>", *, dynamic=None, owners=None, proo
         recognised = method or functions <= MOCK_CALLABLES
         if sensitive and not (direct and recognised):
             sites.errors.append(f"{filename}:{node.lineno}: patch callable must be used in a recognised direct call")
-    for node in sorted(ast.walk(tree), key=lambda part: (getattr(part, "lineno", 0), getattr(part, "col_offset", 0))):
+    for node in sorted(census_nodes(tree), key=lambda part: (getattr(part, "lineno", 0), getattr(part, "col_offset", 0))):
         if not isinstance(node, ast.Call):
             continue
         resolved = False
@@ -6523,9 +6534,73 @@ def allowance_errors(repository, *, platform, builtin, leased, dynamic):
 
 @pytest.fixture(scope="module")
 def repository_sites():
-    return {path.relative_to(REPO).as_posix(): patch_sites(path.read_text(encoding="utf-8"),
-                                                        path.relative_to(REPO).as_posix())
-            for path in sorted((REPO / "tests").rglob("*.py"))}
+    sites = {}
+    for path in sorted((REPO / "tests").rglob("*.py")):
+        filename = path.relative_to(REPO).as_posix()
+        tree = CENSUS_SOURCES.read(path, filename, allow_oversize=True)
+        sites[filename] = _patch_tree_sites(tree, filename)
+    return sites
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["below", "at", "above"])
+def test_repository_sites_size_policy(tmp_path, delta):
+    source = b"#" + b"x" * (2 * 1024 * 1024 + delta - 2) + b"\n"
+    path = tmp_path / "tests" / "probe.py"
+    path.parent.mkdir()
+    path.write_bytes(source)
+    program = (
+        "from pathlib import Path\n"
+        "from tests.contract import test_monkeypatch_raising as census\n"
+        "census.REPO = Path(sys.argv[2])\n"
+        "expected = 2 if int(sys.argv[3]) > 0 else 1\n"
+        "events = []\n"
+        "def record(event, args):\n"
+        "    if event == 'compile' and args[1] == 'tests/probe.py':\n"
+        "        events.append(args[1])\n"
+        "sys.addaudithook(record)\n"
+        "for _ in range(2):\n"
+        "    assert census.repository_sites.__wrapped__() == {'tests/probe.py': []}\n"
+        "assert len(events) == expected, events\n"
+    )
+    result = run_isolated_test(program, tmp_path, delta)
+    assert result.returncode == 0, result.stderr.decode()
+
+
+def test_warm_tracked_and_generated_parses(tmp_path):
+    program = (
+        "from pathlib import Path\n"
+        "from tests.contract import test_monkeypatch_raising as census\n"
+        "tracked = 'tests/unit/core/test_team_hosts.py'\n"
+        "generated = 'tests/integration/test_hierarchy_background.py'\n"
+        "events = []\n"
+        "def record(event, args):\n"
+        "    if event == 'compile':\n"
+        "        if args[1] in {tracked, generated}:\n"
+        "            events.append(args[1])\n"
+        "        if isinstance(args[0], bytes) and args[0].startswith(b'import types\\nfrom types import SimpleNamespace\\n'):\n"
+        "            events.append('invalid' if b'template_bad' in args[0] else 'template')\n"
+        "sys.addaudithook(record)\n"
+        "census.CENSUS_SOURCES.read(census.REPO / tracked, tracked)\n"
+        "census.test_r15_merged_sites_have_exact_reviewed_registrations(tracked)\n"
+        "census.test_rf11d_always_present_targets_require_strict_patches(tracked, 'deque')\n"
+        "assert events.count(tracked) == 1, events\n"
+        "census.REPO = Path(sys.argv[2])\n"
+        "path = census.REPO / generated\n"
+        "path.parent.mkdir(parents=True)\n"
+        "def write(template):\n"
+        "    path.write_text('first = ' + repr(template) + '\\nsecond = ' + repr(template) + '\\n'"
+        "                    'broken = ' + repr('template_bad (') + '\\n', encoding='utf-8')\n"
+        "scan = census.repository_sites.__wrapped__\n"
+        "write('import sys\\nvalue = sys.modules\\n')\n"
+        "first = scan()[generated]\n"
+        "assert first.bans == scan()[generated].bans and first.bans\n"
+        "assert [events.count(item) for item in (generated, 'template', 'invalid')] == [1, 1, 2], events\n"
+        "write('import builtins\\nvalue = builtins.__dict__\\n')\n"
+        "assert scan()[generated].bans != first.bans\n"
+        "assert [events.count(item) for item in (generated, 'template', 'invalid')] == [2, 2, 3], events\n"
+    )
+    result = run_isolated_test(program, tmp_path)
+    assert result.returncode == 0, result.stderr.decode()
 
 
 def test_setattr_requires_an_existing_target(repository_sites):
@@ -7111,10 +7186,10 @@ def test_r10_sibling_ban_forms_match_equivalent_syntax(kind, source, line, regis
 @pytest.mark.parametrize("lambda_token", ["lambda:", "lambda :"])
 def test_r10_tracked_storage_ratchet_lambda_sites_remain_registered(lambda_token):
     path = "tests/unit/core/test_storage_ratchets.py"
-    source = (REPO / path).read_text(encoding="utf-8")
+    tree = CENSUS_SOURCES.read(REPO / path, path, allow_oversize=True)
     bans = {(file, scope, kind, expression.replace('lambda:', lambda_token), occurrence):
             reason for (file, scope, kind, expression, occurrence), reason in BAN_REGISTRATIONS.items() if file == path}
-    rows = patch_sites(source, path, bans=bans)
+    rows = _patch_tree_sites(tree, path, bans=bans)
     assert raising_errors(rows, path) == []
     assert len(rows.bans) == len(bans)
     assert ban_allowance_errors({path: rows}, bans, _fixture_ban_limits(bans)) == []
@@ -7343,9 +7418,9 @@ def test_r12c_computed_keys_survive_markers_and_pin_call_flags_and_occurrence():
 
 def test_r12c_strict_site_survives_marker_only_edits():
     path = "tests/integration/test_hierarchy_provision.py"
-    source = (REPO / path).read_text(encoding="utf-8")
-    assert raising_errors(patch_sites(source, path), path) == []
-    assert raising_errors(patch_sites('# capability marker\n\n' + source, path), path) == []
+    tree = CENSUS_SOURCES.read(REPO / path, path, allow_oversize=True)
+    assert raising_errors(_patch_tree_sites(tree, path), path) == []
+    assert raising_errors(patch_sites('# capability marker\n\n' + tree.census_source, path), path) == []
 
 
 def test_r12c_identical_banned_references_on_one_line_need_separate_registrations():
@@ -7453,9 +7528,10 @@ def test_r13_builtin_namespace_acquisition_requires_a_complete_admitted_operatio
      'dict.update(vars(adapter.subprocess), run=lambda command, **kwargs: fake_engine_call(command)) or adapter.subprocess'),
 ])
 def test_r13_existing_seam_registration_does_not_authorize_a_namespace_write(path, scope, target, replacement):
-    source = (REPO / path).read_text(encoding="utf-8")
-    assert raising_errors(patch_sites(source, path), path) == []
-    tree = ast.parse(source)
+    original = CENSUS_SOURCES.read(REPO / path, path, allow_oversize=True)
+    assert raising_errors(_patch_tree_sites(original, path), path) == []
+    original_dump = ast.dump(original)
+    tree = deepcopy(original)
     labels = _scope_labels(tree)
     constructor = next(node for node in ast.walk(tree)
                        if isinstance(node, ast.Call) and ast.unparse(node.func) == 'SimpleNamespace'
@@ -7470,11 +7546,12 @@ def test_r13_existing_seam_registration_does_not_authorize_a_namespace_write(pat
             return self.generic_visit(node)
 
     changed = ast.unparse(ast.fix_missing_locations(ReplaceSeam().visit(tree)))
-    mutated = ast.parse(changed)
+    mutated = CENSUS_SOURCES.parse(changed, path)
     mutation = next(node for node in ast.walk(mutated) if isinstance(node, ast.Call)
                     and ast.unparse(node.func) == 'dict.update' and node.args
                     and ast.unparse(node.args[0]) == 'vars(' + target + ')')
-    assert f"{path}:{mutation.lineno}: {NAMESPACE_UNPROVABLE}" in raising_errors(patch_sites(changed, path), path)
+    assert f"{path}:{mutation.lineno}: {NAMESPACE_UNPROVABLE}" in raising_errors(_patch_tree_sites(mutated, path), path)
+    assert ast.dump(CENSUS_SOURCES.read(REPO / path, path, allow_oversize=True)) == original_dump
 
 
 @pytest.mark.parametrize("placement", [
@@ -7726,8 +7803,8 @@ def test_r14_namespace_fingerprints_are_portable_across_supported_parsers(source
 
 @pytest.mark.parametrize('filename', ['tests/unit/cli/test_team_hosts_cli.py', 'tests/unit/core/test_team_hosts.py'])
 def test_r15_merged_sites_have_exact_reviewed_registrations(filename):
-    source = (REPO / filename).read_text(encoding='utf-8')
-    assert raising_errors(patch_sites(source, filename), filename) == []
+    tree = CENSUS_SOURCES.read(REPO / filename, filename, allow_oversize=True)
+    assert raising_errors(_patch_tree_sites(tree, filename), filename) == []
 
 
 @pytest.mark.parametrize('filename,target', [
@@ -7735,7 +7812,8 @@ def test_r15_merged_sites_have_exact_reviewed_registrations(filename):
     ('tests/unit/core/test_team_hosts.py', 'deque'),
 ])
 def test_rf11d_always_present_targets_require_strict_patches(filename, target):
-    rows = patch_sites((REPO / filename).read_text(encoding='utf-8'), filename)
+    tree = CENSUS_SOURCES.read(REPO / filename, filename, allow_oversize=True)
+    rows = _patch_tree_sites(tree, filename)
     selected = [row for row in rows if row[1].endswith('.' + target)]
     assert selected, 'the behavior probe must still patch its intended target'
     assert all(not nonraising for _, _, _, nonraising in selected)
@@ -7745,7 +7823,7 @@ def test_rf11d_always_present_targets_require_strict_patches(filename, target):
     ('tests/unit/cli/test_team_hosts_cli.py', 'test_public_entrypoint'),
 ])
 def test_r15_registrations_do_not_authorize_a_sibling_scope(filename, function):
-    source = (REPO / filename).read_text(encoding='utf-8')
+    source = CENSUS_SOURCES.snapshot(REPO / filename, allow_oversize=True)
     changed = source.replace('def ' + function + '(', 'def unregistered_' + function + '(', 1)
     assert changed != source
     assert raising_errors(patch_sites(changed, filename), filename)
@@ -7753,7 +7831,7 @@ def test_r15_registrations_do_not_authorize_a_sibling_scope(filename, function):
 
 def test_r15_queue_patch_cannot_permit_a_missing_target():
     filename = 'tests/unit/core/test_team_hosts.py'
-    source = (REPO / filename).read_text(encoding='utf-8')
+    source = CENSUS_SOURCES.snapshot(REPO / filename, allow_oversize=True)
     changed = source.replace('"deque", CountedDeque)', '"unregistered_queue", CountedDeque, raising=False)', 1)
     assert changed != source
     assert any('aegis_core.team_profile.unregistered_queue permits a missing target' in error

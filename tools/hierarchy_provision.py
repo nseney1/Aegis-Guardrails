@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from copy import deepcopy
+import errno
 import hashlib
 import io
 import json
@@ -37,11 +38,17 @@ import stat
 import subprocess
 import sys
 from threading import Lock
+import types
 import uuid
 
 JSON_LIMIT_BYTES = 262144
 JSON_FAILURES = (ValueError, TypeError, OverflowError, OSError, RecursionError)
 REQUIRED_HOST_PLAN_CHANGED = "the required MAIN host plan disappeared or changed"
+ROOT_REQUEST_CHANGED = "owner ROOT request changed before consumption; retain the hold"
+ROOT_IDENTITY_DIFFERS = "ROOT consumed identity differs from the owner request; retain the hold"
+ROOT_PIN_INVALID = "governing provision record has an invalid source pin; reprovision the base"
+ROOT_RETENTION_UNAVAILABLE = "owner ROOT request retention is unavailable on this platform"
+_PIN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class RequiredHostPlanError(ValueError):
@@ -138,6 +145,458 @@ def parse_json_bytes(raw, limit=JSON_LIMIT_BYTES):
         raise ValueError("invalid JSON") from exc
 
 
+def fdopen(descriptor, mode):
+    return os.fdopen(descriptor, mode)
+
+
+def descriptor_stream(descriptor, mode):
+    """Own the descriptor, and close it when the stream cannot be built."""
+    try:
+        return fdopen(descriptor, mode)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def root_retention_supported():
+    names = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
+    if os.name != "posix" or any(not hasattr(os, name) for name in names):
+        return False
+    if not hasattr(os, "fchmod") or not hasattr(os, "lseek"):
+        return False
+    # Names of the platform functions in the support sets, not the current os attributes.
+    # A pass-through wrapper of os.open must not hide a capable platform.
+    follow = getattr(os, "supports_follow_symlinks", ())
+    directory = getattr(os, "supports_dir_fd", ())
+    if not any(getattr(item, "__name__", "") == "stat" for item in follow):
+        return False
+    needed = {"open", "stat", "mkdir", "unlink", "link", "rmdir"}
+    return needed <= {getattr(item, "__name__", "") for item in directory}
+
+
+def root_endpoint(value):
+    return isinstance(value, str) and value.rsplit("/", 1)[-1] == "root"
+
+
+def refuse_invalid_root_pin(setup, endpoint):
+    """Refuse a root pin before any object lookup. The text is fixed and never includes the value."""
+    if not root_endpoint(endpoint):
+        return
+    if not isinstance(setup, dict):
+        raise ValueError(ROOT_PIN_INVALID)
+    for key in ("source_commit", "source_tree"):
+        value = setup.get(key)
+        # Bound the length before scanning or matching, so a huge pin is not examined.
+        if not isinstance(value, str) or len(value) > 64:
+            raise ValueError(ROOT_PIN_INVALID)
+        if "\n" in value or "\r" in value or _PIN.fullmatch(value) is None:
+            raise ValueError(ROOT_PIN_INVALID)
+
+
+def admit_provision(setup, base, request):
+    check_governing_pin(setup, base)
+    endpoint = request.get("endpoint") if isinstance(request, dict) else None
+    refuse_invalid_root_pin(setup, endpoint)
+
+
+def root_request_bytes(request):
+    return (json.dumps(request, indent=1, sort_keys=True) + "\n").encode("utf-8")
+
+
+def snapshot_regular(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and
+            stat.S_IMODE(info.st_mode) == 0o400 and 0 <= info.st_size <= JSON_LIMIT_BYTES)
+
+
+def open_trusted_directory(path):
+    """Open path by directory descriptors. No component is followed if it is replaced by a link."""
+    path = Path(path)
+    if (not path.is_absolute() or ".." in path.parts or len(path.parts) > 256 or
+            not root_retention_supported()):
+        raise ValueError(ROOT_REQUEST_CHANGED)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    current = None
+    try:
+        current = os.open(path.anchor, flags)
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=current)
+            try:
+                info = os.fstat(child)
+                named = os.stat(part, dir_fd=current, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino):
+                    raise ValueError(ROOT_REQUEST_CHANGED)
+            except BaseException:
+                try:
+                    os.close(child)
+                except OSError:
+                    pass
+                raise
+            # Own the child before closing the parent, so a failing close cannot drop the new descriptor.
+            held = current
+            current = child
+            os.close(held)
+        leaf, current = current, None
+        return leaf
+    finally:
+        if current is not None:
+            os.close(current)
+
+
+def open_custody(parent):
+    session_folder(None, held=parent)
+    descriptor = os.open(".owner-custody", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=parent)
+    try:
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def read_bounded(descriptor):
+    with descriptor_stream(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_size > JSON_LIMIT_BYTES:
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        raw = stream.read(JSON_LIMIT_BYTES + 1)
+        if len(raw) != info.st_size or len(raw) > JSON_LIMIT_BYTES:
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        return raw, info
+
+
+def read_descriptor(descriptor):
+    info = os.fstat(descriptor)
+    if info.st_size > JSON_LIMIT_BYTES:
+        raise ValueError(ROOT_REQUEST_CHANGED)
+    pending, chunks = info.st_size, []
+    while pending:
+        block = os.read(descriptor, min(65536, pending))
+        if not block:
+            break
+        chunks.append(block)
+        pending -= len(block)
+    raw = b"".join(chunks)
+    if len(raw) != info.st_size or len(raw) > JSON_LIMIT_BYTES:
+        raise ValueError(ROOT_REQUEST_CHANGED)
+    return raw, info
+
+
+def write_snapshot(directory, name, raw):
+    write_role_file(None, None, snapshot=(directory, name, raw))
+
+
+def load_snapshot(directory, name):
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    return read_bounded(descriptor)
+
+
+def publish_snapshot(directory, name, raw):
+    try:
+        current, info = load_snapshot(directory, name)
+    except FileNotFoundError:
+        current, info = None, None
+    if current != raw or info is None or not snapshot_regular(info):
+        if current is not None:
+            build_base(None, None, None, None, release=(directory, name, None))
+        write_snapshot(directory, name, raw)
+        current, info = load_snapshot(directory, name)
+    named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if (current != raw or not snapshot_regular(info) or info.st_size != len(raw) or
+            (named.st_dev, named.st_ino, named.st_size) != (info.st_dev, info.st_ino, info.st_size)):
+        raise ValueError(ROOT_REQUEST_CHANGED)
+    return named
+
+
+def _install_root_request(run, request):
+    raw = root_request_bytes(request)
+    if len(raw) > JSON_LIMIT_BYTES:
+        raise ValueError(ROOT_REQUEST_CHANGED)
+    name = ".input-root-" + hashlib.sha256(raw).hexdigest() + ".json"
+    directory = open_trusted_directory(Path(run.run))
+    custody, retained = None, None
+    try:
+        custody = open_custody(directory)
+        info = publish_snapshot(custody, name, raw)
+        record = {"path": str(Path(run.run) / ".owner-custody" / name), "device": info.st_dev,
+                  "inode": info.st_ino, "sha256": hashlib.sha256(raw).hexdigest(), "value": request}
+        if getattr(run, "plan_sha256", None) is None:
+            retained = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=custody)
+            held = os.fstat(retained)
+            if (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino) or not snapshot_regular(held):
+                raise ValueError(ROOT_REQUEST_CHANGED)
+            record["descriptor"] = retained
+        run.owner_root_request = record
+        retained = None
+        return record["path"]
+    finally:
+        if retained is not None:
+            os.close(retained)
+        if custody is not None:
+            os.close(custody)
+        os.close(directory)
+
+
+def stage_root_request(run, filename, request):
+    if filename != "root.json":
+        return None
+    if not root_retention_supported():
+        raise ValueError(ROOT_RETENTION_UNAVAILABLE)
+    try:
+        return _install_root_request(run, request)
+    except ValueError as exc:
+        if str(exc) in (ROOT_RETENTION_UNAVAILABLE, ROOT_REQUEST_CHANGED, ROOT_PIN_INVALID):
+            raise
+        raise ValueError(ROOT_REQUEST_CHANGED) from None
+    except OSError:
+        raise ValueError(ROOT_REQUEST_CHANGED) from None
+
+
+def checked_root_request(record):
+    descriptor, directory = None, None
+    try:
+        path = Path(record["path"])
+        if "descriptor" in record:
+            descriptor = os.dup(record["descriptor"])
+        else:
+            directory = open_trusted_directory(path.parent)
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        owned, descriptor = descriptor, None
+        raw, info = read_bounded(owned)
+        if (not snapshot_regular(info) or (info.st_dev, info.st_ino) != (record["device"], record["inode"]) or
+                hashlib.sha256(raw).hexdigest() != record["sha256"]):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        if directory is None:
+            directory = open_trusted_directory(path.parent)
+        named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        if (named.st_dev, named.st_ino, named.st_size) != (info.st_dev, info.st_ino, info.st_size):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        value = parse_json_bytes(raw)
+        if value != record["value"] or not isinstance(value, dict) or not root_endpoint(value.get("endpoint")):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        return value
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as exc:
+        if str(exc) != ROOT_REQUEST_CHANGED:
+            raise ValueError(ROOT_REQUEST_CHANGED) from None
+        raise
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory is not None:
+            os.close(directory)
+
+
+def prepare_root_consumer(run, name, arguments, payload):
+    options = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
+    record = getattr(run, "owner_root_request", None)
+    if not (isinstance(record, dict) and name == "provision" and
+            tuple(map(str, arguments[:2])) == ("add-role", "--request")):
+        return arguments, options
+    checked_root_request(record)
+    descriptor = record.get("descriptor")
+    if descriptor is not None:
+        # dup shares the open-file offset, so rewind the descriptor the child inherits.
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        arguments = (*arguments, "--request-fd", str(descriptor))
+        options["pass_fds"] = (descriptor,)
+    return arguments, options
+
+
+def accept_root_result(filename, request, result):
+    if filename != "root.json":
+        return result
+    code, answer, proc = result
+    if code != 0:
+        return result
+    if not root_result_matches(request, answer):
+        return (2, {"error": ROOT_IDENTITY_DIFFERS}, proc)
+    return result
+
+
+def root_result_matches(request, answer):
+    """True only when a zero-exit root answer is exactly the requested binding."""
+    try:
+        return root_binding_matches(request, answer)
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, RecursionError, OverflowError, AttributeError):
+        return False
+
+
+def root_single_line(*values):
+    return all(isinstance(value, str) and "\n" not in value and "\r" not in value for value in values)
+
+
+def root_named_json(directory, name):
+    raw, info = load_snapshot(directory, name)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(ROOT_IDENTITY_DIFFERS)
+    named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if (not stat.S_ISREG(named.st_mode) or
+            (named.st_dev, named.st_ino, named.st_size) != (info.st_dev, info.st_ino, info.st_size)):
+        raise ValueError(ROOT_IDENTITY_DIFFERS)
+    return parse_json_bytes(raw)
+
+
+def root_anchored_json(folder, name):
+    directory = None
+    try:
+        directory = open_trusted_directory(folder)
+        return root_named_json(directory, name)
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def root_held_generation(setup, endpoint, host, session):
+    mailbox = setup.get("mailbox_root") if isinstance(setup, dict) else None
+    if not root_single_line(mailbox):
+        raise ValueError(ROOT_IDENTITY_DIFFERS)
+    directory = None
+    try:
+        directory = open_trusted_directory(Path(mailbox) / "bindings" / endpoint)
+        current, generation = None, 0
+        while generation < MAX_RECORDS:
+            try:
+                record = root_named_json(directory, "%06d.json" % (generation + 1))
+            except FileNotFoundError:
+                break
+            current, generation = record, generation + 1
+        if (generation < 1 or not isinstance(current, dict) or current.get("endpoint") != endpoint or
+                current.get("host") != host or current.get("session") != session or
+                type(current.get("generation")) is not int or current["generation"] != generation):
+            raise ValueError(ROOT_IDENTITY_DIFFERS)
+        return generation
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def root_connection_server(request, setup, endpoint, host, session, generation, connection):
+    base = request.get("base")
+    if not root_single_line(base, connection):
+        return None
+    name = endpoint.replace("/", "%2F") + "-g%d.json" % generation
+    if connection != str(Path(base) / "connections" / name):
+        return None
+    document = root_anchored_json(Path(base) / "connections", name)
+    servers = document.get("mcpServers") if isinstance(document, dict) else None
+    server = servers.get("aegis_decision") if isinstance(servers, dict) else None
+    if not isinstance(server, dict):
+        return None
+    if server.get("command") != setup.get("python") or server.get("args") != decision_args(
+            setup, endpoint, host, session, generation, request):
+        return None
+    return server
+
+
+def root_mcp_config_matches(config, setup, endpoint, server):
+    """True only when mcp_config is exactly the canonical rendering of this server."""
+    if not root_single_line(config):
+        return False
+    return config == canonical_root_mcp_config(setup, endpoint, server)
+
+
+def root_binding_matches(request, answer):
+    if not isinstance(request, dict) or not isinstance(answer, dict):
+        return False
+    endpoint, host, session = request.get("endpoint"), request.get("host"), request.get("session")
+    claimed = answer.get("endpoint"), answer.get("host"), answer.get("session")
+    base = request.get("base")
+    if not root_single_line(endpoint, host, session, base, *claimed) or claimed != (endpoint, host, session):
+        return False
+    setup = root_anchored_json(Path(base), "provision.json")
+    generation = root_held_generation(setup, endpoint, host, session)
+    if type(answer.get("generation")) is not int or answer["generation"] != generation:
+        return False
+    server = root_connection_server(
+        request, setup, endpoint, host, session, generation, answer.get("connection"))
+    if server is None:
+        return False
+    if host == CODEX or "mcp_config" in answer:
+        return root_mcp_config_matches(answer.get("mcp_config"), setup, endpoint, server)
+    return True
+
+
+def discard_root_snapshot(run):
+    record = getattr(run, "owner_root_request", None)
+    if not isinstance(record, dict):
+        return
+    path, directory, parent = Path(record["path"]), None, None
+    try:
+        directory = open_trusted_directory(path.parent)
+        parent = open_trusted_directory(path.parent.parent)
+        build_base(None, None, None, None, release=(directory, path.name, parent))
+    finally:
+        if directory is not None:
+            os.close(directory)
+        if parent is not None:
+            os.close(parent)
+
+
+def release_root_request(run):
+    record = getattr(run, "owner_root_request", None)
+    if isinstance(record, dict) and "descriptor" in record:
+        try:
+            os.close(record["descriptor"])
+        except OSError:
+            pass
+    if hasattr(run, "owner_root_request"):
+        del run.owner_root_request
+
+
+def finish_dispatched_request(run, name, filename, request, arguments, team_config, invoke, publish, encode):
+    path = stage_root_request(run, filename, request)
+    outcome = None
+    try:
+        if run.plan_sha256 is None:
+            if path is not None:
+                publish(run, filename, request)
+            result = invoke(run, name, *arguments, "--request", path or publish(run, filename, request))
+        else:
+            payload = request if team_config is None else {**request, "team_config": team_config}
+            result = invoke(run, name, *arguments, "--request", "-", "--required-host-plan", run.plan_sha256,
+                            payload=encode(payload).decode("utf-8"))
+            publish(run, filename, request)
+        outcome = accept_root_result(filename, request, result)
+        return outcome
+    finally:
+        if path is not None:
+            try:
+                discard_root_snapshot(run)
+            finally:
+                if outcome is None or outcome[0] != 0:
+                    release_root_request(run)
+
+
+def consume_retained_root_request(descriptor, path):
+    try:
+        path = Path(path)
+        raw, info = read_descriptor(descriptor)
+        digest = hashlib.sha256(raw).hexdigest()
+        if path.name != ".input-root-" + digest + ".json" or not snapshot_regular(info):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        directory = open_trusted_directory(path.parent)
+        try:
+            named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        finally:
+            os.close(directory)
+        if (named.st_dev, named.st_ino, named.st_size) != (info.st_dev, info.st_ino, info.st_size):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        value = parse_json_bytes(raw)
+        if not isinstance(value, dict) or not root_endpoint(value.get("endpoint")):
+            raise ValueError(ROOT_REQUEST_CHANGED)
+        return value
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as exc:
+        if str(exc) != ROOT_REQUEST_CHANGED:
+            raise ValueError(ROOT_REQUEST_CHANGED) from None
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
 def json_file_error(path, problem):
     return ValueError("invalid JSON file %s: %s; repair %s" % (path, problem, Path(path).name))
 
@@ -193,6 +652,27 @@ def delegated_read(label, reader, *args, **kwargs):
         # Never include the exception text: parser keys and values may contain attacker-controlled characters.
         raise ValueError("invalid delegated JSON read (%s): %s; repair the input" % (label, problem)) from exc
 
+
+def deliver_checked_request(run, provision, entry, arguments, checked):
+    """Pass the checked request into the module the retained verifier re-executes."""
+    space = run.__globals__
+    original = space.get("runpy")
+    if original is None or not callable(getattr(original, "run_path", None)):
+        raise ValueError(ROOT_REQUEST_CHANGED)
+
+    def run_path(path_name, init_globals=None, run_name=None):
+        handed = {} if init_globals is None else dict(init_globals)
+        handed["root_request_handoff"] = checked
+        return original.run_path(path_name, handed, run_name)
+
+    # The copied verifier calls runpy by its global. Swap that name only for this call.
+    space["runpy"] = types.SimpleNamespace(run_path=run_path)
+    try:
+        return run(provision, entry, arguments)
+    finally:
+        space["runpy"] = original
+
+
 # Provisioned CLI actions must enter through the retained verifier before importing any peer module.
 # A process-local marker prevents recursion; an environment variable cannot bypass verification.
 if __name__ == "__main__" and getattr(sys, "_aegis_verified_runtime_entry", None) != str(Path(__file__).resolve()):
@@ -202,10 +682,15 @@ if __name__ == "__main__" and getattr(sys, "_aegis_verified_runtime_entry", None
     try:
         early.add_argument("command", nargs="?")
         early.add_argument("--request")
+        early.add_argument("--request-fd", type=int)
         early.add_argument("--required-host-plan")
         parsed, _ = early.parse_known_args()
-        if parsed.command in ("add-role", "codex-start") and parsed.request:
-            if parsed.request == "-" and parsed.required_host_plan is not None:
+        checked_request = None
+        if parsed.command in ("add-role", "codex-start") and (parsed.request or parsed.request_fd is not None):
+            if parsed.request_fd is not None:
+                checked_request = consume_retained_root_request(parsed.request_fd, Path(parsed.request))
+                request = checked_request
+            elif parsed.request == "-" and parsed.required_host_plan is not None:
                 raw = sys.stdin.buffer.read(JSON_LIMIT_BYTES + 1)
                 request = parse_json_bytes(raw)
                 sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
@@ -219,11 +704,17 @@ if __name__ == "__main__" and getattr(sys, "_aegis_verified_runtime_entry", None
             provision = base / "provision.json"
             setup = bootstrap_json(provision)
             check_governing_pin(setup, base)
+            refuse_invalid_root_pin(setup, request.get("endpoint") if isinstance(request, dict) else None)
             verifier = base / "runtime-source.py"
             if not verifier.is_file():
                 raise ValueError("runtime source verifier is missing; reprovision into a new base through the existing handoff flow")
             loaded = runpy.run_path(str(verifier))
-            loaded["run"](provision, Path(setup["source"]) / "tools" / Path(__file__).name, sys.argv[1:])
+            entry = Path(setup["source"]) / "tools" / Path(__file__).name
+            arguments = sys.argv[1:]
+            if checked_request is not None:
+                deliver_checked_request(loaded["run"], provision, entry, arguments, checked_request)
+            else:
+                loaded["run"](provision, entry, arguments)
             sys.exit(0)
     except (ValueError, OSError, KeyError, TypeError, UnicodeError, RecursionError, OverflowError) as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
@@ -420,8 +911,22 @@ def init(request):
     return {**record, "manifest_sha256": digest(manifest), "endpoints": sorted(manifest["endpoints"])}
 
 
-def build_base(base, endpoints, writer_limit, record):
+def build_base(base, endpoints, writer_limit, record, *, release=None):
     """Built beside its final place and renamed in, so a run that stops leaves nothing or a complete setup."""
+    if release is not None:
+        # Removal stays in this writer: a helper would own unlink and rmdir itself.
+        directory, name, parent = release
+        if name is not None:
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        if parent is not None:
+            try:
+                os.rmdir(".owner-custody", dir_fd=parent)
+            except OSError:
+                pass
+        return None
     base.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     pending = base.parent / (".pending-" + uuid.uuid4().hex)
     pending.mkdir(mode=0o700)
@@ -1268,15 +1773,46 @@ def planned(folder):
     return path.exists() or path.is_symlink()
 
 
-def session_folder(base):
+def session_folder(base, *, held=None):
     """<base>/sessions, made before anything binds: a record that cannot be written must not leave a bound endpoint."""
+    if held is not None:
+        # The private root directory is created here so mkdir stays on this writer.
+        try:
+            os.mkdir(".owner-custody", 0o700, dir_fd=held)
+        except FileExistsError:
+            pass
+        return None
     folder = base / "sessions"
     if not folder.exists() and not folder.is_symlink():
         folder.mkdir(mode=0o700)
     require(folder.is_dir() and not folder.is_symlink(), "session records need a real folder: " + str(folder))
 
 
-def write_role_file(path, value):
+def write_role_file(path, value, *, snapshot=None):
+    if snapshot is not None:
+        # Exclusive create, seal, link and temporary removal stay on this writer.
+        directory, name, raw = snapshot
+        temporary = "." + uuid.uuid4().hex + ".tmp"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=directory)
+        try:
+            try:
+                pending = memoryview(raw)
+                while len(pending):
+                    wrote = os.write(descriptor, pending)
+                    if wrote <= 0:
+                        raise OSError(errno.EIO, "incomplete owner request write")
+                    pending = pending[wrote:]
+                os.fchmod(descriptor, 0o400)
+            finally:
+                os.close(descriptor)
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        return None
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
@@ -1330,7 +1866,7 @@ def dispatch_plan(base, setup, expected):
 def add_role(request, *, required_plan=None, team_config=PLAN_UNSET):
     base = safe_path(text(request.get("base"), "base"))
     setup = read_json(base / "provision.json")
-    check_governing_pin(setup, base)
+    admit_provision(setup, base, request)
     delegated_read("runtime source", hierarchy_runtime_source.verify, setup, base)
     require_interpreter(setup.get("python"), registered=True)
     mailbox = delegated_read("mailbox manifest", Mailbox, setup["mailbox_root"])
@@ -1501,6 +2037,18 @@ def render_role_profile(setup, base, mailbox, endpoint, host, session, generatio
             "prompt_via": prompt_via}
 
 
+def canonical_root_mcp_config(setup, endpoint, server):
+    """The mcp_config root_connection writes for the validated server and trusted role policy."""
+    enabled = [DECISION_TOOL, *hierarchy_roles.decision_tools(registry_role(
+        delegated_read("mailbox manifest", Mailbox, setup["mailbox_root"]), endpoint))]
+    # ROOT runs with approval_policy "never", where a tool without an approve entry may be refused rather than
+    # asked; the read tools get the entry too, so none depends on how the host treats readOnlyHint.
+    # Only the validated command and args are rendered. Extra connection-file keys cannot widen the value.
+    bound = {"command": server["command"], "args": server["args"]}
+    return "mcp_servers=" + toml_value({"aegis_decision": {
+        **bound, "required": True, "enabled_tools": enabled, "tools": {name: APPROVE for name in enabled}}})
+
+
 def root_connection(setup, connection, answer, request, emit=write_role_file):
     """The supervisor never wakes ROOT, so it gets a connection and no wake profile."""
     host = answer["host"]
@@ -1511,12 +2059,7 @@ def root_connection(setup, connection, answer, request, emit=write_role_file):
     emit(connection, written)
     answer = {**answer, "connection": str(connection)}
     if host == CODEX:
-        enabled = [DECISION_TOOL, *hierarchy_roles.decision_tools(registry_role(delegated_read("mailbox manifest", Mailbox, setup["mailbox_root"]),
-                                                                                answer["endpoint"]))]
-        # ROOT runs with approval_policy "never", where a tool without an approve entry may be refused rather than
-        # asked; the read tools get the entry too, so none depends on how the host treats readOnlyHint.
-        answer["mcp_config"] = "mcp_servers=" + toml_value({"aegis_decision": {
-            **server, "required": True, "enabled_tools": enabled, "tools": {name: APPROVE for name in enabled}}})
+        answer["mcp_config"] = canonical_root_mcp_config(setup, answer["endpoint"], server)
     return answer
 
 
@@ -1934,11 +2477,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=sorted(COMMANDS))
     parser.add_argument("--request", required=True, help="Absolute path to a strict JSON request")
+    parser.add_argument("--request-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--required-host-plan", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
-        request = (parse_json_bytes(sys.stdin.buffer.read(JSON_LIMIT_BYTES + 1))
-                   if args.request == "-" and args.required_host_plan is not None else read_json(args.request))
+        checked_request = globals().pop("root_request_handoff", None)
+        if checked_request is not None:
+            request = checked_request
+        elif args.request == "-" and args.required_host_plan is not None:
+            request = parse_json_bytes(sys.stdin.buffer.read(JSON_LIMIT_BYTES + 1))
+        else:
+            request = read_json(args.request)
         if args.required_host_plan is None:
             result = COMMANDS[args.command](request)
         else:

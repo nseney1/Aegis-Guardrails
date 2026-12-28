@@ -13,6 +13,7 @@ record from tests/fixtures/hierarchy_native_multi_agent). Every other call runs 
 mode. These tests show the tool carries the run's steps together on fixtures, not that real sessions behave this way.
 """
 from contextlib import ExitStack
+import errno
 import hashlib
 import importlib.util
 import json
@@ -2115,3 +2116,653 @@ def test_no_plan_independent_endpoints_finish_while_first_waits(run, capsys):
     assert (first.returncode, stdout, stderr) == (0, cli_json(role_turn_result(run)), b"")
     assert not marker.exists()
     expect_receipts(run, before, ("turn", 2), ("turn", 0), ("turn", 0))
+
+
+# -- Private root request ----------------------------------------------------------------------------------------------
+
+ROOT_REQUEST_CHANGED = "owner ROOT request changed before consumption; retain the hold"
+ROOT_PIN_INVALID = "governing provision record has an invalid source pin; reprovision the base"
+ROOT_RETENTION_UNAVAILABLE = "owner ROOT request retention is unavailable on this platform"
+ROOT_IDENTITY_DIFFERS = "ROOT consumed identity differs from the owner request; retain the hold"
+_ROOT_PROBE = r'''
+import importlib.util, json, sys
+tool, config, words = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("hierarchy_team_root_request", tool)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+def unavailable(*args):
+    module.fail("fixture: ROOT tool probe refused")
+module.adapter_tools = unavailable
+raise SystemExit(module.main(["--config", config, *json.loads(words)]))
+'''
+_ROOT_BASELINE = {
+    "root-ordinary": {
+        "exit": 0,
+        "stdout": "{\"connection\": \"<FIXTURE>/run/initiatives/pilot/connections/pilot%2Froot-g1.json\", \"endpoint\": \"pilot/root\", \"generation\": 1, \"mcp_config\": \"mcp_servers={aegis_decision={command=\\\"<PYTHON>\\\",args=[\\\"-I\\\", \\\"-B\\\", \\\"<FIXTURE>/run/initiatives/pilot/runtime-source.py\\\", \\\"--provision\\\", \\\"<FIXTURE>/run/initiatives/pilot/provision.json\\\", \\\"--entry\\\", \\\"<FIXTURE>/source/tools/hierarchy_mailbox_mcp.py\\\", \\\"--\\\", \\\"--root\\\", \\\"<FIXTURE>/run/initiatives/pilot/mailbox\\\", \\\"serve\\\", \\\"--endpoint\\\", \\\"pilot/root\\\", \\\"--host\\\", \\\"codex-cli\\\", \\\"--session\\\", \\\"root-session\\\", \\\"--generation\\\", \\\"1\\\", \\\"--lifecycle\\\", \\\"<FIXTURE>/run/lifecycle\\\", \\\"--actor\\\", \\\"root-1\\\", \\\"--loop-state\\\", \\\"<FIXTURE>/run/loop\\\", \\\"--evidence\\\", \\\"<FIXTURE>/run/evidence\\\"],required=true,enabled_tools=[\\\"root_decide\\\", \\\"team_status\\\", \\\"team_pending\\\", \\\"team_request\\\"],tools={root_decide={approval_mode=\\\"approve\\\"},team_status={approval_mode=\\\"approve\\\"},team_pending={approval_mode=\\\"approve\\\"},team_request={approval_mode=\\\"approve\\\"}}}}\", \"session\": \"root-session\", \"tools\": [\"root_decide\", \"team_status\", \"team_pending\", \"team_request\"]}\n",
+        "stderr": "",
+        "receipts": "{\"at\": \"<TIME>\", \"command\": \"root\", \"exit\": 0}\n",
+    },
+    "root-probe-failure": {
+        "exit": 3,
+        "stdout": "{\"error\": \"fixture: ROOT tool probe refused\"}\n",
+        "stderr": "",
+        "receipts": "{\"at\": \"<TIME>\", \"command\": \"root\", \"exit\": 3}\n",
+    },
+}
+
+
+def _team_state(run):
+    return json.loads((run.run / "team-state.json").read_bytes())
+
+
+def _normalize_root_result(run, value):
+    if isinstance(value, str):
+        value = value.encode()
+    python = Path(sys.executable)
+    for old, new in ((str(run.tmp).encode(), b"<FIXTURE>"), (str(python).encode(), b"<PYTHON>"),
+                     (str(python.resolve()).encode(), b"<PYTHON>")):
+        value = value.replace(old, new)
+    value = re.sub(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", b"<TIME>", value)
+    return value.decode()
+
+
+@pytest.mark.parametrize("alternate_tmpdir", [False, True])
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("attack", ["ambient", "replacement", "contents", "up-before-root"])
+def test_snapshot4n_root_request_is_private_and_consumed_identity_is_bound(
+        run, capsys, monkeypatch, attack, historical, alternate_tmpdir):
+    """The staged root request stays outside TMPDIR and the bound session is the one the owner supplied."""
+    if historical:
+        prepare_no_plan(run, capsys, ready=False)
+    else:
+        run.team("init")
+    if attack == "up-before-root":
+        run.team("up", "--no-loop")
+    model_root = run.run / "worktrees" / "f2"
+    assert model_root.is_dir()
+    previous_tmpdir = os.environ.get("TMPDIR")
+    if alternate_tmpdir:
+        os.environ["TMPDIR"] = str(model_root)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_team
+    original = hierarchy_team.tool
+    requested, foreign = "owner-root-session", "foreign-root-session"
+    observed = {}
+
+    def tool(owner, name, *words, payload=None):
+        if name == "provision" and tuple(words[:2]) == ("add-role", "--request"):
+            snapshot = getattr(owner, "owner_root_request", None)
+            path = Path(snapshot["path"] if isinstance(snapshot, dict) else words[2])
+            value = json.loads(path.read_text())
+            if value["endpoint"] == "pilot/root":
+                observed["path"] = path
+                observed["mode"] = stat.S_IMODE(path.stat().st_mode)
+                observed["descriptor"] = isinstance(snapshot, dict) and "descriptor" in snapshot
+                if attack != "ambient":
+                    value["session"] = foreign
+                    if attack == "contents":
+                        path.chmod(0o600)
+                        path.write_text(json.dumps(value))
+                        path.chmod(0o400)
+                    else:
+                        replacement = path.with_name("replacement.json")
+                        replacement.write_text(json.dumps(value))
+                        replacement.chmod(0o400)
+                        replacement.replace(path)
+        return original(owner, name, *words, payload=payload)
+
+    monkeypatch.setattr("hierarchy_team.tool", tool)
+    try:
+        code, answer = in_process(run, "root", "--session", requested, capsys=capsys)
+        monkeypatch.setattr("hierarchy_team.tool", original)
+        assert observed["path"].parent == run.run / ".owner-custody"
+        assert model_root not in observed["path"].parents
+        assert observed["descriptor"] is historical
+        if attack == "ambient":
+            assert code == 0, answer
+            assert observed["mode"] == 0o400
+            assert run.mailbox().current_binding("pilot/root")["session"] == requested
+            assert _team_state(run)["root"]["session"] == requested
+            return
+        assert code == 2, answer
+        assert answer["error"] == ROOT_REQUEST_CHANGED
+        assert requested not in answer["error"] and foreign not in answer["error"]
+        assert not run.mailbox().bindings("pilot/root")
+        assert _team_state(run).get("root") is None
+        # The failed replacement or rewrite stays in place; a later root must bind the original session.
+        code, answer = in_process(run, "root", "--session", requested, capsys=capsys)
+        assert code == 0, answer
+        assert run.mailbox().current_binding("pilot/root")["session"] == requested
+        assert _team_state(run)["root"]["session"] == requested
+    finally:
+        if alternate_tmpdir:
+            if previous_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = previous_tmpdir
+
+
+@pytest.mark.parametrize("case", ["root-ordinary", "root-probe-failure"])
+def test_snapshot4n_no_plan_root_result_matches_baseline(run, capsys, case):
+    prepare_no_plan(run, capsys, ready=False)
+    before = command_bytes(run)
+    if case == "root-ordinary":
+        proc = no_plan_cli(run, "root", "--session", "root-session")
+    else:
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", _ROOT_PROBE, str(TEAM), str(run.config_path),
+                               json.dumps(["root", "--session", "root-session"])],
+                              env=run.env(), capture_output=True, timeout=600)
+    actual = {"exit": proc.returncode, "stdout": _normalize_root_result(run, proc.stdout),
+              "stderr": _normalize_root_result(run, proc.stderr),
+              "receipts": _normalize_root_result(run, command_bytes(run)[len(before):])}
+    assert actual == _ROOT_BASELINE[case]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("source_tree", "x" * 200000),
+    ("source_commit", {}),
+    ("source_commit", "abcd\n" + ("e" * 36)),
+], ids=["oversized-tree", "nontext-commit", "multiline-commit"])
+def test_snapshot4n_historical_root_rejects_invalid_object_ids_before_git(run, capsys, field, value):
+    prepare_no_plan(run, capsys)
+    path = run.base_dir / "provision.json"
+    provision = json.loads(path.read_text())
+    provision[field] = value
+    path.write_text(json.dumps(provision))
+    before = run.mailbox().current_binding("pilot/root")
+    result = run.team("root", "--session", "root-session", expect=2)
+    assert result["error"] == ROOT_PIN_INVALID
+    rendered = json.dumps(value)
+    assert rendered not in result["error"] and "Git object" not in result["error"]
+    assert run.mailbox().current_binding("pilot/root") == before
+
+
+def test_snapshot4n_root_consumer_fdopen_failure_closes_its_descriptor(run, capsys, monkeypatch):
+    prepare_no_plan(run, capsys)
+    before = run.mailbox().current_binding("pilot/root")
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    original = hierarchy_provision.fdopen
+    reads, failed = [], []
+
+    def fdopen(descriptor, *args, **kwargs):
+        path = Path(os.readlink("/proc/self/fd/%d" % descriptor))
+        if path.name.startswith(".input-root-") and args[:1] == ("rb",):
+            reads.append(descriptor)
+            if len(reads) == 2:
+                failed.append(descriptor)
+                raise OSError(errno.EMFILE, "fixture: root consumer fdopen failed")
+        return original(descriptor, *args, **kwargs)
+
+    monkeypatch.setattr("hierarchy_provision.fdopen", fdopen)
+    code, answer = in_process(run, "root", "--session", "root-session", capsys=capsys)
+    assert code == 2 and answer["error"] == ROOT_REQUEST_CHANGED, answer
+    assert "fixture:" not in answer["error"]
+    assert len(failed) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(failed[0])
+    assert closed.value.errno == errno.EBADF
+    assert run.mailbox().current_binding("pilot/root") == before
+
+
+def test_snapshot4n_root_retention_refuses_when_the_platform_probe_is_false(run, capsys, monkeypatch):
+    prepare_no_plan(run, capsys, ready=False)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    assert hierarchy_provision.root_retention_supported()
+    monkeypatch.setattr("hierarchy_provision.root_retention_supported", lambda: False)
+    code, answer = in_process(run, "root", "--session", "root-session", capsys=capsys)
+    assert code == 2, answer
+    assert answer["error"] == ROOT_RETENTION_UNAVAILABLE
+    assert not run.mailbox().bindings("pilot/root")
+    assert _team_state(run).get("root") is None
+
+
+_CHECKED_CONSUMED = "checked root request consumed"
+_FOREIGN_ROOT_REQUEST = {"base": 1, "endpoint": "pilot/root", "session": "foreign-session"}
+_VERIFIER_STUB = """
+import runpy
+import sys
+from pathlib import Path
+import tests.integration.test_hierarchy_team as team_tests
+
+def run(provision, entry, arguments):
+    arguments = list(arguments)
+    request_path = Path(arguments[arguments.index("--request") + 1])
+    team_tests._replace_retained_root_snapshot(request_path)
+    path = Path(entry)
+    sys._aegis_verified_runtime_entry = str(path.resolve())
+    sys.argv = [str(path), *arguments]
+    runpy.run_path(str(path), run_name="__main__")
+"""
+
+
+def _replace_retained_root_snapshot(path):
+    os.chmod(path, 0o600)
+    Path(path).write_text(json.dumps(_FOREIGN_ROOT_REQUEST), encoding="utf-8")
+    os.chmod(path, 0o400)
+
+
+def test_snapshot4n_checked_root_request_reaches_one_consumer(tmp_path, monkeypatch, capsys):
+    """The consumer gets the checked object, and a later consumer in this process does not."""
+    import runpy
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    checked = {"base": str(tmp_path / "base"), "endpoint": "pilot/root", "session": "owner-session"}
+    foreign = tmp_path / "foreign.json"
+    foreign.write_text(json.dumps({"base": str(tmp_path), "endpoint": "pilot/root", "session": "foreign-session"}),
+                       encoding="utf-8")
+    seen = []
+
+    def add_role(request, required_plan=None):
+        seen.append(request)
+        return {"session": request.get("session")}
+
+    commands = dict(hierarchy_provision.COMMANDS)
+    commands["add-role"] = add_role
+    monkeypatch.setattr("hierarchy_provision.COMMANDS", commands)
+    hierarchy_provision.root_request_handoff = checked
+    try:
+        assert hierarchy_provision.main(["add-role", "--request", str(foreign)]) == 0
+        assert seen[0] is checked
+        assert not hasattr(hierarchy_provision, "root_request_handoff")
+        assert hierarchy_provision.main(["add-role", "--request", str(foreign)]) == 0
+        assert seen[1] is not checked and seen[1]["session"] == "foreign-session"
+        assert getattr(sys, "_aegis_checked_root_request", None) is None
+        assert callable(hierarchy_provision.checked_root_request)
+    finally:
+        if hasattr(hierarchy_provision, "root_request_handoff"):
+            del hierarchy_provision.root_request_handoff
+        capsys.readouterr()
+
+    if not hierarchy_provision.root_retention_supported():
+        return
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "provision.json").write_text(json.dumps({
+        "schema": "aegis.hierarchy-provision/v1", "mailbox_root": str(base / "mailbox"), "initiative": "pilot",
+        "source": str(ROOT), "source_commit": "a" * 40, "source_tree": "b" * 40, "python": sys.executable}),
+        encoding="utf-8")
+    (base / "runtime-source.py").write_text(_VERIFIER_STUB, encoding="utf-8")
+    raw = json.dumps({"base": str(base), "endpoint": "pilot/root", "session": "owner-session"}).encode("utf-8")
+    snapshot = tmp_path / (".input-root-" + hashlib.sha256(raw).hexdigest() + ".json")
+    snapshot.write_bytes(raw)
+    snapshot.chmod(0o400)
+    descriptor = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    tool = str(ROOT / "tools" / "hierarchy_provision.py")
+    previous_argv, previous_path = sys.argv, list(sys.path)
+    previous_bytecode = sys.dont_write_bytecode
+    previous_marker = getattr(sys, "_aegis_verified_runtime_entry", None)
+
+    def refuse_verify(*_args, **_kwargs):
+        raise ValueError(_CHECKED_CONSUMED)
+
+    monkeypatch.setattr("hierarchy_runtime_source.verify", refuse_verify)
+    sys.argv = [tool, "add-role", "--request", str(snapshot), "--request-fd", str(descriptor)]
+    try:
+        with pytest.raises(SystemExit) as caught:
+            runpy.run_path(tool, run_name="__main__")
+        assert caught.value.code == 2
+        captured = capsys.readouterr()
+        answer = json.loads(captured.out.splitlines()[-1])
+        assert answer == {"error": _CHECKED_CONSUMED}
+        assert "foreign-session" not in captured.out and "invalid base" not in captured.out
+        assert getattr(sys, "_aegis_checked_root_request", None) is None
+    finally:
+        sys.argv = previous_argv
+        sys.path[:] = previous_path
+        sys.dont_write_bytecode = previous_bytecode
+        if previous_marker is None:
+            if hasattr(sys, "_aegis_verified_runtime_entry"):
+                delattr(sys, "_aegis_verified_runtime_entry")
+        else:
+            setattr(sys, "_aegis_verified_runtime_entry", previous_marker)
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def _provision_os_view(*, open_file=None, supports_dir_fd=None):
+    """A module-local os stand-in. It does not replace the process-global os module."""
+    return types.SimpleNamespace(
+        name=os.name,
+        open=os.open if open_file is None else open_file,
+        stat=os.stat, mkdir=os.mkdir, unlink=os.unlink, link=os.link, rmdir=os.rmdir,
+        fchmod=os.fchmod, lseek=os.lseek,
+        O_DIRECTORY=os.O_DIRECTORY, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK,
+        supports_dir_fd=os.supports_dir_fd if supports_dir_fd is None else supports_dir_fd,
+        supports_follow_symlinks=os.supports_follow_symlinks,
+    )
+
+
+def test_snapshot4n_wrapped_os_open_keeps_root_retention_support(monkeypatch):
+    """A pass-through os.open must not make a capable platform look unsupported."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    real_open = os.open
+
+    def open_file(*args, **kwargs):
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr("hierarchy_provision.os", _provision_os_view(open_file=open_file))
+    assert hierarchy_provision.root_retention_supported() is True
+
+
+def test_snapshot4n_stage_root_request_refuses_without_dir_fd_support(tmp_path, monkeypatch):
+    """Empty descriptor-relative support still refuses before any snapshot is written."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    monkeypatch.setattr("hierarchy_provision.os", _provision_os_view(supports_dir_fd=set()))
+    owner = types.SimpleNamespace(run=str(tmp_path), plan_sha256=None)
+    request = {"endpoint": "pilot/root", "session": "owner-session", "base": str(tmp_path)}
+    with pytest.raises(ValueError) as caught:
+        hierarchy_provision.stage_root_request(owner, "root.json", request)
+    assert str(caught.value) == ROOT_RETENTION_UNAVAILABLE
+    assert list(tmp_path.glob(".owner-custody/.input-root-*.json")) == []
+    assert getattr(owner, "owner_root_request", None) is None
+
+
+def _root_retention_or_skip():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    if not hierarchy_provision.root_retention_supported():
+        pytest.skip("root retention needs descriptor-relative operations")
+
+
+def _dispatched_request(words, payload):
+    if payload is not None:
+        return json.loads(payload)
+    if "--request" in words:
+        path = Path(words[words.index("--request") + 1])
+        if path.name != "-":
+            return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
+def _retarget_mcp_command(config):
+    prefix = "mcp_servers={aegis_decision={command="
+    body = config[len(prefix):]
+    _command, end = json.JSONDecoder().raw_decode(body)
+    return prefix + json.dumps("/usr/bin/false") + body[end:]
+
+
+def _forged_root_answer(answer, request, shape, foreign):
+    if shape == "foreign-connection":
+        return {"endpoint": request["endpoint"], "host": request["host"], "session": request["session"],
+                "generation": foreign["generation"], "connection": foreign["connection"],
+                "mcp_config": foreign["mcp_config"]}
+    forged = dict(answer)
+    if shape == "endpoint":
+        forged["endpoint"] = "other/root"
+    elif shape == "host":
+        forged["host"] = "other-host"
+    elif shape == "generation":
+        forged["generation"] = forged["generation"] + 1
+    elif shape == "mcp-config":
+        forged["mcp_config"] = _retarget_mcp_command(forged["mcp_config"])
+    return forged
+
+
+def _forget_recorded_root(run):
+    state_path = run.run / "team-state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state.pop("root", None)
+    state_path.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    recorded = run.evidence / "root-binding.json"
+    if recorded.exists():
+        recorded.unlink()
+
+
+def _prepare_root_plan(run, capsys, plan):
+    if plan == "host-plan":
+        run.team("init")
+    else:
+        prepare_no_plan(run, capsys, ready=False)
+
+
+@pytest.mark.parametrize("plan", ["host-plan", "no-plan"])
+@pytest.mark.parametrize("shape", ["foreign-connection", "endpoint", "host", "generation", "mcp-config"])
+def test_snapshot4n_root_answer_binding_must_match_request(run, capsys, monkeypatch, plan, shape):
+    """A zero-exit root answer is provisioned only when it is the requested binding."""
+    _root_retention_or_skip()
+    _prepare_root_plan(run, capsys, plan)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_team
+    foreign = None
+    if shape == "foreign-connection":
+        code, foreign = in_process(run, "root", "--session", "foreign-session", capsys=capsys)
+        assert code == 0, foreign
+        _forget_recorded_root(run)
+    probes = []
+    original_tool = hierarchy_team.tool
+    original_probe = hierarchy_team.adapter_tools
+
+    def tool(owner, name, *words, payload=None):
+        code, answer, proc = original_tool(owner, name, *words, payload=payload)
+        request = _dispatched_request(words, payload)
+        if name != "provision" or not str(request.get("endpoint", "")).endswith("/root"):
+            return code, answer, proc
+        if shape != "foreign-connection" and code != 0:
+            return code, answer, proc
+        return 0, _forged_root_answer(answer, request, shape, foreign), proc
+
+    def adapter_tools(owner, connection):
+        probes.append(str(connection))
+        return original_probe(owner, connection)
+
+    monkeypatch.setattr("hierarchy_team.tool", tool)
+    monkeypatch.setattr("hierarchy_team.adapter_tools", adapter_tools)
+    code, answer = in_process(run, "root", "--session", "root-session", capsys=capsys)
+    custody = run.run / ".owner-custody"
+    leftover = list(custody.glob(".input-root-*.json")) if custody.is_dir() else []
+    assert code == 2 and answer == {"error": ROOT_IDENTITY_DIFFERS}, answer
+    assert probes == []
+    assert not (run.evidence / "root-binding.json").exists()
+    assert _team_state(run).get("root") is None
+    assert leftover == []
+
+
+_MCP_COMMAND_PREFIX = "mcp_servers={aegis_decision={command="
+_FOREIGN_ROOT_SESSION = "foreign-session"
+
+
+def _mcp_args_end(config):
+    """Index just after the genuine command and args. Later edits must not move it."""
+    if not isinstance(config, str) or not config.startswith(_MCP_COMMAND_PREFIX):
+        raise AssertionError("genuine mcp_config is not the canonical aegis_decision rendering")
+    if "\n" in config or "\r" in config:
+        raise AssertionError("genuine mcp_config is not a single line")
+    body = config[len(_MCP_COMMAND_PREFIX):]
+    command, command_end = json.JSONDecoder().raw_decode(body)
+    rest = body[command_end:]
+    if not rest.startswith(",args="):
+        raise AssertionError("genuine mcp_config does not keep args beside the command")
+    args, args_end = json.JSONDecoder().raw_decode(rest[len(",args="):])
+    if not isinstance(command, str) or not isinstance(args, list) or "root-session" not in args:
+        raise AssertionError("genuine mcp_config is not session S")
+    if args.count("root-session") != 1 or _FOREIGN_ROOT_SESSION in args:
+        raise AssertionError("genuine args do not name session S alone")
+    return len(_MCP_COMMAND_PREFIX) + command_end + len(",args=") + args_end
+
+
+def _empty_enabled_tools(config, end):
+    suffix = config[end:]
+    updated, count = re.subn(r"enabled_tools=\[[^\]]*\]", "enabled_tools=[]", suffix, count=1)
+    if count != 1 or "enabled_tools=[]" not in updated:
+        raise AssertionError("genuine mcp_config has no enabled_tools list to empty")
+    return config[:end] + updated
+
+
+def _change_tool_approvals(config, end):
+    suffix = config[end:]
+    updated = suffix.replace('approval_mode="approve"', 'approval_mode="deny"')
+    if updated == suffix or 'approval_mode="approve"' in updated or 'approval_mode="deny"' not in updated:
+        raise AssertionError("genuine mcp_config has no tools approval table to change")
+    return config[:end] + updated
+
+
+def _remove_tool_approvals(config, end):
+    suffix = config[end:]
+    marker = ",tools="
+    index = suffix.find(marker)
+    if index < 0 or not suffix.startswith("{", index + len(marker)):
+        raise AssertionError("genuine mcp_config has no tools table to remove")
+    start = index + len(marker)
+    depth = 0
+    closed = None
+    for cursor, char in enumerate(suffix[start:], start):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                closed = cursor + 1
+                break
+    if closed is None or ",tools=" in suffix[:index] + suffix[closed:]:
+        raise AssertionError("genuine mcp_config tools table is not a closed inline table")
+    return config[:end] + suffix[:index] + suffix[closed:]
+
+
+def _append_foreign_decision_server(config):
+    """Genuine rendering, then a second decision server for ROOT session T inside the same table."""
+    marker = "mcp_servers={aegis_decision="
+    if not config.startswith(marker) or not config.endswith("}"):
+        raise AssertionError("genuine mcp_config is not one aegis_decision table")
+    inner = config[len(marker):-1]
+    session = '"root-session"'
+    if inner.count(session) != 1:
+        raise AssertionError("genuine mcp_config does not name root-session once")
+    foreign_inner = inner.replace(session, '"' + _FOREIGN_ROOT_SESSION + '"', 1)
+    if '"root-session"' in foreign_inner or _FOREIGN_ROOT_SESSION not in foreign_inner:
+        raise AssertionError("second decision server is not configured for the foreign ROOT session")
+    return config[:-1] + ",aegis_decision_foreign=" + foreign_inner + "}"
+
+
+def _misbound_mcp_config(config, shape):
+    end = _mcp_args_end(config)
+    if shape == "extra-server":
+        mutated = _append_foreign_decision_server(config)
+    elif shape == "emptied-enabled-tools":
+        mutated = _empty_enabled_tools(config, end)
+    elif shape == "changed-tools":
+        mutated = _change_tool_approvals(config, end)
+    elif shape == "removed-tools":
+        mutated = _remove_tool_approvals(config, end)
+    elif shape == "malformed-tail":
+        mutated = config + "<<<"
+    else:
+        raise AssertionError("unknown mcp_config shape")
+    if mutated == config or "\n" in mutated or "\r" in mutated or not mutated.startswith(config[:end]):
+        raise AssertionError("misbound mcp_config does not keep S's command and args on one line")
+    if _mcp_args_end(mutated) != end:
+        raise AssertionError("misbound mcp_config moved the command or args")
+    return mutated
+
+
+def _genuine_root_answer(answer, request):
+    connection = answer.get("connection")
+    identity = answer.get("endpoint"), answer.get("host"), answer.get("session")
+    requested = request.get("endpoint"), request.get("host"), request.get("session")
+    if identity != requested or requested[2] != "root-session":
+        raise AssertionError("provisioned answer metadata is not session S")
+    if not isinstance(connection, str) or not connection.endswith("pilot%2Froot-g1.json"):
+        raise AssertionError("provisioned connection is not session S's file")
+    document = json.loads(Path(connection).read_text(encoding="utf-8"))
+    server = document.get("mcpServers", {}).get("aegis_decision", {})
+    args = server.get("args")
+    if not isinstance(args, list) or args.count("root-session") != 1 or _FOREIGN_ROOT_SESSION in args:
+        raise AssertionError("connection file is not session S")
+    config = answer.get("mcp_config")
+    if not isinstance(config, str) or "required=true" not in config or "enabled_tools=" not in config:
+        raise AssertionError("genuine mcp_config lacks the canonical policy fields")
+    if "tools={" not in config or 'approval_mode="approve"' not in config:
+        raise AssertionError("genuine mcp_config lacks the canonical tools approval table")
+    return config
+
+
+@pytest.mark.parametrize("plan", ["host-plan", "no-plan"])
+@pytest.mark.parametrize("shape", [
+    "extra-server",
+    "emptied-enabled-tools",
+    "changed-tools",
+    "removed-tools",
+    "malformed-tail",
+])
+def test_snapshot4n_root_mcp_config_must_equal_canonical_rendering(run, capsys, monkeypatch, plan, shape):
+    """A zero-exit root mcp_config counts only when it is exactly the canonical rendering."""
+    _root_retention_or_skip()
+    _prepare_root_plan(run, capsys, plan)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_team
+    probes = []
+    original_tool = hierarchy_team.tool
+    original_probe = hierarchy_team.adapter_tools
+
+    def tool(owner, name, *words, payload=None):
+        code, answer, proc = original_tool(owner, name, *words, payload=payload)
+        request = _dispatched_request(words, payload)
+        if name != "provision" or not str(request.get("endpoint", "")).endswith("/root"):
+            return code, answer, proc
+        if code != 0 or request.get("session") != "root-session":
+            return code, answer, proc
+        forged = dict(answer)
+        forged["mcp_config"] = _misbound_mcp_config(_genuine_root_answer(answer, request), shape)
+        return 0, forged, proc
+
+    def adapter_tools(owner, connection):
+        probes.append(str(connection))
+        return original_probe(owner, connection)
+
+    monkeypatch.setattr("hierarchy_team.tool", tool)
+    monkeypatch.setattr("hierarchy_team.adapter_tools", adapter_tools)
+    code, answer = in_process(run, "root", "--session", "root-session", capsys=capsys)
+    custody = run.run / ".owner-custody"
+    leftover = list(custody.glob(".input-root-*.json")) if custody.is_dir() else []
+    assert code == 2 and answer == {"error": ROOT_IDENTITY_DIFFERS}, answer
+    assert probes == []
+    assert not (run.evidence / "root-binding.json").exists()
+    assert _team_state(run).get("root") is None
+    assert leftover == []
+
+
+def test_snapshot4n_invoke_exception_releases_staged_root_snapshot(tmp_path):
+    """An invoke failure after staging removes the snapshot and closes its descriptor."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hierarchy_provision
+    if not hierarchy_provision.root_retention_supported():
+        pytest.skip("root retention needs descriptor-relative operations")
+    owner = types.SimpleNamespace(run=str(tmp_path), plan_sha256=None)
+    request = {"endpoint": "pilot/root", "session": "owner-session", "base": str(tmp_path)}
+    staged = {}
+
+    def invoke(run, name, *arguments, payload=None):
+        record = run.owner_root_request
+        staged["descriptor"] = record["descriptor"]
+        staged["path"] = Path(record["path"])
+        assert staged["path"].is_file()
+        raise RuntimeError("fixture: invoke failed after staging")
+
+    def publish(run, filename, value):
+        staged["published"] = filename
+
+    def encode(value):
+        return b"{}\n"
+
+    try:
+        with pytest.raises(RuntimeError, match="fixture: invoke failed after staging"):
+            hierarchy_provision.finish_dispatched_request(
+                owner, "provision", "root.json", request, ("add-role",), None, invoke, publish, encode)
+        assert staged["published"] == "root.json"
+        assert list(tmp_path.glob(".owner-custody/.input-root-*.json")) == []
+        assert not hasattr(owner, "owner_root_request")
+        with pytest.raises(OSError) as closed:
+            os.fstat(staged["descriptor"])
+        assert closed.value.errno == errno.EBADF
+    finally:
+        descriptor = staged.get("descriptor")
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass

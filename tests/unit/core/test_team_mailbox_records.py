@@ -67,6 +67,82 @@ def test_publish_retry_read_digest_and_injected_clock(tmp_path):
         assert json.loads(reader.call("mailbox_digest", {"after_message_id": "record"}))["messages"] == []
 
 
+def test_record_store_retains_walk_until_store_closes(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    with service(workspace) as (root, box, records):
+        sent = records.call("mailbox_publish_record", request())
+        live, released = {}, []
+
+        def opened(name, flags, *args, **kwargs):
+            fd = os.open(name, flags, *args, **kwargs)
+            live[fd] = os.fstat(fd)
+            return fd
+
+        def closed(fd):
+            assert os.path.samestat(os.fstat(fd), live.pop(fd))
+            released.append(fd)
+            os.close(fd)
+
+        monkeypatch.setattr(records_module, "os", SimpleNamespace(**{**vars(os), "open": opened, "close": closed}))
+        expected = [Path(*workspace.parts[:index]).stat() for index in range(1, len(workspace.parts) + 1)]
+        expected.append((workspace / "mailbox-records").stat())
+        for _ in range(2):
+            with records_module.record_store(codec, root) as store:
+                retained = list(live)
+                assert len(retained) == len(expected)
+                assert all(os.path.samestat(os.fstat(fd), info) for fd, info in zip(retained, expected))
+                assert os.path.samestat(os.fstat(store.fd), expected[-1])
+                saved = workspace.with_name("saved")
+                workspace.rename(saved)
+                try:
+                    assert all(os.path.samestat(os.fstat(fd), info) for fd, info in zip(retained, expected))
+                    with pytest.raises(codec.CodecError) as refused:
+                        store.read(sent["id"])
+                    assert refused.value.code == "E_AUTH"
+                finally:
+                    saved.rename(workspace)
+                assert store.read(sent["id"])["body"] == "evidence"
+                released.clear()
+            assert released == retained[::-1]
+            assert not live and store.fd is None
+
+
+def test_record_directory_walk_failure_releases_owned_descriptors_and_retries(tmp_path, monkeypatch):
+    with service(tmp_path) as (root, box, records):
+        records.call("mailbox_publish_record", request())
+        reader = records_module.Records(box, sender("alpha/orchestrator"))
+        arguments = {"message_id": "record"}
+        expected = reader.call("mailbox_read_record", arguments)
+        identity = root.stat()
+        for fault in ("open", "close"):
+            live, injected = set(), []
+
+            def opened(name, flags, *args, **kwargs):
+                if fault == "open" and name == root.name and not injected:
+                    injected.append(name)
+                    raise OSError(errno.EIO, "injected directory failure")
+                fd = os.open(name, flags, *args, **kwargs)
+                live.add(fd)
+                return fd
+
+            def closed(fd):
+                selected = os.path.samestat(os.fstat(fd), identity)
+                live.remove(fd)
+                os.close(fd)
+                if fault == "close" and selected and not injected:
+                    injected.append(fd)
+                    raise OSError(errno.EIO, "injected directory failure")
+
+            monkeypatch.setattr(records_module, "os", SimpleNamespace(**{**vars(os), "open": opened, "close": closed}))
+            with pytest.raises(records_module.RecordRefusal, match="^record refused: E_AUTH$") as refused:
+                reader.call("mailbox_read_record", arguments)
+            assert "injected" not in json.dumps(refused.value.record_error)
+            assert len(injected) == 1 and not live
+            assert reader.call("mailbox_read_record", arguments) == expected
+            assert not live
+
+
 @pytest.mark.parametrize("failure,existing", [
     ("stub-link", False), ("stub-link", True), ("payload-fdopen", False), ("payload-link-after", False),
 ])

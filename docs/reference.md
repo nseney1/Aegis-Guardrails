@@ -1014,6 +1014,7 @@ The server speaks MCP over stdio. Its tools, as `tools/list` returns them. A wri
 | `aegis_team_model` | Team Model |
 | `aegis_team_config` | Team Config |
 | `aegis_team_hosts` | Team Hosts |
+| `aegis_team_isolation_report` | Team Isolation Report |
 | `aegis_team_queue` | Team Queue |
 | `aegis_scan` | Scan JIT Rules |
 | `aegis_report_outcome` | Report Outcome |
@@ -1155,6 +1156,46 @@ Input schema:
 }
 ```
 
+### `aegis_team_isolation_report`
+
+**Team Isolation Report** (read-only, idempotent)
+
+Read owner-configured isolation capabilities. Select one role and host.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `role` | string | yes | Installed Teams role ID. |
+| `host_kind` | string | yes | Admitted Teams host ID. |
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "role": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "Installed Teams role ID."
+    },
+    "host_kind": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "Admitted Teams host ID."
+    }
+  },
+  "required": [
+    "role",
+    "host_kind"
+  ],
+  "additionalProperties": false
+}
+```
+
 ### `aegis_team_queue`
 
 **Team Queue** (read-only, idempotent)
@@ -1195,7 +1236,7 @@ Input schema:
 
 **Scan JIT Rules** (read-only, idempotent)
 
-Call before edits to rank rules by fitness within budget and record scan exposure. Reviewed base gates and invariants use at most two slots, with excess in `omitted_mandatory`. See `unreviewed_rules` for branch edits, browse with `aegis_list_rules`, and verify before `aegis_report_outcome`. Unloadable rules fail closed.
+Before editing, rank rules and record exposure. Reviewed gates/invariants: at most two slots; see omitted_mandatory and unreviewed_rules. Browse with aegis_list_rules; verify before aegis_report_outcome. Unloadable rules fail closed.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1237,14 +1278,14 @@ Report aegis_scan evidence; use aegis_capture_insight for corrections. Matching 
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `outcome` | string: one of `"success"`, `"partial"`, `"failure"`, `"tp"`, `"fp"`, `"pass"`, `"fail"` | yes | 'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive. |
+| `outcome` | string: one of `"success"`, `"partial"`, `"failure"`, `"tp"`, `"fp"`, `"pass"`, `"fail"` | yes | Claim success with success, tp or pass; others are a neutral trigger, never a false positive. |
 | `idempotency_key` | string | yes | Unique per host/session. Same-outcome retries do nothing. Reuse with another outcome fails. |
 | `scan_ref` | string | no | Optional scan receipt from the same session. |
-| `rules_used` | array of string | yes | Rule IDs from aegis_scan. Credit uses exposure and the tested diff. |
+| `rules_used` | array of string | yes | Scanned rule IDs; credit needs exposure and tested diff. |
 | `tests_passed` | boolean | no | Accepted for compatibility; ignored, never stored. |
 | `rework_count` | integer | no | Accepted for compatibility; ignored, never stored. |
 | `notes` | string | no | Accepted for compatibility; ignored, never stored. |
-| `files` | array of string | no | Paths edited in this change, for scan-before-edit compliance only (at most one 'edit' event per report); never affects credit. |
+| `files` | array of string | no | Edited paths for scan-before-edit tracking; no credit. |
 | `view` | string: one of `"full"`, `"summary"`, `"ids"` | no | Full default. Summary<=_count. Scan full if no larger or over limits. |
 
 Input schema:
@@ -1264,7 +1305,7 @@ Input schema:
         "pass",
         "fail"
       ],
-      "description": "'success', 'tp' and 'pass' claim a true positive (credited only after CI); the others read as a neutral trigger, never a false positive."
+      "description": "Claim success with success, tp or pass; others are a neutral trigger, never a false positive."
     },
     "idempotency_key": {
       "type": "string",
@@ -1284,7 +1325,7 @@ Input schema:
         "type": "string"
       },
       "minItems": 1,
-      "description": "Rule IDs from aegis_scan. Credit uses exposure and the tested diff."
+      "description": "Scanned rule IDs; credit needs exposure and tested diff."
     },
     "tests_passed": {
       "type": "boolean",
@@ -1305,7 +1346,7 @@ Input schema:
       "items": {
         "type": "string"
       },
-      "description": "Paths edited in this change, for scan-before-edit compliance only (at most one 'edit' event per report); never affects credit."
+      "description": "Edited paths for scan-before-edit tracking; no credit."
     },
     "view": {
       "type": "string",
@@ -1330,13 +1371,13 @@ Input schema:
 
 **Create Rule** (read-only, idempotent)
 
-Draft a rule prompt from `description` with up to three active workspace rules (500 chars each); writes nothing. Save to `.aegis/rules/<type_dir>/<id>.md` per `instruction`. First check `aegis_list_rules`.
+Draft from description using up to 3 active rules (500 chars each). See aegis_list_rules; save to .aegis/rules/<type_dir>/<id>.md per instruction.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `description` | string | yes | The defect, anti-pattern or invariant the rule should codify. |
+| `description` | string | yes | Defect, anti-pattern or invariant. |
 | `rule_type` | string: one of `"invariant"`, `"trap"`, `"gate"`, `"boundary"`, `"persona"`, `"contract"` | no | Rule type, passed to the draft prompt as a hint. |
-| `domain` | string | no | Domain hint, e.g. security, correctness, efficiency, style or governance. |
+| `domain` | string | no | Draft domain hint. |
 
 Input schema:
 
@@ -1346,7 +1387,7 @@ Input schema:
   "properties": {
     "description": {
       "type": "string",
-      "description": "The defect, anti-pattern or invariant the rule should codify."
+      "description": "Defect, anti-pattern or invariant."
     },
     "rule_type": {
       "type": "string",
@@ -1362,7 +1403,7 @@ Input schema:
     },
     "domain": {
       "type": "string",
-      "description": "Domain hint, e.g. security, correctness, efficiency, style or governance."
+      "description": "Draft domain hint."
     }
   },
   "required": [
@@ -1376,7 +1417,7 @@ Input schema:
 
 **List Rules** (read-only, idempotent)
 
-List rules, metadata and ledger fitness: `_error` unloadable, `_expired` retired; `stale_rules` changed since `aegis sync`; `ignored` non-rule files. No scan/exposure recorded; call `aegis_scan` before edits.
+List rules, metadata and fitness; _error unloadable, _expired retired, stale_rules changed since aegis sync, ignored non-rule files. Use aegis_scan before edits to record exposure.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1419,12 +1460,12 @@ Input schema:
 
 **Capture Insight**
 
-Appends a user correction or preference to `~/.aegis/insights/` for rule curation; use `aegis_report_outcome` to report whether rules helped. Secrets are redacted, `quote` is cut to 300 characters and `paths` default to the dirty git paths. Agent captures stay at `level: 'suggestion'`: invisible to `aegis_scan`, never counted by `aegis rule insight review`, never upgraded. Capped at 50 captures per session and rate-limited to 5 calls per 60 seconds.
+Save corrections/preferences to ~/.aegis/insights/; use aegis_report_outcome. Redact secrets; keep 300 quote chars; default to dirty paths. Agent suggestions stay outside aegis_scan and aegis rule insight review. Limits: 50 captures per session and 5 calls per 60 seconds.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `quote` | string | yes | The user's verbatim correction (1-1024 chars); secrets are redacted and 300 chars stored. |
-| `paths` | array of string | no | Paths it applies to (psrc 'explicit'; at most 20 of 512 chars); default: up to 20 dirty git paths (psrc 'dirty'). |
+| `quote` | string | yes | Verbatim correction; redact and store 300 chars. |
+| `paths` | array of string | no | Up to 20 explicit paths; default to 20 dirty paths. |
 
 Input schema:
 
@@ -1435,7 +1476,7 @@ Input schema:
     "quote": {
       "type": "string",
       "maxLength": 1024,
-      "description": "The user's verbatim correction (1-1024 chars); secrets are redacted and 300 chars stored."
+      "description": "Verbatim correction; redact and store 300 chars."
     },
     "paths": {
       "type": "array",
@@ -1444,7 +1485,7 @@ Input schema:
         "maxLength": 512
       },
       "maxItems": 20,
-      "description": "Paths it applies to (psrc 'explicit'; at most 20 of 512 chars); default: up to 20 dirty git paths (psrc 'dirty')."
+      "description": "Up to 20 explicit paths; default to 20 dirty paths."
     }
   },
   "required": [

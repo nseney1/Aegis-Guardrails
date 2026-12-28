@@ -269,6 +269,18 @@ def _handle_team_model(args):
     return model_result(values, args.get("workspace"))
 
 
+def _isolation_report(args, *, isolation_workspace: Optional[str] = None):
+    """Resolve one owner-admitted pair using the separately supplied launch pin."""
+    if not _valid_isolation_arguments(args):
+        return _isolation_refusal("invalid_arguments", "caller", "Provide the role and host_kind IDs.")
+    if type(isolation_workspace) is not str or not isolation_workspace:
+        return _isolation_unavailable()
+    try:
+        return _resolve_isolation_report(args, isolation_workspace)
+    except Exception:
+        return _isolation_internal()
+
+
 _TOOL_HANDLERS = {
     "aegis_scan": handle_scan,
     "aegis_report_outcome": handle_report_outcome,
@@ -279,6 +291,7 @@ _TOOL_HANDLERS = {
     "aegis_msg_write": handle_msg_write,
     "aegis_team_config": _handle_team_config,
     "aegis_team_hosts": _handle_team_hosts,
+    "aegis_team_isolation_report": _isolation_report,
     "aegis_team_model": _handle_team_model,
     "aegis_team_queue": _handle_team_queue,
 }
@@ -370,7 +383,7 @@ def execute_tool(name: str, args: dict, *, client_arguments: bool = False, queue
                  queue_session=None, isolation_workspace: Optional[str] = None) -> Any:
     """Check the arguments against the schema, dispatch, and project the response if a view is asked for."""
     if name == "aegis_team_isolation_report":
-        return _isolation_report(args, None if client_arguments else isolation_workspace)
+        return _TOOL_HANDLERS[name](args, isolation_workspace=None if client_arguments else isolation_workspace)
     if name == "aegis_team_queue_claim":
         from .queue_role import Grant, claim_argument_refusal, refusal
 
@@ -460,18 +473,6 @@ def _isolation_internal():
 
     print("aegis-mcp: isolation report internal failure", file=sys.stderr)
     return refusal("internal")
-
-
-def _isolation_report(args, workspace):
-    """Resolve one owner-admitted pair using the separately supplied launch pin."""
-    if not _valid_isolation_arguments(args):
-        return _isolation_refusal("invalid_arguments", "caller", "Provide the role and host_kind IDs.")
-    if type(workspace) is not str or not workspace:
-        return _isolation_unavailable()
-    try:
-        return _resolve_isolation_report(args, workspace)
-    except Exception:
-        return _isolation_internal()
 
 
 def _resolve_isolation_report(args, workspace):

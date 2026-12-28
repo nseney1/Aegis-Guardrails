@@ -28,6 +28,9 @@ from aegis_core.team_queue_holds import (
     live as _live, release_condition, validate_holds,
 )
 from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
+from aegis_core.team_queue_references import (
+    ITEM_FIELDS as _REFERENCE_FIELDS, absorption_targets, audit_references, retain_reference_source, validate_references,
+)
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
@@ -148,9 +151,9 @@ def check_capabilities(value):
 
 
 def _item(value):
-    _require(type(value) is dict and len(value) <= 10)
+    _require(type(value) is dict and len(value) <= 10 + len(_REFERENCE_FIELDS))
     required = {"id", "title", "paths", "capabilities"}
-    allowed = required | {"after", "hold", "hold_until", "scope_rulings", "invariants", "brief_paths"}
+    allowed = required | {"after", "hold", "hold_until", "invariants", "brief_paths"} | _REFERENCE_FIELDS
     _require(required <= value.keys() and value.keys() <= allowed)
     _require(valid_key(value["id"]))
     _text(value["title"], 256)
@@ -167,11 +170,11 @@ def _item(value):
     _text(value.get("hold", ""), empty=True)
     validate_holds(value.get("hold_until", []), scope, require=_require, strings=_strings,
                    check_text=_text, valid_key=_key, limit=MAX_FIELDS)
-    for name in ("scope_rulings", "invariants"):
-        values = value.get(name, [])
-        _require(type(values) is array and len(values) <= MAX_FIELDS)
-        for text in values:
-            _text(text)
+    values = value.get("invariants", [])
+    _require(type(values) is array and len(values) <= MAX_FIELDS)
+    for text in values:
+        _text(text)
+    validate_references(value, require=_require, check_text=_text, limit=MAX_FIELDS)
     return value
 
 
@@ -537,11 +540,12 @@ def _lanes(root):
 
 
 def _compact(root, state, caller):
-    # Keep bodies still needed by unfinished work and durable minimal completion
-    # markers for every removed body, including dependencies filed in the future.
+    # Keep referenced bodies and durable completion markers for removed bodies.
     needed = {name for row in state["items"].values() if row["state"] != "done"
               for name in row["item"].get("after", [])}
-    removed = [key for key, row in state["items"].items() if row["state"] == "done" and key not in needed]
+    needed.update(absorption_targets(state["items"]))
+    removed = [key for key, row in state["items"].items() if row["state"] == "done" and key not in needed
+               and not retain_reference_source(row["item"], state["items"], state["completed"])]
     _require(len(state["completed"]) + len(removed) <= MAX_COMPLETED, "queue_history_limit")
     for key in removed:
         state["completed"][key] = True
@@ -588,7 +592,15 @@ def _publish_claim(root, state, original, previous, lanes, found, policy, branch
         if write_started == "committed":
             return _block("queue_io_unavailable", "The claim was committed. Ask the coordinator to check private unclaim receipt storage.")
         if write_started:
-            _publish(root, state, raw=original)
+            try:
+                # The publisher can fail before or after replacement. The
+                # original image was validated under the queue lock, so byte
+                # equality also confirms its revision.
+                if _queue_bytes(root) != original:
+                    _publish(root, state, raw=original)
+                    _require(_queue_bytes(root) == original, "claim_restore_unconfirmed")
+            except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+                raise QueueRefusal("claim_restore_unconfirmed") from None
         raise
     return None
 
@@ -694,7 +706,10 @@ def _observe(root, state, verb, moment, lanes, found, queue_paths, capabilities,
     if include_done and view == "full":
         result["completed_ids"] = sorted(state["completed"])
     if verb == "audit":
-        result["findings"] = findings + _lease_findings(state, found, moment)
+        references, issues = audit_references(state, queue_paths, valid_key=_key, full=view == "full")
+        result["findings"] = findings + _lease_findings(state, found, moment) + issues
+        if references:
+            result.update(reference_schema=1, references=references)
         if view == "findings":
             identifiers = sorted({finding["item_id"] for finding in result["findings"]})
             result.update(
@@ -840,6 +855,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
     payload = primitives.envelope("aegis team queue " + verb, {}, schema="aegis.team.queue." + verb + "/v1",
                                   now=moment if valid_clock else 0)
     payload.update(refused=False, status="done", exit_code=0)
+    restoration_error = None
     try:
         include_done, capabilities, write, caller, view = _arguments(verb, valid_clock, caller, arguments)
         if verb == "unclaim":
@@ -888,13 +904,19 @@ def _run(root, verb, now=None, caller=None, **arguments):
                          next_action="Read the route already recorded for this claim revision and attempt.")
                 return _project({**payload, "route": routes.get(attempt)})
             if write:
-                payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, row=row, **arguments))
+                try:
+                    payload.update(_mutate(root, state, verb, moment, caller, lanes, found, queue_paths, original, comparisons, row=row, **arguments))
+                except QueueRefusal as error:
+                    if error.reason == "claim_restore_unconfirmed":
+                        # Keep the determined outcome through both lock exits.
+                        restoration_error = error
+                    raise
             else:
                 payload.update(_observe(root, state, verb, moment, lanes, found, queue_paths, capabilities, include_done, leases_checked, view, comparisons))
     except (QueueRefusal, team_claims.ClaimRefusal, storage.LockTimeoutError,
             OSError, ValueError, RuntimeError, gitsafe.GitError) as error:
-        return _project(payload, error)
-    return _project(payload)
+        return _project(payload, restoration_error or error)
+    return _project(payload, restoration_error)
 
 
 def add(root, item, *, now=None, caller=None):
