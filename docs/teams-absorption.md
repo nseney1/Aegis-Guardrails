@@ -224,7 +224,12 @@ def stage_checkout(checkout, staged, reviewed):
 
     for name in ("aegis_cli", "aegis_core", "aegis_mcp", "aegis_sdk", "rules", "skills"):
         shutil.copytree(checkout / name, staged / name, symlinks=True, ignore=ignore)
-    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile"):
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile",
+                 "LICENSES/Apache-2.0.txt", "LICENSES/LicenseRef-Aegis-Source-Available-1.0.txt",
+                 "docs/licensing.md", "docs/CONTRIBUTOR-TERMS.md", "REUSE.toml",
+                 "docs/contributor-acceptances.tsv", "docs/cut-over-record.tsv",
+                 "docs/reclassification-register.tsv"):
+        (staged / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(checkout / name, staged / name)
     shutil.copytree(reviewed, staged / prefix)
 
@@ -358,7 +363,8 @@ downloads that artifact and verifies it before staging files for upload.
 
 [`verify_dist.py`](../.github/scripts/verify_dist.py) shares checks for portable
 names, member shape, namespace collisions and protected locations across both
-formats. Member shape is checked against ZIP metadata for the wheel and tar
+formats. It compares every packaged file with the checkout that holds the script,
+so run `record` and `verify` from the commit that was built. Member shape is checked against ZIP metadata for the wheel and tar
 metadata for the sdist. The sdist applies these checks beneath its single
 validated root. Every component must match one portable grammar (ASCII letters,
 digits, and `._+-`, or an NFKC-stable letter), must not be a Windows device name

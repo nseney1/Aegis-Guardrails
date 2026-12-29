@@ -27,6 +27,9 @@ import zipfile
 import pytest
 
 from tests.conftest import symlink_or_skip
+from tests.unit.test_licensing_layers import (
+    RECORD_FILES, check_package_licences, check_licence_record, assert_wheel_licences, copy_licences,
+)
 
 try:
     import tomllib
@@ -278,7 +281,8 @@ def _copy_build_sources(checkout, source):
     source.mkdir()
     for name in (*AEGIS_PACKAGES, "rules", "skills"):
         shutil.copytree(checkout / name, source / name, ignore=ignore)
-    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile"):
+    copy_licences(checkout, source)
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "Makefile"):
         shutil.copyfile(checkout / name, source / name)
 
 
@@ -299,6 +303,7 @@ def test_dirty_checkout_wheel_excludes_bytecode_and_keeps_nested_templates(tmp_p
     assert done.returncode == 0, done.stderr[-2000:]
     wheel, = (source / "dist").glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
+        assert_wheel_licences(archive)
         names = set(archive.namelist())
         assert {f"{TEMPLATE_PATH}/{name}" for name in assets} <= names
         assert not any("__pycache__" in name or name.endswith((".pyc", ".pyo", ".pyd")) for name in names)
@@ -386,7 +391,7 @@ def test_staging_detects_changes_to_reviewed_templates(tmp_path, fault):
 
 
 def test_verify_dist_record_matches_the_built_team_templates(tmp_path):
-    """Both built archives must pass verification and preserve the selected source bytes."""
+    """Check both real archives. Only _wheel_builder may skip for missing build dependencies."""
     expected = _packaged_team_template_members(REPO_ROOT)
     assert expected
     executable = _wheel_builder()
@@ -420,6 +425,7 @@ def test_verify_dist_record_matches_the_built_team_templates(tmp_path):
     assert len([line for line in checked.stdout.splitlines() if line.strip()]) == 2
 
     with zipfile.ZipFile(wheels[0]) as wheel, tarfile.open(sdists[0], "r:gz") as sdist:
+        assert_wheel_licences(wheel)
         wheel_members = {item.filename for item in wheel.infolist()
                          if not item.is_dir() and item.filename.startswith(f"{TEMPLATE_PATH}/")}
         assert wheel_members == expected.keys()
@@ -440,3 +446,15 @@ def test_verify_dist_record_matches_the_built_team_templates(tmp_path):
             with member:
                 sdist_matches = member.read(len(payload) + 1) == payload
             assert sdist_matches, f"sdist bytes differ from source: {name}"
+
+        layers = check_licence_record(REPO_ROOT)
+        assert set(RECORD_FILES).isdisjoint(wheel.namelist())
+        check_package_licences(REPO_ROOT, {item.filename: wheel.read(item) for item in wheel.infolist()
+                                  if not item.is_dir()}, layers)
+        source_members = {}
+        for item in sdist.getmembers():
+            if item.isfile():
+                with sdist.extractfile(item) as stream:
+                    source_members[item.name.partition("/")[2]] = stream.read()
+        assert set(RECORD_FILES) <= source_members.keys()
+        check_package_licences(REPO_ROOT, source_members, layers)

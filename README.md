@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/aegis-guardrails)](https://pypi.org/project/aegis-guardrails/)
 [![Python](https://img.shields.io/pypi/pyversions/aegis-guardrails)](https://pypi.org/project/aegis-guardrails/)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/nseney1/Aegis-Guardrails/blob/main/LICENSE)
+[![License: Apache 2.0 and source-available](https://img.shields.io/badge/license-Apache--2.0%20and%20source--available-blue)](https://github.com/nseney1/Aegis-Guardrails/blob/main/LICENSE)
 [![Runtime dependencies: 0](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)](https://github.com/nseney1/Aegis-Guardrails/blob/main/pyproject.toml)
 [![CI](https://github.com/nseney1/Aegis-Guardrails/actions/workflows/validate.yml/badge.svg)](https://github.com/nseney1/Aegis-Guardrails/actions/workflows/validate.yml)
 
@@ -194,6 +194,6 @@ Aegis does not sandbox processes or authenticate its mutable local ledger. CI-co
 - [Contributing](https://github.com/nseney1/Aegis-Guardrails/blob/main/CONTRIBUTING.md) and [privacy](https://github.com/nseney1/Aegis-Guardrails/blob/main/PRIVACY.md).
 - Security issues: report them privately as described in [SECURITY.md](https://github.com/nseney1/Aegis-Guardrails/blob/main/SECURITY.md).
 
-Apache 2.0. Copyright 2026 Nicholas Seney. See [LICENSE](https://github.com/nseney1/Aegis-Guardrails/blob/main/LICENSE) and [NOTICE](https://github.com/nseney1/Aegis-Guardrails/blob/main/NOTICE).
+Aegis has two licences. Everything published before the second licence was added, and every file that existed then, stays under Apache 2.0: see [LICENSE](https://github.com/nseney1/Aegis-Guardrails/blob/main/LICENSE) and [NOTICE](https://github.com/nseney1/Aegis-Guardrails/blob/main/NOTICE). Files created later are under the Aegis Source-Available License 1.0, which is not an open-source licence: using Aegis inside any organisation is free, while selling, embedding or hosting it needs permission. The [licensing page](https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/licensing.md) explains both. Copyright 2026 Nicholas Seney.
 
 <!-- mcp-name: io.github.nseney1/aegis-guardrails -->

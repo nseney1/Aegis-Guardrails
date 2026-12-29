@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -26,6 +27,13 @@ if __name__ != "_aegis_adjudication_wheel_helper":
     from tests.conftest import REPO_ROOT, run
     from tests.helpers_humangate import Home, signing_ok
     from tests.helpers_manager import git, manager_root, prepare
+    from tests.unit.test_licensing_layers import LICENCE_FILES, assert_wheel_licences, copy_licences
+else:
+    # This child deliberately runs with a shadowing tests package.
+    licences = runpy.run_path(str(Path(__file__).resolve().parents[1] / "test_licensing_layers.py"))
+    LICENCE_FILES = licences["LICENCE_FILES"]
+    assert_wheel_licences = licences["assert_wheel_licences"]
+    copy_licences = licences["copy_licences"]
 
 
 def command(*args, env=None):
@@ -146,7 +154,8 @@ def _assemble_adjudication_wheel(checkout, scratch, cwd):
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
     for directory, _ in _reviewed_package_dirs():
         shutil.copytree(checkout / directory, source / directory, ignore=ignore)
-    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "NOTICE", "Makefile"):
+    copy_licences(checkout, source)
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "Makefile"):
         shutil.copyfile(checkout / name, source / name)
 
     sources = _reviewed_wheel_sources(source)
@@ -166,6 +175,8 @@ def _assemble_adjudication_wheel(checkout, scratch, cwd):
         pytest.fail("Offline adjudication build did not produce exactly one wheel", pytrace=False)
     wheel = wheels[0]
     _verify_reviewed_wheel(wheel, sources)
+    with ZipFile(wheel) as archive:
+        assert_wheel_licences(archive)
     return builder, wheel, env
 
 
@@ -194,8 +205,9 @@ def _wheel_matches_sources(wheel, sources):
     if len(contents) > limit:
         return False
     metadata_dir = "-".join(wheel.name.split("-", 2)[:2]) + ".dist-info"
-    metadata = {"METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt", "LICENSE", "NOTICE",
-                "licenses/LICENSE", "licenses/NOTICE"}
+    metadata = {"METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt"}
+    for name in LICENCE_FILES:
+        metadata.update((Path(name).name, "licenses/" + name))
     seen = set()
     with ZipFile(BytesIO(contents)) as archive:
         members = archive.infolist()

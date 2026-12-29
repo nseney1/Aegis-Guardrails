@@ -1578,6 +1578,42 @@
         "metabolism": 0,
         "homeostasis": 0
       }
+    },
+    "REUSE.toml": {
+      "reason": "LIC-ASAL-P5: the closed list of files under Apache-2.0 names two existing files whose paths hold counted words.",
+      "counts": {
+        "soma": 0,
+        "cell": 1,
+        "genome": 0,
+        "enzyme": 1,
+        "wall": 0,
+        "membrane": 0,
+        "vacuole": 0,
+        "organ": 0,
+        "organelle": 0,
+        "telomere": 0,
+        "chloroplast": 0,
+        "plasmodesmata": 0,
+        "immune": 0,
+        "phylogeny": 0,
+        "mitosis": 0,
+        "apoptosis": 0,
+        "spore": 0,
+        "mycelium": 0,
+        "thorn": 0,
+        "bedrock": 0,
+        "mulch": 0,
+        "nucleus": 0,
+        "cytoplasm": 0,
+        "ribosome": 0,
+        "symbiosis": 0,
+        "germline": 0,
+        "phenotype": 0,
+        "genotype": 0,
+        "organism": 0,
+        "metabolism": 0,
+        "homeostasis": 0
+      }
     }
   },
   "historical_sections": [
