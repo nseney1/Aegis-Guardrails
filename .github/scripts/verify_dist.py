@@ -171,12 +171,11 @@ LICENSE_MEMBERS = {name: ("licenses/" + name, PurePosixPath(name).name) for name
 LICENSE_LEAVES = {flat.casefold() for _, flat in LICENSE_MEMBERS.values()}
 DIST_INFO = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"}
 DIST_INFO.update(member for pair in LICENSE_MEMBERS.values() for member in pair)
-FORBIDDEN_DIRS = {"node_modules", "vendor", "third_party", "__pycache__"}
+FORBIDDEN_DIRS = {"node_modules", "vendor", "third_party", "__pycache__", ".git"}
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".dll", ".dylib", ".wasm", ".node", ".jar",
                       ".exe", ".pyc", ".pyo"}
-# Bounded pattern for packaged team templates. Suffixes are the ones the
-# package ships (.py, .json) and the markdown roles the later template items
-# add. A new suffix fails the checkout build parity test until this set grows.
+# These suffixes describe the templates themselves. Judge a .license
+# neighbour by the name of its template.
 TEAM_TEMPLATES_PREFIX = "aegis_core/team_templates/"
 TEAM_TEMPLATE_SUFFIXES = {".json", ".md", ".py"}
 NAME_LIMIT = 4096
@@ -487,10 +486,12 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     # An exact asset is a file permission, never a directory exception.
     folded_logical = folded_key.partition("/")[2] if archive_kind == "sdist" else folded_key
     location = _matched_location(folded_logical)
-    if "_data" in parts and (directory or logical not in ASSETS):
+    # The file may follow its neighbour. Check the pair after admission.
+    subject = logical if directory else logical.removesuffix(".license")
+    if "_data" in parts and (directory or subject not in ASSETS):
         fail(unexpected + public_text(name))
     if location == _TEAM_TEMPLATES_LOCATION and not directory:
-        if PurePosixPath(logical).suffix not in TEAM_TEMPLATE_SUFFIXES:
+        if PurePosixPath(subject).suffix not in TEAM_TEMPLATE_SUFFIXES:
             fail(unexpected + public_text(name))
         # pip keeps an execute bit on POSIX. A template is data, not a program.
         if not isinstance(mode, int) or mode & 0o111:
@@ -508,13 +509,13 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     if directory or archive_kind == "sdist":
         allowed = True
     elif location == _TEMPLATE_LOCATION:
-        allowed = logical in TEMPLATES
+        allowed = subject in TEMPLATES
     elif info:
         allowed = "/".join(parts[1:]) in DIST_INFO
     else:
-        allowed = (logical in ASSETS or
+        allowed = (subject in ASSETS or
                    (location is None and parts[0] in PACKAGES and
-                    PurePosixPath(logical).suffix == ".py") or
+                    PurePosixPath(subject).suffix == ".py") or
                    location == _TEAM_TEMPLATES_LOCATION)
     if not allowed:
         fail(unexpected + public_text(name))
@@ -648,19 +649,28 @@ def _check_legal_member(name, size, opener, member, *, pinned=None):
         fail("unexpected content for " + _legal_member_label(name))
 
 
-def _refuse_other_license_location(name):
+def _is_license_location(name):
     path = PurePosixPath(name.casefold())
-    if (path.name in {"metadata", "pkg-info", "pyproject.toml", "setup.cfg", "setup.py"} or
+    return (path.name in {"metadata", "pkg-info", "pyproject.toml", "setup.cfg", "setup.py"} or
             (path.name == "metadata.json" and path.parent.name.endswith(".dist-info")) or
             path.name in LICENSE_LEAVES or path.name.endswith((".egg-info", ".license", ".licence")) or
             "licenses" in path.parts or "licences" in path.parts or
-            re.match(r"(licen[cs]e|copying|notice|copyright)(?:[._-]|$)", path.name)):
+            re.match(r"(licen[cs]e|copying|notice|copyright)(?:[._-]|$)", path.name) is not None)
+
+
+def _refuse_other_license_location(name, files):
+    if name.endswith(".license"):
+        subject = name.removesuffix(".license")
+        if subject in files and not _is_license_location(subject):
+            return
+    if _is_license_location(name):
         fail("unexpected licence member: " + public_text(name))
 
 
 def _check_source_metadata(archive, state):
     # Run only after admission and the required root files. A bundled
     # dist-info licence copy must match its pinned wheel counterpart too.
+    files = {member.name.partition("/")[2] for member in archive.getmembers() if member.isfile()}
     for member in archive.getmembers():
         name = member.name.partition("/")[2]
         if not member.isfile() or name in LICENSE_SHA256 or name == "PKG-INFO":
@@ -674,7 +684,7 @@ def _check_source_metadata(archive, state):
             if pinned:
                 _check_legal_member(name, member.size, archive.extractfile, member, pinned=pinned)
                 continue
-        _refuse_other_license_location(name)
+        _refuse_other_license_location(name, files)
     if state["names"].get(f"{state['root']}/pyproject.toml") != "file":
         fail("missing sdist " + public_text("pyproject.toml"))
 
@@ -936,9 +946,10 @@ def check_wheel(path):
             headers = check_metadata(metadata[0])
             root, = state["info_roots"]
             check_licenses(wheel, root, headers)
+            files = {name for name, kind in state["names"].items() if kind == "file"}
             for name, kind in state["names"].items():
                 if kind == "file" and not name.startswith(root + "/"):
-                    _refuse_other_license_location(name)
+                    _refuse_other_license_location(name, files)
             _check_wheel_contents(wheel, root, metadata[0])
     except WHEEL_READ_ERRORS as exc:
         fail("invalid wheel: " + public_text(str(exc)))
