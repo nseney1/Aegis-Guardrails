@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from zipfile import ZipFile
 
 import pytest
 from packaging.version import Version
@@ -23,6 +24,7 @@ from tests.helpers_manager import manager_root
 from tests.helpers_reviewed_sources import git_environment
 from tests.unit.cli.test_install_package_data import AEGIS_PACKAGES, REPO_ROOT
 from tests.unit.core.test_proposals_store import make_store
+from tests.unit.test_licensing_layers import LICENCE_FILES, assert_wheel_licences, copy_licences
 
 try:
     import tomllib
@@ -158,7 +160,8 @@ def test_starter_is_in_sdist_and_loads_from_installed_wheel(tmp_path):
     ignore = shutil.ignore_patterns("__pycache__", "*.py[cod]")
     for name in (*AEGIS_PACKAGES, "rules", "skills"):
         shutil.copytree(REPO_ROOT / name, source / name, ignore=ignore)
-    for name in ("pyproject.toml", "MANIFEST.in", "README.md", "LICENSE"):
+    copy_licences(REPO_ROOT, source)
+    for name in ("pyproject.toml", "MANIFEST.in", "README.md"):
         shutil.copyfile(REPO_ROOT / name, source / name)
     _run_child("artifact build", backend, "-I", "-c",
                "from setuptools.build_meta import build_wheel, build_sdist\n"
@@ -166,9 +169,17 @@ def test_starter_is_in_sdist_and_loads_from_installed_wheel(tmp_path):
     sdist, = (source / "dist").glob("*.tar.gz")
     with tarfile.open(sdist, "r:gz") as archive:
         member, = [name for name in archive.getnames() if name.endswith("/aegis_core/" + RESOURCE)]
+        root = member.split("/", 1)[0]
+        for name in LICENCE_FILES:
+            info = archive.getmember(f"{root}/{name}")
+            assert info.isfile() and info.size == (REPO_ROOT / name).stat().st_size
+            with archive.extractfile(info) as stream:
+                assert stream.read(info.size) == (REPO_ROOT / name).read_bytes()
         with archive.extractfile(member) as stream:
             assert stream.read() == expected
     wheel, = (source / "dist").glob("*.whl")
+    with ZipFile(wheel) as archive:
+        assert_wheel_licences(archive)
     target = tmp_path / "installed"
     _run_child("offline wheel install", installer, "-I", "-m", "pip", "--isolated",
                "--disable-pip-version-check", "--no-cache-dir", "install", "--no-index", "--no-deps",

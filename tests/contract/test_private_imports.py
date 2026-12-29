@@ -7,7 +7,8 @@ import sys
 
 import pytest
 
-from tests.contract.test_process_ratchets import module_trees, ScopedNames, import_bindings
+from tests.contract.test_process_ratchets import ScopedNames, census_nodes, import_bindings, module_trees
+from tests.helpers_census_cache import CensusSourceCache
 
 REPO = Path(__file__).resolve().parents[2]
 PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1,
@@ -181,13 +182,13 @@ def test_private_imports_count_imports_alias_attributes_and_skip_reexports(tmp_p
     assert found == ["aegis_core/new.py:aegis_core.config._is_within", "aegis_core/new.py:aegis_core.config._read_capped"]
 
 
-def private_imports(root, locations=False):
+def private_imports(root, locations=False, *, source_cache=None):
     found = []
-    for rel, tree in module_trees(root):
+    for rel, tree in module_trees(root, source_cache=source_cache):
         resolver = ScopedNames(tree, rel)
         own = rel.removesuffix(".py").replace("/", ".")
         package = own.rsplit(".", 1)[0]
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             names = []
             if isinstance(node, ast.ImportFrom):
                 names = [import_bindings(node, rel)[a.asname or a.name] for a in node.names if a.name.startswith("_") and not a.name.startswith("__")]
@@ -244,3 +245,48 @@ def test_private_aliases_do_not_leak_between_sibling_scopes(tmp_path, reverse):
               "def decode():\n    import json as backend\n    backend._decoder('x')\n"]
     (package / "probe.py").write_text("\n".join(reversed(pieces) if reverse else pieces), encoding="utf-8")
     assert private_imports(tmp_path) == ["aegis_core/probe.py:aegis_core.config._read_capped"]
+
+
+def test_private_import_census_cached_uncached_parity(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    label = "aegis_core/probe.py"
+    path = tmp_path / label
+    path.parent.mkdir()
+    original = b"from aegis_core.config import _is_within\n"
+    changed = b"from aegis_core.config import _read_capped\n"
+    cache = CensusSourceCache()
+    uncached = CensusSourceCache(max_entries=0)
+
+    def scan(source_cache):
+        return private_imports(tmp_path, locations=True, source_cache=source_cache)
+
+    path.write_bytes(original)
+    expected = [label + ":1:aegis_core.config._is_within"]
+    assert scan(cache) == scan(cache) == scan(uncached) == expected
+    path.write_bytes(original.replace(b"\n", b"\r\n"))
+    assert scan(cache) == scan(uncached) == expected
+    path.write_bytes(changed)
+    expected = [label + ":1:aegis_core.config._read_capped"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(scan, source_cache) for source_cache in (cache, cache, uncached)]
+        assert [future.result(timeout=30) for future in futures] == [expected] * 3
+
+    path.write_bytes(b"from aegis_core.config import (\n")
+    for source_cache in (cache, uncached):
+        with pytest.raises(SyntaxError) as exc:
+            scan(source_cache)
+        assert exc.value.filename == label
+
+    source_limit = 2 * 1024 * 1024
+    path.write_bytes(changed + b"#" + b"x" * (source_limit - len(changed) - 1))
+    assert scan(cache) == scan(uncached) == expected
+    with path.open("ab") as stream:
+        stream.write(b"x")
+    loose_tree = cache.read(path, label, allow_oversize=True)
+    assert cache.read(path, label, allow_oversize=True) is not loose_tree
+    for source_cache in (cache, uncached):
+        with pytest.raises(ValueError, match="^process census: source file size limit$"):
+            scan(source_cache)
+    path.write_bytes(changed)
+    assert scan(cache) == scan(uncached) == expected

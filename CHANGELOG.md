@@ -6,6 +6,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Breaking changes
 
+- Breaking: Aegis now has two licences. Everything published before this change stays under Apache-2.0, permanently. A file first created after this change is under the Aegis Source-Available License 1.0, unless it contains Apache-2.0 material. See docs/licensing.md and LICENSES/. `REUSE.toml` lists the files that stay under Apache 2.0, and the tests refuse a new file without its licence line.
 - Breaking: `.soma/` workspaces are no longer recognized. Archive them or convert them with v4.x `aegis migrate` before upgrading. Supported `.aegis/` rule maintenance and worktree-ledger merging remain available; retired v3 state is never converted by this version.
 - Breaking: The newly refused retired v3 state paths are `.aegis/receipt_key`, `.aegis/evidence/fitness.jsonl`, `.aegis/evidence/sessions_processed.jsonl` and `.aegis/manifest.json`. Current v4 writers use protected `state/` paths instead.
 - Breaking: Checkpoint test discovery no longer strips a `soma_` prefix when pairing source modules with tests.

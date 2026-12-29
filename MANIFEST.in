@@ -1,6 +1,15 @@
 include README.md
 include LICENSE
+include NOTICE
+include LICENSES/Apache-2.0.txt
+include LICENSES/LicenseRef-Aegis-Source-Available-1.0.txt
+include docs/licensing.md
+include docs/CONTRIBUTOR-TERMS.md
 include Makefile
+include REUSE.toml
+include docs/contributor-acceptances.tsv
+include docs/cut-over-record.tsv
+include docs/reclassification-register.tsv
 prune .aegis
 recursive-include rules *
 recursive-include skills *

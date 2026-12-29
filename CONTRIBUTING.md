@@ -133,6 +133,15 @@ The version-bump pull request targets `develop`, updates `aegis_core/_version.py
 
 If a test job makes the publish run red, use **Re-run failed jobs** at most once on that same run. Never use Re-run all jobs or start a branch workflow dispatch to recover a release. If the retry fails, fix forward with a new patch version. After tagging, run `aegis doctor --release <sha>` and retain its verdict and trust-tier caveats. A release is complete only when `https://pypi.org/pypi/aegis-guardrails/<version>/json` returns HTTP 200; `aegis init --ci` pins the version that writes its workflow.
 
+## New files
+
+Every file has exactly one recorded licence. The files that existed when the second licence was added are listed in `REUSE.toml`: never change that list. A file you create later names its licence itself, in one comment line near the top that starts with `SPDX-License-Identifier:` and ends with the identifier:
+
+- new work: `LicenseRef-Aegis-Source-Available-1.0`
+- code that you moved, copied, renamed, split, merged, reorganized or adapted from an Apache-2.0 file, also under a new name: `Apache-2.0`
+
+The line stands within the first five lines. In Markdown it is an HTML comment, and with front matter it stands directly after the closing `---` instead. A file that cannot hold a comment (JSON, TSV, pictures, test data in `tests/fixtures/`) gets a neighbour `NAME.license` with the line. `aegis rule create` does not write the line, and a rule that promote or demote moves to another folder needs it by hand.
+
 ## Writing a rule
 
 Rules are Markdown files with YAML frontmatter, one per file, in `.aegis/rules/<type-directory>/<id>.md`. The six types map to plural directories: `invariant` to `invariants/`, `trap` to `traps/`, `gate` to `gates/`, `boundary` to `boundaries/`, `persona` to `personas/` and `contract` to `contracts/`. Create one with the CLI:
@@ -148,6 +157,34 @@ aegis scan src/app.py   # shows the rule for a file it targets
 
 A rule earns its place the same way a test does: it comes from a failure someone saw, it states what it predicts and when it should be pruned, and its `target_paths` name the files it is about (a rule with none applies to no file). Rules in this repository's `.aegis/rules/` govern Aegis itself. Rules in `rules/` ship to users, so they must be host-neutral, and `tests/unit/core/test_rule_lint.py` checks both sets.
 
-## License
+## Licence and contributing
 
-By submitting a pull request you agree that your contribution is licensed under the [Apache License 2.0](LICENSE). Data handling is described in [PRIVACY.md](PRIVACY.md), and vulnerabilities go through [SECURITY.md](SECURITY.md), not public issues.
+You can fork Aegis, change it, test it, run it in CI, share your fork
+(not commercially) and open pull requests. None of that needs an
+agreement or permission. See LICENSE and docs/licensing.md.
+
+When you first open a pull request, add this line to its description
+(or tick the box with this text in the pull request template):
+
+    I accept the Aegis Contributor Terms 1.0
+
+once, for all your later pull requests too, until a new major version
+of the terms (we will tell you in the pull request, at least 30 days
+ahead). It also covers the pull request you write it in. In short: you
+keep your copyright; your contribution is licensed to everyone under
+the licence of the file it goes into (Apache-2.0 files stay
+Apache-2.0, permanently); the maintainer may include it in Aegis under
+both licences and in written permissions. No fee and no individual
+agreement. Full text and your rights: docs/CONTRIBUTOR-TERMS.md.
+
+Which licence a file has is shown by the SPDX header in the file and
+the Layer record (REUSE.toml and the reclassification register), not
+by NOTICE. You may edit any file. Your edit takes that file's licence.
+A file that holds someone else's code under Apache-2.0 stays
+Apache-2.0 unless it is reclassified after review (see
+docs/licensing.md).
+
+Contributions made before the Cut-over stay under the terms they were
+made under (Apache-2.0) and are not affected.
+
+Data handling is described in [PRIVACY.md](PRIVACY.md), and vulnerabilities go through [SECURITY.md](SECURITY.md), not public issues.
