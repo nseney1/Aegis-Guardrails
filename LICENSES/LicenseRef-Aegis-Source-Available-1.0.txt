@@ -1,0 +1,481 @@
+Definitions (Section A and ASAL-1.0)
+
+"Licensor" means Nicholas Seney.
+"Cut-over" means the first commit in the public Aegis repository that
+  contains this licence, and the moment that commit first becomes
+  reachable from a public ref of that repository. The Cut-over record
+  names the commit. The Contributor Terms are adopted at the Cut-over.
+"Published" means reachable from a ref of the public Aegis repository,
+  or included in a release artifact distributed by the Licensor.
+  Material is Published at the earlier of those two events.
+"Published Material" means material Published before the Cut-over,
+  including every released version and every public branch.
+"Project Licences" means Apache-2.0 and ASAL-1.0.
+"Contributor Terms" means the Aegis Contributor Terms
+  (docs/CONTRIBUTOR-TERMS.md), in the version identified in them.
+"Accepted Contribution" means material that a person other than the
+  Licensor submits to the Aegis project at or after the Cut-over,
+  when that person has accepted a version of the Contributor Terms
+  that covers the submission before the material is merged, either
+  earlier or in the pull request that carries the material. The
+  acceptance is the person's own written statement. The maintainer's
+  record is evidence of it; a missing or wrong record does not undo it.
+"Third-Party-Held Content" means any line, file or part of a file in
+  which a person other than the Licensor holds copyright, or in which
+  the Licensor cannot show sole ownership, other than an Accepted
+  Contribution, whether or not it is listed in NOTICE or the Layer
+  record. Version numbers and checksums written by an automated tool
+  that the Licensor has set up, such as a dependency update, do not
+  count.
+"Hold-Period Material" means material the Licensor authored before the
+  Cut-over that was not Published before the Cut-over.
+"Replayed Material" means Hold-Period Material that first becomes
+  Published at or after the Cut-over only as new commits created after
+  the Cut-over, and not as its original commits.
+"Aegis Layer" means material licensed under ASAL-1.0 (Section B).
+"Apache Layer" means material licensed under Apache-2.0 (LICENSE).
+"Layer record" means the record described in A.6, including the
+  reclassification register and the Cut-over record.
+"Cut-over record" means the part of the Layer record that names the
+  Cut-over commit and records, per item, the route by which
+  Hold-Period Material was Published (A.4).
+"Reclassification" means a change of an Apache Layer file to the Aegis
+  Layer under A.7.
+
+A.1 Published Material. Published Material stays under Apache-2.0,
+    including every file, every part of a file and every version
+    Published before the Cut-over. The same applies to Hold-Period
+    Material Published under A.4(a), from that publication. Anyone
+    may use that material under Apache-2.0, from any source. Nothing
+    here revokes, narrows or conditions that grant. No later change of
+    a file's layer, including a Reclassification, affects that
+    material, any earlier version, or any copy already received.
+
+A.2 Third-Party-Held Content. A file that contains Third-Party-Held
+    Content is Apache Layer in whole, whether Published or not, and
+    whether or not it changed after the Cut-over. It can become Aegis
+    Layer only by a Reclassification under A.7, which requires
+    documented sufficient rights for any retained Third-Party-Held
+    Content, including each holder's written agreement where
+    required. This clause overrides A.3 to A.5. NOTICE gives the
+    attribution for these files and their holders.
+
+A.3 File-level and module-level layers. A file that existed before the
+    Cut-over is Apache Layer unless reclassified under A.7. A file first
+    created at or after the Cut-over by the Licensor, or as an Accepted
+    Contribution, is Aegis Layer, unless it contains Apache Layer
+    material that was moved, copied, renamed, split, merged, reorganized
+    or adapted into it, in which case it is Apache Layer. A directory
+    created at or after the Cut-over may be declared Aegis Layer as a
+    unit in the Layer record, subject to the same exception for each
+    file. Merging, rebasing, squashing, copying or reformatting Apache
+    Layer material does not make it newly created. This applies to all
+    Apache Layer material, whether it was first Published before or
+    after the Cut-over.
+
+A.4 Hold-Period Material. Hold-Period Material that is not in an A.2
+    file is licensed according to how it first becomes Published:
+    (a) Published as its original commits (route R1): Apache-2.0, and
+        A.1 applies from that publication;
+    (b) Published only as Replayed Material (route R3): Aegis Layer
+        from the replay commit; the original commits are not licensed
+        to anyone by this licence;
+    (c) never Published: not licensed by this licence.
+    For Hold-Period Material, A.4 decides instead of A.3, with two
+    exceptions: a file that contains Apache Layer material as described
+    in A.3 is Apache Layer, and Hold-Period Material in a file that was
+    Published before the Cut-over takes that file's layer under A.3 and
+    A.7. Material that another person authored before the Cut-over, that
+    was not Published and that is not an Accepted Contribution is
+    Third-Party-Held Content (A.2), not Hold-Period Material. For A.3
+    and A.6, a file that is first Published by a replay commit counts as
+    created at that commit. The route is recorded per item in the
+    Cut-over record.
+
+A.5 New material. Material first Published at or after the Cut-over,
+    by the Licensor or as an Accepted Contribution, takes the layer of
+    the file it is in under A.2, A.3 and A.7.
+
+A.6 Layer record. The Layer record states each file's layer. It is the
+    map contributors use to see which terms apply. It has three parts:
+    (a) an SPDX licence header in every file first created at or after
+        the Cut-over, naming exactly one layer;
+    (b) a path table (REUSE.toml) for files that existed before the
+        Cut-over, which are Apache Layer unless (c) records a
+        Reclassification; and
+    (c) a reclassification register: one row per Reclassification,
+        and an append-only decision file for each row. A row records
+        the path, the target commit and its tree, the engineering
+        reason, a provenance summary, the retained-material statement,
+        the reviewer, the Licensor's approval reference, and the
+        counsel reference or "not required" with the reason.
+    The Cut-over record is part of the Layer record. The licence
+    conditions are in the licence files. NOTICE carries attribution
+    and does not set or change any file's licence. If the Layer record
+    and these clauses disagree, A.1 and A.2 win and the file is Apache
+    Layer until the record is corrected.
+
+A.7 Reclassification. The Licensor may reclassify an Apache Layer file
+    as Aegis Layer from a named commit only by a decision recorded in
+    the Layer record after review. The decision must find that the
+    file's content at that commit contains no material of the Licensor
+    that was Published under Apache-2.0, before or after the Cut-over,
+    and that any retained Third-Party-Held Content or Accepted
+    Contribution licensed under Apache-2.0 is covered by documented
+    sufficient rights, including its holder's written agreement where
+    required. Material of another person that was independently and
+    completely replaced, as shown by documented provenance and review,
+    does not by its history prevent a Reclassification. Replacement
+    alone neither establishes eligibility nor ends any obligation. A
+    Reclassification applies only to versions at and after that commit.
+    It never affects Published Material, any earlier version, or any
+    copy already received. Where the reclassified content is a
+    derivative work of Apache Layer material, the Apache-2.0 conditions
+    for that material continue to apply. No Reclassification happens
+    automatically. Implementation activity, line counts, similarity
+    scores and commit counts never decide it; tooling may only identify
+    candidates and attach evidence. Each Reclassification needs
+    documented provenance, an independent review of the facts, and the
+    Licensor's written approval bound to the path, commit and tree, with
+    legal review where necessary.
+
+
+Aegis Source-Available License 1.0 (ASAL-1.0)
+Some clauses follow the structure of the Elastic License 2.0. This is
+not the Elastic License 2.0, its authors have not endorsed it, and it
+is not an open source licence.
+
+B.1 Acceptance. By using, copying, modifying or sharing Aegis Layer
+    material (the "Software") you agree to these terms.
+
+B.2 Definitions. Section A definitions apply. In addition:
+  "you" means the person or entity exercising rights under these terms,
+     with the entities that control it, are controlled by it, or are
+     under common control with it. "Control" means holding more than
+     half of the voting rights in an entity, or having the power to
+     direct its management and policies by vote, contract or otherwise.
+  "Use" means running, reading, testing, configuring or modifying the
+     Software, and calling it from your own tools, scripts or
+     continuous integration, under your control. Where "use" is in
+     lower case it has its ordinary meaning.
+  "Community Development" means:
+     (i) forking, copying, modifying, building and testing the
+         Software;
+     (ii) running it in continuous integration on any provider, for a
+         project you maintain or to which you submit changes,
+         including on code submitted to that project. Running the
+         Software for projects you neither maintain nor contribute
+         to, for example as a bot or app that anyone can install, is
+         not (ii);
+     (iii) publishing forks, branches and patches of the Software
+         itself and sharing them under B.8;
+     (iv) submitting changes to the Aegis project; and
+     (v) writing, publishing and sharing a Free Community
+         Integration.
+     Community Development never includes an activity described in
+     (a) to (e) of "Restricted Offering".
+  "Commercial", for sharing, a product or a service, means done or
+     offered for a fee or other payment; supported by advertising;
+     offered as a free tier, trial or part of a paid offering, or as
+     a subscription benefit, add-on or component of a broader
+     Commercial offering; or done to promote a product or service
+     that you offer for a fee. Voluntary donations to, or sponsorship
+     of, a developer for open-source work do not by themselves make
+     sharing or a project Commercial. Being paid as an employee or
+     contractor to use, test, fork, share or contribute to the
+     Software, or to build software with it, is not Commercial, and
+     neither is an employer's indirect benefit from an employee's
+     Community Development.
+  "Free Community Integration" means software, such as an
+     integration, extension, plugin, adapter or tool, that works with
+     the Software and meets all of these conditions:
+     (1) its own source code is published under a licence approved by
+         the Open Source Initiative, and anyone may obtain, use and
+         modify it at no charge;
+     (2) it is not Commercial, and it is not a component, feature,
+         tier, add-on or promotion of a Commercial product or service;
+     (3) any Software it includes carries this licence and NOTICE,
+         with modified files marked as modified, and it states that
+         the included Software is licensed under ASAL-1.0 and is not
+         open source;
+     (4) it keeps every licence, copyright and attribution notice and
+         does not suggest endorsement by the Licensor (B.11);
+     (5) it is not itself a hosted or managed service under (d) of
+         "Restricted Offering"; and
+     (6) it is not published, commissioned or directed by, or for, a
+         person whose Commercial product or service relies on or
+         depends on it to provide Software functionality. Voluntary
+         donations and sponsorship, as described under "Commercial",
+         are not commissioning.
+     A Free Community Integration does not let anyone else use it as
+     part of a Restricted Offering without permission.
+  "Embedding" means including, bundling, linking, packaging or
+     wrapping all or part of the Software (code, rules or data) as a
+     component of another product, package, platform or service that
+     has its own purpose and is made available to third parties.
+     Sharing the Software itself, modified or not, under B.8 is not
+     Embedding.
+  "General-Purpose Tool" means software that can run, connect to or
+     invoke arbitrary programs, servers or tools of a general kind,
+     such as an editor or development environment, an AI assistant or
+     agent that supports arbitrary MCP servers, a terminal or shell,
+     a CI runner, a task runner, a package manager or a container
+     platform, where its support for the Software is not specific to
+     the Software. A tool stays a General-Purpose Tool when it lists
+     the Software among compatible tools, documents how to use it with
+     the Software, or ships a ready-made configuration for the
+     Software that the user chooses to enable. It is not a
+     General-Purpose Tool for the Software if it advertises the
+     Software as a headline feature; prices, gates or tiers on it; or
+     installs or enables the Software by default.
+  "Software functionality" means the features of the Software and the
+     results they produce when it runs, such as its checks, rules and
+     rule results.
+  "Commercial Aegis Offering" means a Commercial product or service
+     that runs, hosts, installs, invokes or manages the Software, or
+     that tells or arranges for its customers to install, run or
+     connect the Software, and that commercialises, exposes, packages,
+     manages or substantially depends on Software functionality as a
+     customer-facing feature.
+     Indicators include, and no single one decides. They are judged
+     from the offering's descriptions, defaults, onboarding and
+     documentation, not only from whether it uses the name "Aegis":
+     (1) it presents Software functionality, or management of the
+         Software, to customers as a feature;
+     (2) it is priced, gated, tiered or bundled on that
+         functionality;
+     (3) functionality it advertises is unavailable, or materially
+         reduced, without the Software;
+     (4) it is built specifically for the Software (for example an
+         Aegis-specific interface, dashboard, configuration format,
+         rule manager or orchestration) rather than for programs in
+         general; and
+     (5) customers are required or instructed to install, run or
+         connect the Software to obtain functionality it advertises.
+     The test is the nature and purpose of the offering. Reading or
+     writing the Software's file formats or Output, and truthful
+     statements that a product works with the Software (B.11), do not by
+     themselves count under any indicator. Client work that B.3(e)
+     covers and services that B.3(i) allows are not a Commercial Aegis
+     Offering.
+  "Restricted Offering" means any of:
+     (a) Commercial redistribution: sharing copies of the Software,
+         modified or not, in a way that is Commercial;
+     (b) Embedding in a product, package, platform or service that is
+         Commercial, or that is distributed by a person acting in the
+         course of a business, or that promotes a product or service
+         offered for a fee. Embedding in a Free Community Integration,
+         in other software that meets none of these, or in client
+         software that B.3(e) covers, is not (b);
+     (c) a white-label, rebranded or resold offering of the Software
+         or of its functionality. Renaming a fork that you share under
+         B.8, and that is not Commercial, is not (c);
+     (d) operating the Software, or offering its functionality, for
+         third parties as a hosted, managed or remotely accessed
+         service, whether paid or free, including a free tier of a
+         Commercial offering. Operating the Software for a client on
+         an ongoing basis, including inside the client's own
+         infrastructure, is a managed service. Signs of ongoing
+         operation include, and no single one decides: you keep
+         running it on the client's code or systems after handover;
+         the client receives results or dashboards of the Software
+         from you on a recurring basis; or your fees depend on how
+         much the Software is run. Your personnel, your contractors
+         working for you, and your affiliates are not third parties
+         for (d). Running the Software under (ii) of Community
+         Development is not (d). Hosting that a standing permission
+         under B.6 covers is permitted on its terms;
+     (e) a Commercial Aegis Offering.
+     Whether an activity is a Restricted Offering does not depend on
+     whether the Software is bundled, installed separately by the
+     customer or anyone else, hosted remotely, distributed
+     separately, or reached through MCP, a command line, an API, a
+     subprocess, a plugin, an extension, local or remote execution,
+     or any other intermediary mechanism.
+     These are not Restricted Offerings: a General-Purpose Tool;
+     Community Development; your own internal Use, including by your
+     affiliates; work you do for a client under B.3(e); and services
+     under B.3(i). None of them includes an activity within (a) to
+     (e). Calling such an activity by one of these names, or combining
+     it with one of them, does not take it outside (a) to (e).
+  "Output" means findings, reports, rule results, generated text or
+     files, and any other result of running the Software.
+  "Software Built With Aegis" means software, documents or other
+     works you create while using the Software, including software
+     checked, tested or guarded by it. It excludes the Software and
+     any part of it copied into your work.
+
+B.3 Grant. Subject to B.5 and B.7, the Licensor grants you a
+    non-exclusive, royalty-free, worldwide licence to use, copy,
+    modify and prepare derivative works of the Software, to engage in
+    Community Development, and to share copies under B.8. The grant
+    does not cover offering, distributing or operating a Restricted
+    Offering for others, or delivering one to a client, without
+    permission under B.5. You may not sublicense or transfer this
+    licence. Recipients of copies you share receive it directly from
+    the Licensor under B.8. Without limiting the grant, with no
+    permission, agreement or fee you may:
+    (a) use the Software for personal development, education and
+        research;
+    (b) use it internally in any organisation, commercial or not, of
+        any size;
+    (c) modify it for your own internal Use;
+    (d) use it to develop commercial software, and to build and
+        evaluate privately, for yourself, any product, including one
+        that would be a Restricted Offering (offering, distributing or
+        operating that product for others needs permission under
+        B.5);
+    (e) use it to develop software for clients and deliver that software
+        to them, including running it in the client's or your own
+        environment as part of that development work, unless the
+        deliverable is, or contains, a Restricted Offering. Software
+        that you make to the order of one client and that contains or
+        uses parts of the Software is covered if that client uses it
+        only for its own internal purposes; delivering it for a fee is
+        then none of (a), (b) and (e) of "Restricted Offering". This
+        does not cover selling copies of the Software itself, or a
+        product that you also offer to others;
+    (f) use it to develop open-source software and publish that
+        software under any licence;
+    (g) engage in Community Development, including keeping a public
+        fork, publishing branches and patches, running the Software in
+        continuous integration, submitting pull requests to the Aegis
+        project, and publishing a Free Community Integration;
+    (h) use the Software with any General-Purpose Tool;
+    (i) provide training, courses, books, documentation, consulting,
+        support, and one-off installation or configuration of the
+        Software for others, for a fee or not, if you do not host or
+        operate the Software for them on an ongoing basis and do not
+        deliver a Restricted Offering.
+    You may share Output, for example in a bug report or CI log.
+
+B.4 No claim over your work. The Licensor claims no ownership of, and
+    grants no licence over, Software Built With Aegis, Output, or any
+    software you write yourself, including software that works with
+    the Software, and imposes no licence terms on them. B.5 limits
+    only what you do with the Software; it gives the Licensor no
+    right in your own code. If software you write is offered as, or as
+    part of, a Restricted Offering, B.5 applies to that offering, and
+    the Licensor still gains no right in your code. Parts of the
+    Software you copy into your work stay under this licence (or
+    Apache-2.0 where Section A says so).
+
+B.5 Written permission needed. You need the Licensor's explicit
+    written permission before you, or anyone acting for you or at your
+    direction, offer, distribute or operate a Restricted Offering for
+    others, if you or they use, copy, modify or share the Software, or
+    have done so, in any way, including to develop, test, demonstrate,
+    document or support that offering. If you build a Restricted
+    Offering for a client to offer, permission is needed before you
+    deliver it. Building and evaluating a product privately under
+    B.3(d) needs no permission. Showing a product to a prospective
+    customer is not offering it, unless the prospect gets access to
+    Software functionality. Nothing else in these terms needs
+    permission. Silence, delay or conversation is not permission. The
+    Licensor may grant, refuse or condition permission at its
+    discretion, and may grant it free of charge.
+
+B.5A Customers. A customer or end user is anyone who obtains a product
+    or service from someone else. A customer or end user who uses the
+    Software for its own internal purposes, including together with a
+    product or service supplied by someone else, is using it under B.3
+    and needs no permission. B.5 applies only to the person who offers,
+    distributes or operates the Restricted Offering, and to anyone
+    acting for them.
+
+B.6 How to ask. Write to nseney1@gmail.com with who you are, what you
+    want to do, which parts of the Software, how it is delivered and to
+    whom. A permission is a written grant sent or signed by the
+    Licensor, covering only what it states. It is either individual, for
+    the grantee it names, or standing. A standing permission is
+    published by the Licensor under "Standing permissions" in
+    docs/licensing.md and applies to everyone who meets its conditions.
+    The Licensor may change or withdraw a standing permission by
+    publishing the change there at least 30 days before it applies; what
+    was done under it until then stays permitted. The procedure is in
+    docs/licensing.md.
+
+B.7 Limitations. You may not (a) remove or obscure licence, copyright
+    or trademark notices; or (b) describe the Aegis Layer, or a
+    combined work as a whole that contains Aegis Layer material, as
+    open source. Apache Layer material may be described as licensed
+    under Apache-2.0, and a Free Community Integration's own code may
+    be described under its own open-source licence.
+
+B.8 Sharing copies and forks. You may share copies of the Software,
+    modified or not, in source or built form, with anyone, if the
+    sharing is not Commercial and not part of a Restricted Offering.
+    You may also share copies of the Software as part of a Free
+    Community Integration. Include this licence and NOTICE, and mark
+    modified files as modified. Each recipient receives this licence
+    directly from the Licensor. You may not put terms on the Software
+    that restrict what this licence allows. Your own original code in
+    a fork or a Free Community Integration is yours to license as you
+    choose.
+
+B.9 Notices and attribution. Keep NOTICE and the licence files with
+    any copy or substantial portion. You need not mention the Software
+    in Software Built With Aegis. A written permission may require a
+    credit line.
+
+B.10 Patents. The Licensor also grants you, within the limits and under
+     the conditions of these terms, a licence under every patent claim
+     that the Licensor can license now or later, to make, have made,
+     use, sell, offer for sale and import the Software. It does not
+     cover a claim that is infringed only because of your changes or
+     additions to the Software. If you state in writing, or in a legal
+     proceeding, that the Software infringes a patent, your patent
+     licence under these terms ends at once. This clause does not change
+     any patent licence that you have under Apache-2.0.
+
+B.11 Names. These terms grant no trademark rights in "Aegis" or any
+     logo. You may use the names to describe the Software accurately, to
+     say truthfully that your fork, project or product is derived from,
+     is for, or works with Aegis, and in contributions. You may not
+     suggest endorsement by the Licensor. You may not use "Aegis" as, or
+     as part of, the name of your product, service, company or published
+     package, except in a phrase that states truthful compatibility,
+     such as "for Aegis". A fork's repository may keep the name it had
+     when forked.
+
+B.12 Termination. If you breach these terms, your rights under them end.
+     They are reinstated, as if they had never ended, if you stop the
+     breach within 30 days after the Licensor tells you of it in
+     writing. If you breach these terms again after that, the Licensor
+     may end your rights for good by written notice. If the breach is
+     only that you offered, distributed or operated a Restricted
+     Offering without permission, you keep your rights to Community
+     Development. Termination never affects any right you have under
+     Apache-2.0 in Apache Layer material, or the rights of anyone who
+     received a copy from you and keeps to these terms.
+
+B.13 No warranty or liability. As far as the law allows, the Software is
+     provided "as is", without any warranty or condition, express or
+     implied, and the Licensor is not liable to you for any damage that
+     arises from these terms or from the use or the nature of the
+     Software, under any kind of legal claim. Nothing here limits a
+     liability that the law does not allow to be limited.
+
+B.14 Permanence. These terms do not convert, expire or change to any
+     other licence on any date or event. Apart from the rights that
+     contributors keep in their own contributions, only the Licensor may
+     relicense the Aegis Layer, and no relicensing reduces an Apache-2.0
+     grant under Section A or a licence already granted for an Accepted
+     Contribution.
+
+B.15 No runtime enforcement. As the Licensor distributes it, the
+     Software does not send data about your use to the Licensor, call
+     licence servers or check licences.
+
+B.16 Contributions. Community Development needs no agreement.
+     Submitting a contribution for inclusion in the Aegis project is
+     done under the Contributor Terms (docs/CONTRIBUTOR-TERMS.md),
+     accepted once per major version. Contributions made before you
+     accept them, except those in the pull request in which you
+     accept, and every contribution made before the Cut-over, stay
+     under the terms they were made under.
+
+B.17 Examples. docs/licensing.md explains these terms with examples.
+     The examples do not change these terms; if they differ, these
+     terms govern. Standing permissions published under B.6 are
+     grants, not examples.

@@ -4,6 +4,8 @@ Copyright 2026 Nicholas Seney
 This product is licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full license text.
 
+From the Cut-over, files in the Aegis Layer are licensed under the Aegis Source-Available License 1.0 instead (LICENSES/LicenseRef-Aegis-Source-Available-1.0.txt). The Layer record states each file's layer (docs/licensing.md). This NOTICE gives attribution only and does not set or change any file's licence.
+
 ---
 
 ## Attribution
@@ -12,3 +14,37 @@ This project was created and is maintained by Nicholas Seney.
 
 The governance framework, its review skills and its rule lifecycle are original
 works by Nicholas Seney.
+
+Third-Party-Held Content (Apache Layer, A.2)
+
+- `.github/workflows/validate.yml` — Joe Seney
+- `CHANGELOG.md` — Joe Seney
+- `Makefile` — Joe Seney
+- `aegis_cli/cli.py` — Joe Seney
+- `aegis_core/ast/drivers/js/jsx.py` — KDF25
+- `aegis_core/ast/drivers/js/tokenizer.py` — KDF25
+- `aegis_core/ast/drivers/js/typescript.py` — KDF25
+- `aegis_core/ast/drivers/js/values.py` — KDF25
+- `aegis_core/ast/runner.py` — Joe Seney
+- `aegis_core/rule_inventory.py` — Joe Seney
+- `aegis_core/storage.py` — Joe Seney
+- `aegis_core/verification/mutation_tester.py` — Joe Seney
+- `pyproject.toml` — Joe Seney
+- `tests/conftest.py` — Joe Seney
+- `tests/unit/cli/test_cli.py` — Joe Seney
+- `tests/unit/cli/test_doctor.py` — Joe Seney
+- `tests/unit/cli/test_init.py` — Joe Seney
+- `tests/unit/cli/test_init_hooks.py` — Joe Seney
+- `tests/unit/core/test_ast_driver_runner.py` — Joe Seney
+- `tests/unit/core/test_evidence_integrity.py` — Joe Seney
+- `tests/unit/core/test_fcntl_optional.py` — Joe Seney
+- `tests/unit/core/test_js_ast_driver.py` — KDF25
+- `tests/unit/core/test_js_tokenizer.py` — KDF25
+- `tests/unit/core/test_ledger.py` — Joe Seney
+- `tests/unit/core/test_locking.py` — Joe Seney
+- `tests/unit/core/test_repo_slots_untrusted.py` — Joe Seney
+- `tests/unit/core/test_rule_inventory.py` — Joe Seney
+- `tests/unit/core/test_ruleyaml.py` — Joe Seney
+- `tests/unit/core/test_telemetry.py` — Joe Seney
+- `tests/unit/core/test_workspace_uninitialized.py` — Joe Seney
+- `tests/unit/verification/test_mutation_tester.py` — Joe Seney

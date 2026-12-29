@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
+from zipfile import ZipFile
 import zlib
 
 import pytest
@@ -17,6 +18,7 @@ from aegis_core import manager_runtime
 from conftest import symlink_or_skip
 from tests.helpers_manager import active, git, prepare
 from tests.helpers_manager import manager_root as manager_root
+from tests.unit.test_licensing_layers import assert_wheel_licences, copy_licences
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -51,7 +53,8 @@ def reviewed_source(source, *, oversized_smoke=False, without_verifier=False, st
     for name in ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk", "rules", "skills"):
         shutil.copytree(REPO / name, source / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for name in ("pyproject.toml", "README.md", "MANIFEST.in", "LICENSE", "NOTICE"):
+    copy_licences(REPO, source)
+    for name in ("pyproject.toml", "README.md", "MANIFEST.in"):
         shutil.copyfile(REPO / name, source / name)
     if oversized_smoke:
         (source / "aegis_mcp" / "__main__.py").write_text(
@@ -95,6 +98,8 @@ def test_build_verifies_artifacts_and_serves_real_manager_wire(pin):
     for artifact in built["artifacts"].values():
         path = artifacts / artifact["path"]
         assert hashlib.sha256(path.read_bytes()).hexdigest() == artifact["sha256"]
+    with ZipFile(artifacts / built["artifacts"]["wheel"]["path"]) as archive:
+        assert_wheel_licences(archive)
     for origin in built["import_origins"].values():
         assert Path(origin).is_file()
         assert Path(origin).is_relative_to(output)
