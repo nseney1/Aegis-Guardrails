@@ -39,6 +39,7 @@ import subprocess
 import sys
 from threading import Lock
 import types
+import unicodedata
 import uuid
 
 JSON_LIMIT_BYTES = 262144
@@ -107,12 +108,12 @@ class JsonProblem(ValueError):
     """A parser-hook diagnostic whose untrusted parts have already been escaped."""
 
 
-def parse_json_bytes(raw, limit=JSON_LIMIT_BYTES):
+def parse_json_bytes(raw, limit=JSON_LIMIT_BYTES, *, show=safe_value):
     def pairs(items):
         result = {}
         for key, value in items:
             if key in result:
-                raise JsonProblem("duplicate JSON key " + safe_value(key))
+                raise JsonProblem("duplicate JSON key " + show(key))
             result[key] = value
         return result
 
@@ -725,7 +726,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hierarchy_mailbox_index import MailboxIndex  # noqa: E402
 from hierarchy_mailbox import (MAX_RECORDS, SLUG, Mailbox, digest, encoded, endpoint_parts, initialize, integer,  # noqa: E402
-                               matching, publish_file, read_bytes, require, safe_path, strings, text,
+                               matching, publish_file, read_bytes as mailbox_read_bytes, require, safe_path, strings, text,
                                timestamp, writer_lock)
 from hierarchy_board import TOOL_SPECS as BOARD_TOOL_SPECS, Board, secret_patterns  # noqa: E402
 from hierarchy_mailbox_mcp import DECISION_TOOL, ROUTER_TAKES_NO_ACTOR, role_workspace_tools  # noqa: E402
@@ -786,6 +787,8 @@ TEAM_LEVELS = NATIVE_LEVELS + ("ultra",)
 # Compatibility name only: planned resolutions use the governing setup's source, never this importer-local path.
 MODEL_BINDINGS = Path(__file__).resolve().parent / "hierarchy_templates" / "model-bindings.json"
 BINDINGS_FILE = "tools/hierarchy_templates/model-bindings.json"
+TEAM_MODELS_FILE = "team-models.json"
+TEAM_MODEL_LIMIT = 64
 MODEL_CLASSES = ("frontier", "coding", "scout", "mechanical")
 PRODUCT_MODEL_CLASS = "coding"
 EFFORT_INTENTS = ("light", "standard", "deep", "extended", "max", "ultra")
@@ -1138,8 +1141,8 @@ def binding_locator(value):
     return bounded
 
 
-def binding_admission_error(host, model_class, intent, kind, band=None):
-    action = "probe the level or repair model-bindings.json"
+def binding_admission_error(host, model_class, intent, kind, band=None, *, filename="model-bindings.json"):
+    action = "probe the level or repair " + filename
     if band is not None and intent not in (band["default"], band["ceiling"]):
         action += " or choose an admitted level within the band"
     return BindingAdmissionError("binding_not_admitted: %s/%s intent %s for %s; %s" %
@@ -1198,7 +1201,170 @@ def read_pinned_bindings(setup, base):
     return path, raw
 
 
-def load_model_bindings(setup, base):
+def read_bytes(path, *, anchored=False):
+    """Keep the mailbox reader for its existing callers. Anchor new settings reads to a directory."""
+    if not anchored:
+        return mailbox_read_bytes(path)
+    path = safe_path(path)
+    require(root_retention_supported(), "secure file reads are unavailable on this platform")
+    with ExitStack() as stack:
+        parent = open_trusted_directory(path.parent)
+        stack.callback(os.close, parent)
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISREG(before.st_mode), "input must be a regular file")
+        require(before.st_size <= JSON_LIMIT_BYTES, "input exceeds %d bytes" % JSON_LIMIT_BYTES)
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, descriptor)
+        changed = "file changed during read"
+        require(os.path.samestat(before, os.fstat(descriptor)), changed)
+        raw, _ = read_descriptor(descriptor)
+        # Rewalk the directory and check the name and the open file after the bounded read.
+        current = open_trusted_directory(path.parent)
+        stack.callback(os.close, current)
+        require(os.path.samestat(os.fstat(parent), os.fstat(current)), changed)
+        named = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+        require(all(getattr(before, key) == getattr(info, key) for info in (os.fstat(descriptor), named)
+                    for key in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")), changed)
+        return raw
+
+
+def team_model_text(value):
+    """Redact before any clipping, including in duplicate-key and invalid-row diagnostics."""
+    value = unicodedata.normalize("NFKC", value)
+    try:
+        patterns = secret_patterns()
+    except (ImportError, ValueError):
+        return "<redacted locator>"
+    for pattern in patterns:
+        value = pattern.sub("[REDACTED_TOKEN]", value)
+    return value
+
+
+def team_model_value(value):
+    if isinstance(value, str):
+        return safe_value(team_model_text(value))
+    shown = team_model_text(repr(value)).encode("ascii", "backslashreplace").decode("ascii")
+    return shown if len(shown) <= 80 else shown[:77] + "..."
+
+
+def team_model_path(value):
+    shown = team_model_text(str(value))
+    return shown if shown.isprintable() else ascii(shown)
+
+
+def team_models_error(path, problem):
+    return ValueError("invalid team models %s: %s; repair team-models.json" % (team_model_path(path), problem))
+
+
+def team_models_bytes(path):
+    try:
+        if path.exists() or path.is_symlink():
+            return read_bytes(path, anchored=True)
+    except OSError as exc:
+        raise team_models_error(path, "cannot read file") from exc
+    except ValueError as exc:
+        problem = "file changed during read" if str(exc) == ROOT_REQUEST_CHANGED else str(exc)
+        if problem.startswith("symlink paths are not supported: "):
+            problem = team_model_path(problem)
+        raise team_models_error(path, problem) from exc
+    return None
+
+
+def canonical_settings_file(canonical, local, name, reader):
+    """A copied base may omit the file or repeat the exact governing bytes."""
+    path = canonical / name
+    raw = reader(path)
+    if local is not None and local != canonical:
+        local_raw = reader(local / name)
+        require(local_raw is None or local_raw == raw,
+                "copied base %s differs from canonical %s; use the governing mailbox's %s" % (name, name, name))
+    return path, raw
+
+
+def load_team_models(base, local, hosts, host_models, statuses, identities):
+    path, raw = canonical_settings_file(base, local, TEAM_MODELS_FILE, team_models_bytes)
+    if raw is None:
+        return
+    try:
+        data = parse_json_bytes(raw, show=team_model_value)
+        binding_keys(data, ("schema", "hosts"), "top-level")
+        require(data["schema"] == "aegis.team-models/v1", "unsupported schema")
+        rows = data["hosts"]
+        require(isinstance(rows, list), "hosts must be a list")
+        require(len(rows) <= TEAM_MODEL_LIMIT, "hosts must have at most %d rows" % TEAM_MODEL_LIMIT)
+        for row in rows:
+            register_model_row(row, hosts, host_models, statuses, identities, owner=True)
+    except JSON_FAILURES as exc:
+        raise team_models_error(path, str(exc)) from exc
+
+
+def register_model_row(row, hosts, host_models, statuses, identities, *, owner):
+    """Validate one row against both sources. Only shipped rows define defaults and host status."""
+    required = {"host", "class", "model", "levels", "admission"}
+    require(isinstance(row, dict), "host must be an object")
+    optional = {"effort_encoding", "served_aliases"}
+    if not owner:
+        optional.add("host_status")
+    require(set(row) <= required | optional, "unexpected host keys")
+    require(required <= set(row), "missing host keys")
+    host, model_class, levels = row["host"], row["class"], row["levels"]
+    require(isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", host) is not None,
+            "invalid host identifier")
+    show = team_model_value if owner else safe_value
+    if owner:
+        if statuses.get(host) == "planned":
+            raise ValueError("host %s is planned; an owner row needs a selectable host" % show(host))
+        if host not in hierarchy_hosts.TEAM_HOSTS:
+            raise ValueError("unknown host " + show(host))
+    else:
+        status = row.get("host_status", "selectable")
+        require(isinstance(status, str) and status in ("selectable", "planned"), "unknown host status")
+        require(host not in statuses or statuses[host] == status, "inconsistent host status")
+        statuses[host] = status
+        if status != "planned" and host not in hierarchy_hosts.TEAM_HOSTS:
+            raise ValueError("unknown host " + show(host))
+    encoding = row.get("effort_encoding", "flag")
+    require(isinstance(encoding, str) and encoding in ("flag", "model_suffix"), "unknown effort encoding")
+    if not isinstance(model_class, str) or model_class not in MODEL_CLASSES:
+        raise ValueError("unknown model class " + show(model_class))
+    require(owner or (host, model_class) not in hosts, "duplicate host/class row")
+    binding_identifier(row["model"], "model")
+    aliases = row.get("served_aliases", [])
+    require(isinstance(aliases, list) and len(aliases) <= 256, "invalid served aliases")
+    require(all(isinstance(alias, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", alias) is not None
+                for alias in aliases), "invalid served aliases")
+    require(len(set(aliases)) == len(aliases) and row["model"] not in aliases, "invalid served aliases")
+    if (host, row["model"]) in host_models:
+        label = "%s/%s" % (host, row["model"])
+        raise ValueError("duplicate host/model row: " + (team_model_text(label) if owner else label))
+    host_models.add((host, row["model"]))
+    require(isinstance(levels, dict) and bool(levels) and set(levels) <= set(EFFORT_INTENTS),
+            "levels must map a nonempty subset of " + ", ".join(EFFORT_INTENTS))
+    for level in levels.values():
+        if level is not None and (not isinstance(level, str) or level not in NATIVE_LEVELS):
+            raise ValueError("unknown native level " + show(level))
+    offered = [level for level in levels.values() if level is not None]
+    require(len(set(offered)) == len(offered), "levels must map to distinct native levels")
+    if encoding == "model_suffix":
+        require(all(len(row["model"]) + 1 + len(level) <= 128 for level in offered),
+                "effective model exceeds identifier limit")
+    admission = row["admission"]
+    require(isinstance(admission, dict) and set(admission) == set(levels),
+            "admission must map exactly supported intents")
+    for state in admission.values():
+        if not isinstance(state, str) or state not in ADMISSION_STATES:
+            raise ValueError("unknown admission value " + show(state))
+    names = {row["model"], *aliases}
+    if encoding == "model_suffix":
+        names.update(row["model"] + "-" + level for level in offered)
+    keys = {(host, name) for name in names}
+    require(not identities.intersection(keys), "ambiguous effective model identity")
+    identities.update(keys)
+    key = (host, model_class, row["model"]) if owner else (host, model_class)
+    hosts[key] = row
+
+
+def load_model_bindings(setup, base, *, local=None):
     """Read once per planned resolution; the hash describes the exact validated bytes, not a reserialization."""
     path, raw = read_pinned_bindings(setup, base)
     try:
@@ -1224,66 +1390,16 @@ def load_model_bindings(setup, base):
         missing_kinds = sorted(set(TEAM_KINDS) - roles.keys())
         require(not missing_kinds, "missing role kinds: " + ", ".join(missing_kinds))
         for row in data["hosts"]:
-            required = {"host", "class", "model", "levels", "admission"}
-            require(isinstance(row, dict), "host must be an object")
-            require(set(row) <= required | {"effort_encoding", "served_aliases", "host_status"},
-                    "unexpected host keys")
-            require(required <= set(row), "missing host keys")
-            host, model_class, levels = row["host"], row["class"], row["levels"]
-            require(isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", host) is not None,
-                    "invalid host identifier")
-            status = row.get("host_status", "selectable")
-            require(isinstance(status, str) and status in ("selectable", "planned"), "unknown host status")
-            require(host not in statuses or statuses[host] == status, "inconsistent host status")
-            statuses[host] = status
-            if status != "planned" and host not in hierarchy_hosts.TEAM_HOSTS:
-                raise ValueError("unknown host " + safe_value(host))
-            encoding = row.get("effort_encoding", "flag")
-            require(isinstance(encoding, str) and encoding in ("flag", "model_suffix"), "unknown effort encoding")
-            require(isinstance(model_class, str) and model_class in MODEL_CLASSES,
-                    "unknown model class " + safe_value(model_class))
-            require((host, model_class) not in hosts, "duplicate host/class row")
-            binding_identifier(row["model"], "model")
-            aliases = row.get("served_aliases", [])
-            require(isinstance(aliases, list) and len(aliases) <= 256, "invalid served aliases")
-            require(all(isinstance(alias, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", alias) is not None
-                        for alias in aliases), "invalid served aliases")
-            require(len(set(aliases)) == len(aliases) and row["model"] not in aliases, "invalid served aliases")
-            if (host, row["model"]) in host_models:
-                raise ValueError("duplicate host/model row: %s/%s" % (host, row["model"]))
-            host_models.add((host, row["model"]))
-            require(isinstance(levels, dict) and bool(levels) and set(levels) <= set(EFFORT_INTENTS),
-                    "levels must map a nonempty subset of " + ", ".join(EFFORT_INTENTS))
-            for level in levels.values():
-                require(level is None or isinstance(level, str) and level in NATIVE_LEVELS,
-                        "unknown native level " + safe_value(level))
-            offered = [level for level in levels.values() if level is not None]
-            require(len(set(offered)) == len(offered), "levels must map to distinct native levels")
-            if encoding == "model_suffix":
-                require(all(len(row["model"]) + 1 + len(level) <= 128 for level in offered),
-                        "effective model exceeds identifier limit")
-            admission = row["admission"]
-            require(isinstance(admission, dict) and set(admission) == set(levels),
-                    "admission must map exactly supported intents")
-            for state in admission.values():
-                require(isinstance(state, str) and state in ADMISSION_STATES,
-                        "unknown admission value " + safe_value(state))
-            names = {row["model"], *aliases}
-            if encoding == "model_suffix":
-                names.update(row["model"] + "-" + level for level in offered)
-            keys = {(host, name) for name in names}
-            require(not identities.intersection(keys), "ambiguous effective model identity")
-            identities.update(keys)
-            # Planned rows describe capabilities; executable band endpoints are checked below.
-            hosts[host, model_class] = row
+            register_model_row(row, hosts, host_models, statuses, identities, owner=False)
         for host, model_class, intent, kind, admission in binding_band_edges(roles, hosts, statuses):
             if admission != "admitted":
                 raise binding_admission_error(host, model_class, intent, kind)
-        return roles, hosts, hashlib.sha256(raw).hexdigest(), path
     except BindingAdmissionError:
         raise
     except JSON_FAILURES as exc:
         raise bindings_error(str(exc), path) from exc
+    load_team_models(base, local, hosts, host_models, statuses, identities)
+    return roles, hosts, hashlib.sha256(raw).hexdigest(), path
 
 
 def require_selectable_host(bindings, host):
@@ -1294,12 +1410,30 @@ def require_selectable_host(bindings, host):
     return bindings
 
 
-def checked_model_bindings(setup, base, host, *, stand_in=False):
+def checked_model_bindings(setup, base, host, *, stand_in=False, local=None):
     """Verify stand-in pins; every executable plan also loads host qualification."""
     if stand_in:
         read_pinned_bindings(setup, base)
         return None
-    return require_selectable_host(load_model_bindings(setup, base), host)
+    return require_selectable_host(load_model_bindings(setup, base, local=local), host)
+
+
+def missing_effort(kind, band, binding, owner):
+    intent, label = band["default"], "band default"
+    if owner is not None:
+        binding = owner
+        floor, ceiling = band["floor"], band["ceiling"]
+        options = EFFORT_INTENTS[EFFORT_INTENTS.index(floor):EFFORT_INTENTS.index(ceiling) + 1]
+        admitted = [key for key in options if binding["levels"].get(key) is not None
+                    and binding["admission"][key] == "admitted"]
+        if not admitted:
+            return ValueError("%s model %s has no admitted level inside band %s..%s; "
+                              "probe the level or repair team-models.json" %
+                              (kind, team_model_text(binding["model"]), floor, ceiling))
+        if intent not in admitted:
+            intent, label = admitted[0], "in band"
+    return ValueError("%s has no effort; set %s (intent %s, %s) in request effort or team.json reasoning" %
+                      (kind, binding["levels"][intent], intent, label))
 
 
 def planned_model_settings(bindings, host, kind, options, record, fixed=None):
@@ -1330,8 +1464,8 @@ def planned_model_settings(bindings, host, kind, options, record, fixed=None):
     band, effort = row["band"] if row is not None else None, options.get("effort")
     if effort is None:
         if band is not None:
-            raise ValueError("%s has no effort; set %s (intent %s, band default) in request effort or team.json reasoning" %
-                             (kind, binding["levels"][band["default"]], band["default"]))
+            owner = hosts.get((host, model_class, model)) if isinstance(model, str) else None
+            raise missing_effort(kind, band, binding, owner)
         raise ValueError("%s has no effort; provide request effort or team.json reasoning; "
                          "host defaults are not allowed for an unbanded role" % kind)
     bound = [item for item in hosts.values() if item["model"] == model or
@@ -1343,19 +1477,22 @@ def planned_model_settings(bindings, host, kind, options, record, fixed=None):
     if model_binding is None:
         source = record["model_from"] if record is not None else "request"
         if bound:
+            other = bound[0]
+            shown = (diagnostic_name(model) if hosts.get((other["host"], other["class"])) is other
+                     else team_model_text(model))
             raise ValueError("%s model %s needs host %s, not %s" %
-                             (source, diagnostic_name(model), bound[0]["host"], host))
+                             (source, shown, other["host"], host))
         raise ValueError("%s model %s is not bound for host %s; choose a model bound in model-bindings.json" %
                          (source, diagnostic_name(model), host))
+    owner_selected = hosts.get((host, model_binding["class"])) is not model_binding
+    show_model = team_model_text if owner_selected else diagnostic_name
     if model_binding["class"] == "frontier" and (kind in UNBANDED_MODEL_ROLES or model_class == "frontier"):
         raise ValueError("%s model %s has class frontier; frontier models are only for isolated turns, not long-lived seats" %
-                         (kind, diagnostic_name(model)))
-    if binding is not None:
-        if model_binding is not binding:
-            raise ValueError("%s model %s has class %s, requires class %s; choose model %s" %
-                             (kind, diagnostic_name(model), model_binding["class"], binding["class"], binding["model"]))
-    else:
-        binding = model_binding
+                         (kind, show_model(model)))
+    if binding is not None and model_binding["class"] != binding["class"]:
+        raise ValueError("%s model %s has class %s, requires class %s; choose model %s" %
+                         (kind, show_model(model), model_binding["class"], binding["class"], binding["model"]))
+    binding = model_binding
     reverse = {level: intent for intent, level in binding["levels"].items() if level is not None}
     if not isinstance(effort, str) or effort not in reverse:
         raise ValueError("%s effort %s has no supported intent; supported intents: %s; choose a supported effort" %
@@ -1372,7 +1509,8 @@ def planned_model_settings(bindings, host, kind, options, record, fixed=None):
     admission = binding["admission"][intent]
     if admission != "admitted":
         selectable_band = band if fixed is None else None
-        refusal = binding_admission_error(host, binding["class"], intent, kind, selectable_band)
+        filename = TEAM_MODELS_FILE if owner_selected else "model-bindings.json"
+        refusal = binding_admission_error(host, binding["class"], intent, kind, selectable_band, filename=filename)
         if band is None and fixed is None:
             refusal = BindingAdmissionError(str(refusal) + " or choose an admitted supported level")
         raise refusal
@@ -1384,6 +1522,8 @@ def planned_model_settings(bindings, host, kind, options, record, fixed=None):
     record.update(model=model, effort=effort, model_class=binding["class"], intent=intent,
                   band=dict(band) if band is not None else None,
                   bindings_sha256=sha256, admission=admission)
+    if owner_selected:
+        record["model_row_sha256"] = digest(binding)
     if record["reasoning"] == "ultra":
         record["deprecated"] = "ultra"
     if fixed is not None:
@@ -1394,14 +1534,12 @@ def planned_model_settings(bindings, host, kind, options, record, fixed=None):
 def canonical_team_file(base, mailbox_root):
     """Use the mailbox-root input of governing_plan, whose other lookup is this same mailbox parent."""
     canonical = Path(mailbox_root).parent
-    path = canonical / "team.json"
-    raw = team_file_bytes(path) if path.exists() or path.is_symlink() else None
-    if base.resolve() != canonical.resolve():
-        local = base / "team.json"
-        local_raw = team_file_bytes(local) if local.exists() or local.is_symlink() else None
-        require(local_raw is None or local_raw == raw,
-                "copied base team.json differs from canonical team.json; use the governing mailbox's team.json")
-    return path, raw
+
+    def optional(path):
+        return team_file_bytes(path) if path.exists() or path.is_symlink() else None
+
+    local = base if base.resolve() != canonical.resolve() else None
+    return canonical_settings_file(canonical, local, "team.json", optional)
 
 
 def team_config_values(team):
@@ -1476,7 +1614,7 @@ def team_settings(base, host, request, kind=None, plan=PLAN_UNSET, mailbox_root=
             mailbox_root = read_json(base / "provision.json")["mailbox_root"]
         governing, home = governing_setup(mailbox_root, plan)
     if plan is not None and kind == "root":
-        checked_model_bindings(governing, home, host)
+        checked_model_bindings(governing, home, host, local=base)
         # ROOT is owner-chosen, recorded rather than resolved from the team's settings. Keep complete explicit
         # requests' existing return shape; otherwise name the host defaults for dimensions the owner left out.
         if full_request:
@@ -1509,7 +1647,7 @@ def team_settings(base, host, request, kind=None, plan=PLAN_UNSET, mailbox_root=
     # No bindings read or parse without a plan; planned team files have already been strictly validated.
     bindings = None
     if plan is not None and kind not in MODEL_POLICY_EXEMPT_ROLES:
-        bindings = checked_model_bindings(governing, home, host)
+        bindings = checked_model_bindings(governing, home, host, local=base)
     if (plan is not None and raw is None and kind in TEAM_KINDS and
             "model" not in request and "effort" not in request):
         # MR-1b waives band enforcement for banded defaults, never canonical source/policy verification.
@@ -1827,6 +1965,7 @@ def generation_model_profile(request, team, configuration):
             "effort_from": team.get("effort_from", "request" if effort is not None else "host-default"),
             "reasoning_from": team.get("reasoning_from", "request" if effort is not None else "host-default"),
             "bindings_sha256": team.get("bindings_sha256"), "signals": [],
+            **({"model_row_sha256": team["model_row_sha256"]} if "model_row_sha256" in team else {}),
             "ultracode": bool(request.get("ultracode", False)), "launch_config": configuration}
 
 
@@ -1878,7 +2017,7 @@ def add_role(request, *, required_plan=None, team_config=PLAN_UNSET):
     scope, stand_in = check_host_plan(plan, request, mailbox, endpoint, cwd) if plan is not None else (None, False)
     if plan is not None and (stand_in or endpoint_parts(endpoint)[1] == "root"):
         governing, home = governing_setup(setup["mailbox_root"], plan)
-        checked_model_bindings(governing, home, host, stand_in=stand_in)
+        checked_model_bindings(governing, home, host, stand_in=stand_in, local=base)
     team = None
     fixed = None
     if host in (CLAUDE, CODEX) and endpoint_parts(endpoint)[1] != "root" and not stand_in:
