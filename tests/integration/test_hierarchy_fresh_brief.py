@@ -6142,11 +6142,10 @@ def test_stored_readiness_quarantines_producer_proof_error(pilot, tmp_path, impo
     symlink_or_skip(destination, linked, target_is_directory=True)
     before = files(root), ledger.files(), files(root.parent / "delivery")
     diagnostic = str(PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(declaration)))
-    keep = imported or plan == "positive"
 
     def read():
         return compose(root, "a/orchestrator", lifecycle=str(ledger.path), as_of=AS_OF,
-                       expect=0 if keep else 2, imported=imported)
+                       expect=0, imported=imported)
 
     denied.chmod(0)
     try:
@@ -6159,10 +6158,6 @@ def test_stored_readiness_quarantines_producer_proof_error(pilot, tmp_path, impo
     finally:
         denied.chmod(0o700)
     assert (files(root), ledger.files(), files(root.parent / "delivery")) == before
-    if not keep:
-        assert answer == {"error": prefix + diagnostic}
-        assert not (root.parent / "briefs").exists()
-        return
     rows = sections(answer["brief"])
     assert [row["request_id"] for row in rows["Approved scope"] if row["kind"] == "request_scope"] == ["healthy"]
     assert any(row.get("message_id") == "healthy-note" for row in rows["Unread work"])
@@ -6174,6 +6169,195 @@ def test_stored_readiness_quarantines_producer_proof_error(pilot, tmp_path, impo
     else:
         held = [row for row in rows["Open obligations"] if row["kind"] == "lifecycle_hold"]
         assert [(row["request_id"], row["detail"]) for row in held] == [("linked-scope", diagnostic)]
+
+
+@secure_publication
+def test_proof_error_holds_only_its_request_and_reply_closure(pilot, tmp_path):
+    """Nonfatal stored proof errors quarantine one request and its whole reply closure.
+
+    Ancestor mode 000 is a proof error in every plan state. A proved leaf symlink
+    stays a global refusal until the row's own plan matches. Fatal plan parsing
+    stays global. Repeat and concurrent reads must match the first result.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("bounded descriptor-relative link proof unavailable")
+    if os.geteuid() == 0:
+        pytest.skip("mode-000 witness requires an unprivileged runner")
+    root, packet = pilot
+    plans = ("absent", "peer-only", "unplanned", "planned")
+    entries = ((False, "script"), (True, "imported"))
+    # Script + absent + ancestor + readiness chain is the known-red pair: foreign
+    # proof errors exit 2, and a planned chain then crashes history reduction.
+    order = [(imported, entry, plan, shape, record, chain)
+             for shape in ("ancestor", "leaf")
+             for plan in plans
+             for record in ("readiness", "scope")
+             for chain in (("direct", "chain") if record == "readiness" else ("direct",))
+             for imported, entry in entries]
+
+    def compose_case(mailbox, ledger, imported, expect):
+        return compose(mailbox, "a/orchestrator", lifecycle=str(ledger.path), as_of=AS_OF,
+                       expect=expect, imported=imported)
+
+    for imported, entry, plan, shape, record, chain in order:
+        label = "-".join((entry, plan, shape, record, chain))
+        case = tmp_path / label
+        case.mkdir()
+        mailbox = case / "mailbox"
+        shutil.copytree(root, mailbox)
+        brief = case / "brief.md"
+        shutil.copy2(packet["path"], brief)
+        local_packet = {"path": str(brief), "sha256": packet["sha256"]}
+        ledger = Ledger(case)
+        ledger.publish(request("healthy", team="a"))
+        if plan != "absent":
+            write_plan(SimpleNamespace(base=case), hierarchy="a", stand_ins={})
+        linked = case / "linked"
+        denied = None
+        if shape == "ancestor":
+            denied = case / "public" / "denied"
+            destination = denied / "intermediate"
+            (destination / "checkout").mkdir(parents=True)
+            if record == "scope":
+                (linked / "checkout").mkdir(parents=True)
+                declaration = linked / "checkout" / "note.py"
+                declaration.touch()
+            else:
+                declaration = linked / "checkout"
+        else:
+            linked.mkdir()
+            destination = case / "destination"
+            if record == "scope":
+                declaration = linked / "scope.py"
+                declaration.touch()
+            else:
+                declaration = linked
+        team = "b" if plan == "peer-only" else "engine" if plan == "unplanned" and record == "scope" else "a"
+        cross = plan == "unplanned" and record == "readiness"
+        # Publish while the stored path is still a real tree or absent. The
+        # symlink and mode 000 are installed only after every mailbox write.
+        if record == "scope":
+            ledger.publish(request("linked-scope", team=team, paths=[str(declaration)]))
+            stored = None
+        else:
+            if cross:
+                sender, recipient, folder = "b/orchestrator", "a/orchestrator", "across/orchestrator"
+                # An across note is information, not a lane dispatch. Acceptance still replies to it.
+                invoke(mailbox, "publish", message(recipient, sender, identifier="dispatch-1"))
+            else:
+                sender = team + ("/lane/f6" if team == "b" else "/lane/f2")
+                recipient, folder = team + "/orchestrator", team + "/orchestrator"
+                invoke(mailbox, "publish", message(recipient, sender, identifier="dispatch-1",
+                                                   kind="dispatch", brief=local_packet))
+            stored = stored_readiness(mailbox, folder, sender, recipient, declaration, parent="dispatch-1")
+            if chain == "chain":
+                # B reverses A, and C reverses B: acceptance, information reply, completed ack.
+                invoke(mailbox, "publish", message(recipient, sender, identifier="acceptance-reply",
+                                                   in_reply_to="linked-acceptance"))
+                invoke(mailbox, "publish", message(sender, recipient, identifier="acceptance-followup",
+                                                   kind="ack", in_reply_to="acceptance-reply",
+                                                   acknowledgment="completed"))
+        invoke(mailbox, "publish", message("a/front-door", "a/orchestrator", identifier="healthy-note"))
+        if shape == "ancestor" and record == "scope":
+            declaration.unlink()
+            declaration.parent.rmdir()
+            linked.rmdir()
+        elif shape == "leaf":
+            linked.rename(destination)
+        symlink_or_skip(destination, linked, target_is_directory=True)
+        quarantine = shape == "ancestor" or plan == "planned"
+        diagnostic = str(PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(declaration)))
+        prefix = "" if stored is None else "malformed mailbox message: " + str(stored) + ": "
+        link_error = "symlink paths are not supported: " + str(linked)
+        before = files(mailbox), ledger.files(), files(case / "delivery")
+        if denied is not None:
+            denied.chmod(0)
+        try:
+            answer = compose_case(mailbox, ledger, imported, 0 if quarantine else 2)
+            assert compose_case(mailbox, ledger, imported, 0 if quarantine else 2) == answer, label
+            if quarantine and shape == "ancestor" and record == "readiness" and chain == "chain":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    reads = [pool.submit(compose_case, mailbox, ledger, imported, 0) for _ in range(2)]
+                    assert [future.result(timeout=30) for future in reads] == [answer, answer], label
+        finally:
+            if denied is not None:
+                denied.chmod(0o700)
+        assert (files(mailbox), ledger.files(), files(case / "delivery")) == before, label
+        if not quarantine:
+            assert answer == {"error": prefix + link_error}, label
+            assert not (case / "briefs").exists(), label
+            continue
+        rows = sections(answer["brief"])
+        body = Path(answer["brief"]["path"]).read_text(encoding="utf-8")
+        assert "healthy" in [row["request_id"] for row in rows["Approved scope"]
+                             if row["kind"] == "request_scope"], label
+        assert "healthy-note" in [row.get("message_id") for row in rows["Unread work"]], label
+        if record == "scope":
+            held = [(row["request_id"], row["detail"]) for row in rows["Open obligations"]
+                    if row["kind"] == "lifecycle_hold"]
+            detail = portable_fresh.PUBLIC_LINK_HOLD if shape == "leaf" else diagnostic
+            assert ("linked-scope", detail) in held, (label, held)
+            assert "linked-scope" not in [row["request_id"] for row in rows["Approved scope"]
+                                           if row["kind"] == "request_scope"], label
+        else:
+            holds = [(row["message_id"], row["detail"]) for row in rows["Unread work"]
+                     if row["kind"] == "message_hold"]
+            visible = plan != "peer-only"
+            if shape == "leaf":
+                expected = [("linked-acceptance", portable_fresh.PUBLIC_LINK_HOLD)] if visible else []
+            else:
+                expected = [("linked-acceptance", prefix + diagnostic)] if visible else []
+            assert holds == expected, (label, holds)
+            if chain == "chain":
+                assert "acceptance-reply" not in body and "acceptance-followup" not in body, label
+        assert "linked-scope" not in [row["request_id"] for row in rows["Approved scope"]
+                                      if row["kind"] == "request_scope"] or record != "scope"
+    # Fatal policy parsing still refuses the whole compose, ahead of any row hold.
+    for imported, entry in entries:
+        case = tmp_path / ("fatal-" + entry)
+        case.mkdir()
+        mailbox = case / "mailbox"
+        shutil.copytree(root, mailbox)
+        ledger = Ledger(case)
+        ledger.publish(request("healthy", team="a"))
+        linked, target = case / "linked", case / "destination"
+        linked.mkdir()
+        (linked / "scope.py").touch()
+        ledger.publish(request("linked-scope", team="a", paths=[str(linked / "scope.py")]))
+        linked.rename(target)
+        symlink_or_skip(target, linked, target_is_directory=True)
+        (case / "host-plan.json").write_text("{}", encoding="utf-8")
+        refused = compose_case(mailbox, ledger, imported, 2)
+        assert refused == {"error": "host plan is missing config_sha256, hierarchy, root, schema, stand_ins, team"}, entry
+        assert not (case / "briefs").exists(), entry
+
+
+@secure_publication
+def test_proof_error_closure_unsupported_descriptor_probe_stays_global(pilot, tmp_path, monkeypatch):
+    """A disabled descriptor probe keeps the proved public-link refusal global."""
+    if not portable_fresh._descriptor_capabilities() or portable_fresh._symlink_reader() is None:
+        pytest.skip("the portable reference reader still needs the native proof fixture")
+    root, _packet = pilot
+    ledger = Ledger(tmp_path)
+    linked, target = tmp_path / "linked", tmp_path / "destination"
+    linked.mkdir()
+    (linked / "scope.py").touch()
+    ledger.publish(request("healthy", team="a"))
+    ledger.publish(request("linked-scope", team="a", paths=[str(linked / "scope.py")]))
+    linked.rename(target)
+    symlink_or_skip(target, linked, target_is_directory=True)
+    write_plan(SimpleNamespace(base=root.parent), hierarchy="a", stand_ins={})
+    monkeypatch.setattr(portable_fresh, "_reference_descriptors", lambda: False)
+    before = files(root), ledger.files(), files(root.parent / "delivery")
+    args = SimpleNamespace(root=str(root), initiative="a", endpoint="a/orchestrator", lifecycle=str(ledger.path),
+                           delivery_dir=None, as_of=AS_OF, target_generation=1)
+    with pytest.raises(alias_router.SymlinkPathError) as failure:
+        portable_fresh.prepare(args)
+    assert str(failure.value) == "symlink paths are not supported: " + str(linked)
+    assert not (root.parent / "briefs").exists()
+    assert (files(root), ledger.files(), files(root.parent / "delivery")) == before
 
 
 @secure_publication
