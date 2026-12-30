@@ -14,6 +14,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import errno
+import getpass
 import json
 from itertools import product
 import multiprocessing
@@ -24,6 +25,7 @@ import re
 import shutil
 import socket
 import stat
+from string import ascii_lowercase
 import subprocess
 import sys
 from threading import Event
@@ -35,7 +37,7 @@ import pytest
 
 from aegis_core import events, gitsafe, lane_gate, match, storage, storage_confined, team, team_paths, team_queue, team_status
 from aegis_core import team_lease_custody, team_lease_lock, team_writer_binding
-from aegis_core.team_label_ingress import is_opaque_label
+from aegis_core.team_label_ingress import admitted_default_label, is_opaque_label
 from tests import helpers_teamrace
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -136,9 +138,14 @@ def test_the_returned_oid_names_the_blob_in_the_repository_hash_format(repo: Pat
 def test_defaults_are_the_implementer_role_an_hour_no_branch_and_user_at_host(repo: Path, monkeypatch):
     monkeypatch.setenv("LOGNAME", "tester")
     change = team.claim(repo, "docs", ["docs/**"], now=NOW)
-    assert team.default_owner() == f"tester@{socket.gethostname()}"
+    owner = team.default_owner()
+    legacy = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", f"tester@{socket.gethostname() or 'localhost'}")
+    legacy = legacy[:team.LABEL_MAX]
+    if not is_opaque_label(legacy):
+        assert owner == legacy
+    assert is_opaque_label(owner) is False
     assert (change.lease.owner, change.lease.role, change.lease.ttl_s, change.lease.branch) == (
-        f"tester@{socket.gethostname()}", "implementer", 3600, None)
+        owner, "implementer", 3600, None)
     assert team.DEFAULT_TTL_S == 3600 and team.MAX_TTL_S == 86400
 
 
@@ -1923,7 +1930,310 @@ def test_anyone_may_release_and_the_event_names_the_caller(repo: Path):
 def test_release_defaults_the_caller_to_user_at_host(repo: Path, monkeypatch):
     monkeypatch.setenv("LOGNAME", "releaser")
     old = team.claim(repo, "docs", ["docs/**"], owner="agent@box", now=NOW)
-    assert team.release(repo, "docs", old.oid).caller == f"releaser@{socket.gethostname()}"
+    caller = team.release(repo, "docs", old.oid).caller
+    legacy = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", f"releaser@{socket.gethostname() or 'localhost'}")
+    legacy = legacy[:team.LABEL_MAX]
+    if not is_opaque_label(legacy):
+        assert caller == legacy
+    assert caller == team.default_owner()
+    assert is_opaque_label(caller) is False
+
+
+_LABEL_CEILING = 4096
+_LABEL_RUN = 20
+_HEX_RUN = re.compile(r"[0-9A-Fa-f._-]+")
+_FLAT_RUN = re.compile(r"[A-Za-z0-9+]+")
+_HEX_JOINER = str.maketrans("", "", "._-")
+_GITHUB_HOST = "sat12-dp149-41d379c2-470d-4ce7-a86d-556816ce91eb-F288D6DA00C6.local"
+_UUID_HOST = "41d379c2-470d-4ce7-a86d-556816ce91eb"
+
+
+def _label_cases():
+    """Goldens for the pure default. Each id stays short: Windows puts it in the environment."""
+    rows = (
+        ("admitted-name", "dev", "workstation", 200, "dev@workstation"),
+        ("github-macos", "runner", _GITHUB_HOST, 200, "runner@sat12-dp"),
+        ("bare-uuid", "runner", _UUID_HOST, 200, "runner@localhost"),
+        ("hex-32", "runner", "0123456789abcdef" * 2, 200, "runner@localhost"),
+        ("flat-host", "dev", "abcdefghijklmnopqrstuvwx", 200, "dev@localhost"),
+        ("overlapping-runs", "dev", "zz1234567890abcdef1234-beef.corp", 200, "dev@localhost"),
+        ("part-over-ceiling-hex", "dev", "0" * 5000, 200, "dev@localhost"),
+        ("part-over-ceiling-uniform", "dev", "n" * 5000, 200, "dev@" + "n" * 196),
+        ("user-over-ceiling", "0" * 5000, "ok", 200, "unknown@ok"),
+        ("limit-above-ceiling-hex", "dev", "0" * 5000, 5000, "dev@localhost"),
+        ("limit-above-ceiling-uniform", "dev", "n" * 5000, 5000, "dev@" + "n" * 4092),
+        ("refused-user", "abcdefghijklmnopqrstuvwx", "web01.corp", 200, "unknown@web01.corp"),
+        ("at-in-user", "alice@bob", "web01", 200, "alice@bob@web01"),
+        ("at-in-refused-user", "abcdefghijklmnopqrstuvwx@alice", "web01.corp", 200, "@alice@web01.corp"),
+        ("empty-user", "", "web01", 200, "@web01"),
+        ("empty-host", "dev", "", 200, "dev@"),
+        ("empty-both", "", "", 200, "@"),
+        ("empty-user-refused-host", "", _UUID_HOST, 200, "unknown@localhost"),
+        ("empty-host-refused-user", "abcdefghijklmnopqrstuvwx", "", 200, "unknown@localhost"),
+        ("user-200-admitted", "n" * 200, _UUID_HOST, 200, "n" * 200),
+        ("user-200-refused", "0" * 200, "web01.corp", 200, "unknown@web01.corp"),
+        ("user-150-refused-host", "n" * 150, _UUID_HOST, 200, "n" * 150 + "@localhost"),
+        ("macbook", "alice", "Alices-MacBook-Pro.local", 200, "alice@Alices-MacBook-Pro.local"),
+        ("joiners-only", "---", "___", 200, "---@___"),
+        ("joiners-around-run", "---" + "1" * 20 + "---", "ok", 200, "unknown@ok"),
+        ("hex-19", "dev", "0123456789abcdef012", 200, "dev@0123456789abcdef012"),
+        ("hex-20", "dev", "0123456789abcdef0123", 200, "dev@localhost"),
+        ("flat-19", "dev", "abcdefghij123456789", 200, "dev@abcdefghij123456789"),
+        ("flat-20", "dev", "abcdefghijklmnopqrst", 200, "dev@localhost"),
+        ("uniform-20", "dev", "z" * 20, 200, "dev@" + "z" * 20),
+        ("flat-20-plus", "dev", "x" * 19 + "+", 200, "dev@localhost"),
+        ("hex-letter-20", "dev", "a" * 20, 200, "dev@localhost"),
+        ("dns-first-label", "dev", "deadbeef00.cafe1234abcd5678.local", 200, "dev@deadbeef00"),
+        ("dash-joins-hex", "dev", "1234567890-ghijklmnopqrstuvwxyz-1234567890", 200, "dev@localhost"),
+        ("user-not-text", None, "workstation", 200, "unknown@workstation"),
+        ("host-not-text", "dev", 5, 200, "dev@localhost"),
+    )
+    return [pytest.param(user, host, limit, expected, id=name) for name, user, host, limit, expected in rows]
+
+
+def _label_bound(limit):
+    if type(limit) is int and 1 <= limit <= _LABEL_CEILING:
+        return limit
+    return _LABEL_CEILING
+
+
+def _cut_join(user, host, bound):
+    """The pre-change label: join, then cut. Neither side is allocated past the bound."""
+    user = user[:bound]
+    room = bound - len(user) - 1
+    if room < 0:
+        return user
+    if room == 0:
+        return user + "@"
+    return user + "@" + host[:room]
+
+
+def _refused_marks(text):
+    """Both run shapes on one string. The patterns are the label check's, copied for the assertion."""
+    marks = bytearray(len(text))
+    for match in _HEX_RUN.finditer(text):
+        start, end = match.start(), match.end()
+        if end - start >= _LABEL_RUN and len(match.group().translate(_HEX_JOINER)) >= _LABEL_RUN:
+            marks[start:end] = b"\x01" * (end - start)
+    for match in _FLAT_RUN.finditer(text):
+        start, end = match.start(), match.end()
+        if end - start < _LABEL_RUN:
+            continue
+        atom = match.group().lower()
+        if atom[0] not in ascii_lowercase or atom.count(atom[0]) != len(atom):
+            marks[start:end] = b"\x01" * (end - start)
+    return marks
+
+
+def _unmarked(text):
+    marks = _refused_marks(text)
+    return "".join(char for char, marked in zip(text, marks) if not marked)
+
+
+def _judged_part(text, *, host):
+    """Runs are judged after the length cut and, for a refused host, after its first DNS label."""
+    if host and is_opaque_label(text):
+        return text.split(".", 1)[0]
+    return text
+
+
+def _keeps_no_refused_character(part, judged, fallback):
+    """A dash may replace a run. A character that belonged to a run may not remain."""
+    assert part != ""
+    if part == fallback:
+        return
+    cursor = 0
+    unmarked = _unmarked(judged)
+    for char in part:
+        if char in "._-":
+            continue
+        found = unmarked.find(char, cursor)
+        assert found >= 0, (part, unmarked)
+        cursor = found + 1
+
+
+def _split_shortened(result, user_text, host_text):
+    """Recover the two sides. A user that contains @ is not split on that sign."""
+    host_judged = _judged_part(host_text, host=True)
+    if user_text and not is_opaque_label(user_text) and result.startswith(user_text + "@"):
+        return user_text, result[len(user_text) + 1:]
+    if host_text and not is_opaque_label(host_judged) and result.endswith("@" + host_text):
+        return result[:-(len(host_text) + 1)], host_text
+    if result.startswith("unknown@"):
+        return "unknown", result[len("unknown@"):]
+    if result.endswith("@localhost"):
+        return result[:-len("@localhost")], "localhost"
+    if result == "localhost":
+        return "", "localhost"
+    if result == "unknown":
+        return "unknown", ""
+    raise AssertionError(result)
+
+
+@pytest.mark.parametrize("user,host,limit,expected", _label_cases())
+def test_admitted_default_label_keeps_an_admitted_name_and_drops_refused_runs(user, host, limit, expected):
+    """P1 unchanged admitted join; P2 the check admits the result; P3 no refused character remains;
+    P4 the sides are judged apart; P5 the same parts repeat; P6 an emptied side is the fallback."""
+    bound = _label_bound(limit)
+    user_text = user if isinstance(user, str) else "unknown"
+    host_text = host if isinstance(host, str) else "localhost"
+    user_text, host_text = user_text[:bound], host_text[:bound]
+    joined = _cut_join(user_text, host_text, bound)
+    result = admitted_default_label(user, host, limit)
+    assert result == expected
+    assert admitted_default_label(user, host, limit) == result
+    assert is_opaque_label(result) is False
+    assert len(result) <= bound
+    if not isinstance(user, str):
+        assert "None" not in result
+    if not isinstance(host, str):
+        assert repr(host) not in result
+    if not is_opaque_label(joined):
+        assert result == joined
+        if "@" in user_text:
+            assert user_text in result
+        return
+    user_judged = _judged_part(user_text, host=False)
+    host_judged = _judged_part(host_text, host=True)
+    user_part, host_part = _split_shortened(result, user_text, host_text)
+    _keeps_no_refused_character(user_part, user_judged, "unknown")
+    _keeps_no_refused_character(host_part, host_judged, "localhost")
+    if user_judged == "" or (is_opaque_label(user_judged) and _unmarked(user_judged).strip("._-") == ""):
+        assert user_part == "unknown"
+    if host_judged == "" or (is_opaque_label(host_judged) and _unmarked(host_judged).strip("._-") == ""):
+        assert host_part == "localhost"
+    # An admitted host is kept whole. A refused user does not spend it, and @ inside the user stays.
+    if host_text and not is_opaque_label(host_text):
+        assert host_part == host_text
+    if "@" in user_text and "@" in user_part:
+        assert user_part[user_part.index("@"):] in user_text
+
+
+def test_admitted_default_label_is_the_same_from_every_caller():
+    """No digest and nothing random: concurrent callers on one machine share one label."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(
+            lambda _: admitted_default_label("runner", _GITHUB_HOST, team.LABEL_MAX), range(8)))
+    assert results == ["runner@sat12-dp"] * 8
+    assert len(set(results)) == 1
+
+
+def _fake_names(monkeypatch, user, host):
+    monkeypatch.setattr(getpass, "getuser", lambda: user)
+    monkeypatch.setattr(socket, "gethostname", lambda: host)
+
+
+@pytest.mark.parametrize("user,host,label", [
+    pytest.param("runner", _GITHUB_HOST, "runner@sat12-dp", id="refused-host"),
+    pytest.param("dev", "workstation", "dev@workstation", id="admitted-name"),
+])
+def test_claim_renew_release_gc_and_cli_use_one_admitted_default(repo, monkeypatch, lease_cli, user, host, label):
+    _fake_names(monkeypatch, user, host)
+    assert team.default_owner() == label
+    assert is_opaque_label(label) is False
+    change = team.claim(repo, "docs", ["docs/**"], now=NOW)
+    assert change.lease.owner == label
+    renewed = team.renew(repo, "docs", change.oid, now=NOW + 1)
+    assert renewed.lease.owner == label
+    short = team.claim(repo, "api", ["api/**"], ttl_s=1, now=NOW)
+    assert short.lease.owner == label
+    collected = team.gc(repo, now=NOW + 10)
+    assert [item.caller for item in collected.collected] == [label]
+    assert [item.lane for item in collected.collected] == ["api"]
+    assert team.release(repo, "docs", renewed.oid).caller == label
+    code, payload, err = lease_cli("claim", "web", "--paths", "web/**")
+    assert (code, err) == (0, "")
+    assert payload["status"] == "claimed"
+    assert payload["lease"]["owner"] == label
+    assert is_opaque_label(payload["lease"]["owner"]) is False
+
+
+@pytest.mark.parametrize("user,host,label", [
+    pytest.param("runner", _GITHUB_HOST, "runner@sat12-dp", id="refused-host"),
+    pytest.param("dev", "workstation", "dev@workstation", id="admitted-name"),
+])
+def test_queue_add_and_unclaim_use_the_same_default_label(repo, tmp_path, monkeypatch, user, host, label):
+    if not team_queue.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    _fake_names(monkeypatch, user, host)
+    root = _queue_workspace(repo, tmp_path)
+    lease = team.claim(root, "docs", ["docs/**"], now=NOW)
+    assert lease.lease.owner == label
+    added = team_queue.add(root, _queue_item(), now=NOW)
+    assert added["refused"] is False, added
+    added_callers = [row["detail"]["caller"] for row in _events(root, "lease_claimed")
+                     if row["result"] == "queue_add"]
+    assert added_callers == [label]
+    claimed = team_queue.claim(root, "ONE", expect=added["item"]["revision"], lane="docs",
+                               capabilities=["core"], now=NOW + 1)
+    assert claimed["refused"] is False, claimed
+    result = team_queue.unclaim(root, "ONE", expect=claimed["item"]["revision"], lane="docs",
+                                writer_stopped=True, now=NOW + 2)
+    assert result["refused"] is False, result
+    unclaim_callers = [row["detail"]["caller"] for row in _events(root, "lease_claimed")
+                       if row["result"] == "queue_unclaim"]
+    assert unclaim_callers == [label]
+    assert "41d379c2" not in label
+
+
+@pytest.mark.parametrize("owner", [
+    pytest.param("0" * 20, id="uniform-hex"),
+    pytest.param("runner@" + _GITHUB_HOST, id="supplied-machine-name"),
+])
+def test_a_supplied_opaque_owner_is_still_refused_and_a_retry_can_claim(repo, lease_cli, owner):
+    before = _refs(repo)
+    event_file = events.events_path(repo)
+    before_events = event_file.read_bytes() if event_file.exists() else None
+    with pytest.raises(team.TeamUsageError, match=r"\Aopaque_label\Z") as caught:
+        team.claim(repo, "docs", ["docs/**"], owner=owner, now=NOW)
+    assert caught.value.code == "opaque_label"
+    code, payload, err = lease_cli("claim", "docs", "--paths", "docs/**", "--owner", owner)
+    assert code == 2
+    assert payload["status"] == "error" and payload["error"] == "opaque_label"
+    rendered = json.dumps(payload) + err
+    assert owner not in rendered
+    assert _refs(repo) == before
+    assert (event_file.read_bytes() if event_file.exists() else None) == before_events
+    retried = team.claim(repo, "docs", ["docs/**"], owner="dev@workstation", now=NOW)
+    assert retried.lease.owner == "dev@workstation"
+
+
+def test_default_owner_falls_back_when_a_name_cannot_be_read(monkeypatch):
+    def fail_user():
+        raise OSError("login-name-unavailable")
+
+    def fail_host():
+        raise OSError("host-name-unavailable")
+
+    monkeypatch.setattr(getpass, "getuser", fail_user)
+    monkeypatch.setattr(socket, "gethostname", lambda: "workstation")
+    assert team.default_owner() == "unknown@workstation"
+    monkeypatch.setattr(getpass, "getuser", lambda: "dev")
+    monkeypatch.setattr(socket, "gethostname", fail_host)
+    label = team.default_owner()
+    assert label == "dev@localhost"
+    assert "host-name-unavailable" not in label and "login-name-unavailable" not in label
+
+    def fail_key():
+        raise KeyError("missing-login")
+
+    monkeypatch.setattr(getpass, "getuser", fail_key)
+    monkeypatch.setattr(socket, "gethostname", lambda: "workstation")
+    assert team.default_owner() == "unknown@workstation"
+    assert "missing-login" not in team.default_owner()
+
+
+def test_default_owner_strips_controls_before_judging_the_parts(monkeypatch):
+    monkeypatch.setattr(getpass, "getuser", lambda: "de\nv")
+    monkeypatch.setattr(socket, "gethostname", lambda: "work\x00station")
+    label = team.default_owner()
+    assert label == "dev@workstation"
+    assert "\n" not in label and "\x00" not in label
+    monkeypatch.setattr(getpass, "getuser", lambda: "dev")
+    monkeypatch.setattr(socket, "gethostname", lambda: "0" * 20 + "\n" + "1" * 20)
+    label = team.default_owner()
+    assert label == "dev@localhost"
+    assert "\n" not in label and "0" * 20 not in label
 
 
 def test_release_with_a_stale_expectation_keeps_the_lease(repo: Path):
