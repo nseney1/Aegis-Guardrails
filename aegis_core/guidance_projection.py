@@ -92,6 +92,10 @@ class GuidanceResult(dict, ABC):
         """Revisions for ambient telemetry even when attribution cannot retain the scope."""
         return ()
 
+    def ruleset_revision(self) -> Optional[str]:
+        """Served rule-set revision for the activity row. Never a key of the JSON mapping."""
+        return None
+
     def staged_mandatory_count(self) -> int:
         """Mandatory entries in this selection, separate from replay inputs."""
         return _compatibility_mandatory_count(self.get("relevant_rules", []))
