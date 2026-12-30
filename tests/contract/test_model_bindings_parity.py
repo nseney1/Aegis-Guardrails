@@ -639,3 +639,196 @@ def test_mr4_2h_native_ultra_is_not_advertised_or_accepted(tmp_path, monkeypatch
         model_select.validate_bindings(data, host_kinds=provision.hierarchy_hosts.TEAM_HOSTS)
     with pytest.raises(ValueError, match="unknown native level 'ultra'; repair model-bindings.json$"):
         provision.load_model_bindings({}, tmp_path)
+
+
+def project_model(host="codex-cli", model="project-code", **changes):
+    return {"host": host, "class": "coding", "model": model, "levels": {"deep": "medium"},
+            "admission": {"deep": "admitted"}, **changes}
+
+
+def project_models(*rows):
+    return json.dumps({"schema": "aegis.team-models/v1", "hosts": rows}).encode()
+
+
+def project_file_errors():
+    row = project_model()
+    shipped = next(r["model"] for r in fixture_case("valid")["hosts"]
+                   if (r["host"], r["class"]) == ("codex-cli", "coding"))
+    yield b"{", "invalid JSON"
+    yield b'{"hosts":[],"hosts":[]}', "duplicate JSON key 'hosts'"
+    key = json.dumps("ｇｈｐ＿" + "A" * 88)
+    yield ('{%s:0,%s:1}' % (key, key)).encode(), "duplicate JSON key '[REDACTED_TOKEN]'"
+    yield b'{"schema":"other","hosts":[]}', "unsupported schema"
+    yield b'{"schema":"aegis.team-models/v1","hosts":{}}', "hosts must be a list"
+    yield b'{"hosts":[]}', "missing top-level keys"
+    yield b'{"schema":"aegis.team-models/v1","hosts":[],"roles":[]}', "unexpected top-level keys"
+    yield b" " * 262145, "input exceeds 262144 bytes"
+    yield project_models(*([row] * 65)), "hosts must have at most 64 rows"
+    yield project_models(None), "host must be an object"
+    yield project_models({}), "missing host keys"
+    yield project_models(dict(row, extra=True)), "unexpected host keys"
+    yield project_models(dict(row, host="grok", host_status="selectable")), "unexpected host keys"
+    yield project_models(dict(row, host="bad host")), "invalid host identifier"
+    yield project_models(dict(row, host="unlisted", levels={})), "unknown host 'unlisted'"
+    for host in ("antigravity", "grok"):
+        yield (project_models(dict(row, host=host, effort_encoding="bad")),
+               "host '%s' is planned; an owner row needs a selectable host" % host)
+    yield project_models(dict(row, model=shipped)), "duplicate host/model row: codex-cli/" + shipped
+    yield project_models(row, row), "duplicate host/model row: codex-cli/project-code"
+    yield project_models(dict(row, served_aliases=[shipped])), "ambiguous effective model identity"
+    yield (project_models(dict(row, effort_encoding="model_suffix"), project_model(model="project-code-medium")),
+           "ambiguous effective model identity")
+    yield project_models(dict(row, levels={"deep": "ultra"})), "unknown native level 'ultra'"
+    yield project_models(dict(row, admission={})), "admission must map exactly supported intents"
+    yield project_models(dict(row, admission={"deep": "maybe"})), "unknown admission value 'maybe'"
+
+
+def project_selection_errors():
+    row = project_model()
+    yield dict(row, **{"class": "scout"}), "medium", (
+        "implementer model project-code has class scout, requires class coding; choose model gpt-6.1-sol")
+    yield project_model(model="ghp_" + "A" * 24, **{"class": "scout"}), "medium", (
+        "implementer model [REDACTED_TOKEN] has class scout, requires class coding; choose model gpt-6.1-sol")
+    yield dict(row, **{"class": "frontier"}), "medium", (
+        "implementer model project-code has class frontier, requires class coding; choose model gpt-6.1-sol")
+    yield row, "high", "implementer effort high has no supported intent; supported intents: deep; choose a supported effort"
+    yield dict(row, admission={"deep": "rejected"}), "medium", (
+        "binding_not_admitted: codex-cli/coding intent deep for implementer; probe the level or repair team-models.json")
+    yield dict(row, levels={"light": "medium"}, admission={"light": "admitted"}), "medium", (
+        "implementer effort medium maps to intent light outside band standard..max; choose an effort within the band")
+    hint = "implementer has no effort; set %s (intent %s, %s) in request effort or team.json reasoning"
+    yield row, None, hint % ("medium", "deep", "band default")
+    yield dict(row, **{"class": "scout"}), None, hint % ("high", "deep", "band default")
+    for deep in ({}, {"deep": None}, {"deep": "high"}):
+        levels = {"extended": "xhigh", "standard": "low", **deep}
+        states = {key: "unprobed" if key == "deep" else "admitted" for key in levels}
+        yield dict(row, levels=levels, admission=states), None, hint % ("low", "standard", "in band")
+    yield dict(row, admission={"deep": "unprobed"}), None, (
+        "implementer model project-code has no admitted level inside band standard..max; "
+        "probe the level or repair team-models.json")
+
+
+@pytest.fixture
+def project_registry(tmp_path, monkeypatch):
+    import tools.hierarchy_provision as provision
+    shipped = fixture_case("valid")
+    monkeypatch.setattr("tools.hierarchy_provision.read_pinned_bindings",
+                        lambda setup, base: (tmp_path / "bindings.json", json.dumps(shipped).encode()))
+    return provision, shipped, tmp_path / "team-models.json"
+
+
+def test_project_models_merge_and_select(tmp_path, project_registry):
+    import hashlib
+    import os
+    provision, shipped, path = project_registry
+    baseline = provision.load_model_bindings({}, tmp_path)
+    assert baseline[:2] == model_select.validate_bindings(shipped, host_kinds=provision.hierarchy_hosts.TEAM_HOSTS)
+    assert baseline[2:] == (hashlib.sha256(json.dumps(shipped).encode()).hexdigest(), tmp_path / "bindings.json")
+    if os.name != "posix" or not provision.root_retention_supported():
+        pytest.skip("project file reads require directory descriptors")
+    path.write_bytes(project_models())
+    assert provision.load_model_bindings({}, tmp_path) == baseline
+    row = project_model(effort_encoding="model_suffix", served_aliases=["reported"])
+    others = [project_model("claude-code")] + [project_model(model="extra-%d" % i) for i in range(62)]
+    path.write_bytes(project_models(row, *others).ljust(262144))
+    bindings = provision.load_model_bindings({}, tmp_path)
+    roles, hosts, digest, source = bindings
+    assert (roles, digest, source) == (baseline[0], baseline[2], baseline[3])
+    expected = {(r["host"], r["class"], r["model"]): r for r in [row, *others]}
+    assert hosts == {**baseline[1], **expected}
+    default = provision.planned_model_settings(baseline, "codex-cli", "implementer", {"effort": "high"}, None)
+    assert provision.planned_model_settings(bindings, "codex-cli", "implementer", {"effort": "high"}, None) == default
+    assert "model_row_sha256" not in default[1]
+    request = {"model": "project-code", "effort": "medium"}
+    selected = provision.planned_model_settings(bindings, "codex-cli", "implementer", request, None)
+    assert selected[0] == dict(request, model="project-code-medium")
+    assert selected[1]["model_row_sha256"] == hashlib.sha256(provision.encoded(row)).hexdigest()
+    assert selected[1]["bindings_sha256"] == digest
+    assert selected[1]["intent"] == "deep" and selected[1]["model_from"] == "request"
+    assert provision.planned_model_settings(bindings, "codex-cli", "implementer", *selected) == selected
+    assert provision.planned_model_settings(bindings, "claude-code", "implementer", request, None)[0] == request
+
+    def load(_):
+        return provision.load_model_bindings({}, tmp_path)
+
+    for raw, problem in project_file_errors():
+        path.write_bytes(raw)
+        with pytest.raises(ValueError) as caught:
+            load(None)
+        assert str(caught.value) == "invalid team models %s: %s; repair team-models.json" % (path, problem)
+    for candidate, effort, problem in project_selection_errors():
+        path.write_bytes(project_models(candidate))
+        options = {"model": candidate["model"]}
+        if effort is not None:
+            options["effort"] = effort
+        with pytest.raises(ValueError) as caught:
+            provision.planned_model_settings(load(None), "codex-cli", "implementer", options, None)
+        assert str(caught.value) == problem
+    path.write_bytes(project_models(row))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for result in pool.map(load, range(3)):
+            assert provision.planned_model_settings(result, "codex-cli", "implementer", request, None) == selected
+
+
+def test_project_models_cannot_repair_shipped_policy(tmp_path, project_registry):
+    provision, shipped, path = project_registry
+    row = next(r for r in shipped["hosts"] if (r["host"], r["class"]) == ("codex-cli", "coding"))
+    shipped["hosts"].remove(row)
+    path.write_bytes(project_models(row))
+    with pytest.raises(ValueError) as caught:
+        provision.load_model_bindings({}, tmp_path)
+    assert str(caught.value) == ("invalid model bindings %s: missing host/class rows: codex-cli/coding; "
+                                 "repair model-bindings.json" % (tmp_path / "bindings.json"))
+    shipped["hosts"].append(row)
+    row["admission"]["standard"] = "unprobed"
+    path.write_bytes(b"{")
+    with pytest.raises(provision.BindingAdmissionError) as caught:
+        provision.load_model_bindings({}, tmp_path)
+    assert str(caught.value) == ("binding_not_admitted: codex-cli/coding intent standard for orchestrator; "
+                                 "probe the level or repair model-bindings.json")
+
+
+def test_project_models_unsupported_reader(tmp_path, project_registry, monkeypatch):
+    provision, _, path = project_registry
+    monkeypatch.setattr("tools.hierarchy_provision.root_retention_supported", lambda: False)
+    provision.load_model_bindings({}, tmp_path)
+    path.write_bytes(project_models())
+    with pytest.raises(ValueError) as caught:
+        provision.load_model_bindings({}, tmp_path)
+    assert str(caught.value) == ("invalid team models %s: secure file reads are unavailable on this platform; "
+                                 "repair team-models.json" % path)
+
+
+def test_project_models_refuse_links_and_replacement(tmp_path, project_registry, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from tests.conftest import symlink_or_skip
+    provision, _, path = project_registry
+    if os.name != "posix" or not provision.root_retention_supported():
+        pytest.skip("requires directory descriptors")
+    actual = tmp_path / "actual"
+    actual.write_bytes(project_models())
+    symlink_or_skip(actual, path)
+    with pytest.raises(ValueError) as caught:
+        provision.load_model_bindings({}, tmp_path)
+    assert str(caught.value) == ("invalid team models %s: symlink paths are not supported: %s; "
+                                 "repair team-models.json" % (path, path))
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / path.name).write_bytes(project_models())
+    moved = tmp_path / "moved"
+
+    def swap(name, flags, **kwargs):
+        fd = os.open(name, flags, **kwargs)
+        if name == path.name and not moved.exists():
+            base.rename(moved)
+            base.mkdir()
+            (base / path.name).write_bytes(project_models(project_model()))
+        return fd
+
+    monkeypatch.setattr("tools.hierarchy_provision.os", SimpleNamespace(**{**vars(os), "open": swap}))
+    with pytest.raises(ValueError) as caught:
+        provision.load_model_bindings({}, base)
+    assert str(caught.value) == ("invalid team models %s: file changed during read; repair team-models.json"
+                                 % (base / path.name))
+    assert ("codex-cli", "coding", "project-code") in provision.load_model_bindings({}, base)[1]

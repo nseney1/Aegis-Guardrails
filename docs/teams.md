@@ -619,8 +619,9 @@ retain expired leases; a retry with nothing to collect returns both arrays empty
 A lease is cooperative conflict input, not a lock, not an identity and not proof
 that an agent is alive. Different lanes' claims can race between the overlap read
 and their writes. `owner` and `role` are display labels; anyone may release a lease
-with its current object ID. Compare-and-swap prevents a stale ID from overwriting
-a newer version of that same lease.
+with its current object ID. The default is `<user>@<hostname>`. A part that the
+label check would refuse is shortened or replaced. Compare-and-swap prevents a
+stale ID from overwriting a newer version of that same lease.
 
 Overlap checks are conservative. Literal prefixes before wildcards are compared
 without case; an unreadable lease conflicts with everything. A glob without `/`

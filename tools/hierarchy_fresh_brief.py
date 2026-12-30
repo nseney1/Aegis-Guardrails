@@ -243,9 +243,10 @@ def _disposition(error, *, guard, seam, path=None, inert=False, planned=None):
     producer = getattr(error, "_proof_disposition", None)
     if producer is not None and planned is not None:
         guard.current()
-        # Preserve the executable's legacy refusal when no plan covers the row.
-        if planned():
-            return producer(guard=guard, seam=seam, path=path, inert=inert, planned=planned)
+        # A foreign proof error is request-local for every supplied predicate,
+        # including one that does not cover the row. A proved public symlink
+        # has no producer and stays global unless its own plan check matches.
+        return producer(guard=guard, seam=seam, path=path, inert=inert, planned=planned)
     classified = getattr(error, "_private_alias_for", None)
     if isinstance(error, SymlinkPathError) or classified is not None:
         guard.current()
@@ -2031,6 +2032,10 @@ class _CapturedMailbox(Mailbox):
                 outcome = _disposition(exc, guard=guard, seam="readiness", path=candidate, planned=planned)
                 if outcome not in {QUARANTINE, PUBLIC_LINK_HOLD}:
                     raise
+                if outcome == QUARANTINE:
+                    from hierarchy_router import PrivatePathError
+                    if not isinstance(exc, PrivatePathError):
+                        self._stored_proof_error = True
                 private.add(candidate)
                 self._stored_message_refusals.append(PUBLIC_LINK_HOLD if outcome == PUBLIC_LINK_HOLD else str(exc))
                 return candidate
@@ -2181,17 +2186,20 @@ class _CapturedMailbox(Mailbox):
                     self._stored_message_paths = private
                     self._stored_message_refusals = refusals
                     self._stored_message = message
+                    self._stored_proof_error = False
                     try:
                         destination = self.validate_message(message, stored=True)
                     finally:
+                        proof_error = self._stored_proof_error
                         self._stored_message_paths = None
                         self._stored_message_refusals = None
                         self._stored_message = None
+                        self._stored_proof_error = False
                     require(destination == folder, "message is in the wrong routing folder")
                     require(message["message_id"] not in records, "duplicate message_id in history")
                     records[message["message_id"]] = {"path": str(path), "message": message}
                     if refusals:
-                        if PUBLIC_LINK_HOLD in refusals:
+                        if proof_error or PUBLIC_LINK_HOLD in refusals:
                             public_links.add(message["message_id"])
                         message_refusals[message["message_id"]] = [
                             error if error == PUBLIC_LINK_HOLD else "malformed mailbox message: " + str(path) + ": " + error
