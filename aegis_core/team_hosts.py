@@ -24,7 +24,7 @@ from aegis_core.team_host_adapter import (
     HostAdapter as HostAdapter, HostAdapterError as HostAdapterError, copy_environment,
 )
 from aegis_core.team_profile import NEXT_ACTION_TEMPLATES as NEXT_ACTION_TEMPLATES
-from aegis_core.team_profile_schema import MAX_ROUTE_TIERS, MAX_ROUTE_TIMESTAMP
+from aegis_core.team_profile_schema import MAX_ROUTE_TIERS, MAX_ROUTE_TIMESTAMP, UNPROVEN_WRITERS, writer_boundary_allowed
 
 
 __all__ = [
@@ -35,6 +35,8 @@ __all__ = [
     "HostAdapterError",
     "NEXT_ACTION_TEMPLATES",
     "UnconfiguredUsageAdapter",
+    "WRITER_UNPROVEN",
+    "writer_refusal",
     "normalize_usage",
     "route_advice",
     "queued_route",
@@ -47,6 +49,18 @@ __all__ = [
 
 
 EXIT_CODES = {"go": 0, "hold": 3, "fallback": 4, "skip": 5, "refused": 1, "usage": 2}
+WRITER_UNPROVEN = "writer host has no proven OS write limit; name its kind in " + UNPROVEN_WRITERS
+_WRITER_ACTION = ("Choose another writer or name the host kind in " + UNPROVEN_WRITERS +
+                  ". Obtain approval for the profile change before merge.")
+
+
+def writer_refusal(profile, host):
+    """Return the boundary refusal for a declared host in a validated profile."""
+    kind = profile["model_settings"]["hosts"][host]["kind"]
+    listed = profile["policy"]["write_boundary"]["unproven_writers"]
+    if writer_boundary_allowed(team_profile.PRESET_DATA["hosts"][kind], kind, listed):
+        return None
+    return WRITER_UNPROVEN
 
 
 def scrub_child_environment(environment):
@@ -242,8 +256,8 @@ _ROUTE_REASONS = {
 }
 
 
-def _advice(decision, *, attempt=None, disposition=None, role=None, held=(), **selected):
-    return {"decision": decision, "reason": _ROUTE_REASONS[decision], "attempt": attempt,
+def _advice(decision, *, attempt=None, disposition=None, role=None, held=(), reason=None, **selected):
+    return {"decision": decision, "reason": reason or _ROUTE_REASONS[decision], "attempt": attempt,
             "disposition": disposition, "role": role, "held_tiers": list(held),
             **{"binding": None, "usage": None, "provenance": {}, **selected}}
 
@@ -258,6 +272,7 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
     instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=now)
     observed_at = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
     held, eligible, held_usage = [], False, None
+    unproven = False
     measurements_ok = (type(capacity) is dict and len(capacity) <= MAX_ROUTE_TIERS
                        and all(team_route_policy.identifier(name) and name in registry["tiers"] for name in capacity))
     for name in ordered:
@@ -268,8 +283,14 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
         if family in excluded_families:
             continue
         eligible = True
+        if role == "writer" and writer_refusal(resolved["profile"], host):
+            held.append(name)
+            unproven = True
+            if name == ordered[0]:
+                overridden = False
+            continue
         if not measurements_ok:
-            break
+            continue
         usage, blocked = _tier_usage(settings["capacity"].get(host, {}), tier, capacity.get(name),
                                      observed_at, threshold)
         if blocked:
@@ -277,9 +298,12 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
             if held_usage is None:
                 held_usage = usage
         elif usage is not None:
-            return "route", held, team_route_policy.binding(registry, name, kind, family), usage, overridden
+            return "route", held, team_route_policy.binding(registry, name, kind, family), usage, overridden, None
     decision = "hold" if held else ("unavailable" if eligible else "refused")
-    return decision, held, None, held_usage, False
+    reason = None
+    if unproven:
+        reason = (_ROUTE_REASONS["hold"] + " " if held_usage is not None else "") + WRITER_UNPROVEN
+    return decision, held, None, held_usage, False, reason
 
 
 def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, blind=False):
@@ -316,14 +340,14 @@ def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blin
     if (kind not in registry["chains"] or (blind and not job["voting"])
             or (independent and writer_family not in excluded_families)):
         return _advice("refused", role=kind, **context)
-    decision, held, chosen, usage, overridden = _tier_decision(
+    decision, held, chosen, usage, overridden, reason = _tier_decision(
         resolved, team_route_policy.indexed_registry(registry), job, capacity, now, excluded_families)
     if chosen is None and not include_held_usage:
         usage = None
     evidence = (team_route_policy.provenance(resolved, kind, role if role != kind else None,
                                             chosen, overridden)
                 if chosen is not None else {})
-    return _advice(decision, role=kind, held=held, binding=chosen, usage=usage, provenance=evidence, **context)
+    return _advice(decision, role=kind, held=held, reason=reason, binding=chosen, usage=usage, provenance=evidence, **context)
 
 
 _RESERVATIONS = {"reserved": "hold", "published": "hold", "acknowledged": "hold",
@@ -583,8 +607,11 @@ class HostCapacity:
                                "resets_at": value["resets_at"]}}
         return None
 
-    def _override_decision(self, host, plan, override, window):
+    def _override_decision(self, host, plan, override, window, passed):
         target = override["host"]
+        if plan["kind"] == "writer" and writer_refusal(self.profile, target):
+            passed[target] = WRITER_UNPROVEN
+            return None, None
         headroom = self._headroom(target, plan, window=window)
         if headroom is None:
             # Without tier evidence, retain any hold established by the ordinary host rule.
@@ -594,6 +621,8 @@ class HostCapacity:
         else:
             blocked = any(reading["remaining_pct"] == 0 for reading in headroom["windows"].values())
         if blocked:
+            passed[target] = ("credits exhausted" if headroom and "credits_left" in headroom
+                              else "usage reaches capacity threshold")
             return None, None
         reason = "active timed route override"
         if headroom is None:
@@ -609,9 +638,10 @@ class HostCapacity:
         plan = team_profile.plan(self.profile, kind, start_host=host)
         window, override = self._overrides.get(plan["kind"], (None, None))
         choice, headroom = None, None
+        passed = {}
         if override and not plan["pinned"] and override["host"] in plan["admitted"]:
-            choice, headroom = self._override_decision(host, plan, override, window)
-        decision, reason, next_action, selected = choice or self._decide(host, plan)
+            choice, headroom = self._override_decision(host, plan, override, window, passed)
+        decision, reason, next_action, selected = choice or self._decide(host, plan, passed)
         row, _ = self._observation(host)
         result = {"host": host, "kind": plan["kind"], "decision": decision, "reason": reason,
                   "next_action": next_action, "selected_host": selected,
@@ -625,12 +655,21 @@ class HostCapacity:
             result["next_action"] = "".join(part if type(part) is str else part["identifier"] for part in next_action)
         if plan["kind"] == "writer":
             binding = self.settings["hosts"][selected]
-            boundary = team_profile.PRESET_DATA["hosts"][binding["kind"]]["boundary"]
+            facts = team_profile.PRESET_DATA["hosts"][binding["kind"]]
+            boundary = facts["boundary"]
+            enforced = facts.get("os_enforced")
+            allowed_by = None if enforced is True or writer_refusal(self.profile, selected) else UNPROVEN_WRITERS
             result.update(write_scope=["write scope: " + boundary],
-                          write_boundary={"host": selected, "kind": binding["kind"], "boundary": boundary})
+                          write_boundary={"host": selected, "kind": binding["kind"], "boundary": boundary,
+                                          "os_enforced": enforced if type(enforced) is bool else None,
+                                          "allowed_by": allowed_by})
+            if WRITER_UNPROVEN in passed.values():
+                result["passed_over"] = [
+                    {"host": name, "host_kind": self.settings["hosts"][name]["kind"], "reason": cause}
+                    for name, cause in passed.items() if decision == "hold" or name != selected]
         return result
 
-    def _decide(self, host, plan):
+    def _decide(self, host, plan, passed):
         held_reason, held_action = "", ""
         for entry in plan["entries"]:
             if "terminal" in entry:
@@ -638,8 +677,11 @@ class HostCapacity:
                     return "skip", held_reason + "; declared non-voting skip", "Record this job as skipped; continue the remaining required jobs.", host
                 break
             target = entry["host"]
-            observation = self._observation(target)
-            held, reason, next_action = self._rule(observation, plan["kind"], plan["voting"])
+            if plan["kind"] == "writer" and writer_refusal(self.profile, target):
+                held, reason, next_action = True, WRITER_UNPROVEN, _WRITER_ACTION
+            else:
+                observation = self._observation(target)
+                held, reason, next_action = self._rule(observation, plan["kind"], plan["voting"])
             if not held:
                 if target == host:
                     row, _ = observation
@@ -649,6 +691,7 @@ class HostCapacity:
                     return "go", reason, next_action, host
                 action = _check_action(target, plan["kind"])
                 return "fallback:" + target, held_reason + "; fallback " + reason, action, target
+            passed[target] = reason
             if not held_reason:
                 held_reason, held_action = reason, next_action
             if plan["pinned"]:
