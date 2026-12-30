@@ -18,7 +18,7 @@ __all__ = ["GitRefusal", "OID_PATTERN", "STAT_CLEAN", "baseline_requests", "bina
            "clean_eol", "conversion_settings", "decode_worktree", "eol_rule", "filter_drivers", "index_clean", "index_matches",
            "index_records", "is_attribute_path", "preserved_paths", "snapshot_attributes", "snapshot_entries", "snapshot_rules",
            "attribute_version", "attribute_entries", "attribute_fallbacks", "deleted_attribute_rules",
-           "scan_conflict_paths", "failure_cause", "failure_observation", "merge_tree_oid", "parse_commit_header"]
+           "scan_conflict_paths", "failure_cause", "merge_tree_oid", "parse_commit_header"]
 
 OID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 # Captured row state: payload reading was skipped under the index stat proof.
@@ -498,31 +498,9 @@ def blob_pack(blobs, oid_length, *, max_bytes):
     return bytes(pack)
 
 
-_CAUSE_DEPTH = 8
-
-
-def failure_observation(source, ambient=None, *, stop_at=()):
-    """Return the nearest observed errno or exit status within this operation."""
-    current = source
-    for _ in range(_CAUSE_DEPTH):
-        if current is None or current is ambient:
-            break
-        os_errno = getattr(current, "errno", None)
-        if type(os_errno) is int:
-            return os_errno, None
-        for name in ("exit_status", "returncode"):
-            status = getattr(current, name, None)
-            if type(status) is int:
-                return None, status
-        if not isinstance(current, BaseException) or isinstance(current, stop_at):
-            break
-        linked = current.__cause__
-        current = current.__context__ if linked is None else linked
-    return None, None
-
-
 def failure_cause(exc, ambient=None):
     """Find the nearest numeric observation in this operation's exception chain."""
+    from aegis_core.gitsafe_policy import failure_observation
     os_errno, status = failure_observation(exc, ambient, stop_at=GitRefusal)
     if os_errno is not None:
         return {"errno": os_errno}

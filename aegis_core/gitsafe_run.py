@@ -813,19 +813,16 @@ def update_once(cwd, ref, new, old, command, *, runner, observer, error, conflic
     acknowledgment. Preflight refusals retain their code; a definite rejection
     with the old value intact is explicitly retriable by the caller.
     """
-    # Keep snapshot helpers off the ordinary Git import path.
-    from aegis_core.team_git_snapshot import failure_observation
-
     ambient = exc_info()[1]
     try:
         result = runner(["update-ref", "--no-deref", "-z", "--stdin"], cwd, stdin=command)
     except error as exc:
         if exc.code not in ("git_timeout", "git_failed", "ERR_AEGIS", "git_cleanup_failed", "git_output_limit"): raise
         definite = exc.code == "git_failed" and getattr(exc, "effect_process_started", getattr(exc, "process_started", None)) is False
-        failure = _RefUpdateFailure(definite, failure_observation(exc, ambient))
+        failure = _RefUpdateFailure(definite, gitsafe_policy.failure_observation(exc, ambient))
     else:
         if result is not None and result.returncode == 0: return "updated"
-        failure = _RefUpdateFailure(True, failure_observation(result))
+        failure = _RefUpdateFailure(True, gitsafe_policy.failure_observation(result))
         del result
     current = observer(cwd, ref)
     if current == new: return "already"
