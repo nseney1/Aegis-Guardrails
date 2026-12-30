@@ -39,6 +39,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 # Module (or package prefix) -> layer. The longest matching prefix wins. The package's
 # own __init__ (version only) is L0; it is not a prefix, so a new module has no layer.
 CORE_LAYERS: Dict[str, int] = {
+    "aegis_core.team_install_files": 0,
     "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
@@ -130,6 +131,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team": 1,
     "aegis_core.team_host_adapter": 0,
     "aegis_core.team_host_agy": 1,
+    "aegis_core.team_install_receipts": 2,
     "aegis_core.team_isolation": 0,
     "aegis_core.team_isolation_capability": 0,
     "aegis_core.team_isolation_mounts": 0,
@@ -145,6 +147,8 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_landing_runs": 2,
     "aegis_core.team_lane": 3,
     "aegis_core.team_lane_brief": 2,
+    "aegis_core.team_lane_journal": 2,
+    "aegis_core.team_lane_label": 2,
     "aegis_core.team_lease_branch_read": 0,
     "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
