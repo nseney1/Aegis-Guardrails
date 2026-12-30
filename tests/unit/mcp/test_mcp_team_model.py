@@ -553,3 +553,93 @@ def test_record_abbreviation_uses_the_same_parser_and_publication(workspace, cap
     code, actual = cli(capsys, arguments(record=True), record_option="--rec")
     assert code == 0
     assert list(core.read_decisions(workspace / "decisions.jsonl")) == [actual["record"]]
+
+
+def configure_families(workspace, shares):
+    names = ["first", "second", "third", "fourth"][:len(shares)]
+    args = arguments()
+    bindings = json.loads((workspace / args["bindings"]).read_text(encoding="utf-8"))
+    row = next(r for r in bindings["hosts"] if r["class"] == "coding" and r.get("host_status") != "planned")
+    args["host_kinds"] = [name + "-host" for name in names]
+    bindings["hosts"] = [dict(row, host=h, model=f + "-model") for f, h in zip(names, args["host_kinds"])]
+    policy = json.loads((workspace / args["policy"]).read_text(encoding="utf-8"))
+    policy.update(family_order=names, target_shares=dict(zip(names, shares)), manager_family=names[-1],
+                  family_hosts={f: [h] for f, h in zip(names, args["host_kinds"])},
+                  flexible_tasks=["T7", "T9", "T10", "T11", "T12", "T14"])
+    reviews = policy["review_families"]
+    reviews["T4"]["primary"] = names[-1]
+    reviews["T6"] = dict(primary="first", correctness=names[-1], security=names[1] if len(names) > 1 else "first", whole="first")
+    for key, value in (("bindings", bindings), ("policy", policy)):
+        (workspace / args[key]).write_text(json.dumps(value), encoding="utf-8")
+    return args, policy
+
+
+def test_single_family_primary_refuses_recording_on_both_surfaces(workspace, capsys):
+    require_descriptors()
+    args, _ = configure_families(workspace, (1,))
+    request = dict(args, record=True, task_kind="T8", role_kind="reviewer", author_family="first")
+    history = workspace / args["history"]
+    refusal = {"error": "opposite_family_unavailable"}
+    assert cli(capsys, request) == (2, refusal)
+    assert call(request) == (True, refusal)
+    assert not history.exists()
+    code, result = cli(capsys, dict(request, review_stage="second"))
+    assert code == 0 and result["choice"]["family"] == "first"
+    before = history.read_bytes()
+    assert call(request) == (True, refusal)
+    assert cli(capsys, request) == (2, refusal)
+    assert history.read_bytes() == before
+
+
+def family_requests(policy, split):
+    names = policy["family_order"]
+    yield "T1", "orchestrator", {}, names[-1]
+    for task in ("T2", "T13"):
+        yield task, "implementer", {}, "first"
+    yield "T3", "integrator", {"lane_family": "first"}, "first"
+    for task in policy["flexible_tasks"]:
+        yield task, "implementer", {}, split
+    for task, stages in policy["review_families"].items():
+        for stage, family in stages.items():
+            if task == "T8":
+                family = "first" if stage == "second" else (names[1] if len(names) > 1 else None)
+            yield task, "reviewer", dict(author_family="first", review_stage=stage), family
+
+
+@pytest.mark.parametrize("shares", [
+    (1,), (0.5, 0.5), (0, 1), (0.5, 0.3, 0.2), (0.5, 0, 0.5), (0, 0, 1),
+    (0.4, 0.3, 0.2, 0.1), (0, 0.5, 0.3, 0.2), (0, 0, 1, 0),
+], ids=["one", "two", "two-zero", "three", "three-zero", "three-single", "four", "four-zero", "four-single"])
+def test_family_matrix_at_empty_partial_and_target_history(workspace, capsys, shares):
+    require_descriptors()
+    args, policy = configure_families(workspace, shares)
+    active = [name for name, share in policy["target_shares"].items() if share]
+    path = workspace / args["history"]
+    for length, expected in ((0, active[0]), (1, active[1] if len(active) > 1 else active[0]), (10, active[-1])):
+        rows = list(core.read_decisions(path))
+        assert len(rows) == length
+        for task, role, options, family in family_requests(policy, expected):
+            request = dict(args, task_kind=task, role_kind=role, **options)
+            code, result = cli(capsys, request)
+            failed, actual = call(request)
+            assert actual == result
+            if family is None:
+                assert code == 2 and failed is True and result == {"error": "opposite_family_unavailable"}
+                continue
+            assert code == 0 and failed is False, (task, options, result)
+            assert result["choice"]["family"] == family
+            assert result["record"]["choice"] == result["choice"]
+            assert result["record"]["family_order"] == policy["family_order"]
+            if length == 10:
+                assert result["record"]["counts_before"] == {
+                    name: int(10 * share) for name, share in policy["target_shares"].items()}
+        assert list(core.read_decisions(path)) == rows
+        if length == 0:
+            code, result = cli(capsys, dict(args, record=True))
+            failed, actual = call(dict(args, record=True, history="transport.jsonl"))
+            assert code == 0 and failed is False and actual == result
+            assert path.read_bytes() == (workspace / "transport.jsonl").read_bytes()
+        elif length == 1:
+            for i in range(1, 10):
+                core.select_and_append(path, workspace / args["bindings"], policy, "T9", "implementer",
+                                       host_kinds=args["host_kinds"], subject=str(i))
