@@ -22,6 +22,7 @@ from aegis_core.team_mailbox_primitives import ( MAX_BYTES, MAX_RECORDS, Mailbox
 from aegis_core.team_mailbox_store import descriptor_supported
 from aegis_core import kernel_identity as _kernel
 from aegis_core import team_workspace_events as _events
+from aegis_core import team_workspace_capacity as _capacity
 from aegis_core.team_workspace_events import (
     key as _key, path as _path, record as _record, require_ledger as _ledger, rows as _rows,
 )
@@ -108,6 +109,7 @@ class Ledger:
     def __init__(self):
         self.seq = 0
         self.limits = None
+        self.capacity_policy_sha256 = None
         self.initiatives = {}
         self.requests = {}
         self.open_holders = set()
@@ -409,7 +411,9 @@ def _stale(storage, directory):
 
 class WorkspaceStore:
     @refusals
-    def __init__(self, path):
+    def __init__(self, path, *, require_measured=False):
+        require(type(require_measured) is bool, "invalid measurement requirement")
+        self.require_measured = require_measured
         require(descriptor_supported(), reason="unsupported_platform")
         self.path = _path(path)
         self.events = self.path / "events"
@@ -498,6 +502,7 @@ class WorkspaceStore:
                     self._replay(paths, keys, directory, ledger, for_report)
                     if not for_report:
                         self._memo = (context, keys, deepcopy(ledger))
+                    self._binding = ledger.capacity_policy_sha256
                     return ledger
             except _Changed:
                 previous = None
@@ -514,6 +519,14 @@ class WorkspaceStore:
                 event, count, recover_queue_time=for_report, max_records=MAX_RECORDS)
             ledger._apply(event)
         require(ledger.limits is not None)
+
+    @refusals
+    def remaining_capacity(self):
+        """Measured projection only. Existing capacity_view stays ledger-only."""
+        ledger = self.load()
+        if ledger.capacity_policy_sha256 or self.require_measured:
+            return _capacity.remaining_capacity(self, ledger)
+        return {}
 
     @refusals
     def publish(self, name, raw):
@@ -562,6 +575,14 @@ class WorkspaceStore:
         _record(data)
         bounded_tree(data)
         require(ledger.seq < MAX_RECORDS, reason="too_large")
+        if kind == "grant":
+            if not hasattr(self, "_binding"):
+                self.load()
+            require(self._binding == ledger.capacity_policy_sha256, "workspace policy changed")
+            if self.require_measured and not self._binding:
+                require(False, "measured decision required")
+            if self._binding:
+                require(_capacity.consume(self, ledger, data), "measured decision required")
         # Publication and the returned event keep this snapshot, not the caller's containers.
         data = deepcopy(data)
         schema = SUPERSEDE_EVENT_SCHEMA if kind == "request" and "supersedes" in data else EVENT_SCHEMA
@@ -637,12 +658,19 @@ def _grant(store, kind, outside):
     answer = {"kind": kind, "granted": None, "waiting": waiting[:MAX_VIEW_ROWS]}
     if len(ledger.held(kind)) + len(others) >= ledger.limits[kind]:
         # Full means full: a higher priority request waits, because accepted work is never preempted.
+        if ledger.capacity_policy_sha256 or store.require_measured:
+            answer.update(_capacity.fixed_full(ledger, kind, others))
         return 3, {**answer, "reason": "capacity_full", "outside": others[:MAX_VIEW_ROWS],
                    "holders": [request_view(r) for r in ledger.held(kind)][:MAX_VIEW_ROWS]}
     if not eligible:
         return 3, {**answer, "reason": "all_blocked" if waiting else "queue_empty"}
     chosen = min(eligible, key=lambda r: _order(ledger, r))
-    store.append(ledger, "grant", {"request_id": chosen["request_id"]})
+    if ledger.capacity_policy_sha256 or store.require_measured:
+        refusal = _capacity.reserve(store, ledger, chosen, others)
+        if refusal:
+            return 3, {**answer, "reason": "capacity_full", "measurement": refusal}
+    else:
+        store.append(ledger, "grant", {"request_id": chosen["request_id"]})
     chosen = ledger.requests[chosen["request_id"]]
     return 0, {**answer, "granted": {**request_view(chosen), "granted_at": chosen["granted_at"]}, "capacity": capacity_view(ledger)}
 

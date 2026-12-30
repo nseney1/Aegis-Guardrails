@@ -10,7 +10,7 @@ from pathlib import Path
 import json
 import re
 
-from aegis_core import team_gate, team_profile
+from aegis_core import team_gate, team_profile, team_workspace_capacity
 from aegis_core.team_jobs_recipes import MAX_TIMEOUT_SECONDS, SLUG
 
 __all__ = ["LocalGateRunner", "RunRefusal", "descriptor_supported"]
@@ -116,6 +116,9 @@ def _checked_reply(body, attempt):
     _require(_matches(body.get("job"), _JOB, 161) and body["job"] == attempt.job
              and _matches(body.get("attempt"), _DIGEST, 64) and body["attempt"] == attempt.attempt,
              "invalid_job_reply")
+    if "measurement" in body:
+        _require(body.get("reason") == "capacity_full" and body.get("state") in ("waiting", "failed")
+                 and team_workspace_capacity.decision_view(body["measurement"]) is not None, "invalid_job_reply")
     receipt = body.get("receipt")
     _require(receipt is None or _matches(receipt, _RECEIPT, 256), "invalid_job_reply")
     exit_code = body.get("exit_code")
@@ -260,11 +263,14 @@ class LocalGateRunner:
             return self._reconcile_launch(attempt, "invalid_job_reply")
         state = row.get("state")
         reason = row.get("reason")
+        extra = {}
+        if "measurement" in row:
+            extra["measurement"] = team_workspace_capacity.decision_view(row["measurement"])
         if code == 3 and state == "waiting":
             waiting = reason if type(reason) is str and len(reason) <= 64 and reason in _WAIT_REASONS else "job_waiting"
-            return _view(attempt, "waiting", "wait_for_slot", reason=waiting)
+            return _view(attempt, "waiting", "wait_for_slot", reason=waiting, **extra)
         if code == 0 and type(state) is str and state in _TERMINAL and receipt is not None:
-            return _view(attempt, state, "inspect_receipt", receipt=receipt, exit_code=exit_code)
+            return _view(attempt, state, "inspect_receipt", receipt=receipt, exit_code=exit_code, **extra)
         return self._reconcile_launch(attempt, "job_launch_unconfirmed")
 
     def _reconcile_launch(self, attempt, reason):
