@@ -1407,10 +1407,10 @@ def test_claude_pin_before_root_or_role(make, capsys, monkeypatch):
     team_module()
     import hierarchy_claude_pin
 
-    supported = hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED
-    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", False)
+    supported = hierarchy_claude_pin.claude_descriptor_supported
+    monkeypatch.setattr("hierarchy_claude_pin.claude_descriptor_supported", lambda: False)
     refusal("unsupported", "secure Claude login checks are unavailable on this platform")
-    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", supported)
+    monkeypatch.setattr("hierarchy_claude_pin.claude_descriptor_supported", supported)
 
     check_tree = hierarchy_claude_pin.ClaudeLoginPin.check_claude_tree
 
@@ -1696,12 +1696,51 @@ def test_parent_only_login_loss_cannot_replace_the_observed_pin(refresh_run):
         assert refresh_pin(run) == sha(credentials) != before
 
 
+@pytest.mark.skipif(os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
+                    reason="requires descriptor-relative opens without symlink following")
+def test_claude_login_lock_survives_first_import_with_wrapped_stat(tmp_path):
+    script = """
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+original = os.stat
+def wrapped_stat(*args, **kwargs):
+    return original(*args, **kwargs)
+
+os.stat = wrapped_stat
+from hierarchy_claude_pin import ClaudeLoginPin
+
+def refuse(message, **kwargs):
+    raise ValueError(message)
+
+pin = ClaudeLoginPin(refuse, ValueError, str)
+run = SimpleNamespace(run=Path(sys.argv[2]))
+def attempt():
+    try:
+        with pin.login_lock(run, lambda run: None):
+            print("locked")
+    except ValueError as exc:
+        print(exc)
+
+attempt()
+os.stat = original
+attempt()
+"""
+    child = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(ROOT / "tools"), str(tmp_path)],
+                           capture_output=True, text=True, timeout=30)
+    assert (child.returncode, child.stderr) == (0, "")
+    assert child.stdout.splitlines() == ["locked", "locked"]
+
+
 def test_claude_refresh_admission_refuses_without_descriptor_support(refresh_run, monkeypatch, capsys):
     run = refresh_run
     team_module()
     cli_environment(run, FAKE_CLAUDE_REFRESH="1")
     before = files(run.run), run.claude_calls()
-    monkeypatch.setattr("hierarchy_claude_pin.CLAUDE_DESCRIPTOR_SUPPORTED", False)
+    monkeypatch.setattr("hierarchy_claude_pin.claude_descriptor_supported", lambda: False)
     assert in_process(run, *REFRESH_TURN, capsys=capsys) == (
         2, {"error": "secure Claude login checks are unavailable on this platform"})
     assert (files(run.run), run.claude_calls()) == before

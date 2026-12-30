@@ -338,6 +338,8 @@ class Run:
             "schema": "aegis.hierarchy-job-recipes/v1", "python": "/REPLACE/WITH/dev-venv/bin/python",
             "path": ["/REPLACE/WITH/your/home/folder/.cargo/bin", "/usr/bin", "/bin"],
             "identity": {"name": "Aegis hierarchy root", "email": "root@example.invalid"},
+            # Other pytest processes on the host must not take this fixture's preflight slots.
+            "census_outside_policy": "ignore",
             "recipes": {
                 "targeted-tests": command(["$python", "-B", "-c", RUNNER, "$scratch/junit.xml", "$paths"], heavy=True,
                                           require_clean=True, expects_tests=True, keep=["run/junit.xml"]),
@@ -1134,6 +1136,77 @@ def test_lossy_interpreter_recovery_points_to_the_stored_pin(run, capsys, record
     assert code == 2, answer
     assert answer["error"].startswith("the interpreter changed since init: recorded ")
     assert answer["error"].endswith("set recipes.python to the interpreter recorded as init.python in team-state.json")
+
+
+@pytest.mark.parametrize("policy", ["ignore", "count", None])
+def test_init_preflight_with_outside_pytest(run, policy, capsys, monkeypatch):
+    """Counting cases list the child PID. test_the_real_census_finds_outside_heavy_processes covers discovery in /proc.
+
+    The unreadable cmdline exists only in this test process. Programs started by init still see the real /proc,
+    where an unreadable stat file can stop a job during the runner's group_members check after each step.
+    """
+    from tools import hierarchy_jobs
+
+    foreign = run.tmp / "made-up-proc" / "4194305"
+    (foreign / "cmdline").mkdir(parents=True)
+    monkeypatch.setattr("tools.hierarchy_jobs.process_entries", lambda: [foreign])
+    with pytest.raises(ValueError, match="cannot census process 4194305"):
+        hierarchy_jobs.outside_roots(set(), "heavy")
+
+    template = json.loads(run.template.read_text())
+    if policy == "ignore":
+        assert template.get("census_outside_policy") == "ignore"
+    else:
+        if policy is None:
+            template.pop("census_outside_policy", None)
+        else:
+            template["census_outside_policy"] = policy
+        run.template.write_text(json.dumps(template), encoding="utf-8")
+    run.config["limits"]["heavy_limit"] = 1
+    run.save()
+
+    script = run.tmp / "pytest.py"
+    script.write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n", encoding="utf-8")
+    argv = [sys.executable, "-B", str(script)]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as outside:
+        assert select.select([outside.stdout], [], [], 10)[0]
+        assert outside.stdout.readline() == b"ready\n"
+        assert hierarchy_jobs.census_command(argv, "heavy")
+        if policy == "ignore":
+            answer = run.team("init", expect=0)
+        else:
+            fixture = run.write("census.json", [outside.pid])
+            sys.path.insert(0, str(ROOT / "tools"))
+            import hierarchy_team
+            original = hierarchy_team.tool
+
+            def tool(owner, name, *words, payload=None):
+                if name == "jobs" and "run-open" in words:
+                    words = ("--census-fixture", str(fixture), *words)
+                return original(owner, name, *words, payload=payload)
+
+            monkeypatch.setattr("hierarchy_team.tool", tool)
+            code, answer = in_process(run, "init", capsys=capsys)
+            assert code == 3
+        assert outside.poll() is None
+
+    if policy == "ignore":
+        assert answer["init"] == "complete"
+    else:
+        assert answer["error"] == "preflight targeted-tests: the job left no result"
+    rows = json.loads((run.evidence / "preflight-run-open.json").read_text())["rows"]
+    [job] = [row for row in rows if row.get("job") == "pilotpre/pre-1-targeted-tests"]
+    if policy == "ignore":
+        assert job["state"] == "completed"
+        assert job["z_census"]["census"] == "none" and job["z_census"]["outside_policy"] == "ignore"
+    else:
+        assert job["state"] == "waiting" and job["reason"] == "capacity_full"
+        if policy is None:
+            assert job["capacity"] == {"limit": 1, "held": 0, "external_roots": [outside.pid], "census": "fixture"}
+        else:
+            assert job["z_census"] == {
+                "outside_policy": "count", "census": "fixture", "limit": 1, "held": 0,
+                "external_roots_count": 1, "outside_count": 1, "outside_truncated": 0}
 
 
 def test_init_runs_every_setup_step_and_indexes_each_output(run):
