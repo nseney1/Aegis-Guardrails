@@ -164,6 +164,9 @@ def version_exceptions():
         | contract_nodes(codec, "test_r11_argon_untaken_protocol_spellings_stay_private", (
             rf"match 0:\n    case 1 as NAME: pass\n-minimum1-{name}" for name in protocol_names
         ))
+        | contract_nodes("confined_parent_fd", "test_private_descriptor_uses_flags_disallowed_forms", (
+            "match-guard-and-body",
+        ))
     )
     return {(3, 9): match_syntax | type_syntax, (3, 10): type_syntax, (3, 11): type_syntax}
 

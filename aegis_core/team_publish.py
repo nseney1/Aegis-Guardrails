@@ -245,12 +245,19 @@ def _push_status(result, item):
     if flag == b"!":
         if result.returncode == 0:
             raise PublishError("push_output_invalid")
-        return "ref_moved" if detail.endswith((b"(stale info)", b"(already exists)")) else "push_refused"
+        return "push_refused"
     if flag == b"=":
-        return "ref_moved"  # Git may skip the lease when the ref is already up to date.
-    expected_flag = b"*" if item.expected_old is None else b" "
-    if flag != expected_flag or result.returncode != 0:
+        return "ref_moved"  # Another writer already put our commit on the branch.
+    if result.returncode != 0:
         raise PublishError("push_output_invalid")
+    if flag == b"*":
+        return None if item.expected_old is None else "ref_moved"
+    # Git abbreviates both commits and may append a note after the range.
+    update = re.match(rb"([0-9a-f]{1,64})\.\.([0-9a-f]{1,64})(?:\s|\Z)", detail)
+    if not update or not item.commit.startswith(update[2].decode("ascii")):
+        raise PublishError("push_output_invalid")
+    if item.expected_old is None or not item.expected_old.startswith(update[1].decode("ascii")):
+        return "ref_moved"
     return None
 
 
@@ -274,10 +281,14 @@ class Publisher:
 
     PR head refs must be refs/heads/aegis/publish/<qualified commit>. Provision
     them through a separate create-only push permit with expected_old=None and
-    policy_base pinned by the trusted qualification reader. The publisher never
-    updates that namespace, so competing permitted requests cannot move a PR's
-    source during creation. The owner/sole publisher credential boundary is
-    required; arbitrary external owner ref mutation is outside this guarantee.
+    policy_base pinned by the trusted qualification reader. The publisher asks
+    only for creation in this namespace. A plain push can advance an ancestor
+    that appeared after the last read (including a newly created PR source)
+    to the named commit, or recreate a deleted branch. Neither loses a commit.
+    A recorded receipt showing a different start means ref_moved. If the reply
+    or result is lost, reconciliation relies on the branch alone. The owner/sole
+    publisher credential boundary is required; arbitrary external owner ref
+    mutation is outside this guarantee.
     """
 
     def __init__(self, root, journal, *, remote, qualified, gh=None, git_runner=None,
@@ -426,7 +437,7 @@ class Publisher:
                     ("gc.auto", "0"), ("maintenance.auto", "false"), ("http.followRedirects", "false"),
                     ("http.sslVerify", "true"), ("core.askPass", ""), ("protocol.https.allow", "always")]
         env = {"GIT_ALLOW_PROTOCOL": "https", "GIT_ASKPASS": os.devnull, "SSH_ASKPASS": os.devnull,
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_GRAFT_FILE": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_COUNT": str(len(settings))}
         for index, (key, value) in enumerate(settings):
             env["GIT_CONFIG_KEY_" + str(index)] = key
@@ -446,7 +457,8 @@ class Publisher:
     @gitsafe.scrubbed()
     def _ancestor(self, old, new):
         try:
-            result = self.__git_run(["merge-base", "--is-ancestor", old, new], self.__root)
+            result = self.__git_run(["merge-base", "--is-ancestor", old, new], self.__root,
+                                    _env={"GIT_GRAFT_FILE": os.devnull})
             if result.returncode not in (0, 1):
                 raise PublishError("git_unavailable")
             return result.returncode == 0
@@ -603,7 +615,7 @@ class Publisher:
                 env = self._network_env()
                 try:
                     result = self.__git_run(["push", "--porcelain", "--no-verify", "--no-signed", "--no-follow-tags",
-                                            "--recurse-submodules=no", "--force-with-lease=" + item.ref + ":" + (item.expected_old or ""),
+                                            "--recurse-submodules=no",
                                             "--", self.__remote, item.commit + ":" + item.ref], self.__root, _env=env)
                     return _push_status(result, item), False
                 except PublishError:
@@ -646,6 +658,8 @@ class Publisher:
                     try:
                         self._check(item)
                         observed = self._observe(item)
+                        if item.operation == "push" and observed not in (before, after):
+                            raise PublishError("ref_moved")
                         if observed != after or item.operation == "push" and item.commit != item.expected_old:
                             with self.__lock:
                                 self.__active[permit] = (item, "ready")
