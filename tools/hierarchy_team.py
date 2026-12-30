@@ -27,7 +27,7 @@ one JSON object on the last line of stdout, except `status --text`.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -68,6 +68,7 @@ INDEX_SCHEMA = "aegis.team-evidence-index/v1"
 STATUS_SCHEMA = "aegis.team-run-status/v1"
 LEDGER_SCHEMA = "aegis.team-turn-ledger/v1"
 OK, REFUSED, FAILED = 0, 2, 3
+BUSY = "another team command is running for this run"
 PYTHON_TEXT_LIMIT = 4096
 CODEX = hierarchy_provision.CODEX
 CLAUDE = hierarchy_provision.CLAUDE
@@ -613,62 +614,75 @@ def custody(run):
 def save_state(run, state):
     write_atomic(run.state_path, as_json(state))
 
-def update_state(run, mutate):
-    """Reload/mutate/save in a short transaction; mutate must not run a child or wait for browser/model work."""
-    if not run.uses(CLAUDE):
-        state = load_state(run)
-        mutate(state)
-        save_state(run, state)
-        return state
-    # Lock order: .login.lock (when held), then .state.lock. Never acquire the login lock inside a transaction.
+@contextmanager
+def writer_lock(path, command=None, *, shared=False, admit=None):
+    from aegis_core.storage_confined import open_directory
+    with open_directory(os.open, path, retain_ancestors=True) as directory:
+        import fcntl
+        try:
+            fcntl.flock(directory.fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (fcntl.LOCK_NB if command else 0))
+            directory.check()
+            state = current_state(admit, record_command=command == "turn") if admit else None
+        except BlockingIOError:
+            refuse(BUSY, record_command=command == "turn")
+        except OSError:
+            refuse("team lock unavailable", record_command=False)
+        yield state
+        directory.check()
+
+@contextmanager
+def claude_state_lock(run):
+    # Claude credential refresh shares .state.lock. Never take the login lock inside this transaction.
     revalidate_run(run)
     path = run.run / ".state.lock"
     require(not path.is_symlink(), "state lock must not be a symlink")
     descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    windows, locked = os.name == "nt", False
     try:
         info = os.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                (not windows and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
+                info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
             refuse("state lock must be this user's regular file with one link and private permissions")
-        if windows:
-            import msvcrt
-            os.lseek(descriptor, 0, os.SEEK_SET)
-            # Windows permits locking a byte past EOF, so the empty lock file needs no unsynchronized seed write.
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        locked = True
-        state = load_state(run)
-        mutate(state)
+        import fcntl
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+def update_state(run, mutate=None, *, previous=None, **slot):
+    # Before provision, teardown already holds init's exclusive run lock.
+    early = "down" in slot and not init_complete(previous) and "provision" not in previous["init"]["steps"]
+    with claude_state_lock(run) if run.uses(CLAUDE) else nullcontext() if early else writer_lock(run.base):
+        state = current_state(run)
+        if slot and not early:
+            require_owner_plan(run, state)
+        if mutate is not None:
+            mutate(state)
+        elif "down" not in slot:
+            require_init(run, state=state)
+        state.update(slot)
         save_state(run, state)
         return state
-    finally:
-        try:
-            if locked:
-                if windows:
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
 
 def init_complete(state):
     return bool(state and state["init"].get("complete_at"))
 
-def require_owner_plan(run, state, *, recheck=False):
-    """Admit owner work against the issued plan or proven historical absence."""
-    if recheck and run.plan_sha256 is None:
-        return
-    from sys import path as import_path
-    if str(REPO) not in import_path:
-        import_path.insert(0, str(REPO))
-    log_admission.require_owner_plan(
-        run, state, v2=run.raw["schema"] == SCHEMA_V2, index_schema=INDEX_SCHEMA,
-        front_door_host=FRONT_DOOR_HOST, os=os, refuse=refuse,
-    )
+def current_state(run, *, record_command=True):
+    from aegis_core.storage_confined import ConfinedFileError, read_checked_file
+    from aegis_core.team_mailbox_primitives import strict_json as bounded_json
+    try:
+        state = bounded_json(read_checked_file(run.run, (run.state_path.name,), MAX_BYTES)[0])
+    except ConfinedFileError as error:
+        if error.reason == "changed":
+            refuse(BUSY, record_command=record_command)
+        raise
+    require(isinstance(state, dict) and isinstance(state.get("init"), dict) and
+            isinstance(state.get("down", {}), dict), "invalid team state")
+    return state
+
+def require_owner_plan(run, state):
+    log_admission.require_owner_plan(run, state, v2=run.raw["schema"] == SCHEMA_V2, index_schema=INDEX_SCHEMA,
+                                     front_door_host=FRONT_DOOR_HOST, os=os, refuse=refuse)
+    return run.plan_sha256 is not None
 
 def require_init(run, *, record_command=True, state=None):
     state = load_state(run) if state is None else state
@@ -1087,16 +1101,13 @@ def init(run, args):
         for lane in run.implementers:
             if lane.tmpdir is not None:
                 refuse("lane %s: tmpdir is only for a Codex writer, and this run's team host is claude-code" % lane.id)
-    state = load_state(run)
+    state = args.state
     if state and (state.get("down", {}).get("started_at") or state.get("down", {}).get("done")):
         refuse("teardown has started; a new run needs a new run folder")
     if init_complete(state):
         refuse("init already completed at %s; a new run needs a new run folder" % state["init"]["complete_at"])
     if args.resume:
-        if state is None:
-            refuse("nothing to continue: init has not run in %s" % run.run)
-        if "provision" in state["init"]["steps"]:
-            require_owner_plan(run, state)
+        require(state is not None, "nothing to continue: init has not run in %s" % run.run)
     elif state is not None:
         failed = state["init"].get("failed") or {"step": next_step(state), "error": "it was interrupted"}
         refuse("init stopped at %s: %s; fix the cause, then run init --continue" % (failed["step"], failed["error"]))
@@ -1110,13 +1121,21 @@ def init(run, args):
             state["init"]["python"] = run.python
         revalidate_run(run)
         run.run.mkdir(parents=True, exist_ok=True, mode=0o700)
-        save_state(run, state)
+    with writer_lock(run.run, "init"):
+        require(current_state(run) == state if args.resume else not os.path.lexists(run.state_path),
+                "init state changed; retry init")
+        if not args.resume:
+            save_state(run, state)
+        return finish_init(run, state)
+
+def finish_init(run, state):
     revalidate_run(run)
     ran = []
     for step in INIT_STEPS:
         if step in state["init"]["steps"]:
             continue
-        require_owner_plan(run, state, recheck=True)
+        if "provision" in state["init"]["steps"]:
+            require_owner_plan(run, state)
         try:
             detail = STEPS[step](run, state)
         except (Stop, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -1131,7 +1150,7 @@ def init(run, args):
         state["init"]["failed"] = None
         save_state(run, state)
         ran.append(step)
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     state["init"]["complete_at"] = timestamp()
     save_state(run, state)
     return OK, {"init": "complete", "ran": ran, "run": str(run.run), "evidence": str(run.evidence),
@@ -1150,7 +1169,7 @@ def claude_login_preconditions(run, home):
 
 def login(run, args):
     state = require_init(run)
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     if not run.uses(CLAUDE):
         return OK, login_codex(run)
     with claude_pin.login_lock(run, revalidate_run), \
@@ -1210,7 +1229,7 @@ def login_claude(run, timeout, home):
     before = claude_pin.credential_observation(run, home, missing_ok=True)
     home.check()
     state = require_init(run)
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     if CLAUDE in state.get("logins", {}):
         def invalidate(current):
             require_init(run, state=current)
@@ -1346,7 +1365,7 @@ def root(run, args):
     request = {"base": str(run.base), "endpoint": run.endpoint("root"), "host": CODEX, "session": args.session,
                "lifecycle": str(run.lifecycle), "actor": current_actor(run, "root"), "loop_state": str(run.loop_state),
                "evidence": str(run.evidence)}
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     code, answer, _ = dispatch_request(run, "provision", "root.json", request, "add-role")
     if code != 0:
         (refuse if code == REFUSED else fail)(answer.get("error", "provision add-role exited %d" % code))
@@ -1354,14 +1373,7 @@ def root(run, args):
     save(run, "root-binding.json", {**answer, "tools": tools})
     binding = {"session": args.session, "generation": answer["generation"], "connection": answer["connection"],
                "mcp_config": answer["mcp_config"], "tools": tools, "at": timestamp()}
-    if run.uses(CLAUDE):
-        def bind(current):
-            require_init(run, state=current)
-            current["root"] = binding
-        update_state(run, bind)
-    else:
-        state["root"] = binding
-        save_state(run, state)
+    update_state(run, root=binding)
     return OK, {"endpoint": answer["endpoint"], "session": args.session, "generation": answer["generation"],
                 "connection": answer["connection"], "mcp_config": answer["mcp_config"], "tools": tools}
 
@@ -1535,7 +1547,6 @@ def up(run, args):
     if team_path.is_file() and read_json(team_path) != run.team and any(mailbox.bindings(e) for e, _ in roles):
         refuse("team.json differs from this config's team, and roles already started under it keep their settings; "
                "restore it or hand those roles off")
-    require_owner_plan(run, state, recheck=True)
     wrote_settings = False
 
     def record_settings():
@@ -1545,7 +1556,7 @@ def up(run, args):
             save(run, "team.json", run.team)
             wrote_settings = True
 
-    if run.plan_sha256 is None:
+    if not require_owner_plan(run, state):
         record_settings()
     wanted = {endpoint: expected_profile(run, mailbox, endpoint) for endpoint, _ in roles}
     rows, accepted = [], {}
@@ -1557,7 +1568,7 @@ def up(run, args):
                                                                                               history[-1]["host"]))
             session, label = history[-1]["session"], "already_bound"
         else:
-            require_owner_plan(run, state, recheck=True)
+            require_owner_plan(run, state)
             code, answer, proc = dispatch_request(run, "launcher", "start-%s.json" % endpoint.replace("/", "%2F"),
                 {"endpoint": endpoint, **request}, "--base", run.base, "start", team_config=run.team)
             record_settings()
@@ -1571,17 +1582,16 @@ def up(run, args):
         if checked_role["agent_tools"]:
             accepted[endpoint] = checked_role["agent_tools"]
         rows.append({"endpoint": endpoint, "state": label, "session": session, **checked_role})
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     record_settings()
     if accepted:
         save(run, "up-agent-tools-accepted.json", {"at": timestamp(), "roles": accepted,
                                                    "note": "accepted by the owner with --accept-agent-tools"})
     save(run, "up-roles.json", rows)
     save(run, "launcher-status-start.json", checked(run, "launcher status", "launcher", "--base", run.base, "status"))
-    require_owner_plan(run, state, recheck=True)
+    require_owner_plan(run, state)
     loop = {"state": "not_started", "reason": "--no-loop"} if args.no_loop else start_loop(run)
-    state["up"] = {"at": timestamp(), "roles": [row["endpoint"] for row in rows], "loop": loop}
-    save_state(run, state)
+    update_state(run, up={"at": timestamp(), "roles": [row["endpoint"] for row in rows], "loop": loop})
     note = None
     if "router" in run.roles:
         profile = hierarchy_roles.role(run.endpoint("router"))["model_profile"]
@@ -1640,6 +1650,25 @@ def agent_items(stdout):
             items.append({"type": "mcp_tool_call", "tool": item.get("tool"), "arguments": item.get("arguments")})
     return items
 
+def owner_wake(run, mailbox, endpoint):
+    from hierarchy_wake import claim_wake
+    marker = claim_wake(mailbox, endpoint)
+    try:
+        if run.plan_sha256 is not None:
+            operations = require_init(run, state=current_state(run)).get("operations", {})
+            require(isinstance(operations, dict), "invalid operations")
+            if endpoint in operations:
+                operation = operations[endpoint]
+                key = operation.get("id") if isinstance(operation, dict) else None
+                require(isinstance(key, str) and re.fullmatch("[0-9a-f]{32}", key), "invalid unresolved operation")
+                key = interpreter_display(key)
+                refuse("%s has unresolved operation %s; inspect status, then use approve/turn --reconcile; "
+                       "never replay an unknown turn" % (interpreter_display(endpoint), key), operation={"id": key})
+        return marker
+    except (Stop, ValueError, TypeError, KeyError, OSError):
+        marker.unlink()
+        raise
+
 def approve(run, args):
     state = require_init(run)
     bound = state.get("root")
@@ -1651,7 +1680,6 @@ def approve(run, args):
     decision = "deny" if args.deny else "approve"
     lifecycle = hierarchy_lifecycle.Lifecycle(run.lifecycle)
     from hierarchy_mailbox import writer_lock
-    from hierarchy_wake import claim_wake
     mailbox = Mailbox(run.mailbox_root) if run.plan_sha256 is not None else None
     endpoint, name, marker = run.endpoint("root"), "root-turns.jsonl", None
     with writer_lock(mailbox.root) if mailbox is not None else nullcontext():
@@ -1669,12 +1697,11 @@ def approve(run, args):
                 refuse("request %s is not pending a ROOT decision (journal state: %s)" % (
                     args.id, existing["state"] if existing else "not published"))
         env = child_env(run)
-        require_owner_plan(run, state)
-        if run.plan_sha256 is not None:
+        if require_owner_plan(run, state):
             if mailbox is None:
                 refuse("a host plan appeared during approval; retry with the issued plan", record_command=False)
             log_admission.require_turn_log(run, name, os=os, refuse=refuse, display=interpreter_display)
-            marker = claim_wake(mailbox, endpoint)
+            marker = owner_wake(run, mailbox, endpoint)
     argv = ["codex"]
     for feature in hierarchy_provision.CODEX_DISABLED + hierarchy_provision.CODEX_SHELL:
         argv += ["--disable", feature]
@@ -1739,7 +1766,6 @@ def turn(run, args):
     by_argv = profile["prompt_via"] == "argv"
     argv = profile["argv"] + ([args.prompt] if by_argv else [])
     from hierarchy_mailbox import writer_lock
-    from hierarchy_wake import claim_wake
     claude_role = run.uses(CLAUDE) and history[-1]["host"] == CLAUDE
     context = (claude_pin.claude_role_invocation(run, revalidate_run, require_init, child_env, accept_claude_refresh)
                if claude_role else nullcontext((None, None)))
@@ -1751,11 +1777,13 @@ def turn(run, args):
                 refuse("binding changed before owner turn; the outgoing session was not started", record_command=False)
             require(all(profile[key] == current[key] for key in ("host", "session", "generation")),
                     "binding changed before owner turn; the outgoing session was not started")
-            require_owner_plan(run, state)
+            historical = run.plan_sha256 is None
+            if require_owner_plan(run, state) and historical:
+                refuse(BUSY)
             if run.plan_sha256 is not None and marker.exists():
                 refuse("a wake is already in progress for this endpoint; inspect the lock before retrying")
             log_admission.require_turn_log(run, name, os=os, refuse=refuse, display=interpreter_display)
-            marker = claim_wake(mailbox, endpoint)
+            marker = owner_wake(run, mailbox, endpoint)
         proc = subprocess.run(argv, cwd=profile["cwd"], env=env, capture_output=True,
                               input=None if by_argv else args.prompt.encode("utf-8"),
                               stdin=subprocess.DEVNULL if by_argv else None)
@@ -2167,64 +2195,52 @@ def down(run, args):
                                   (args.purge_claude_home, CLAUDE, "--purge-claude-home")):
         if requested and not run.uses(kind):
             refuse("%s requires a plan that uses %s" % (flag, kind))
-    if run.uses(CLAUDE) and load_state(run) is not None:
-        with claude_pin.login_lock(run, revalidate_run, busy_message="a login is in progress"):
-            return down_run(run, args)
-    return down_run(run, args)
-
-
-def down_run(run, args):
-    state = load_state(run)
+    state = args.state
     if state is None:
         return OK, {"state": "nothing to take down: init has not run in %s" % run.run}
-
-    def persist():
+    login = claude_pin.login_lock(run, revalidate_run, busy_message="a login is in progress")
+    with login if run.uses(CLAUDE) else nullcontext():
+        done = state.setdefault("down", {"done": {}})["done"]
+        state["down"].setdefault("started_at", timestamp())
+        state = update_state(run, previous=state, down=state["down"])
+        answer = {"loop": stop_loop(run, args.loop_wait), "roles": stop_roles(run)}
+        if "evidence" in done:
+            answer["evidence"] = "already_collected"
+        else:
+            answer["evidence"] = collect(run, state)
+            done["evidence"] = {"at": timestamp(), **answer["evidence"]}
+            state = update_state(run, previous=state, down=state["down"])
+        if state["init"].get("pending"):
+            fail("init has an unresolved outcome; resources were kept for inspection")
+        if "workspace" in state["init"]["steps"] and (not run.store.is_dir() or not run.recipes.is_file()):
+            fail("job cleanup inputs are unavailable; resources were kept for inspection")
+        if run.store.is_dir() and run.recipes.is_file():
+            cleaned = checked(run, "jobs clean", "jobs", "--store", run.store, "--recipes", run.recipes, "clean",
+                              "--initiative", run.id, "--finished")
+            if (not isinstance(cleaned.get("jobs"), list) or not isinstance(cleaned.get("not_finished"), list)
+                    or any(not isinstance(row, str) for row in cleaned["not_finished"])):
+                fail("jobs clean returned invalid completion evidence; resources were kept for inspection")
+            answer["jobs"] = {"cleaned": len(cleaned["jobs"]), "not_finished": cleaned["not_finished"]}
+            if cleaned.get("not_finished"):
+                fail("unfinished jobs retain this run's leases, slots and worktrees", jobs=answer["jobs"])
+        answer["leases"] = release_leases(run, state)
+        answer["slots"] = release_slots(run, state)
+        answer["worktrees"] = remove_worktrees(run, state)
+        answer["review_copies"] = remove_review_copies(run)
+        if run.evidence.is_dir():
+            answer["sha256sums"] = write_sums(run)
+        # Validate every requested home before deleting either: one host's refusal must keep both homes intact.
+        if args.purge_codex_home:
+            check_codex_purge(run)
+        if args.purge_claude_home:
+            check_claude_purge(run)
+        if run.uses(CODEX):
+            answer["codex_home"] = purge(run) if args.purge_codex_home else "kept"
         if run.uses(CLAUDE):
-            return update_state(run, lambda current: current.update(down=state["down"]))
-        save_state(run, state)
-        return state
-
-    done = state.setdefault("down", {"done": {}})["done"]
-    state["down"].setdefault("started_at", timestamp())
-    state = persist()
-    answer = {"loop": stop_loop(run, args.loop_wait), "roles": stop_roles(run)}
-    if "evidence" in done:
-        answer["evidence"] = "already_collected"
-    else:
-        answer["evidence"] = collect(run, state)
-        done["evidence"] = {"at": timestamp(), **answer["evidence"]}
-        state = persist()
-    if state["init"].get("pending"):
-        fail("init has an unresolved outcome; resources were kept for inspection")
-    if "workspace" in state["init"]["steps"] and (not run.store.is_dir() or not run.recipes.is_file()):
-        fail("job cleanup inputs are unavailable; resources were kept for inspection")
-    if run.store.is_dir() and run.recipes.is_file():
-        cleaned = checked(run, "jobs clean", "jobs", "--store", run.store, "--recipes", run.recipes, "clean",
-                          "--initiative", run.id, "--finished")
-        if (not isinstance(cleaned.get("jobs"), list) or not isinstance(cleaned.get("not_finished"), list)
-                or any(not isinstance(row, str) for row in cleaned["not_finished"])):
-            fail("jobs clean returned invalid completion evidence; resources were kept for inspection")
-        answer["jobs"] = {"cleaned": len(cleaned["jobs"]), "not_finished": cleaned["not_finished"]}
-        if cleaned.get("not_finished"):
-            fail("unfinished jobs retain this run's leases, slots and worktrees", jobs=answer["jobs"])
-    answer["leases"] = release_leases(run, state)
-    answer["slots"] = release_slots(run, state)
-    answer["worktrees"] = remove_worktrees(run, state)
-    answer["review_copies"] = remove_review_copies(run)
-    if run.evidence.is_dir():
-        answer["sha256sums"] = write_sums(run)
-    # Validate every requested home before deleting either: one host's refusal must keep both homes intact.
-    if args.purge_codex_home:
-        check_codex_purge(run)
-    if args.purge_claude_home:
-        check_claude_purge(run)
-    if run.uses(CODEX):
-        answer["codex_home"] = purge(run) if args.purge_codex_home else "kept"
-    if run.uses(CLAUDE):
-        answer["claude_home"] = purge_claude(run) if args.purge_claude_home else "kept"
-    done["last"] = timestamp()
-    state = persist()
-    return OK, answer
+            answer["claude_home"] = purge_claude(run) if args.purge_claude_home else "kept"
+        done["last"] = timestamp()
+        state = update_state(run, previous=state, down=state["down"])
+        return OK, answer
 
 
 COMMANDS = {"init": init, "login": login, "root": root, "up": up, "request": request, "approve": approve, "turn": turn,
@@ -2277,37 +2293,52 @@ def main(argv=None):
     lowered.add_argument("--loop-wait", type=int, default=LOOP_WAIT_SECONDS,
                          help="Seconds to wait for the loop to stop after SIGTERM (default %d)" % LOOP_WAIT_SECONDS)
     args = parser.parse_args(argv)
-    run = None
-    record_command = True
+    run, record_command = None, True
+    from sys import path as import_path
+    if str(REPO) not in import_path:
+        import_path.insert(0, str(REPO))
     try:
-        run = Run(args.config)
+        run, command = Run(args.config), args.command
         state = load_state(run)
-        if state is not None and run.python_defaulted:
-            initialized = state.get("init") if isinstance(state, dict) else None
-            if not isinstance(initialized, dict) or not init_complete(state):
-                if not isinstance(initialized, dict) or "python" not in initialized:
-                    refuse("the default interpreter pin is missing; " + default_python_recovery(run))
-                recorded = initialized["python"]
-                try:
-                    text(recorded, "default interpreter pin")
-                    require(os.path.basename(recorded) not in ("", ".", ".."), "invalid interpreter basename")
-                    absolute(recorded, "default interpreter pin")
-                except ValueError:
-                    refuse("the default interpreter pin is malformed; " + default_python_recovery(run))
-                current = run.python
-                if recorded != current:
-                    recorded_display, current_display = interpreter_display(recorded), interpreter_display(current)
-                    recovery = ("set recipes.python to " + recorded_display if recorded_display == recorded else
-                                "set recipes.python to the interpreter recorded as init.python in team-state.json")
-                    refuse("the interpreter changed since init: recorded %s; current %s; re-run with the recorded "
-                           "interpreter or %s" % (recorded_display, current_display, recovery))
-                run.python = recorded
-        if args.command != "status" and state and "custody" in state and state["custody"] != custody(run):
-            refuse("run custody changed since init; restore the recorded configuration")
-        if args.command not in ("init", "status", "down") and init_complete(state):
-            require_owner_plan(run, state)
-        guard(run, args.command)
-        code, result = COMMANDS[args.command](run, args)
+        slot = {"root": run.mailbox_root, "up": run.base.parent}.get(command)
+        with ExitStack() as locks:
+            historical = False
+            if (slot or command in ("turn", "approve", "down")) and (state is not None or run.state_path.is_file()):
+                if not slot and run.raw["schema"] == SCHEMA:
+                    with writer_lock(run.run, command, shared=True, admit=run) as state:
+                        historical = init_complete(state) and not require_owner_plan(run, state) and command != "down"
+                if not historical:
+                    state = locks.enter_context(writer_lock(run.run, command, shared=bool(slot), admit=run))
+            if state is not None and run.python_defaulted:
+                initialized = state.get("init") if isinstance(state, dict) else None
+                if not isinstance(initialized, dict) or not init_complete(state):
+                    if not isinstance(initialized, dict) or "python" not in initialized:
+                        refuse("the default interpreter pin is missing; " + default_python_recovery(run))
+                    recorded = initialized["python"]
+                    try:
+                        absolute(recorded, "default interpreter pin")
+                        require(os.path.basename(recorded) not in ("", ".", ".."), "invalid interpreter basename")
+                    except ValueError:
+                        refuse("the default interpreter pin is malformed; " + default_python_recovery(run))
+                    if recorded != run.python:
+                        recorded_display, current_display = interpreter_display(recorded), interpreter_display(run.python)
+                        recovery = ("set recipes.python to " + recorded_display if recorded_display == recorded else
+                                    "set recipes.python to the interpreter recorded as init.python in team-state.json")
+                        refuse("the interpreter changed since init: recorded %s; current %s; re-run with the recorded "
+                               "interpreter or %s" % (recorded_display, current_display, recovery))
+            if command != "status" and state and "custody" in state and state["custody"] != custody(run):
+                refuse("run custody changed since init; restore the recorded configuration")
+            if command not in ("init", "status") and (init_complete(state) or
+                    command == "down" and state and "provision" in state["init"]["steps"]):
+                if require_owner_plan(run, state) and historical:
+                    refuse(BUSY, record_command=command == "turn")
+            guard(run, command)
+            if command not in ("init", "status", "down"):
+                require(init_complete(state), "init has not completed; run init first")
+            if slot:
+                locks.enter_context(writer_lock(slot, command))
+            args.state = state
+            code, result = COMMANDS[command](run, args)
     except Stop as stop:
         code, result = stop.code, {"error": str(stop), **stop.detail}
         record_command = stop.record_command
