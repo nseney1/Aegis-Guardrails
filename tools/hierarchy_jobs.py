@@ -104,7 +104,7 @@ from hierarchy_mailbox import (GIT_ID, GIT_STATUS_TIMEOUT_SECONDS, MAX_BYTES, SH
 from hierarchy_router import BusyError, lock_contention, patient  # noqa: E402
 from hierarchy_wake import stop_group  # noqa: E402
 from hierarchy_workspace import (KINDS as LEDGER_KINDS, MAX_HEAVY, MAX_HEAVY_TESTS, Store, absolute, capacity_view,  # noqa: E402
-                                 check_initiative_paths,
+                                 capacity_tools, check_initiative_paths,
                                  check_paths, grant_next, initiative_view, verify_evidence)
 
 
@@ -1678,6 +1678,8 @@ class Job:
         self.census_kind = None
         self.census_policy = None
         self.census_publication = None
+        self.capacity_start = None
+        self.measurement = None
         self.census_requests = None
         self.written_result = None
         self.exact_attempt = None
@@ -3117,6 +3119,62 @@ def record_process(job, record, suffix):
     temporary.replace(job.process_path)
 
 
+class CapacityStart:
+    """Keep the census source with the grant. Each locked check needs new observations."""
+
+    def __init__(self, store, ledger, request, recipes, packet, fixture, wait):
+        self.store = store
+        self.pin = ledger.capacity_policy_sha256
+        self.identifier = request["request_id"]
+        self.kind = request["kind"]
+        self.recipe = hashlib.sha256(encoded([recipes["recipes_sha256"], packet["recipe"]])).hexdigest()
+        self.policy = recipes.get("census_outside_policy")
+        self.fixture = fixture
+        self.wait = wait
+
+    def check(self, job, ledger):
+        try:
+            outside = census(self.store.path, ledger, self.fixture, self.kind, self.policy)["external_roots"]
+        except ERRORS + (IndexError, ArithmeticError):
+            outside = None  # An unreadable census cannot prove an empty host.
+        return capacity_tools().assess_start(
+            self.store, ledger, self.identifier, self.kind, job.holder, job.initiative["id"],
+            self.recipe, self.pin, job.expected_attempt, outside=outside)
+
+
+class _ClaimStoreBusy(ValueError):
+    """The store lock wait expired before the runner could attempt a claim."""
+
+
+@contextmanager
+def measured_effect(job, *, before_claim=False):
+    """The original grant stays charged across setup and between command steps."""
+    start = getattr(job, "capacity_start", None)
+    if start is None:
+        yield
+        return
+    store = start.store
+    with ExitStack() as acquired:
+        # Retry entry only. Neither the locked observation nor the effect may be replayed.
+        try:
+            patient(lambda: acquired.enter_context(store_writer_lock(store.lock(), store.path)), start.wait)
+        except ValueError as exc:
+            if before_claim and lock_contention(exc):
+                raise _ClaimStoreBusy("store_busy") from exc
+            raise
+        job.measurement = start.check(job, store.load())
+        yield
+
+
+def take_measured_execution(job, packet_raw, digest):
+    if job.measurement is not None:  # A retained grant already failed its locked check at open.
+        return None
+    with measured_effect(job, before_claim=True):
+        if job.measurement is not None:
+            return None
+        return job.take_execution(packet_raw, digest)
+
+
 def run_step(job, number, step, sandbox, env, checkout, deadline, on_start, prefix):
     log_path = job.folder / ("step-%d.log" % number)
     out_path = job.folder / ("step-%d.out" % number)
@@ -3130,8 +3188,11 @@ def run_step(job, number, step, sandbox, env, checkout, deadline, on_start, pref
     try:
         record_process(job, launch, ".intent")
         with open(log_path, "xb") as log, open(out_path, "xb") if step.capture else open(os.devnull, "wb") as out:
-            process = subprocess.Popen(argv, cwd=checkout, env={**env, **step.env}, stdin=subprocess.DEVNULL,
-                                       stdout=out if step.capture else log, stderr=log, start_new_session=True)
+            with measured_effect(job):
+                if getattr(job, "measurement", None) is not None:
+                    raise ValueError("capacity_full")
+                process = subprocess.Popen(argv, cwd=checkout, env={**env, **step.env}, stdin=subprocess.DEVNULL,
+                                           stdout=out if step.capture else log, stderr=log, start_new_session=True)
     except BaseException as exc:
         # Even closing a parent log handle can fail after Popen succeeded. Such a failure must not be
         # mistaken for an unstarted child, and uncertainty about its stop still holds the job's resources.
@@ -3269,12 +3330,15 @@ def run_job(store, job, packet, packet_raw, recipes, wait):
         try:
             with writer_lock(Path(job.initiative["mailbox_root"])):
                 check_dependency(store, job.initiative, job.message, packet, recipes)
-                claimed = job.take_execution(packet_raw, recipes["recipes_sha256"])
+                claimed = take_measured_execution(job, packet_raw, recipes["recipes_sha256"])
         except DependencyPending as exc:
             return pending_dependency(store, job, exc, wait, recipes["recipes_sha256"],
                                       outside_policy=recipes.get("census_outside_policy"))
     else:
-        claimed = job.take_execution(packet_raw, recipes["recipes_sha256"])
+        claimed = take_measured_execution(job, packet_raw, recipes["recipes_sha256"])
+    if claimed is None and job.measurement is not None:
+        return {"job": job.id, "state": "waiting", "kind": job.census_kind,
+                "reason": "capacity_full", "measurement": job.measurement}
     if not claimed:
         return taken_execution_row(store, job, packet, wait)
     job.execution_owned = True
@@ -3363,6 +3427,8 @@ def run_job(store, job, packet, packet_raw, recipes, wait):
     except ERRORS as exc:
         execution = _ExecutionResult(reason="the job could not run: " + str(exc)[:2048], exit_code=NO_VERDICT_EXIT)
     rows, reason, exit_code, created = execution.steps, execution.reason, execution.exit_code, execution.created
+    if job.measurement is not None:
+        extra["measurement"] = job.measurement
     if execution.failed_launch is not None:
         extra["failed_launch"] = execution.failed_launch
     cleanup_error = None
@@ -3428,6 +3494,8 @@ def run_job(store, job, packet, packet_raw, recipes, wait):
             # The result stands either way, so this only tells root that space was not freed.
             cleanup_error = cleanup_error or str(exc)[:512]
     row = settle(store, job, wait)
+    if job.measurement is not None:
+        row.update(reason="capacity_full", measurement=job.measurement)
     row["removed"] = removed
     kept = [name for name in WORK_FOLDERS if (job.folder / name).exists()]
     if kept:
@@ -3489,6 +3557,8 @@ def unknown_custody_row(job, group=None, reason="execution_custody_unknown", *, 
 
 def execution_error_row(job, packet, exc):
     """Preserve observed evidence; a retained path never certifies its own publication."""
+    if isinstance(exc, _ClaimStoreBusy):
+        return {"job": job.id, "state": "waiting", "kind": job.census_kind, "reason": "store_busy"}
     if not job.execution_owned and not job.settlement_attempted:
         if job.planned and (job.metadata_uncertain or job.admission_unverified):
             return unknown_custody_row(job)
@@ -4436,11 +4506,67 @@ class GrantAdmission:
 class GrantAdmissionStore(Store):
     """Reconcile immediately after the real grant event, inside grant_next's existing store lock."""
 
-    def __init__(self, store, after_grant, remember, exact_job=None):
-        super().__init__(store.path)
-        self.original, self.after_grant, self.remember = store, after_grant, remember
+    def __init__(self, admission, kind, waiting, candidates, fixture, wait):
+        store = admission.store
+        super().__init__(store.path, require_measured=store.require_measured)
+        self.original, self.admission = store, admission
+        self.kind, self.waiting, self.candidates = kind, waiting, candidates
+        self.fixture = fixture
+        self.wait = wait
+        self.seen = {}
+        self.held = {}
         self.last = None
-        self.exact_job = exact_job
+        self.exact_job = next((job for job, _, _ in waiting.values() if job.exact_attempt is not None), None)
+
+    def reconcile(self, ledger):
+        grants, blocked = {}, {}
+        for holder, (job, packet, _) in self.candidates.items():
+            current_kind = job_kind(self.admission.recipes["recipes"][packet["recipe"]])
+            matching, stale = reconcile_job_grant(self.original, ledger, job, current_kind)
+            if matching is not None:
+                grants[holder] = matching
+            elif stale is not None:
+                blocked[holder] = stale_grant_row(job, stale, current_kind)
+        return grants, blocked
+
+    def bind_start(self, ledger, holder, request):
+        if ledger.capacity_policy_sha256 or self.require_measured:
+            job, packet, _ = self.waiting[holder]
+            job.capacity_start = CapacityStart(self.original, ledger, request, self.admission.recipes,
+                                               packet, self.fixture, self.wait)
+            job.expected_attempt = attempt_digest(job.message)
+
+    def matching(self, ledger, grants):
+        holder = next((key for key in self.waiting if key in grants), None)
+        if holder is not None:
+            self.bind_start(ledger, holder, grants[holder])
+            job = self.waiting[holder][0]
+            if job.capacity_start is not None:
+                job.measurement = job.capacity_start.check(job, ledger)
+        return holder
+
+    def snapshot(self, *, opening=False):
+        store = self.original
+        with store_writer_lock(store.lock(), store.path):
+            ledger = store.load()
+            grants, self.held = self.reconcile(ledger)
+            return ledger, self.matching(ledger, grants) if opening else grants
+
+    def outside(self, locked):
+        # A peer may have granted this job since the opening snapshot. Check it
+        # under the grant lock before interrupting selection of a sibling.
+        self.seen.clear()
+        grants, self.held = self.reconcile(locked)
+        existing = self.matching(locked, grants)
+        if existing is not None:
+            raise MatchingJobGrant(existing, locked)
+        active = {holder: entry for holder, entry in self.waiting.items() if holder not in self.held}
+        policy = self.admission.recipes.get("census_outside_policy")
+        applied = admission_outside_policy(locked, self.kind, active, policy)
+        self.seen.update(census(self.path, locked, self.fixture, self.kind, applied))
+        if applied != policy:
+            self.seen["outside_policy_applied"] = applied
+        return self.seen["external_roots"]
 
     def lock(self):
         return store_writer_lock(super().lock(), self.path)
@@ -4455,12 +4581,72 @@ class GrantAdmissionStore(Store):
             # Record durability before any reconciliation can fail. Publication is attempted after unlocking, even
             # when this callback could not withdraw a stale queue row (e.g. the event history reached its limit).
             request = ledger.request(data["request_id"])
-            self.last = self.remember(request, ledger.initiatives[request["initiative"]])
+            initiative = ledger.initiatives[request["initiative"]]
+            self.last = self.admission.remember(request, self.seen, self.candidates, initiative)
             try:
-                self.after_grant(ledger)
+                self.reconcile(ledger)
             except Exception:
                 self.last["failure"] = "post_grant_reconcile_failed"
         return event
+
+    def after_publication(self, ledger, grants, request, rows, wait):
+        """Return consumed budget for a handled grant, or None to execute its matching job."""
+        admission, record = self.admission, self.last
+        candidates, waiting, kind = self.candidates, self.waiting, self.kind
+        granted = request["holder"]
+        request_id = census_request_id(request["request_id"])
+        ownership = admission.serialization_owner(record, candidates)
+        owner = ownership["job"] or ownership["stale_job"]
+        current_kind = ownership["kind"]
+        if ledger.request(request["request_id"])["state"] == "released":
+            # Release is positive terminal evidence. Keep the audit record, but never recover it as reserved.
+            admission.handled(record, None)
+            if owner is None or current_kind != kind or granted in grants or granted not in waiting:
+                return 0
+        if owner is None or current_kind != kind or granted not in waiting:
+            row = planned_action({"state": "granted_elsewhere", "holder": granted, "request_id": request_id},
+                   ledger.initiatives[request["initiative"]],
+                   ("Root: re-admit the owning job through run-open for its initiative and "
+                                   "clear its dependency or reservation blockers; a grant alone does not "
+                                   "authorize job execution." if granted.startswith("job:") else
+                                   "The holder may start its already authorized work; retain the reservation "
+                                   "until correlated terminal evidence permits settlement."))
+            if ownership["stale_job"] is not None:
+                row.update(stale_job=ownership["stale_job"].id, reason="stale_kind", next_action=(
+                    "Job %s now needs %s; this %s grant is additional capacity, not its execution grant. It runs "
+                    "only on a matching grant; otherwise it waits for root to reconcile and settle this reservation. "
+                    "Settlement releases additional grants with the job's result as evidence."
+                    % (owner.id, current_kind, kind)))
+            if admission.explicit:
+                row["z_census"] = census_summary(record["publication"] or record["view"], request_id)
+            rows.append(row)
+            admission.handled(record, row)
+            return 0
+        if granted not in grants:
+            # A competing executor can finish and settle this matching grant while its census is published.
+            # Preserve the exclusive-claim loser's outcome without attempting execution on a missing grant.
+            job, packet, _ = waiting[granted]
+            nodes = job.observe_existing_fence()
+            exists = (nodes["execution"] != "absent" if packet.get("derived_by") == "runner"
+                      else nodes["folder"] != "absent")
+            if job.planned:
+                exists = exists or job.result_decision() != "absent"
+            else:
+                fence = job.execution_path if packet.get("derived_by") == "runner" else job.folder
+                exists = fence.exists()
+            if exists:
+                waiting.pop(granted)
+                candidates.pop(granted, None)
+                try:
+                    row = taken_execution_row(self.original, job, packet, wait)
+                except ERRORS as exc:
+                    row = blocked_row(job, exc)
+                rows.append(row)
+                admission.handled(record, row, job=job)
+                return 1
+            return 0  # Without a claim, the next locked snapshot decides how the job waits.
+        self.bind_start(ledger, granted, grants[granted])
+        return None
 
 
 class ExactGrantBlocked(Exception):
@@ -4470,91 +4656,46 @@ class ExactGrantBlocked(Exception):
 class MatchingJobGrant(Exception):
     """Stop grant_next before it grants another row when its locked snapshot already grants this pass's job."""
 
-    def __init__(self, holder, ledger, held):
+    def __init__(self, holder, ledger):
         super().__init__("matching job grant found under the grant lock")
-        self.holder, self.ledger, self.held = holder, ledger, held
+        self.holder, self.ledger = holder, ledger
 
 
 def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_busy, everyone=None, admission=None):
     """Grant in the ledger's own order, which applies the owner's priorities, until nothing more can start."""
     held_reason = "store_busy" if store_busy else None
-    capacity = None
+    capacity = measurement = None
     minimum = recipes.get("min_free_gigabytes", 0)
     candidates = waiting if everyone is None else everyone
     admission = GrantAdmission(store, recipes) if admission is None else admission
     for job, packet, _ in candidates.values():
         admission.participate(job)
         admission.admitted(job, packet)
-    held = {}
-    seen = {}
-
-    def reconcile(ledger):
-        grants, blocked = {}, {}
-        for holder, (job, packet, _) in candidates.items():
-            current_kind = job_kind(recipes["recipes"][packet["recipe"]])
-            matching, stale = reconcile_job_grant(store, ledger, job, current_kind)
-            if matching is not None:
-                grants[holder] = matching
-            elif stale is not None:
-                blocked[holder] = stale_grant_row(job, stale, current_kind)
-        return grants, blocked
-
-    def snapshot():
-        with store_writer_lock(store.lock(), store.path):
-            ledger = store.load()
-            grants, blocked = reconcile(ledger)
-            return ledger, grants, blocked
-
-    def remember(request, initiative):
-        return admission.remember(request, seen, candidates, initiative)
-
     grant_store = None
     if waiting and budget > 0 and not store_busy:
-        exact_job = next((job for job, _, _ in waiting.values() if job.exact_attempt is not None), None)
-        grant_store = GrantAdmissionStore(store, reconcile, remember, exact_job)
+        grant_store = GrantAdmissionStore(admission, kind, waiting, candidates, fixture, wait)
     while waiting and budget > 0 and not store_busy:
-        publication = None
-        record = None
-        seen = {}
-
-        def outside(locked):
-            nonlocal held
-            # Re-derive under grant_next's lock: even a job previously found stale-only can now have its matching
-            # grant. Do not grant a sibling instead or classify this job using an earlier waiting map.
-            seen.clear()
-            grants, held = reconcile(locked)
-            existing = next((holder for holder in waiting if holder in grants), None)
-            if existing is not None:
-                raise MatchingJobGrant(existing, locked, held)
-            active = {holder: entry for holder, entry in waiting.items() if holder not in held}
-            policy = recipes.get("census_outside_policy")
-            applied = admission_outside_policy(locked, kind, active, policy)
-            seen.update(census(store.path, locked, fixture, kind, applied))
-            if applied != policy:
-                seen["outside_policy_applied"] = applied
-            return seen["external_roots"]
-
+        publication = record = None
         try:
             admission.stage = "post_grant_ledger_unreadable"
-            ledger, grants, held = patient(snapshot, wait)
+            ledger, granted = patient(lambda: grant_store.snapshot(opening=True), wait)
             admission.stage = "post_grant_step_failed"
             if shutil.disk_usage(store.path).free < minimum * 1000000000:
                 held_reason = "low_disk"
                 break
-            granted = next((holder for holder in waiting if holder in grants), None)
             census_requests = ledger.requests.values()
             if granted is None:
-                if all(holder in held for holder in waiting):
+                if all(holder in grant_store.held for holder in waiting):
                     break
-                code, answer = patient(lambda: grant_next(grant_store, kind, outside=outside), wait)
-                capacity = dict(seen) or capacity
+                code, answer = patient(lambda: grant_next(grant_store, kind, outside=grant_store.outside), wait)
+                capacity = dict(grant_store.seen) or capacity
                 if code != 0:
                     held_reason = answer.get("reason", "not_granted")
+                    measurement = answer.get("measurement")
                     break
                 request = answer["granted"]
                 granted = request["holder"]
                 census_requests = [request]
-                request_id = census_request_id(request["request_id"])
                 record = grant_store.last
                 publication = admission.publish(record)
                 if record["failure"] is not None:
@@ -4562,61 +4703,14 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
                 # The grant itself changed the state: withdraw any newly stale-only job's queued current-kind row
                 # before a later grant in this pass can take it. All admitted jobs remain visible until attempted.
                 admission.stage = "post_grant_ledger_unreadable"
-                ledger, grants, held = patient(snapshot, wait)
+                ledger, grants = patient(grant_store.snapshot, wait)
                 admission.stage = "post_grant_step_failed"
-                ownership = admission.serialization_owner(record, candidates)
-                owner = ownership["job"] or ownership["stale_job"]
-                current_kind = ownership["kind"]
-                if ledger.request(request["request_id"])["state"] == "released":
-                    # Release is positive terminal evidence. Keep the audit record, but never recover it as reserved.
-                    admission.handled(record, None)
-                    if owner is None or current_kind != kind or granted in grants or granted not in waiting:
-                        continue
-                if owner is None or current_kind != kind or granted not in waiting:
-                    row = planned_action({"state": "granted_elsewhere", "holder": granted, "request_id": request_id},
-                           ledger.initiatives[request["initiative"]],
-                           ("Root: re-admit the owning job through run-open for its initiative and "
-                                           "clear its dependency or reservation blockers; a grant alone does not "
-                                           "authorize job execution." if granted.startswith("job:") else
-                                           "The holder may start its already authorized work; retain the reservation "
-                                           "until correlated terminal evidence permits settlement."))
-                    if ownership["stale_job"] is not None:
-                        row.update(stale_job=ownership["stale_job"].id, reason="stale_kind", next_action=(
-                            "Job %s now needs %s; this %s grant is additional capacity, not its execution grant. It runs "
-                            "only on a matching grant; otherwise it waits for root to reconcile and settle this reservation. "
-                            "Settlement releases additional grants with the job's result as evidence."
-                            % (owner.id, current_kind, kind)))
-                    if "census_outside_policy" in recipes:
-                        row["z_census"] = census_summary(publication or seen, request_id)
-                    rows.append(row)
-                    admission.handled(record, row)
+                consumed = grant_store.after_publication(ledger, grants, request, rows, wait)
+                if consumed is not None:
+                    budget -= consumed
                     continue
-                if granted not in grants:
-                    # A competing executor can finish and settle this matching grant while its census is published.
-                    # Preserve the exclusive-claim loser's outcome without attempting execution on a missing grant.
-                    job, packet, _ = waiting[granted]
-                    nodes = job.observe_existing_fence()
-                    exists = (nodes["execution"] != "absent" if packet.get("derived_by") == "runner"
-                              else nodes["folder"] != "absent")
-                    if job.planned:
-                        exists = exists or job.result_decision() != "absent"
-                    else:
-                        fence = job.execution_path if packet.get("derived_by") == "runner" else job.folder
-                        exists = fence.exists()
-                    if exists:
-                        waiting.pop(granted)
-                        if everyone is not None:
-                            everyone.pop(granted, None)
-                        budget -= 1
-                        try:
-                            row = taken_execution_row(store, job, packet, wait)
-                        except ERRORS as exc:
-                            row = blocked_row(job, exc)
-                        rows.append(row)
-                        admission.handled(record, row, job=job)
-                    continue  # Without a claim, the next locked snapshot decides how the job waits.
         except MatchingJobGrant as existing:
-            granted, ledger, held = existing.holder, existing.ledger, existing.held
+            granted, ledger = existing.holder, existing.ledger
             census_requests = ledger.requests.values()
         except ExactGrantBlocked:
             held_reason = "earlier_reservation"
@@ -4629,8 +4723,7 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
             held_reason, store_busy = "store_busy", True
             break
         job, packet, raw = waiting[granted]
-        # The job has its matching grant, including if another kind was granted during this admission. That extra
-        # reservation cannot block execution; settlement releases it with this job's result, and the row names it.
+        # Settlement releases extra grants with the matching job's result.
         admission.stage = "post_grant_ledger_unreadable"
         stale = stale_heavy_grant(ledger, job, kind)
         admission.stage = "post_grant_step_failed"
@@ -4643,20 +4736,22 @@ def run_kind(store, kind, waiting, recipes, wait, fixture, budget, rows, store_b
             row = execution_error_row(job, packet, exc)
         admission.stage = "post_grant_step_failed"
         waiting.pop(granted)
-        if everyone is not None:
-            everyone.pop(granted, None)
+        candidates.pop(granted, None)
         if stale is not None:
             detail = "Additional heavy-kind request %s requires this job's result as settlement evidence." % (
                 request_summary(stale)["request_id"])
             row["detail"] = (row.get("detail", "") + " " + detail).strip()
         rows.append(row)
         admission.handled(record, row, job=job)
+    held = grant_store.held if grant_store is not None else {}
     for job, _, _ in waiting.values():
         if budget > 0 and not store_busy and job.holder in held:
             rows.append(held[job.holder])
             continue
         row = {"job": job.id, "state": "waiting", "kind": kind,
                "reason": "job_limit" if budget <= 0 else held_reason or "job_limit"}
+        if measurement is not None and row["reason"] == "capacity_full":
+            row["measurement"] = measurement
         # A used budget stops further admission, but does not erase a census already observed in this pass.
         if capacity is not None:
             if "census_outside_policy" in recipes:
@@ -4683,12 +4778,16 @@ def exact_launch_rows(rows, job):
         if "reason" in row or "error" in row:
             reason = row.get("reason")
             shown["reason"] = reason if isinstance(reason, str) and reason in EXACT_REASONS else "job_" + state
+        if shown.get("reason") == "capacity_full" and "measurement" in row:
+            detail = capacity_tools().decision_view(row["measurement"])
+            if detail is not None:
+                shown["measurement"] = detail
         result.append(shown)
     return result
 
 
 def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_recipes_sha256=None, *,
-             job=None, expected_attempt=None):
+             job=None, expected_attempt=None, require_measured=False):
     require(type(max_jobs) is int and max_jobs > 0, "invalid max-jobs")
     if expected_attempt is not None:
         if job is None:
@@ -4706,7 +4805,8 @@ def run_open(store_path, recipes_path, chosen, max_jobs, fixture, wait, expect_r
         require(recipes["recipes_sha256"] == expect_recipes_sha256,
                 "recipes changed since team init; re-run the reviewed team init")
     require(Path("/proc/self/stat").exists(), "the job runner needs /proc")
-    store = Store(store_path)
+    require(type(require_measured) is bool, "invalid measurement requirement")
+    store = Store(store_path, require_measured=True) if require_measured else Store(store_path)
     ledger = store.load()
     if job is not None and not (initiative_id in ledger.initiatives and ledger.initiatives[initiative_id]["state"] == "active"
                                 and "mailbox_root" in ledger.initiatives[initiative_id]):

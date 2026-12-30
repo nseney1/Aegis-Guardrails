@@ -9,6 +9,7 @@ from aegis_core.team_mailbox_primitives import (
     bounded_tree, integer, matching, parse_time, strings, text,
 )
 from aegis_core.team_workspace_display import require, refusals
+from aegis_core import team_workspace_capacity as _capacity
 
 __all__ = [
     "EVENT_SCHEMA", "SUPERSEDE_EVENT_SCHEMA", "REPLAY_SCHEMAS", "MAX_HEAVY", "MAX_HEAVY_TESTS",
@@ -134,11 +135,14 @@ def validate_lists(data):
 def apply_init(ledger, data, _event):
     require_ledger(ledger)
     require(ledger.seq == 0)
-    fields(data, {"writer_limit", "heavy_limit"}, {"heavy_tests_limit"})
+    fields(data, {"writer_limit", "heavy_limit"}, {"heavy_tests_limit", "capacity_policy_sha256"})
+    if "capacity_policy_sha256" in data:
+        matching(data["capacity_policy_sha256"], SHA256, "capacity policy")
     integer(data["writer_limit"], "writer_limit", maximum=MAX_WRITERS)
     integer(data["heavy_limit"], "heavy_limit", maximum=MAX_HEAVY)
     heavy_tests = integer(data.get("heavy_tests_limit", DEFAULT_HEAVY_TESTS), "heavy_tests_limit", maximum=MAX_HEAVY_TESTS)
     require(ledger.limits is None)
+    ledger.capacity_policy_sha256 = data.get("capacity_policy_sha256")
     ledger.limits = {"writer": data["writer_limit"], "heavy": data["heavy_limit"], "heavy-tests": heavy_tests}
 
 LIMIT_FIELDS = {"writer_limit": ("writer", MAX_WRITERS), "heavy_limit": ("heavy", MAX_HEAVY),
@@ -262,10 +266,14 @@ def apply_withdraw(ledger, data, event):
 def apply_grant(ledger, data, event):
     require_ledger(ledger)
     record(event)
-    fields(data, {"request_id"})
+    measured = ledger.capacity_policy_sha256 is not None
+    fields(data, {"request_id", "charge"} if measured else {"request_id"})
     request = ledger.request(data["request_id"])
     require(request["state"] == "queued")
     require(ledger.granted_counts[request["kind"]] < ledger.limits[request["kind"]], reason="capacity_full")
+    if measured:
+        require(_capacity.valid_charge(ledger, request, data["charge"]), "invalid capacity charge")
+        request["charge"] = dict(data["charge"])
     request.update(state="granted", granted_at=event["at"])
     ledger.granted_counts[request["kind"]] += 1
 
