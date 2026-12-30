@@ -151,6 +151,7 @@ class _Projection:
     stale: Tuple[Dict[str, Any], ...]
     warnings: Tuple[str, ...]
     extras: Dict[str, Any]
+    ruleset_revision: Optional[str] = None
 
     def render(self, registry: Optional[SlotRegistry]) -> GuidanceResult:
         identities: Tuple[str, ...] = ()
@@ -243,6 +244,9 @@ class _ScanResult(GuidanceResult):
 
     def exposure_revisions(self) -> Tuple[Tuple[str, str], ...]:
         return self._revisions
+
+    def ruleset_revision(self) -> Optional[str]:
+        return self._projection.ruleset_revision
 
     def staged_mandatory_count(self) -> int:
         return self._mandatory_count
@@ -607,8 +611,11 @@ def _scan(workspace: Any, changed_files: Optional[List[str]], budget: Optional[i
             return cache.fitness(workspace, for_rules)
         return for_rules(workspace, served, adjudications=Adjudications(), effective_view=view)
 
+    # Lint passes its own cache and must not carry a revision. A real scan hashes view.ruleset once.
+    revision = None if cache is not None else rule_integrity.ruleset_revision(ruleset)
     return select_guidance(ruleset, files, budget, token_budget, stale, fitness_of,
-                           _integrity_extras(view), registry, exposure_paths=exact_scope)
+                           _integrity_extras(view), registry, exposure_paths=exact_scope,
+                           ruleset_revision=revision)
 
 
 def simulate_rule_selection(workspace: Any, inventory: RuleInventory, ruleset: RuleSet) -> Dict[str, str]:
@@ -736,6 +743,7 @@ def select_guidance(
     registry: Optional[SlotRegistry] = None,
     *,
     exposure_paths: Optional[Tuple[str, ...]] = None,
+    ruleset_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Capture matching source and fitness once, then select and project it.
 
@@ -757,6 +765,7 @@ def select_guidance(
         slots, token_budget,
         tuple(source["stale_rules"]), tuple(source["warnings"]),
         {k: v for k, v in source.items() if k not in {"stale_rules", "warnings"}},
+        ruleset_revision,
     )
     return projection.render(registry)
 
