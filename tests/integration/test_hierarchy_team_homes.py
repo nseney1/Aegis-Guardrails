@@ -2177,3 +2177,1030 @@ def test_no_plan_historical_front_door_can_continue_init(make, capsys, condition
         "codex_home": str(run.codex_home), "entries": [MARK, "auth.json", "log"],
     }, prefix=b"Successfully logged in\n")
     expect_cli(no_plan_cli(run, "root", "--session", "root-session"), 0, expected_no_plan_root(run))
+
+
+# -- owner-state saves keep concurrent work in another slot -------------------------------------------------------------
+
+BUSY = "another team command is running for this run"
+
+
+def install_hierarchy_subprocess(monkeypatch, run):
+    """Point hierarchy_team at one subprocess stand-in. The process-wide module is left in place."""
+    monkeypatch.setattr("hierarchy_team.subprocess", types.SimpleNamespace(
+        run=run, Popen=subprocess.Popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT,
+        PIPE=subprocess.PIPE, SubprocessError=subprocess.SubprocessError,
+        TimeoutExpired=subprocess.TimeoutExpired, CalledProcessError=subprocess.CalledProcessError))
+
+
+def install_hierarchy_write(monkeypatch, write):
+    """Point hierarchy_team at one state writer. The writer still publishes through os.replace."""
+    monkeypatch.setattr("hierarchy_team.write_atomic", write)
+
+
+def public_result(run, *words, **extra):
+    """Run one public command in a child and return its exit, JSON object and stderr."""
+    proc = subprocess.run([sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path), *words],
+                          capture_output=True, text=True, timeout=600, env=run.env(**extra))
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    answer = json.loads(lines[-1]) if lines else {}
+    return proc.returncode, answer, proc.stderr
+
+
+def failed_claude_login(result):
+    code, answer, errors = result
+    assert (code, errors) == (3, "fake claude: login failed\n"), answer
+    assert answer["error"] == "claude auth login exited 1"
+    return answer
+
+
+# A concurrent command can finish on the old implementation or block on the publishing
+# writer's lock. Observe lock contention in the child without replacing process globals.
+COMPETING_WRITER = r'''
+import fcntl, runpy, sys
+from pathlib import Path
+_, event, *sys.argv = sys.argv
+def observe(name, args):
+    if name == "fcntl.flock" and args[1] == fcntl.LOCK_EX:
+        try:
+            fcntl.flock(args[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            Path(event).touch()
+sys.addaudithook(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def up_with_writer(run, monkeypatch, capsys, phase, words, check, **extra):
+    cli_environment(run)
+    children = []
+
+    def compete():
+        event = run.tmp / "writer-blocked"
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", COMPETING_WRITER, str(event),
+                                  str(TEAM), "--config", str(run.config_path), *words],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=run.env(**extra))
+        children.append(child)
+        deadline = time.monotonic() + 30
+        while child.poll() is None and not event.exists():
+            assert time.monotonic() < deadline, "writer neither finished nor reached the state lock"
+            time.sleep(0.02)
+
+    if phase in ("pid", "start"):
+        injected = after_first_launcher(monkeypatch, lambda: check(public_result(run, *words, **extra)))
+    else:
+        injected = on_state_write(monkeypatch, run.run / "team-state.json", compete, require_up=True)
+    try:
+        code, answer = in_process(run, "up", "--no-loop", capsys=capsys)
+        for child in children:
+            stdout, errors = child.communicate(timeout=30)
+            assert stdout, errors
+            check((child.returncode, json.loads(stdout.splitlines()[-1]), errors))
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=10)
+    return injected, code, answer
+
+
+def after_first_launcher(monkeypatch, action):
+    """Run action once, after the first launcher start returns and before up saves state."""
+    original, injected = team_module().subprocess.run, []
+
+    def launched(argv, *args, **kwargs):
+        result = original(argv, *args, **kwargs)
+        words = [str(word) for word in argv]
+        if (not injected and "start" in words and
+                any(word.endswith("hierarchy_launcher.py") for word in words)):
+            injected.append(True)
+            action()
+        return result
+
+    install_hierarchy_subprocess(monkeypatch, launched)
+    return injected
+
+
+def on_state_write(monkeypatch, state_path, action, require_up=False):
+    """Run action once, inside the state write and before that write lands."""
+    original, injected = team_module().write_atomic, []
+
+    def write(path, raw):
+        if Path(path) == state_path and not injected:
+            payload = json.loads(raw)
+            if (not require_up) or (isinstance(payload, dict) and payload.get("up")):
+                injected.append(True)
+                action()
+        return original(path, raw)
+
+    install_hierarchy_write(monkeypatch, write)
+    return injected
+
+
+@pytest.mark.parametrize("phase", ["pid", "finish"])
+def test_model_state_saves_preserve_a_concurrent_failed_login(make, monkeypatch, capsys, phase):
+    """A startup or completion save must not put a login back after that login has failed."""
+    run = make(CLAUDE, CODEX)
+    run.team("init")
+    run.team("login")
+    assert CLAUDE in state(run)["logins"]
+    # The fake Codex login creates its own fixture exclusively on every mixed login.
+    (run.codex_home / "auth.json").unlink()
+    injected, code, answer = up_with_writer(run, monkeypatch, capsys, phase, ("login",), failed_claude_login,
+                                            FAKE_CLAUDE_LOGIN="fail")
+    assert injected == [True]
+    assert code == 0, answer
+    assert CLAUDE not in state(run).get("logins", {}), "a model state save restored the rejected login"
+    assert [row["endpoint"] for row in answer["roles"]] == ROLE_ORDER
+
+
+@pytest.mark.parametrize("phase", ["start", "final_reload"])
+def test_up_keeps_root_bound_during_role_start(make, monkeypatch, capsys, phase):
+    """ROOT bound while roles start, or while up publishes state, is still bound afterwards."""
+    run = make(CODEX, CODEX)
+    run.team("init")
+    run.team("login")
+    session = "root-during-up"
+
+    def bind(result):
+        code, answer, errors = result
+        assert (code, errors) == (0, ""), answer
+        assert answer["session"] == session
+
+    injected, code, answer = up_with_writer(run, monkeypatch, capsys, phase, ("root", "--session", session), bind)
+    assert injected == [True]
+    assert code == 0, answer
+    current = state(run)
+    assert current["root"] is not None, "up overwrote the ROOT binding saved during role startup"
+    assert current["root"]["session"] == session
+    assert current["up"]["roles"] == [row["endpoint"] for row in answer["roles"]]
+    assert not (run.run / ".state.lock").exists()
+
+
+@pytest.mark.parametrize("changed", ["id", "pid", "session"])
+def test_completion_never_discards_a_different_unresolved_operation(make, monkeypatch, capsys, changed):
+    """Completion may publish its own slot. A different slot changed underneath it stays as changed."""
+    run = make(CODEX, CODEX)
+    run.team("init")
+    run.team("login")
+    original = run.team("root", "--session", "root-original")
+    assert original["session"] == "root-original"
+    replacement = "root-" + changed
+    cli_environment(run)
+
+    def rebind():
+        import hierarchy_handoff
+        mailbox = run.mailbox()
+        brief = mailbox.root.parent / "brief.md"
+        brief.write_bytes(b"Continue the ROOT session during role startup.\n")
+        entry = {"root": str(mailbox.root), "endpoint": "pilot/root",
+                 "briefs": [{"path": str(brief), "sha256": sha(brief)}], "completed_checks": ["outgoing stopped"]}
+        spec = run.write("handoff.json", {
+            "schema": hierarchy_handoff.SPEC_SCHEMA, "host": CODEX, "session": replacement,
+            "outgoing_stopped": True, "entries": [entry]})
+        result = hierarchy_handoff.run(spec)
+        assert result["ok"], result
+        assert mailbox.acknowledge_handoff(result["entries"][0]["acknowledge"])["ready"]
+        code, answer, errors = public_result(run, "root", "--session", replacement)
+        assert (code, errors) == (0, ""), answer
+        assert answer["session"] == replacement
+
+    injected = after_first_launcher(monkeypatch, rebind)
+    code, answer = in_process(run, "up", "--no-loop", capsys=capsys)
+    assert injected == [True]
+    assert code == 0, answer
+    current = state(run)
+    assert current["root"]["session"] == replacement
+    assert current["root"]["session"] != "root-original"
+    assert current["up"]["roles"] == [row["endpoint"] for row in answer["roles"]]
+
+
+@pytest.mark.parametrize("phase", ["intent", "pid"])
+def test_codex_up_cannot_overwrite_an_owner_operation(make, monkeypatch, capsys, phase):
+    """While a governed owner command is in its model call, up is refused and the ROOT slot stays."""
+    run = make(CODEX, CODEX)
+    run.ready("--no-loop")
+    run.team("request", "feature-1", "--file", str(run.write("request.json", run.request())))
+    assert state(run)["root"]["session"] == "root-session"
+    cli_environment(run)
+    module = team_module()
+    original, competing = module.subprocess.run, []
+
+    def compete(argv, *args, **kwargs):
+        words = [str(word) for word in argv]
+        owner = words[:1] == ["codex"] and "exec" in words and "resume" in words
+        if owner and phase == "intent" and not competing:
+            competing.append(public_result(run, "up", "--no-loop"))
+        result = original(argv, *args, **kwargs)
+        if owner and phase == "pid" and not competing:
+            competing.append(public_result(run, "up", "--no-loop"))
+        return result
+
+    install_hierarchy_subprocess(monkeypatch, compete)
+    code, answer = in_process(run, "approve", "feature-1", "--reason", "agreed", capsys=capsys)
+    assert code == 0, answer
+    assert len(competing) == 1
+    up_code, up_answer, up_errors = competing[0]
+    assert (up_code, up_answer, up_errors) == (2, {"error": BUSY}, "")
+    assert state(run)["root"]["session"] == "root-session"
+    assert not (run.run / ".state.lock").exists()
+
+
+def test_initial_codex_state_writer_also_holds_the_operation_lock(make, monkeypatch, capsys):
+    """The first governed state save excludes a second init, and it does not leave a state lock file."""
+    run = make(CODEX, CODEX)
+    competing = []
+
+    def compete():
+        competing.append(public_result(run, "init"))
+
+    injected = on_state_write(monkeypatch, run.run / "team-state.json", compete)
+    code, answer = in_process(run, "init", capsys=capsys)
+    assert injected == [True]
+    assert len(competing) == 1
+    init_code, init_answer, init_errors = competing[0]
+    assert (init_code, init_answer, init_errors) == (2, {"error": BUSY}, "")
+    assert code == 0, answer
+    assert not (run.run / ".state.lock").exists()
+
+
+def test_down_preserves_concurrent_root_with_plan_but_no_issued_marker(make, monkeypatch, capsys):
+    """A valid plan still governs teardown when the completed state lacks its issuance marker."""
+    run = make(CODEX, CLAUDE)
+    assert run.team("init")["init"] == "complete"
+    initial = state(run)
+    assert initial["root"] is None
+    assert initial["host_plan_issued"] is True
+    del initial["host_plan_issued"]
+    (run.run / "team-state.json").write_bytes(cli_json(initial))
+    assert (run.base_dir / "host-plan.json").is_file()
+    cli_environment(run)
+    original = team_module().claude_state_lock
+    competing = []
+
+    def before_lock(owner):
+        # down has loaded its snapshot but has yet to publish started_at.
+        if not competing:
+            result = public_result(run, "root", "--session", "root-during-down")
+            competing.append((result, state(run)["root"]))
+        return original(owner)
+
+    monkeypatch.setattr("hierarchy_team.claude_state_lock", before_lock)
+    code, answer = in_process(run, "down", capsys=capsys)
+    assert code == 0, answer
+    assert len(competing) == 1
+    (root_code, binding, errors), published = competing[0]
+    saved = state(run)
+    assert saved["down"]["done"]["last"]
+    if root_code == 0:
+        assert errors == "" and binding["session"] == "root-during-down"
+        assert published is not None
+        assert published["session"] == binding["session"]
+        assert published["generation"] == binding["generation"]
+        assert saved["root"] == published, "down discarded the ROOT binding published before its first state save"
+    else:
+        assert (root_code, binding, errors) == (2, {"error": BUSY}, "")
+        assert published is None and saved["root"] is None
+        assert not run.mailbox().bindings("pilot/root")
+        assert not (run.evidence / "root-binding.json").exists()
+
+
+def init_after_entry(make, monkeypatch, capsys, *, historical=False):
+    """Finish public init after the first read, leaving the caller its actual absent snapshot."""
+    from aegis_core import storage_confined
+
+    if not storage_confined.descriptor_supported():
+        pytest.skip("requires descriptor-relative opens without symlink following")
+    run = make(CODEX, CODEX, v1=historical)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.config["preflight"] = {"recipes": [], "expect": {}}
+    run.save()
+    cli_environment(run)
+    original, initialized = team_module().load_state, []
+
+    def load(owner):
+        snapshot = original(owner)
+        if not initialized:
+            assert snapshot is None
+            if historical:
+                prepare_no_plan(run, capsys, ready=False)
+                assert "host_plan_issued" not in state(run)
+            else:
+                assert run.team("init")["init"] == "complete"
+                plan = json.loads((run.base_dir / "host-plan.json").read_bytes())
+                assert (plan["root"], plan["team"], plan["config_sha256"]) == (CODEX, CODEX, sha(run.config_path))
+                assert state(run)["host_plan_issued"] is True
+            initialized.append(files(run.run))
+        return snapshot
+
+    monkeypatch.setattr("hierarchy_team.load_state", load)
+    return run, initialized
+
+
+def assert_published_slot(command, answer, saved):
+    slot = saved[command]
+    assert slot, f"{command} succeeded but its state was lost"
+    if command == "down":
+        assert slot["started_at"] and slot["done"]["last"]
+        assert answer["codex_home"] == "kept"
+    elif command == "root":
+        assert slot["session"] == answer["session"] == "root-after-init"
+        assert slot["at"] and {**slot, "endpoint": "pilot/root"} == {**answer, "at": slot["at"]}
+    else:
+        assert slot["at"] and slot["loop"] == answer["loop"] == {"state": "not_started", "reason": "--no-loop"}
+        assert slot["roles"] == [row["endpoint"] for row in answer["roles"]] == ROLE_ORDER[:-1]
+
+
+def check_writer_after_init(make, monkeypatch, capsys, command):
+    """Let a second public command finish or reach lock contention before the first save lands."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    run, initialized = init_after_entry(make, monkeypatch, capsys)
+    words = {"root": ("root", "--session", "root-after-init"), "up": ("up", "--no-loop"), "down": ("down",)}
+    other = "up" if command == "root" else "root"
+    blocked = run.tmp / "writer-blocked"
+    observations = []
+
+    def compete():
+        before = files(run.run)
+        current = state(run)
+        assert current[other] is None and "started_at" not in current["down"]
+        argv = [sys.executable, "-I", "-B", "-c", COMPETING_WRITER, str(blocked),
+                str(TEAM), "--config", str(run.config_path), *words[other]]
+        competing = pool.submit(subprocess.run, argv, capture_output=True, text=True, env=run.env(), timeout=60)
+        deadline = time.monotonic() + 60
+        while not competing.done() and not blocked.exists():
+            assert time.monotonic() < deadline, "writer neither finished nor reached the state lock"
+            time.sleep(0.02)
+        published = None
+        if competing.done():
+            result = competing.result()
+            if result.returncode == 0:
+                current = state(run)
+                assert_published_slot(other, json.loads(result.stdout), current)
+                published = current[other]
+            else:
+                assert files(run.run) == before
+        observations.append((competing, published))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        injected = on_state_write(monkeypatch, run.run / "team-state.json", compete)
+        code, answer = in_process(run, *words[command], capsys=capsys)
+    assert len(initialized) == 1
+    if code == 2:
+        assert answer in ({"error": BUSY}, {"error": "init has not completed; run init first"})
+        assert not injected and files(run.run) == initialized[0]
+        return
+    assert code == 0, answer
+    assert injected == [True]
+    saved = state(run)
+    assert_published_slot(command, answer, saved)
+    [(competing, published)] = observations
+    result = competing.result()
+    if result.returncode == 2:
+        assert (json.loads(result.stdout), result.stderr) == ({"error": BUSY}, "")
+        assert saved[other] is None
+        endpoints = ["pilot/root"] if other == "root" else ROLE_ORDER[:-1]
+        assert all(not run.mailbox().bindings(endpoint) for endpoint in endpoints)
+        assert not (run.evidence / ("root-binding.json" if other == "root" else "up-roles.json")).exists()
+    else:
+        assert (result.returncode, result.stderr) == (0, ""), result.stdout
+        if published is not None:
+            assert saved[other] == published, f"{command} discarded the concurrent {other} save"
+        assert_published_slot(other, json.loads(result.stdout), saved)
+
+
+def test_down_keeps_concurrent_root_when_init_completes_after_entry(make, monkeypatch, capsys):
+    check_writer_after_init(make, monkeypatch, capsys, "down")
+
+
+def test_root_keeps_concurrent_up_when_init_completes_after_entry(make, monkeypatch, capsys):
+    check_writer_after_init(make, monkeypatch, capsys, "root")
+
+
+def test_up_keeps_concurrent_root_when_init_completes_after_entry(make, monkeypatch, capsys):
+    check_writer_after_init(make, monkeypatch, capsys, "up")
+
+
+def test_no_plan_codex_down_after_concurrent_init_keeps_historical_path(make, monkeypatch, capsys):
+    run, initialized = init_after_entry(make, monkeypatch, capsys, historical=True)
+    observed = no_plan_main(team_module(), run, capsys, "down")
+    assert len(initialized) == 1
+    assert observed[0] == 0, observed
+    manifest = run.evidence / "SHA256SUMS"
+    original = manifest.read_bytes()
+    assert len(original.splitlines()) == 24
+    expected = {
+        "loop": {"state": "already_stopped"}, "roles": [], "codex_home": "kept",
+        "evidence": {"files": 24, "tokens": 0, "turns": 0}, "sha256sums": 24,
+        "jobs": {"cleaned": 0, "not_finished": []}, "review_copies": [], "leases": [], "slots": [], "worktrees": [],
+    }
+    assert observed == (0, cli_json(expected), b"")
+    saved = state(run)
+    assert saved["init"]["complete_at"] and saved["down"]["done"]["last"]
+    assert saved["root"] is None and saved["up"] is None
+    expected["evidence"] = "already_collected"
+    assert no_plan_main(team_module(), run, capsys, "down") == (0, cli_json(expected), b"")
+    assert manifest.read_bytes() == original
+    assert not (run.base_dir / "host-plan.json").exists() and not (run.run / ".state.lock").exists()
+    expect_receipts(run, b"", ("init", 3), ("init", 0), ("down", 0), ("down", 0))
+
+
+# -- Owner state when plan issuance or publication races a command ------------------------------------------------------
+
+OWNER_COMMANDS = {"down": ("down",), "root": ("root", "--session", "root-after-init"), "up": ("up", "--no-loop")}
+
+
+def codex_state_run(make, capsys, *, historical):
+    from aegis_core import storage_confined
+
+    if not storage_confined.descriptor_supported():
+        pytest.skip("requires descriptor-relative opens without symlink following")
+    run = make(CODEX, CODEX, v1=True)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.config["preflight"] = {"recipes": [], "expect": {}}
+    run.save()
+    cli_environment(run)
+    if historical:
+        prepare_no_plan(run, capsys, ready=False)
+        assert "host_plan_issued" not in state(run)
+    else:
+        assert run.team("init")["init"] == "complete"
+        assert state(run)["host_plan_issued"] is True
+        assert (run.base_dir / "host-plan.json").is_file()
+    return run
+
+
+def issue_codex_plan(run):
+    """Use the same late publication as the no-plan approval refusal."""
+    hosts = team_module().hierarchy_hosts
+    path = run.base_dir / hosts.PLAN_FILE
+    assert not path.exists()
+    plan = hosts.plan_record(hierarchy="pilot", root=CODEX, team=CODEX, stand_ins={"pilot/front-door": CLAUDE},
+                             config_sha256=sha(run.config_path))
+    path.write_bytes(cli_json(plan))
+
+
+def before_first_state_save(monkeypatch, action):
+    """Pause after the command has taken its snapshot, before transaction and snapshot selection."""
+    original = team_module().update_state
+
+    def save(owner, *args, **kwargs):
+        monkeypatch.setattr("hierarchy_team.update_state", original)
+        action()
+        return original(owner, *args, **kwargs)
+
+    monkeypatch.setattr("hierarchy_team.update_state", save)
+
+
+def during_state_read(monkeypatch, run, action):
+    """Pause only the checked state descriptor, after reading data and before verifying its generation."""
+    initial = (run.run / "team-state.json").stat()
+
+    def read(fd, size):
+        data = os.read(fd, size)
+        if data and os.path.samestat(initial, os.fstat(fd)):
+            monkeypatch.setattr("aegis_core.storage_confined.os", os)
+            action()
+        return data
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", types.SimpleNamespace(**{**vars(os), "read": read}))
+
+
+def start_state_writer(pool, run, command):
+    """Resume the held command only after the peer exits or reports actual lock contention."""
+    before = files(run.run)
+    blocked = run.tmp / "state-writer-blocked"
+    argv = [sys.executable, "-I", "-B", "-c", COMPETING_WRITER, str(blocked),
+            str(TEAM), "--config", str(run.config_path), *OWNER_COMMANDS[command]]
+    future = pool.submit(subprocess.run, argv, capture_output=True, text=True, env=run.env(), timeout=60)
+    deadline = time.monotonic() + 60
+    while not future.done() and not blocked.exists():
+        assert time.monotonic() < deadline, "writer neither finished nor reached the state lock"
+        time.sleep(0.02)
+    if not future.done():
+        return future, None
+    result = future.result()
+    if result.returncode == 2:
+        assert (json.loads(result.stdout), result.stderr) == ({"error": BUSY}, "")
+        assert files(run.run) == before
+        return future, None
+    assert (result.returncode, result.stderr) == (0, ""), result.stdout
+    published = state(run)
+    assert_published_slot(command, json.loads(result.stdout), published)
+    return future, published[command]
+
+
+def assert_no_owner_publication(run, command):
+    if command == "down":
+        assert not (run.evidence / "SHA256SUMS").exists()
+        return
+    endpoints = ["pilot/root"] if command == "root" else ROLE_ORDER[:-1]
+    assert all(not run.mailbox().bindings(endpoint) for endpoint in endpoints)
+    assert not (run.evidence / ("root-binding.json" if command == "root" else "up-roles.json")).exists()
+
+
+def check_state_race(make, monkeypatch, capsys, command, *, late=False, admission=False):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = codex_state_run(make, capsys, historical=late)
+    initial = state(run)
+    other = "up" if command == "root" else "root"
+    observations = []
+
+    def compete():
+        if late:
+            issue_codex_plan(run)
+        assert state(run) == initial
+        observations.append(start_state_writer(pool, run, other))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if admission:
+            during_state_read(monkeypatch, run, compete)
+        else:
+            before_first_state_save(monkeypatch, compete)
+        code, raw, errors = no_plan_main(team_module(), run, capsys, *OWNER_COMMANDS[command])
+    [(future, published)] = observations
+    result = future.result()
+    saved = state(run)
+    if code == 2:
+        assert (raw, errors) == (cli_json({"error": BUSY}), b"")
+        assert saved[command] == initial[command]
+        assert_no_owner_publication(run, command)
+    else:
+        assert (code, errors) == (0, b""), raw
+        assert_published_slot(command, json.loads(raw), saved)
+    if result.returncode == 2:
+        assert (json.loads(result.stdout), result.stderr) == ({"error": BUSY}, "")
+        assert saved[other] is None
+        assert_no_owner_publication(run, other)
+    else:
+        assert (result.returncode, result.stderr) == (0, ""), result.stdout
+        if published is not None:
+            assert saved[other] == published, f"{command} discarded the {other} publication"
+        assert_published_slot(other, json.loads(result.stdout), saved)
+    assert saved == {**initial, command: saved[command], other: saved[other]}
+    if code == 2:
+        retry = run.team(*OWNER_COMMANDS[command])
+        final = state(run)
+        assert_published_slot(command, retry, final)
+        assert final[other] == saved[other]
+
+
+def test_down_keeps_root_published_after_late_plan_issuance(make, monkeypatch, capsys):
+    check_state_race(make, monkeypatch, capsys, "down", late=True)
+
+
+def test_root_keeps_up_published_after_late_plan_issuance(make, monkeypatch, capsys):
+    check_state_race(make, monkeypatch, capsys, "root", late=True)
+
+
+def test_up_keeps_root_published_after_late_plan_issuance(make, monkeypatch, capsys):
+    check_state_race(make, monkeypatch, capsys, "up", late=True)
+
+
+@pytest.mark.parametrize("command", ["down", "up"])
+def test_admission_read_reports_busy_during_state_replacement(make, monkeypatch, capsys, command):
+    # v1 teardown checks history under a shared lock. Startup reads under shared slot admission.
+    check_state_race(make, monkeypatch, capsys, command, admission=True)
+
+
+@pytest.mark.parametrize("command", OWNER_COMMANDS)
+def test_plan_at_entry_preserves_other_writer(make, monkeypatch, capsys, command):
+    check_state_race(make, monkeypatch, capsys, command)
+
+
+@pytest.mark.parametrize("command", OWNER_COMMANDS)
+@pytest.mark.parametrize("issuance", ["initial", "late"])
+def test_codex_state_save_without_competing_writer(make, monkeypatch, capsys, command, issuance):
+    run = codex_state_run(make, capsys, historical=issuance == "late")
+    initial = state(run)
+    if issuance == "late":
+        before_first_state_save(monkeypatch, lambda: issue_codex_plan(run))
+    code, raw, errors = no_plan_main(team_module(), run, capsys, *OWNER_COMMANDS[command])
+    assert (run.base_dir / "host-plan.json").is_file()
+    saved = state(run)
+    if issuance == "late" and code == 2:
+        assert (raw, errors) == (cli_json({"error": BUSY}), b"")
+        assert saved == initial
+        assert_no_owner_publication(run, command)
+    else:
+        assert (code, errors) == (0, b""), raw
+        assert_published_slot(command, json.loads(raw), saved)
+        assert saved == {**initial, command: saved[command]}
+
+
+@pytest.mark.parametrize("command", OWNER_COMMANDS)
+def test_no_plan_codex_run_without_issuance_keeps_historical_path(make, monkeypatch, capsys, command):
+    from tests.integration.test_hierarchy_team import expected_no_plan_up
+
+    run = codex_state_run(make, capsys, historical=True)
+    expected = state(run)
+    before = command_bytes(run)
+    now = "2026-01-02T03:04:05.000000Z"
+    tool = team_module()
+    monkeypatch.setattr("hierarchy_team.timestamp", lambda: now)
+    words = ("root", "--session", "root-session") if command == "root" else OWNER_COMMANDS[command]
+    observed = no_plan_main(tool, run, capsys, *words)
+    assert observed[0] == 0, observed
+    if command == "root":
+        answer = expected_no_plan_root(run)
+        expected["root"] = {"at": now, **{k: v for k, v in answer.items() if k != "endpoint"}}
+    elif command == "up":
+        answer = expected_no_plan_up(run)
+        expected["up"] = {"at": now, "roles": ROLE_ORDER[:-1], "loop": answer["loop"]}
+    else:
+        evidence = {"files": 24, "tokens": 0, "turns": 0}
+        answer = {"loop": {"state": "already_stopped"}, "roles": [], "codex_home": "kept",
+                  "evidence": evidence, "sha256sums": 24, "jobs": {"cleaned": 0, "not_finished": []},
+                  "review_copies": [], "leases": [], "slots": [], "worktrees": []}
+        expected["down"] = {"started_at": now, "done": {"evidence": {"at": now, **evidence}, "last": now}}
+    assert observed == (0, cli_json(answer), b"")
+    expected_bytes = (json.dumps(expected, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    assert (run.run / "team-state.json").read_bytes() == expected_bytes
+    assert not (run.base_dir / "host-plan.json").exists() and not (run.run / ".state.lock").exists()
+    expect_receipts(run, before, (command, 0))
+
+
+# -- Publication and same-slot races across late plan issuance ----------------------------------------------------------
+
+PAUSED_OWNER = r'''
+import fcntl, runpy, sys, time
+from pathlib import Path
+_, reached, release, kind, *sys.argv = sys.argv
+def observe(name, args):
+    if kind == "loop":
+        pause = (name == "subprocess.Popen" and "run" in args[1]
+                 and any(str(word).endswith("hierarchy_loop.py") for word in args[1]))
+    else:
+        pause = name == "fcntl.flock" and args[1] == fcntl.LOCK_EX
+    if pause and not Path(reached).exists():
+        Path(reached).touch()
+        deadline = time.monotonic() + 60
+        while not Path(release).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("teardown never released the peer")
+            time.sleep(0.02)
+sys.addaudithook(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def start_peer(pool, run, words, *, pause=None):
+    """Wait only for exit, lock contention, or the requested publication barrier."""
+    event = run.tmp / "peer-event"
+    script = [COMPETING_WRITER, str(event)] if pause is None else [
+        PAUSED_OWNER, str(event), str(run.tmp / "release"), pause]
+    argv = [sys.executable, "-I", "-B", "-c", *script, str(TEAM), "--config", str(run.config_path), *words]
+    future = pool.submit(subprocess.run, argv, capture_output=True, text=True, env=run.env(), timeout=120)
+    deadline = time.monotonic() + 60
+    while not future.done() and not event.exists():
+        assert time.monotonic() < deadline, "peer neither exited nor reached its barrier"
+        time.sleep(0.02)
+    return future
+
+
+def peer_answer(future):
+    result = future.result()
+    assert result.returncode in (0, 2) and not result.stderr, (result.returncode, result.stdout, result.stderr)
+    answer = json.loads(result.stdout.splitlines()[-1])
+    if result.returncode == 2:
+        assert answer == {"error": BUSY}
+        return None
+    return answer
+
+
+def assert_live_up(run, answer, slot):
+    loop = run.team("status")["loop"]
+    assert loop["pid_alive"] and loop["pid"] == answer["loop"]["pid"]
+    assert answer["loop"]["state"] == "started"
+    assert slot["at"] and slot["roles"] == [row["endpoint"] for row in answer["roles"]] == ROLE_ORDER[:-1]
+    assert slot["loop"] == answer["loop"]
+
+
+@pytest.mark.parametrize("peer", ["root", "up", "loop"])
+def test_down_never_strands_a_late_plan_publication(make, monkeypatch, capsys, peer):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = codex_state_run(make, capsys, historical=True)
+    initial = state(run)
+    command = "root" if peer == "root" else "up"
+    record = run.evidence / ("root-binding.json" if command == "root" else "up-roles.json")
+    observations = []
+
+    def publish():
+        issue_codex_plan(run)
+        words = ("up",) if peer == "loop" else OWNER_COMMANDS[command]
+        future = start_peer(pool, run, words, pause=peer)
+        observations.append((future, record.exists()))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        before_first_state_save(monkeypatch, publish)
+        try:
+            code, raw, errors = no_plan_main(team_module(), run, capsys, "down")
+        finally:
+            (run.tmp / "release").touch()
+    [(future, published)] = observations
+    result = future.result()
+    detail = {"published_at_gate": published, "peer_exit": result.returncode, "peer": result.stdout, "down": raw}
+    saved = state(run)
+    if peer == "loop" and code == 0:
+        loop = run.team("status")["loop"]
+        assert not loop["pid_alive"], (loop, detail)
+    if result.returncode == 2:
+        assert not record.exists(), detail
+        assert_no_owner_publication(run, command)
+        assert peer_answer(future) is None and saved[command] is None
+        assert (code, errors) == (0, b""), detail
+        assert_published_slot("down", json.loads(raw), saved)
+        assert saved == {**initial, "down": saved["down"]}
+    else:
+        answer = peer_answer(future)
+        assert (code, raw, errors) == (2, cli_json({"error": BUSY}), b""), detail
+        assert saved == {**initial, command: saved[command]}
+        assert_no_owner_publication(run, "down")
+        if peer == "loop":
+            assert_live_up(run, answer, saved["up"])
+        else:
+            assert_published_slot(command, answer, saved)
+        retry = run.team("down")
+        assert_published_slot("down", retry, state(run))
+        assert state(run)[command] == saved[command]
+        if peer == "loop":
+            assert retry["loop"]["state"] == "stopped" and not run.team("status")["loop"]["pid_alive"]
+
+
+def race_same_slot(run, monkeypatch, capsys, held, peer, snapshot, handoff=None):
+    """Record a peer's publication while the first writer is held, unless the peer needs the first to finish."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    observations = []
+
+    def compete():
+        if handoff:
+            handoff()
+        issue_codex_plan(run)
+        before = files(run.run)
+        future = start_peer(pool, run, peer)
+        published = None
+        if future.done():
+            if peer_answer(future) is None:
+                assert files(run.run) == before
+            else:
+                published = snapshot()
+        observations.append((future, published))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        before_first_state_save(monkeypatch, compete)
+        code, raw, errors = no_plan_main(team_module(), run, capsys, *held)
+    [(future, published)] = observations
+    answer = peer_answer(future)
+    if held[0] == "down" and code == 2:
+        assert (raw, errors) == (cli_json({"error": BUSY}), b"")
+        assert answer is not None
+        return None, answer, published
+    assert (code, errors) == (0, b""), raw
+    return json.loads(raw), answer, published
+
+
+@pytest.mark.parametrize("home", ["kept", "purged"])
+def test_down_keeps_a_teardown_finished_after_late_plan_issuance(make, monkeypatch, capsys, home):
+    run = codex_state_run(make, capsys, historical=True)
+    initial = state(run)
+    session = run.codex_home / "sessions" / "retained.txt"
+    session.parent.mkdir(exist_ok=True)
+    content = b"retained historical session\n"
+    session.write_bytes(content)
+    copied = run.evidence / "codex-sessions" / session.name
+    manifest = run.evidence / "SHA256SUMS"
+
+    def snapshot():
+        assert copied.is_file(), "teardown lost the collected session"
+        assert copied.read_bytes() == content
+        return state(run)["down"], manifest.read_bytes(), copied.read_bytes()
+
+    peer = ("down", "--purge-codex-home") if home == "purged" else ("down",)
+    first, second, published = race_same_slot(run, monkeypatch, capsys, ("down",), peer, snapshot)
+    slot, sums, retained = snapshot()
+    assert state(run) == {**initial, "down": slot}
+    assert slot["started_at"] and slot["done"]["evidence"] and slot["done"]["last"]
+    if second is not None:
+        assert second["codex_home"] == home
+        assert run.codex_home.exists() == (home == "kept")
+    if first is not None:
+        assert_published_slot("down", first, state(run))
+    if published is not None:
+        prior, prior_sums, prior_copy = published
+        if first is not None:
+            assert first["evidence"] == "already_collected"
+            prior["done"]["last"] = slot["done"]["last"]
+        assert (slot, sums, retained) == (prior, prior_sums, prior_copy)
+    elif second is not None and first is not None:
+        assert "already_collected" in (first["evidence"], second["evidence"])
+
+
+def test_root_keeps_a_newer_root_after_late_plan_issuance(make, monkeypatch, capsys):
+    run = codex_state_run(make, capsys, historical=True)
+    initial = state(run)
+    replacement = "root-after-init"
+
+    def handoff():
+        import hierarchy_handoff
+        mailbox = run.mailbox()
+        brief = mailbox.root.parent / "brief.md"
+        brief.write_bytes(b"Continue the ROOT session.\n")
+        entry = {"root": str(mailbox.root), "endpoint": "pilot/root",
+                 "briefs": [{"path": str(brief), "sha256": sha(brief)}], "completed_checks": ["outgoing stopped"]}
+        spec = run.write("handoff.json", {
+            "schema": hierarchy_handoff.SPEC_SCHEMA, "host": CODEX, "session": replacement,
+            "outgoing_stopped": True, "entries": [entry]})
+        result = hierarchy_handoff.run(spec)
+        assert result["ok"], result
+        assert mailbox.acknowledge_handoff(result["entries"][0]["acknowledge"])["ready"]
+
+    first, second, published = race_same_slot(run, monkeypatch, capsys, ("root", "--session", "root-original"),
+                                              OWNER_COMMANDS["root"], lambda: state(run)["root"], handoff)
+    assert (first["session"], first["generation"]) == ("root-original", 1)
+    if second is None:
+        assert state(run)["root"]["session"] == first["session"]
+        second = run.team(*OWNER_COMMANDS["root"])
+    saved = state(run)
+    assert (second["session"], second["generation"]) == (replacement, 2)
+    if published is not None:
+        assert saved["root"] == published
+    assert_published_slot("root", second, saved)
+    assert saved == {**initial, "root": saved["root"]}
+    assert run.mailbox().current_binding("pilot/root")["session"] == replacement
+
+
+def test_up_keeps_a_newer_up_after_late_plan_issuance(make, monkeypatch, capsys):
+    run = codex_state_run(make, capsys, historical=True)
+    initial = state(run)
+    first, second, published = race_same_slot(run, monkeypatch, capsys, OWNER_COMMANDS["up"], ("up",),
+                                              lambda: state(run)["up"])
+    assert first["loop"] == {"state": "not_started", "reason": "--no-loop"}
+    if second is None:
+        assert_published_slot("up", first, state(run))
+        second = run.team("up")
+    try:
+        saved = state(run)
+        assert saved == {**initial, "up": saved["up"]}
+        assert_live_up(run, second, saved["up"])
+        if published is not None:
+            assert saved["up"] == published
+    finally:
+        stopped = run.team("down")
+        assert stopped["loop"] == {"state": "stopped", "pid": second["loop"]["pid"]}
+        assert not run.team("status")["loop"]["pid_alive"]
+
+
+@pytest.mark.parametrize("command", ["root", "up"])
+def test_down_is_busy_behind_a_held_late_plan_writer(make, monkeypatch, capsys, command):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = codex_state_run(make, capsys, historical=True)
+    initial = state(run)
+    attempts = []
+
+    def compete():
+        issue_codex_plan(run)
+        future, published = start_state_writer(pool, run, "down")
+        assert future.done() and future.result().returncode == 2
+        assert published is None and state(run)["down"] == initial["down"]
+        attempts.append(True)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        before_first_state_save(monkeypatch, compete)
+        code, raw, errors = no_plan_main(team_module(), run, capsys, *OWNER_COMMANDS[command])
+    assert attempts == [True]
+    assert (code, errors) == (0, b""), raw
+    saved = state(run)
+    assert_published_slot(command, json.loads(raw), saved)
+    assert saved == {**initial, command: saved[command]}
+    retry = run.team("down")
+    assert_published_slot("down", retry, state(run))
+    assert state(run)[command] == saved[command]
+
+
+
+def mixed_login_run(make, *, claude_root=False):
+    from aegis_core import storage_confined
+
+    if not storage_confined.descriptor_supported():
+        pytest.skip("requires descriptor-relative opens without symlink following")
+    run = make(CLAUDE, CODEX) if claude_root else make(CODEX, CLAUDE)
+    run.config["lanes"] = [{"id": "review", "kind": "reviewer"}]
+    run.config["preflight"] = {"recipes": [], "expect": {}}
+    run.save()
+    cli_environment(run)
+    return run
+
+
+def check_competing_login(run, attempts, before):
+    [future] = attempts
+    answer = peer_answer(future)
+    assert answer is not None and set(answer["logins"]) == {CLAUDE, CODEX}
+    digest = sha(run.claude_home / ".credentials.json")
+    assert answer["logins"][CLAUDE]["credentials_sha256"] == digest
+    home = run.claude_home.stat()
+    assert state(run)["logins"] == {CLAUDE: {"credentials_sha256": digest, "home": [home.st_dev, home.st_ino]}}
+    after = command_bytes(run)
+    assert after.startswith(before)
+    rows = [json.loads(line) for line in after[len(before):].splitlines()]
+    receipts = [(row["command"], row["exit"]) for row in rows]
+    assert receipts.count(("login", 0)) == 1
+    return receipts
+
+
+@pytest.mark.parametrize("command", ["turn", "approve"])
+def test_owner_wake_read_is_busy_or_consistent_during_login(make, monkeypatch, capsys, command):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = mixed_login_run(make, claude_root=command == "turn")
+    assert run.team("init")["init"] == "complete"
+    if command == "turn":
+        assert run.team("up", "--no-loop")["loop"]["state"] == "not_started"
+        endpoint, words = REVIEWER, ("turn", REVIEWER, "Check in.")
+        expected = role_turn_result(run)
+    else:
+        assert run.team("root", "--session", "root-session")["session"] == "root-session"
+        draft = run.request(paths=[str(run.project / "src")])
+        published = run.team("request", "feature-1", "--file", str(run.write("draft.json", draft)))
+        endpoint, words = "pilot/root", ("approve", "feature-1", "--reason", "agreed")
+        expected = {"request_id": "feature-1", "decision": "approve", "request_sha256": published["sha256"],
+                    "event_id": "root-feature-1-approve", "root_last_message": "Recorded."}
+    tool = team_module()
+    marker = run.mailbox().wake_marker(endpoint)
+    attempts = []
+    initial, before = state(run), command_bytes(run)
+
+    def login():
+        attempts.append(start_peer(pool, run, ("login",)))
+
+    def opening(path, flags, *args, **kwargs):
+        if path == marker and flags & os.O_EXCL:
+            monkeypatch.setattr("hierarchy_wake.os", os)
+            during_state_read(monkeypatch, run, login)
+        return os.open(path, flags, *args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr("hierarchy_wake.os", types.SimpleNamespace(**{**vars(os), "open": opening}))
+        code, raw, errors = no_plan_main(tool, run, capsys, *words)
+    receipts = check_competing_login(run, attempts, before)
+    assert not marker.exists()
+    saved = state(run)
+    for key in ("root", "up", "down"):
+        assert saved[key] == initial[key]
+    if code == 2:
+        assert not run.calls("root") and not run.host_log.exists()
+        if command == "turn":
+            assert receipts.count(("turn", 2)) == 1
+        assert (raw, errors) == (cli_json({"error": BUSY}), b""), (json.loads(raw), receipts)
+        assert run.team(*words) == expected
+        assert not marker.exists() and state(run)["logins"] == saved["logins"]
+    else:
+        assert (code, raw, errors) == (0, cli_json(expected), b"")
+
+
+def test_init_continue_read_is_busy_or_stale_during_login(make, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run = mixed_login_run(make)
+    tool = no_plan_tool()
+
+    def interrupt(_owner, _state):
+        tool.fail("fixture: init interrupted")
+
+    final_step = tool.INIT_STEPS[-1]
+    tool.STEPS = {**tool.STEPS, final_step: interrupt}
+    assert no_plan_main(tool, run, capsys, "init") == (
+        3, cli_json({"error": "fixture: init interrupted", "step": final_step}), b"")
+    assert (run.base_dir / "host-plan.json").is_file()
+    original = team_module().load_state
+    completed, attempts = [], []
+
+    def login():
+        attempts.append(start_peer(pool, run, ("login",)))
+
+    def load(owner):
+        incomplete = original(owner)
+        monkeypatch.setattr("hierarchy_team.load_state", original)
+        assert incomplete["init"]["failed"]["step"] == final_step
+        answer = run.team("init", "--continue")
+        assert answer["init"] == "complete" and answer["ran"] == [final_step]
+        completed.append(state(run))
+        during_state_read(monkeypatch, run, login)
+        return incomplete
+
+    before = command_bytes(run)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr("hierarchy_team.load_state", load)
+        code, raw, errors = no_plan_main(team_module(), run, capsys, "init", "--continue")
+    [prior] = completed
+    check_competing_login(run, attempts, before)
+    saved = state(run)
+    assert saved == {**prior, "logins": saved["logins"]}
+    assert run.team("init", "--continue", expect=2) == {
+        "error": "init already completed at %s; a new run needs a new run folder" % prior["init"]["complete_at"]}
+    assert state(run) == saved
+    assert (code, errors) == (2, b""), raw
+    assert json.loads(raw) in ({"error": BUSY}, {"error": "init state changed; retry init"})
