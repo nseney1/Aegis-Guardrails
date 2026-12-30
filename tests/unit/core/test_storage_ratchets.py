@@ -152,6 +152,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_gitops.py", "_compact"): "GM-4b: exclusive 0600 temporary, whole journal replace, scratch unlink; all under gitops.lock and the anchored directory",
     ("aegis_core/team_gitops.py", "_retire_effect"): "GM-4b: unlink only a terminal request's verified named inode while holding its flock, after successful compact publication",
     ("aegis_core/gitops_checkpoint.py", "reset"): "GM-4b extraction: truncate only the caller-held checkpoint descriptor for unavailable observation rollback or verified retired reset",
+    ("aegis_core/team_install_receipts.py", "_publish"): "Publish bounded owner-only receipt catalogs and their selected head by confined 0600 replacement under installer and workspace exclusion.",
     ("aegis_core/team_jobs_source.py", "_clear_directory"): "TA-5b descriptor chmod and unlinks/rmdirs confined to this refused attempt's private stage.",
     ("aegis_core/team_jobs_source.py", "_descend"): "TA-5b optional mode-0700 child directory creation relative to held private export staging parent.",
     ("aegis_core/team_jobs_source.py", "_git_stub"): "TA-5b creates the fixed .git skeleton inside the private export stage and seals the stub descriptor.",
