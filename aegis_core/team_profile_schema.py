@@ -12,11 +12,13 @@ import re
 
 from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
 
-__all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "SupervisorError", "landing_key_advice", "route_policy_schema",
-           "validate_input"]
+__all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "UNPROVEN_WRITERS", "SupervisorError", "landing_key_advice",
+           "require_distinct_writers", "route_policy_schema", "validate_input", "writer_boundary_allowed",
+           "writer_destinations"]
 
 MAX_ROUTE_TIERS = 32
 MAX_ROUTE_TIMESTAMP = 253402300799  # Last second representable as an RFC3339 UTC date.
+UNPROVEN_WRITERS = "policy.write_boundary.unproven_writers"
 
 _IDENT = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _NATIVE_PATH_TYPE = type(Path())
@@ -128,6 +130,24 @@ def landing_key_advice(reason, path, schema):
         fields = sections["registries"]["items"]["properties"]
     action = f"Use only {', '.join(fields)} in {path}. Correct the indicated file, then retry."
     return {"path": path, "next_action": action}
+
+
+def writer_destinations(plans, admitted):
+    """Collect admitted writer hosts from the plans for all legal starts."""
+    return {entry["host"] for route in plans
+            for entry in (route["entries"][:1] if route["pinned"] else route["entries"])
+            if entry.get("host") in admitted}
+
+
+def writer_boundary_allowed(row, kind, listed):
+    """Only a proven limit exempts a qualified writer from the repository list."""
+    return row.get("os_enforced") is True or kind in listed
+
+
+def require_distinct_writers(listed, refusal):
+    """Check the bounded, schema-validated list even when there are no writers."""
+    if len(set(listed)) != len(listed):
+        raise refusal("duplicate writer kind: " + UNPROVEN_WRITERS, path=UNPROVEN_WRITERS)
 
 
 def route_policy_schema(object_schema, array, mapping, identifier, window, chain_limit):

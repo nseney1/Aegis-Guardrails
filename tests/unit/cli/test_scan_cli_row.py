@@ -128,3 +128,48 @@ def test_run_scan_records_the_row_for_the_files_it_scanned(ws, capsys):
     assert run_scan(args) == 0
     assert json.loads(capsys.readouterr().out)["relevant_rules"]
     assert [(r["host"], r["files"]) for r in _rows(ws)] == [(CLI_HOST, ["src/a.py"])]
+
+
+def test_the_command_row_has_the_same_rules_revision_as_the_mcp_row(ws, capsys):
+    from aegis_core.workspace.base import Workspace
+    from aegis_mcp.handlers.core import handle_scan
+
+    result = handle_scan({
+        "workspace": Workspace(root=ws), "files": ["src/a.py"], "_host": "claude-code",
+        "_session": "mcp-session", "_client_name": "claude-code", "_client_version": "1",
+    })
+    assert result.get("status") != "FAIL", result.get("error")
+    assert main(["scan", "src/a.py"]) == 0
+    captured = capsys.readouterr()
+    mcp_row, cli_row = _rows(ws)
+    assert mcp_row["host"] != cli_row["host"] == CLI_HOST
+    assert re.fullmatch(r"[0-9a-f]{64}", mcp_row["rules_revision"])
+    assert mcp_row["rules_revision"] == cli_row["rules_revision"]
+    assert "rules_revision" not in captured.out and "ruleset_revision" not in captured.out
+
+
+def test_an_old_log_without_rules_revision_keeps_scan_covers_and_report(ws):
+    from datetime import datetime, timezone
+    from aegis_core.scan_compliance import report
+
+    now = datetime(2026, 10, 15, 12, 30, tzinfo=timezone.utc)
+    old = {"v": 1, "ts": "2026-10-15T12:00:00Z", "event": "scan", "host": "claude-code",
+           "session": "s", "files": ["src/a.py"], "basis": "files"}
+    path = ws / ".aegis" / "state" / "activity.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    covered = scan_covers(ws, ["src/a.py"], 3600, now)
+    reported = report(ws, now)
+    assert covered is True
+    path.write_text(json.dumps({**old, "rules_revision": "ab" * 32}) + "\n", encoding="utf-8")
+    assert scan_covers(ws, ["src/a.py"], 3600, now) is covered
+    assert report(ws, now) == reported
+
+
+def test_a_plain_dictionary_result_records_no_rules_revision(ws, capsys):
+    from aegis_cli.scan import _record_scan
+
+    _record_scan(ws, ["src/a.py"], {"guidance": "plain"})
+    (row,) = _rows(ws)
+    assert row["host"] == CLI_HOST and row["files"] == ["src/a.py"] and "rules_revision" not in row
+    assert capsys.readouterr().err == ""
