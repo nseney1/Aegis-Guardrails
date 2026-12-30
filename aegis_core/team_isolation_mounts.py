@@ -41,7 +41,7 @@ ISOLATION_FIELDS = frozenset(("mode", "engine", "image", "cpus", "memory", "pids
 _CLAUDE_OWNER_DIR = team_host_registry.entry(team_host_registry.CLAUDE)["home"]["owner_folder"]
 _CODEX_OWNER_DIR = team_host_registry.entry(team_host_registry.CODEX)["home"]["owner_folder"]
 SECRET_NAMES = frozenset((".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials",
-                          ".codeium", ".copilot", ".cursor", ".gemini", ".kiro",
+                          ".codeium", ".copilot", ".cursor", ".gemini", ".grok", ".kiro",
                           _CLAUDE_OWNER_DIR, _CLAUDE_OWNER_DIR + ".json", _CODEX_OWNER_DIR))
 SYSTEM_TREES = tuple(Path(p) for p in
                      ("/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/usr", "/etc", "/boot",
