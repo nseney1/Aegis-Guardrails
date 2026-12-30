@@ -384,7 +384,7 @@ def _completed_launcher(profile, log_directory, wake_id, prompt):
         _stop_launch(process)
         raise WakeRefusal("launch_unknown") from None
     except BaseException:
-        _stop_launch(process)
+        _stop_interrupted(process)
         raise
     return process, paths
 
@@ -402,6 +402,14 @@ def _stop_launch(process):
         stop_group(process)
     except (WakeRefusal, OSError, subprocess.SubprocessError):
         raise WakeRefusal("stop_unconfirmed") from None
+
+
+def _stop_interrupted(process):
+    """Stop an interrupted launch. The caller raises the interruption again, so nobody settles it and its lock stays."""
+    try:
+        _stop_launch(process)
+    except WakeRefusal:
+        pass
 
 
 def wake_prompt(mailbox, endpoint):
@@ -552,16 +560,17 @@ def settle_failed_launch(profile, may_exist, *, host_entry=None):
 
 
 def stop_group(process):
-    """Stop every process in the turn's group before reporting, so nothing keeps writing after a verdict."""
+    """Stop every process in the turn's group before reporting, so nothing keeps writing after a verdict.
+
+    Returns only when no process of the group answers any more. Otherwise it refuses; a later call may try again."""
     with _refusals():
         require(os.name == "posix" and hasattr(os, "killpg"), reason="unsupported_platform")
-        probe_error = None
         for signal_number in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(process.pid, signal_number)
             except ProcessLookupError:
-                probe_error = None
                 break
+            probe_error = None
             deadline = time.monotonic() + STOP_GRACE_SECONDS
             while time.monotonic() < deadline:
                 process.poll()
@@ -577,8 +586,10 @@ def stop_group(process):
                     # neither this error nor an accepted signal proves absence.
                     probe_error = exc
                 time.sleep(0.05)
-        if probe_error is not None:
-            raise probe_error
+        else:
+            if probe_error is not None:
+                raise probe_error
+            raise WakeRefusal("stop_unconfirmed")
         process.wait(timeout=STOP_GRACE_SECONDS)
 
 
@@ -647,9 +658,12 @@ def launch_background(mailbox, directory, profile, base, wake_id, marker, log_di
                 code = process.returncode
                 try:
                     reason, refusal = _launch_ack_result(read_launch_ack, wake_id, log, code)
-                finally:
+                except BaseException:
                     if code != 0:
-                        _stop_launch(process)
+                        _stop_interrupted(process)
+                    raise
+                if code != 0:
+                    _stop_launch(process)
                 may_exist = reason != "launch_failed"
             else:
                 code, log = start_background(profile, log_directory, wake_id, prompt)
