@@ -24,6 +24,7 @@ import pytest
 
 from tools import hierarchy_workspace as controller
 from aegis_core import team as lease_reader
+from aegis_core import team_workspace_capacity as measured_capacity
 from aegis_core.redaction import SECRET_REPLACEMENTS, redact_command_secrets
 from tests.integration.test_hierarchy_mailbox import ROOT, git, invoke, message
 from tests.integration.test_hierarchy_scenario import aegis
@@ -2461,3 +2462,117 @@ def test_workspace_token_globs_fingerprint_whole_in_cli_refusal_and_conflict(wor
                                               "holder": "owner/lane", "paths": [fingerprint(glob)]}]
     raw = json.dumps(report)
     assert credential not in raw and "SYNTHETIC" not in raw
+
+
+def test_unsupported_measured_host_refuses_without_probing(tmp_path, monkeypatch):
+    monkeypatch.setattr(measured_capacity, "descriptor_supported", lambda: False)
+    space = Workspace(tmp_path)
+    space.run("init", {"writer_limit": 3, "heavy_limit": 1, "capacity_policy_sha256": "a" * 64})
+    space.register("alpha")
+    space.ask("alpha", "heavy")
+    store = controller.Store(space.store)
+    code, reply = controller.grant_next(store, "heavy")
+    assert code == 3 and reply["measurement"]["cause"] == "scope_unknown"
+    assert store.load().seq == 3
+
+
+class MeasuredHost:
+    """A controller and kernel boundary for a private, single-domain store."""
+
+    def __init__(self, root, recipes=None, hierarchy="alpha"):
+        from aegis_core import team_host_plan
+        if not measured_capacity.descriptor_supported():
+            pytest.skip("requires descriptor storage and Linux process identity")
+        self.folder = root / "capacity"
+        self.folder.mkdir(mode=0o700)
+        self.root = root
+        self.load = 3490
+        self.cpu = 5518
+        self.memory = 1488175204
+        self.samples = []
+        self.attempts = {}
+        self.owners = {}
+        self.plan = team_host_plan.plan_record(hierarchy, "codex-cli", "codex-cli", {}, "f" * 64)
+        self.plan_hash = self.write("host-plan", self.plan)
+        self.policy = dict(version=1, host="a" * 64, domain="b" * 64, generation=1, meter="d" * 64,
+                           plan=self.plan_hash, cpu=16000, memory=10**10, cpu_reserve=100, memory_reserve=100,
+                           cutoff=8000, cost_age_ms=60000, live_age_ms=8000, pool=4, writers_max=3, classes=[])
+        self.costs = dict(revision=1, rows=[])
+        for index, kind in enumerate(("heavy", "heavy-tests", "writer")):
+            recipe = recipes or "e" * 64
+            self.policy["classes"].append(dict(kind=kind, recipe=recipe, runtime="b" * 64, caps="c" * 64,
+                                               cpu=1, memory=1, limit=3))
+            self.costs["rows"].append(dict(kind=kind, recipe=recipe, runtime="b" * 64, caps="c" * 64,
+                job=str(index + 1) * 64, attempt="f" * 64, result="a" * 64, started_ms=1000000,
+                finished_ms=2800000, expires_ms=2860000, elapsed_ms=1740141, cpu_ms=1675800,
+                peak=744087552, outcome="completed", stopped=True, isolated=True, final=True))
+        self.active = dict(revision=1, observed_ms=9000, boot_id="boot", pid_namespace="ns", charges=[])
+        self.publish()
+
+    def write(self, name, data):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        path = self.folder / (name + ".json")
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return hashlib.sha256(raw).hexdigest()
+
+    def publish(self):
+        self.pin = self.write("policy", self.policy)
+        self.costs["policy"] = self.active["policy"] = self.pin
+        self.cost_hash = self.write("costs", self.costs)
+        self.active_hash = self.write("active", self.active)
+
+    def observe(self):
+        pressure = self.samples.pop(0) if self.samples else self.load
+        return dict(load=pressure, cpu=self.cpu, total=10**10, available=self.memory,
+                    boot_id="boot", pid_namespace="ns")
+
+    def witness(self, root):
+        assert root == self.root
+        return dict(policy=self.pin, costs=self.cost_hash, active=self.active_hash, generation=1,
+                    host="a" * 64, domain="b" * 64, meter="d" * 64, revision=self.active["revision"],
+                    cpu=16000, memory=10**10, available=10**10, complete=True, exclusive=True,
+                    attempts=self.attempts.copy(), owners=self.owners.copy(),
+                    releases={(row["job"], row["attempt"]): row["result"] for row in self.costs["rows"]})
+
+    def enroll_fixture(self):
+        init = self.root / "events" / "00000001.json"
+        row = json.loads(init.read_bytes())
+        row["data"]["capacity_policy_sha256"] = self.pin
+        init.write_text(json.dumps(row))
+
+
+@pytest.fixture
+def measured_host(monkeypatch):
+    def create(root, recipes=None, hierarchy="alpha"):
+        host = MeasuredHost(root, recipes, hierarchy)
+        monkeypatch.setattr(measured_capacity, "controller_witness", host.witness)
+        monkeypatch.setattr(measured_capacity, "observe_host", host.observe)
+        monkeypatch.setattr(measured_capacity, "clocks", lambda: (2801000, 10000))
+        return host
+    return create
+
+
+@pytest.mark.parametrize("kind", ["heavy", "heavy-tests"])
+def test_measured_grant_matrix(tmp_path, measured_host, kind):
+    space = Workspace(tmp_path)
+    space.run("init", {"writer_limit": 5, "heavy_limit": 3, "capacity_policy_sha256": "a" * 64})
+    space.register("alpha")
+    first = space.ask("alpha", kind, "one")
+    second = space.ask("alpha", kind, "two")
+    store = controller.Store(space.store)
+    status = space.run("status")
+    assert status["remaining_capacity"][kind]["additional"] == 0
+    assert space.run("grant-next", kind=kind, expect=3)["measurement"]["cause"] in ("missing", "scope_unknown")
+    host = measured_host(space.store)
+    host.enroll_fixture()
+    host.load = 8000
+    code, row = controller.grant_next(store, kind)
+    assert code == 3 and row["measurement"]["cause"] == "load"
+    host.load, host.memory = 3490, 744087652
+    assert controller.grant_next(store, kind)[1]["granted"]["request_id"] == first
+    code, row = controller.grant_next(store, kind)
+    assert code == 3 and row["measurement"]["cause"] == ("memory" if kind == "heavy" else "count")
+    space.release(first)
+    assert controller.grant_next(store, kind)[1]["granted"]["request_id"] == second
+    assert space.run("status")["capacity"][kind]["used"] == 1
