@@ -8,7 +8,7 @@ import warnings
 from aegis_core import gitsafe, team, team_paths
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
-__all__ = ["block", "blockers", "capacity", "claim_constraints", "claim_index",
+__all__ = ["block", "blockers", "capacity", "claim_constraints", "claim_index", "claimable", "valid_commit",
            "foreign_lease", "live", "ReleaseTarget", "release_condition", "validate_holds"]
 
 _PATH = re.compile(r"[A-Za-z0-9_./-]+")
@@ -49,14 +49,26 @@ def _validate_release(condition, scope, *, require, strings, check_text, limit):
     require(len(set(selectors)) == len(selectors))
 
 
-def validate_holds(conditions, scope, *, require, strings, check_text, valid_key, limit):
+def valid_commit(value):
+    return (type(value) is str and len(value) in (40, 64) and value.isascii()
+            and _OBJECT_ID.fullmatch(value.encode("ascii")) is not None and value.strip("0") != "")
+
+
+def validate_holds(conditions, scope, *, identifier, require, strings, check_text, valid_key, limit):
     require(type(conditions) is list and len(conditions) <= limit)
+    installed = set()
     has_release = False
     for condition in conditions:
         require(type(condition) is dict and 1 <= len(condition) <= 4)
         kind = condition.get("kind")
-        require(type(kind) is str and kind in ("lease_free", "milestone", "owner", "coordinator", "release"))
-        if kind == "release":
+        require(type(kind) is str and kind in ("lease_free", "milestone", "owner", "coordinator", "release", "installed"))
+        if kind == "installed":
+            require(condition.keys() == {"kind", "item_id", "installed_revision"})
+            key = condition["item_id"]
+            require(valid_key(key) and key != identifier and key not in installed)
+            require(valid_commit(condition["installed_revision"]))
+            installed.add(key)
+        elif kind == "release":
             require(not has_release)
             _validate_release(condition, scope, require=require, strings=strings, check_text=check_text, limit=limit)
             has_release = True
@@ -223,7 +235,7 @@ def block(reason, action, **fields):
     return {"refused": True, "reason": reason, "next_action": action, **fields}
 
 
-def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_checked=True, leases_checked=True, release_checked=False):
+def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_checked=True, leases_checked=True, release_checked=False, installs=None):
     blockers = []
     current = state["items"].get(item["id"])
     holder = current["lane"] if current is not None and live(current, now) else None
@@ -236,7 +248,13 @@ def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_che
             blockers.append(block("after", "Complete the prerequisite item before retrying.", item_id=dependency))
     for condition in item.get("hold_until", []):
         kind = condition["kind"]
-        if kind in ("owner", "coordinator"):
+        if kind == "installed":
+            key, revision = condition["item_id"], condition["installed_revision"]
+            verdict = installs.verify(key, revision) if installs is not None else "install_unavailable"
+            if isinstance(verdict, str):
+                blockers.append(block(kind, _INSTALL_ACTIONS[verdict], item_id=key,
+                                      installed_revision=revision, cause=verdict))
+        elif kind in ("owner", "coordinator"):
             blockers.append(block(kind, "Wait for the named actor to record a decision; this condition never self-clears."))
         elif kind == "milestone" and condition["name"] not in state["milestones"]:
             blockers.append(block(kind, "Wait for the coordinator to record the milestone.", milestone=condition["name"]))
@@ -255,10 +273,10 @@ def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_che
     return blockers
 
 
-def claim_constraints(row, state, lanes, found, now, queue_paths, index, overlap, observed=None):
+def claim_constraints(row, state, lanes, found, now, queue_paths, index, overlap, observed=None, *, installs=None):
     """Evaluate item-wide conditions once; typed paths remain inert globs."""
     item = row["item"]
-    conditions = (blockers(item, state, lanes, found, now, queue_paths, overlap=overlap, release_checked=True)
+    conditions = (blockers(item, state, lanes, found, now, queue_paths, overlap=overlap, release_checked=True, installs=installs)
                   if observed is None else list(observed))
     scope = queue_paths[item["id"]]
     overlaps = [other for other in index["live"] if overlap(queue_paths[other["item"]["id"]], scope)]
@@ -293,3 +311,37 @@ def capacity(index, lane, policy):
     return len(index["occupied"]) + (lane not in index["occupied"]) <= policy["writers_max"]
 
 
+_INSTALL_ACTIONS = {
+    "install_missing": "Obtain or restore the verified installation receipt for this item.",
+    "install_pending": "Reconcile the pending activation with the installer.",
+    "install_wrong_item": "Reconcile the receipt item binding with the installer.",
+    "install_wrong_revision": "Install the approved revision for this item.",
+    "install_stale": "Reconcile the installation target and current generation with the owner.",
+    "install_invalid": "Restore a valid installation record from owner evidence.",
+    "install_untrusted": "Restore the trusted installation store and its custody.",
+    "install_unavailable": "Restore access to the trusted installer and its receipts.",
+    "install_changed": "Obtain a stable installation observation and retry.",
+}
+
+
+def claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons,
+              *, check_capacity):
+    result = []
+    if not leases_checked or not policy["valid"]:
+        return result
+    index = claim_index(state, found, moment)
+    eligible = {lane for lane in (lanes or {})
+                if lane not in index["busy"] and check_capacity(index, lane, policy)}
+    for identifier, row in sorted(state["items"].items()):
+        if row["state"] == "done" or live(row, moment):
+            continue
+        constraints = claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
+                                         item_blockers[identifier])
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
+            continue
+        # No covering lease permits any eligible lane; one requires that lane.
+        # Multiple covering lanes always imply a foreign lease for every lane.
+        covering = constraints["covering"]
+        if eligible and (not covering or (len(covering) == 1 and covering.keys() <= eligible)):
+            result.append([identifier, row["revision"]])
+    return result
