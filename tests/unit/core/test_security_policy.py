@@ -116,6 +116,7 @@ def test_policy_documents_use_no_retired_v3_names():
 # starts. SECURITY.md says that table lists everything Aegis runs: a new spawn site must
 # be added here and to the table.
 SPAWN_SITES = {
+    "aegis_core/team_write_lock.py": ("`bwrap`",),
     "aegis_core/gitsafe.py": ("`git`",),
     # GM-5: the strict lane runner starts the same `git` (through gitsafe custody).
     "aegis_core/gitsafe_run.py": ("`git`",),
