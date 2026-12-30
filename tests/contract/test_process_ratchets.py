@@ -25,6 +25,8 @@ SPAWN_MODULES = frozenset(api.partition(".")[0] for api in RAW)
 POPEN_POSITIONAL_APIS = {"subprocess." + name for name in ("Popen", "run", "call", "check_call", "check_output")}
 # Coordinator ruling 2026-11-15T04:52:12Z: reviewed sites gate admission independently of resolver precision.
 SELECTOR_SITE_TABLE = (
+    ('aegis_core/team_write_lock.py', 'case_argv', 'reviewed-dynamic', 'Run fixed isolated Python probe code with cases passed separately as JSON.'),
+    ('aegis_core/team_write_lock.py', '_start', 'reviewed-dynamic', 'Only bubblewrap starts the supplied argv or the absolute true probe, with no shell.'),
     ('aegis_cli/manager_registration.py', '_Binding.entry', 'resolved-python-program', 'Emit the reviewed isolated manager MCP launcher targeting aegis_mcp'),
     ('aegis_core/gitsafe.py', 'bound_git_metadata', 'reviewed-dynamic', 'Pass the central Git executable resolver to the fixed descriptor-bound metadata query with bounded capture.'),
     ('aegis_core/manager_runtime.py', 'main', 'lexer-or-message', 'Label the argument parser with the public Python module invocation.'),

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import gitsafe, team, team_queue, team_status
-from aegis_core import team_lane
+from aegis_core import team_lane, team_lane_journal, team_lane_label
 from conftest import symlink_or_skip
 
 
@@ -1078,7 +1078,7 @@ def test_display_field_bounds_length_before_canonicalizing(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("canonicalize")
 
-    monkeypatch.setattr(team_lane, "_sanitize", boom)
+    monkeypatch.setattr(team_lane_label, "_sanitize", boom)
     assert team_lane.display_field("x" * 5000) is None
     assert team_lane.display_field("a\nb") is None
     refused = team_lane.status("side-repo", "a\nb", now=100)
@@ -2011,7 +2011,7 @@ def test_credential_context_requires_right_boundary(word):
 def test_relaxed_lane_scan_checks_only_fixed_markers():
     # The relaxed search can restart anywhere in an approved label. It only
     # needs the fixed marker: the shared tail alternatives permit empty tails.
-    markers = team_lane._PARTIAL_CREDENTIAL.pattern.split("|")
+    markers = team_lane_label._PARTIAL_CREDENTIAL.pattern.split("|")
     assert 0 < len(markers) <= 49
     assert all(0 < len(marker) <= 12 and all(c.isalnum() or c in "_-" for c in marker)
                for marker in markers)
@@ -2726,7 +2726,7 @@ def test_writer_recheck_attempt_route(writer_recheck, decision):
 
 def test_writer_recheck_rollback_on_lease_drift(writer_recheck, monkeypatch):
     root, _, args, _ = writer_recheck
-    publish = team_lane._publish_writer
+    publish = team_lane_journal.publish
     covering = []
 
     def change_lease(*parameters, **options):
@@ -2735,11 +2735,50 @@ def test_writer_recheck_rollback_on_lease_drift(writer_recheck, monkeypatch):
             covering.append(team.claim(root, "east", ["notes/**"], owner="keeper", now=101))
         return result
 
-    monkeypatch.setattr(team_lane, "_publish_writer", change_lease)
+    monkeypatch.setattr(team_lane_journal, "publish", change_lease)
     assert team_lane.writer(root, "south", **args).get("reason") == "evidence_changed"
     assert not (_writer_store(root) / ".lane-writers.json").exists()
     team.release(root, "east", covering[0].oid)
     assert team_lane.writer(root, "south", **args)["launch"]
+
+
+def test_writer_recheck_rollback_keeps_the_earlier_attempt(writer_recheck, monkeypatch):
+    root, base, args, authorize = writer_recheck
+    journal = _writer_store(root) / ".lane-writers.json"
+    assert team_lane.writer(root, "south", **args)["launch"]
+    raw = journal.read_bytes()
+    rows = json.loads(raw)
+    assert raw == json.dumps(rows, separators=(",", ":")).encode("ascii")
+    assert list(rows[_writer_key("south", args)]) == [
+        "lane", "item", "claim", "round", "writes", "handoff", "site", "result", "digest", "proof",
+    ]
+    (base / "handoffs" / "second.md").write_bytes(b"First result.\n")
+    finished = team_lane.writer(root, "south", **args, transition="success")
+    assert finished["outcome"] == "done"
+    original = json.dumps(json.loads(journal.read_bytes()), indent=1).encode("ascii")
+    journal.write_bytes(original)
+
+    digest = authorize(number=3, handoff="handoffs/next.md")
+    next_args = _writer_input(root, base, args["claim_revision"], digest, number=3, attempt="next-trial")
+    _writer_control(root, "south", next_args)
+    publish = team_lane_journal.publish
+    published = []
+    covering = []
+
+    def change_lease(*parameters, **options):
+        result = publish(*parameters, **options)
+        if not covering:
+            published.append(journal.read_bytes())
+            covering.append(team.claim(root, "east", ["notes/**"], owner="keeper", now=101))
+        return result
+
+    monkeypatch.setattr(team_lane_journal, "publish", change_lease)
+    assert team_lane.writer(root, "south", **next_args).get("reason") == "evidence_changed"
+    assert len(json.loads(published[0])) == 2
+    assert journal.read_bytes() == original
+    assert team_lane.writer(root, "south", **args, transition="recover") == finished
+    team.release(root, "east", covering[0].oid)
+    assert team_lane.writer(root, "south", **next_args)["launch"]
 
 
 @pytest.mark.parametrize("same_item", [True, False])
@@ -2929,8 +2968,8 @@ def test_writer_runtime_stopped_receipt_without_artifacts(writer_brief_case, mon
         return None
 
     kernel = SimpleNamespace(scope=lambda: scope, process_identity=original_absent,
-                             IdentityError=team_lane.kernel_identity.IdentityError)
-    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+                             IdentityError=team_lane_journal.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane_journal, "kernel_identity", kernel)
     shutil.rmtree(base)
     proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
     _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
@@ -3068,8 +3107,8 @@ def test_resolved_writer_rejects_red_handoff(writer_recheck, monkeypatch):
     assert team_lane.writer(root, "south", **args, transition="red")["reason"] == "writer_red"
     scope = {"boot_id": "a" * 32, "pid_namespace": "pid:[42]"}
     kernel = SimpleNamespace(scope=lambda: scope, process_identity=lambda pid: None,
-                             IdentityError=team_lane.kernel_identity.IdentityError)
-    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+                             IdentityError=team_lane_journal.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane_journal, "kernel_identity", kernel)
     proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
     _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
     _assert_reconciled(root, args)

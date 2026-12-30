@@ -1205,7 +1205,7 @@ def test_slot_warning_and_mandatory_omission_fit_without_losing_metadata(
     config.parent.mkdir()
     config.write_text("{", encoding="utf-8")
     records = []
-    monkeypatch.setattr(handler_core, "_record_scan", lambda workspace, args, files: records.append(tuple(files)))
+    monkeypatch.setattr(handler_core, "_record_scan", lambda workspace, args, files, *rest: records.append(tuple(files)))
     def read(_):
         return handle_scan({"workspace": str(root), "files": ["src/a.py"], "_host": "claude-code"})
 

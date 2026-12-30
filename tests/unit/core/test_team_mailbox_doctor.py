@@ -7,6 +7,7 @@ import hashlib
 import os
 from collections import Counter
 from pathlib import Path
+from shutil import copytree
 from types import SimpleNamespace
 
 import pytest
@@ -708,3 +709,293 @@ def test_r1b_change_between_read_fstats_is_io_for_every_record_class(tmp_path, m
     monkeypatch.setattr(storage, "os", os)
     path.write_bytes(original)
     assert module.inspect_mailbox(root, **OPTIONS)["healthy"]
+
+
+@pytest.mark.parametrize("action", ["hosts", "close", "missing", "malformed"])
+def test_diagnostic_reader_borrows_frozen_policy_and_store(tmp_path, monkeypatch, action):
+    root = make_store(tmp_path)
+    path = root / "manifest.json"
+    raw = path.read_bytes()
+    hosts = dict(OPTIONS["hosts"])
+    original, closed = module.DiagnosticStore.close, []
+
+    def close(self):
+        closed.append(self)
+        original(self)
+
+    monkeypatch.setattr(module.DiagnosticStore, "close", close)
+    if action in ("missing", "malformed"):
+        if action == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(b"{")
+        with pytest.raises(module.Refusal) as caught:
+            module.inspect_mailbox(root, **OPTIONS)
+        assert caught.value.code == ("MD_IO" if action == "missing" else "MD_DATA")
+        assert len(closed) == 1
+        path.write_bytes(raw)
+    else:
+        with module.DiagnosticStore(root) as store:
+            store.preflight()
+            box = module.DiagnosticMailbox(store, roles=OPTIONS["roles"], hosts=hosts, clock=OPTIONS["clock"])
+            hosts.clear()
+            assert box.hosts == OPTIONS["hosts"]
+            if action == "hosts":
+                with pytest.raises(TypeError):
+                    box.hosts["extra"] = object()
+            box.close()
+            box.close()
+            assert store.read(path) == raw
+            assert not closed
+        assert closed == [store]
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"]
+
+
+def observe_descriptors(monkeypatch, before_open=None):
+    opened, live = [], set()
+
+    def observe_open(name, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            if before_open:
+                before_open(name)
+            opened.append(name)
+        fd = os.open(name, flags, *args, **kwargs)
+        live.add(fd)
+        return fd
+
+    def observe_dup(fd):
+        duplicate = os.dup(fd)
+        live.add(duplicate)
+        return duplicate
+
+    def observe_close(fd):
+        os.close(fd)
+        live.remove(fd)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "open": observe_open,
+                                                        "dup": observe_dup, "close": observe_close}))
+    return opened, live
+
+
+def test_one_forward_walk_per_probe(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    opened, live = observe_descriptors(monkeypatch)
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"]
+    print("inspection", root, len(opened))
+    assert not live
+    deep = tmp_path / "deep"
+    leaf = deep.joinpath(*("folder%d" % i for i in range(12)), "leaf")
+    leaf.parent.mkdir(parents=True)
+    leaf.touch()
+    opened.clear()
+    with module.DiagnosticStore(deep) as store:
+        store.preflight()
+        print("preflight", deep, len(opened))
+        counts, lookups, names = {}, {}, []
+
+        def observed_stat(name, *args, **kwargs):
+            names.append(name)
+            return os.stat(name, *args, **kwargs)
+
+        monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "stat": observed_stat}))
+        for depth in (1, 2, 5, 13):
+            path = deep.joinpath(*leaf.relative_to(deep).parts[:depth])
+            opened.clear()
+            names.clear()
+            assert store.probe(path) is not None
+            counts[depth] = len(opened)
+            lookups[depth] = len(names)
+    assert not live
+    print("probes", counts)
+    assert counts == {1: 0, 2: 1, 5: 4, 13: 12}
+    assert lookups == {1: 3, 2: 5, 5: 11, 13: 27}
+
+
+def nested_leaf(tmp_path):
+    root = make_store(tmp_path)
+    leaf = root / "folder0/folder1/folder2/leaf"
+    leaf.parent.mkdir(parents=True)
+    leaf.write_bytes(b"original")
+    return root, leaf
+
+
+@pytest.mark.parametrize("operation,target", [
+    ("probe", "root"), ("probe", "folder1"), ("probe", "folder2"), ("probe", "removed"),
+    ("cached", "root"), ("cached", "folder1"), ("cached", "folder2"),
+    ("listing", "root"), ("listing", "folder0"),
+])
+def test_ancestor_exchange_during_observation(tmp_path, monkeypatch, operation, target):
+    root, leaf = nested_leaf(tmp_path)
+    folder = {"root": root, "folder0": leaf.parents[2], "folder1": leaf.parents[1],
+              "folder2": leaf.parent, "removed": leaf.parents[1]}[target]
+    held, observed = tmp_path / "held", []
+    entry, occurrence = ("folder2", 2) if operation == "listing" else ("leaf", 1)
+
+    def observed_stat(name, *args, **kwargs):
+        if name == entry:
+            observed.append(name)
+            if len(observed) == occurrence:
+                folder.rename(held)
+                if target != "removed":
+                    copytree(held, folder)
+        return os.stat(name, *args, **kwargs)
+
+    _, live = observe_descriptors(monkeypatch)
+    with module.DiagnosticStore(root) as store:
+        store.preflight()
+        if operation == "cached":
+            assert store.read(leaf) == b"original"
+        before = live.copy()
+        monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "stat": observed_stat}))
+        with pytest.raises(module.Refusal) as caught:
+            if operation == "listing":
+                store.listing(leaf.parent)
+            elif operation == "cached":
+                store.read(leaf)
+            else:
+                store.probe(leaf)
+        monkeypatch.setattr(module, "os", os)
+        assert caught.value.code == "MD_IO" and held.exists() and live == before
+    assert not live
+    if target != "removed":
+        folder.rename(tmp_path / "copy")
+    held.rename(folder)
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"] and not live
+
+
+def test_failed_ancestor_recheck_is_io_then_retry(tmp_path, monkeypatch):
+    root, leaf = nested_leaf(tmp_path)
+    attempts = []
+
+    def observed_stat(name, *args, **kwargs):
+        if name == "folder1":
+            attempts.append(name)
+            if len(attempts) == 2:
+                raise FileNotFoundError(errno.ENOENT, "missing")
+        return os.stat(name, *args, **kwargs)
+
+    _, live = observe_descriptors(monkeypatch)
+    with module.DiagnosticStore(root) as store:
+        store.preflight()
+        before = live.copy()
+        monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "stat": observed_stat}))
+        with pytest.raises(module.Refusal) as caught:
+            store.probe(leaf)
+        assert caught.value.code == "MD_IO" and len(attempts) == 2 and live == before
+        assert store.probe(leaf) is not None
+    assert not live
+
+
+@pytest.mark.parametrize("operation", ["listing", "read"])
+def test_restored_ancestor_change_refuses_before_caching(tmp_path, monkeypatch, operation):
+    root, leaf = nested_leaf(tmp_path)
+    folder, held = leaf.parents[1], tmp_path / "held"
+    for directory in (root, leaf.parents[2], folder, leaf.parent):
+        os.utime(directory, (1, 1))
+    attempts, restored = [], []
+    active = False
+
+    def exchange(name):
+        if active and name == "folder1":
+            attempts.append(name)
+            if len(attempts) == (1 if operation == "listing" else 2):
+                folder.rename(held)
+                copytree(held, folder)
+                leaf.write_bytes(b"modified")
+
+    def restore(name, *args, **kwargs):
+        if held.exists():
+            folder.rename(tmp_path / "copy")
+            held.rename(folder)
+            restored.append(True)
+        return os.stat(name, *args, **kwargs)
+
+    _, live = observe_descriptors(monkeypatch, exchange)
+    with module.DiagnosticStore(root) as store:
+        store.preflight()
+        before = live.copy()
+        active = True
+        monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "stat": restore}))
+        with pytest.raises(module.Refusal) as caught:
+            if operation == "listing":
+                store.listing(folder)
+            else:
+                store.read(leaf)
+        assert caught.value.code == "MD_IO" and restored == [True] and live == before
+        assert leaf not in store.raw
+        monkeypatch.setattr(module, "os", os)
+    assert not live
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"] and not live
+
+
+@pytest.mark.parametrize("change", ["copy", "link", "removed", "leaf"])
+@pytest.mark.parametrize("depth", [1, 2, 5, 13])
+def test_each_observation_detects_replacement(tmp_path, monkeypatch, change, depth):
+    root = make_store(tmp_path)
+    path = root.joinpath(*("folder%d" % i for i in range(depth - 1)), "leaf")
+    folder, held = path.parent, tmp_path / "held"
+    folder.mkdir(parents=True, exist_ok=True)
+    original = b"admitted content"
+    path.write_bytes(original)
+    _, live = observe_descriptors(monkeypatch)
+    with module.DiagnosticStore(root) as store:
+        store.preflight()
+        assert store.read(path) == original
+        assert store.read(path) == original
+        store.confirm()
+        if change == "leaf":
+            path.write_bytes(original + b" ")
+        else:
+            folder.rename(held)
+            if change == "copy":
+                copytree(held, folder)
+            if change == "link":
+                symlink_or_skip(held, folder, target_is_directory=True)
+        observations = [lambda: store.probe(path), lambda: store.read(path), store.confirm]
+        if change != "leaf":
+            observations.append(lambda: store.listing(folder))
+        for observe in observations:
+            before = live.copy()
+            with pytest.raises(module.Refusal) as caught:
+                observe()
+            assert caught.value.code == "MD_IO" and live == before
+    assert not live
+    if change == "leaf":
+        path.write_bytes(original)
+    else:
+        if change == "copy":
+            folder.rename(tmp_path / "copy")
+        if change == "link":
+            folder.unlink()
+        held.rename(folder)
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"] and not live
+
+
+@pytest.mark.parametrize("change", ["link", "oversize"])
+def test_preflight_parent_exchanged_at_open_is_io(tmp_path, monkeypatch, change):
+    root = make_store(tmp_path)
+    folder, held = root / "extra", tmp_path / "held"
+    folder.mkdir()
+    leaf = folder / "leaf"
+    leaf.touch()
+    attempts = []
+
+    def exchange(name):
+        if name == folder.name:
+            attempts.append(name)
+            if len(attempts) == 2:  # First open lists the folder. Next comes its unadmitted leaf.
+                folder.rename(held)
+                folder.mkdir()
+                if change == "link":
+                    symlink_or_skip(held / "leaf", leaf)
+                else:
+                    leaf.write_bytes(b"x" * (module.MAX_BYTES + 1))
+
+    _, live = observe_descriptors(monkeypatch, exchange)
+    with pytest.raises(module.Refusal) as caught:
+        module.inspect_mailbox(root, **OPTIONS)
+    assert held.exists() and caught.value.code == "MD_IO" and not live
+    leaf.unlink()
+    folder.rmdir()
+    held.rename(folder)
+    assert module.inspect_mailbox(root, **OPTIONS)["healthy"] and not live

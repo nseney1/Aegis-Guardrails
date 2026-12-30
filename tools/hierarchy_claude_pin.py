@@ -20,10 +20,14 @@ REPO = Path(__file__).resolve().parents[1]
 CLAUDE_CREDENTIALS = ".credentials.json"
 CLAUDE_CREDENTIAL_BYTES = 262144
 CLAUDE_HOME_ENTRIES = 65536
-CLAUDE_DESCRIPTOR_SUPPORTED = (
-    os.name == "posix" and all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"))
-    and {os.open, os.stat, os.unlink} <= os.supports_dir_fd and os.stat in os.supports_follow_symlinks
-    and os.scandir in os.supports_fd)
+
+
+def claude_descriptor_supported():
+    """A pass-through wrapper of os.stat must not hide platform support."""
+    return (os.name == "posix" and all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"))
+            and {"open", "stat", "unlink"} <= {fn.__name__ for fn in os.supports_dir_fd}
+            and "stat" in {fn.__name__ for fn in os.supports_follow_symlinks}
+            and "scandir" in {fn.__name__ for fn in os.supports_fd})
 
 
 def _storage():
@@ -51,7 +55,7 @@ class ClaudeLoginPin:
         lock is held, so the credential child can inherit the same open file description and keep the lock
         after the caller exits, until the child closes its copy.
         """
-        if not CLAUDE_DESCRIPTOR_SUPPORTED:
+        if not claude_descriptor_supported():
             self._refuse("secure Claude login checks are unavailable on this platform", record_command=False)
         import fcntl  # POSIX operations only; the module itself is imported during Windows test collection.
         revalidate_run(run)
