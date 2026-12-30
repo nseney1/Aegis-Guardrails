@@ -46,7 +46,7 @@ def _non_teams_host(config_paths):
 
 
 def _observation_names(catalogue):
-    minimum = {".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials", ".local"}
+    minimum = {".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials", ".grok", ".local"}
     exact = _catalogue_names(hosts.HOSTS if catalogue is None else catalogue)
     return minimum | exact | {name.casefold() for name in exact}
 
@@ -1187,7 +1187,7 @@ def test_verify_uses_new_registry_owner_folder_for_expected_mounts(core, verifie
 @pytest.mark.parametrize("rw", [False, True], ids=["read-only", "writable"])
 @pytest.mark.parametrize("root", [
     ".aws", ".claude", ".claude.json", ".codeium", ".codex", ".config", ".copilot", ".cursor",
-    ".docker", ".gemini", ".git-credentials", ".gnupg", ".kiro", ".kube", ".local", ".netrc", ".ssh",
+    ".docker", ".gemini", ".git-credentials", ".gnupg", ".grok", ".kiro", ".kube", ".local", ".netrc", ".ssh",
 ])
 def test_baseline_credential_roots_apply_without_registry_owner_folders(core, verifier, root, rw):
     # TABLE intentionally omits owner_folder. The host catalogue supplies only the test oracle.
@@ -1265,7 +1265,7 @@ def test_verify_reuses_qualified_metadata_and_protected_roots(core, verifier, mo
     calls, resolved = _count_qualification(core, monkeypatch)
     assert verifier.verify(actual, wanted, **verification_context()) == []
     # One operation qualifies each distinct metadata key once and walks roots once.
-    assert calls["metadata"] == 25
+    assert calls["metadata"] == 26
     assert calls["roots"] == 1
     assert resolved.count("/owner") == 1
 
