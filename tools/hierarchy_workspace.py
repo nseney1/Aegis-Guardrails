@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import stat
 from statistics import median
+from threading import local
 import sys
 import time
 
@@ -155,6 +156,7 @@ class Ledger:
     def __init__(self):
         self.seq = 0
         self.limits = None
+        self.capacity_policy_sha256 = None
         self.initiatives = {}
         self.requests = {}
         self.open_holders = set()
@@ -183,12 +185,15 @@ class Ledger:
 
 
 def apply_init(ledger, data, _event):
-    fields(data, {"writer_limit", "heavy_limit"}, {"heavy_tests_limit"})
+    fields(data, {"writer_limit", "heavy_limit"}, {"heavy_tests_limit", "capacity_policy_sha256"})
+    if "capacity_policy_sha256" in data:
+        matching(data["capacity_policy_sha256"], SHA256, "capacity policy")
     integer(data["writer_limit"], "writer_limit", maximum=MAX_WRITERS)
     integer(data["heavy_limit"], "heavy_limit", maximum=MAX_HEAVY)
     heavy_tests = integer(data.get("heavy_tests_limit", DEFAULT_HEAVY_TESTS), "heavy_tests_limit",
                           maximum=MAX_HEAVY_TESTS)
     require(ledger.limits is None, "workspace store is already initialized")
+    ledger.capacity_policy_sha256 = data.get("capacity_policy_sha256")
     ledger.limits = {"writer": data["writer_limit"], "heavy": data["heavy_limit"], "heavy-tests": heavy_tests}
 
 
@@ -288,10 +293,14 @@ def apply_withdraw(ledger, data, event):
 
 
 def apply_grant(ledger, data, event):
-    fields(data, {"request_id"})
+    measured = ledger.capacity_policy_sha256 is not None
+    fields(data, {"request_id", "charge"} if measured else {"request_id"})
     request = ledger.request(data["request_id"])
     require(request["state"] == "queued", lambda: "request is not queued: " + _display(data["request_id"]))
     require(ledger.granted_counts[request["kind"]] < ledger.limits[request["kind"]], "ledger grant exceeds capacity")
+    if measured:
+        require(capacity_tools().valid_charge(ledger, request, data["charge"]), "invalid capacity charge")
+        request["charge"] = dict(data["charge"])
     request.update(state="granted", granted_at=event["at"])
     ledger.granted_counts[request["kind"]] += 1
 
@@ -347,7 +356,10 @@ def _event_key(info):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, require_measured=False):
+        require(type(require_measured) is bool, "invalid measurement requirement")
+        self.require_measured = require_measured
+        self._local = local()
         self.path = safe_path(path)
         self.events = self.path / "events"
         self._memo = None
@@ -417,8 +429,10 @@ class Store:
         try:
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(encoded({"pid": os.getpid(), "created_at": timestamp()}))
+            self._local.locked = True
             yield
         finally:
+            self._local.locked = False
             try:
                 os.close(fd)
             finally:
@@ -499,6 +513,7 @@ class Store:
                 detail = exc.message if isinstance(exc, _Refusal) else _display(exc)
                 raise _Refusal("malformed workspace event: " + _display(path) + ": " + detail, displayed=True) from exc
         require(ledger.limits is not None, "workspace store is not initialized")
+        self._binding = ledger.capacity_policy_sha256
         return ledger
 
     def append(self, ledger, kind, data):
@@ -506,6 +521,14 @@ class Store:
         # Runs under the store lock. One event past the limit would make every later load fail,
         # including the release that frees capacity, so a full store refuses and stays readable.
         require(ledger.seq < MAX_RECORDS, "workspace event history limit reached")
+        if kind == "grant":
+            if not hasattr(self, "_binding"):
+                self.load()
+            require(self._binding == ledger.capacity_policy_sha256, "workspace policy changed")
+            if self.require_measured and not self._binding:
+                require(False, "measured decision required")
+            if self._binding:
+                require(capacity_tools().consume(self, ledger, data), "measured decision required")
         schema = SUPERSEDE_EVENT_SCHEMA if kind == "request" and "supersedes" in data else EVENT_SCHEMA
         event = {"schema": schema, "seq": ledger.seq + 1, "at": timestamp(), "kind": kind, "data": data}
         ledger.apply(event)
@@ -562,25 +585,42 @@ def grant_next(store, kind, outside=None):
         answer = {"kind": kind, "granted": None, "waiting": waiting[:MAX_VIEW_ROWS]}
         if len(ledger.held(kind)) + len(others) >= ledger.limits[kind]:
             # Full means full: a higher priority request waits, because accepted work is never preempted.
+            if ledger.capacity_policy_sha256 or store.require_measured:
+                answer.update(capacity_tools().fixed_full(ledger, kind, others))
             return 3, {**answer, "reason": "capacity_full", "outside": others[:MAX_VIEW_ROWS],
                        "holders": [request_view(r) for r in ledger.held(kind)][:MAX_VIEW_ROWS]}
         if not eligible:
             return 3, {**answer, "reason": "all_blocked" if waiting else "queue_empty"}
         chosen = min(eligible, key=lambda r: (ledger.initiatives[r["initiative"]]["priority"], r["seq"]))
-        store.append(ledger, "grant", {"request_id": chosen["request_id"]})
+        if ledger.capacity_policy_sha256 or store.require_measured:
+            refusal = capacity_tools().reserve(store, ledger, chosen, others)
+            if refusal:
+                return 3, {**answer, "reason": "capacity_full", "measurement": refusal}
+        else:
+            store.append(ledger, "grant", {"request_id": chosen["request_id"]})
         return 0, {**answer, "granted": {**request_view(chosen), "granted_at": chosen["granted_at"]},
                    "capacity": capacity_view(ledger)}
 
 
 def lease_tools():
     """The real Aegis reader and overlap rule, so this check cannot drift from the claim's own."""
+    return _checkout_tools(False)
+
+
+def capacity_tools():
+    return _checkout_tools(True)
+
+
+def _checkout_tools(measured):
     root = str(TOOLS.parent)
     package = TOOLS.parent / "aegis_core"
-    error = "the Aegis lease reader is unavailable from this checkout"
+    error = ("the capacity reader is unavailable from this checkout" if measured else
+             "the Aegis lease reader is unavailable from this checkout")
     # These helpers are source-checkout tools. An installed wheel or a reader
     # cached by an embedding host must not supply another revision's lease rules.
     require(package.resolve() == package, error)
-    for name in ("__init__.py", "match.py", "team.py", "team_paths.py"):
+    modules = ("team_workspace_capacity",) if measured else ("match", "team", "team_paths")
+    for name in ("__init__.py", *(module + ".py" for module in modules)):
         path = package / name
         require(path.is_file() and path.resolve().is_relative_to(package), error)
 
@@ -588,6 +628,8 @@ def lease_tools():
         expected = {"aegis_core": package / "__init__.py",
                     "aegis_core.match": package / "match.py", "aegis_core.team": package / "team.py",
                     "aegis_core.team_paths": package / "team_paths.py"}
+        if measured:
+            expected["aegis_core.team_workspace_capacity"] = package / "team_workspace_capacity.py"
         for name, module in tuple(sys.modules.items()):
             if name == "aegis_core" or name.startswith("aegis_core."):
                 origin = getattr(module, "__file__", None)
@@ -598,7 +640,7 @@ def lease_tools():
                 if search is not None:
                     require(tuple(Path(entry).resolve() for entry in search) == (resolved.parent,), error)
         loaded = sys.modules.get("aegis_core")
-        for name in ("match", "team", "team_paths"):
+        for name in modules:
             if loaded is not None and hasattr(loaded, name):
                 cached = sys.modules.get("aegis_core." + name)
                 require(cached is not None and getattr(loaded, name) is cached, error)
@@ -606,6 +648,10 @@ def lease_tools():
     check_loaded()
     sys.path[:] = [root] + [entry for entry in sys.path if entry != root]
     try:
+        if measured:
+            from aegis_core import team_workspace_capacity
+            check_loaded()
+            return team_workspace_capacity
         from aegis_core import match, team, team_paths
     except ImportError as exc:
         raise _Refusal(error, displayed=True) from exc
@@ -839,7 +885,10 @@ def run(args):
     if command in {"status", "report", "check-delivery", "check-paths"}:
         ledger = store.load(for_report=True) if command == "report" else store.load()
         if command == "status":
-            return 0, {"capacity": capacity_view(ledger), "initiatives": ledger.initiatives, "seq": ledger.seq}
+            status = {"capacity": capacity_view(ledger), "initiatives": ledger.initiatives, "seq": ledger.seq}
+            if ledger.capacity_policy_sha256:
+                status["remaining_capacity"] = capacity_tools().remaining_capacity(store, ledger)
+            return 0, status
         if command == "report":
             data = report(ledger)
             return 0, report_text(data) if args.format == "text" else data
