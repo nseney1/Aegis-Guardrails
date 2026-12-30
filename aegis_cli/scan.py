@@ -22,14 +22,14 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import Any, List
 import uuid
 
 from aegis_cli.base import AegisCommand, CommandCategory
 from aegis_core.errors import WorkspaceError
 from aegis_core.guidance_grammar import clip_redacted
 from aegis_core.guidance_projection import (
-    CONTROL_GUIDANCE, contains_control_characters, project_diagnostic,
+    CONTROL_GUIDANCE, GuidanceResult, contains_control_characters, project_diagnostic,
     projection_refusal_reason, projection_refusal_repair,
 )
 from aegis_core.hosts import GENERIC
@@ -87,7 +87,7 @@ def run_scan(args: argparse.Namespace) -> int:
     result = scan(str(root), changed_files=files, registry=scan_registry(GENERIC, root))
     failed = result.get("status") == "FAIL"
     if not failed:
-        _record_scan(root, args.files)
+        _record_scan(root, args.files, result)
     if args.json:  # AegisParser.parse_args always sets it
         print(json.dumps(result, indent=2, default=str))
     elif failed:
@@ -137,10 +137,11 @@ def _refusal_errors(result: dict) -> None:
     print(repair, file=sys.stderr)
 
 
-def _record_scan(root: Path, raw_files: List[str]) -> None:
+def _record_scan(root: Path, raw_files: List[str], result: Any) -> None:
     """One ``scan`` row (host ``cli``, a session per run) naming the files that lie inside
     the workspace, resolved as aegis_scan resolves them (``confine_path``: symlinks
-    followed, workspace-relative). Telemetry never fails the scan: a failed append is a
+    followed, workspace-relative). The rules_revision comes from the served result and
+    is never computed here. Telemetry never fails the scan: a failed append is a
     warning on stderr."""
     from aegis_core import scan_compliance
     from aegis_core.workspace.confinement import confine_path_internal
@@ -154,8 +155,9 @@ def _record_scan(root: Path, raw_files: List[str]) -> None:
     if not inside:
         return
     try:
+        revision = result.ruleset_revision() if isinstance(result, GuidanceResult) else None
         scan_compliance.record(root, "scan", host=scan_compliance.CLI_HOST, session=uuid.uuid4().hex,
-                               files=inside, basis="files")
+                               files=inside, basis="files", rules_revision=revision)
     except Exception as exc:  # telemetry only: never fail the scan
         print("Warning: scan event not recorded: " + project_diagnostic(str(exc), refuse_controls=True), file=sys.stderr)
 
