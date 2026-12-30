@@ -483,7 +483,7 @@ def _workspace_locked(workspace):
             target = WorkspaceLayout(workspace).lock_file
             handle = stack.enter_context(storage_confined.confined_file(
                 workspace, target.relative_to(workspace).parts, create_parents=True))
-            stack.enter_context(storage.file_lock(target, timeout=0, dir_fd=handle._parent))
+            stack.enter_context(storage.file_lock(target, timeout=0, dir_fd=handle.parent_fd))
         except storage.LockTimeoutError:
             raise _Refusal("state_locked") from None
         except Exception:
