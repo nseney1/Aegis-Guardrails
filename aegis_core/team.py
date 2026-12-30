@@ -46,7 +46,7 @@ from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.errors import AegisError, AegisValidationError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
-from aegis_core.team_label_ingress import OPAQUE_LABEL, is_opaque_label
+from aegis_core.team_label_ingress import OPAQUE_LABEL, admitted_default_label, is_opaque_label
 from aegis_core.team_lease_cas import compare_and_swap as _cas
 from aegis_core.team_metrics import TeamUsageError, event_counts, merge_metrics, repository_root
 from aegis_core.team_paths import glob_problem
@@ -405,7 +405,7 @@ def _admit_lease_branch(owner: str, branch: Optional[str]) -> None:
 
 
 def default_owner() -> str:
-    """``<user>@<hostname>``: the label a claim or release carries when none is given."""
+    """``<user>@<hostname>``; a part the label check would refuse is shortened or replaced."""
     try:
         user = getpass.getuser()
     except (KeyError, OSError, ImportError):  # no login name in the environment or passwd
@@ -414,8 +414,9 @@ def default_owner() -> str:
         host = socket.gethostname()
     except OSError:
         host = ""
-    label = _CONTROL.sub("", f"{user or 'unknown'}@{host or 'localhost'}")
-    return label[:LABEL_MAX]
+    user = _CONTROL.sub("", user or "unknown")
+    host = _CONTROL.sub("", host or "localhost")
+    return admitted_default_label(user, host, LABEL_MAX)
 
 
 def _claim_paths(paths: object) -> team_paths.PathSet:
@@ -862,7 +863,8 @@ def _removed(root: Path, action: str, lane: str, previous: str, caller: str, own
 
 def release(root: Any, lane: str, expect: str, caller: Optional[str] = None) -> LeaseChange:
     """Delete ``lane``'s lease, which must be ``expect`` (readable or not). No owner proof:
-    anyone may release, and the event records ``caller`` (default ``<user>@<hostname>``).
+    anyone may release, and the event records ``caller`` (default ``<user>@<hostname>``,
+    shortened when a part would be refused).
     Raises TeamUsageError, LeaseRefused (``absent``, ``stale``) or GitError."""
     ref = lane_ref(lane)
     expect = _expect(expect)

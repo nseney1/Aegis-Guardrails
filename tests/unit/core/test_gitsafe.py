@@ -10518,6 +10518,355 @@ def test_strict_census_repository_set_is_schema_independent():
         assert rows == native
 
 
+# Generic ref transactions read numeric causes from Git policy. The Teams adapter
+# alone decides where its refusal stops that walk.
+_SNAPSHOT_MODULE = "aegis_core.team_git_snapshot"
+_CAUSE_LIMIT = 8
+
+
+def _cause_chain(count, errno_at=None, status_at=None):
+    nodes = []
+    for index in range(count):
+        node = Exception("link")
+        if index == errno_at:
+            node.errno = 28
+        if index == status_at:
+            node.returncode = 9
+        nodes.append(node)
+    for earlier, later in zip(nodes, nodes[1:]):
+        earlier.__cause__ = later
+    return nodes[0]
+
+
+def _policy_observation(source, ambient=None, stop_at=()):
+    from aegis_core import gitsafe_policy
+    return gitsafe_policy.failure_observation(source, ambient, stop_at=stop_at)
+
+
+def _assert_observation_lives_in_git_policy():
+    policy = ast.parse((ROOT / "aegis_core/gitsafe_policy.py").read_text(encoding="utf-8"))
+    snapshot = ast.parse((ROOT / "aegis_core/team_git_snapshot.py").read_text(encoding="utf-8"))
+    transport = (ROOT / "aegis_core/gitsafe_run.py").read_text(encoding="utf-8")
+    assert "team_git_snapshot" not in transport
+    assert any(isinstance(node, ast.FunctionDef) and node.name == "failure_observation" for node in policy.body)
+    depths = [node for node in policy.body if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "_CAUSE_DEPTH" for target in node.targets)]
+    assert [ast.literal_eval(node.value) for node in depths] == [_CAUSE_LIMIT]
+    assert not any(isinstance(node, ast.FunctionDef) and node.name == "failure_observation" for node in snapshot.body)
+    assert any(isinstance(node, ast.FunctionDef) and node.name == "failure_cause" for node in snapshot.body)
+    assert "failure_observation" in ast.literal_eval(next(
+        node.value for node in policy.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)))
+
+
+def _assert_nearest_numeric_cause():
+    """Errno beats exit status on the same object, and the nearest number wins."""
+    both = Exception("both")
+    both.errno = 28
+    both.returncode = 7
+    assert _policy_observation(both) == (28, None)
+    status = Exception("status")
+    status.exit_status = 4
+    status.returncode = 7
+    assert _policy_observation(status) == (None, 4)
+    assert _policy_observation(_cause_chain(3, status_at=0, errno_at=2)) == (None, 9)
+    assert _policy_observation(_cause_chain(3, errno_at=0, status_at=2)) == (28, None)
+    flagged = Exception("flag")
+    flagged.errno = True
+    flagged.returncode = 3
+    assert _policy_observation(flagged) == (None, 3)
+    named = Exception("named")
+    named.errno = "28"
+    named.__cause__ = _cause_chain(1, errno_at=0)
+    assert _policy_observation(named) == (28, None)
+    cause = Exception("cause")
+    cause.errno = 3
+    context = Exception("context")
+    context.errno = 4
+    both_links = Exception("links")
+    both_links.__cause__ = cause
+    both_links.__context__ = context
+    assert _policy_observation(both_links) == (3, None)
+    context_only = Exception("context-only")
+    context_only.__context__ = context
+    assert _policy_observation(context_only) == (4, None)
+
+
+def _assert_ambient_exception_excluded():
+    """The active foreign exception is not a numeric cause of this operation."""
+    ambient = OSError(2, "foreign")
+    assert _policy_observation(ambient, ambient) == (None, None)
+    wrapped = Exception("wrap")
+    wrapped.__cause__ = ambient
+    assert _policy_observation(wrapped, ambient) == (None, None)
+    assert _policy_observation(wrapped, None) == (2, None)
+    other = OSError(13, "elsewhere")
+    unrelated = ValueError("unrelated")
+    unrelated.__cause__ = _cause_chain(1, errno_at=0)
+    assert _policy_observation(unrelated, other) == (28, None)
+
+
+def _assert_depth_cap_retry_and_concurrency():
+    """The walk stops at the cap, then a later walk still sees its own chain."""
+    assert _policy_observation(_cause_chain(_CAUSE_LIMIT, errno_at=_CAUSE_LIMIT - 1)) == (28, None)
+    assert _policy_observation(_cause_chain(_CAUSE_LIMIT + 1, errno_at=_CAUSE_LIMIT)) == (None, None)
+    assert _policy_observation(_cause_chain(1, errno_at=0)) == (28, None)
+    barrier = __import__("threading").Barrier(2)
+    deep = _cause_chain(_CAUSE_LIMIT + 1, errno_at=_CAUSE_LIMIT)
+    near = _cause_chain(1, status_at=0)
+
+    def walk(source, expected):
+        barrier.wait(5)
+        assert _policy_observation(source) == expected
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        missed = pool.submit(walk, deep, (None, None))
+        found = pool.submit(walk, near, (None, 9))
+        missed.result(timeout=10)
+        found.result(timeout=10)
+
+
+class _StopHere(Exception):
+    pass
+
+
+def _assert_stop_type_is_caller_supplied():
+    """Policy stops only at the caller's type. It does not know a Teams refusal."""
+    deep = _cause_chain(1, errno_at=0)
+    stop = _StopHere("stop")
+    stop.__cause__ = deep
+    wrap = Exception("wrap")
+    wrap.__cause__ = stop
+    assert _policy_observation(wrap, stop_at=_StopHere) == (None, None)
+    assert _policy_observation(wrap) == (28, None)
+    stop.errno = 5
+    assert _policy_observation(wrap, stop_at=_StopHere) == (5, None)
+
+
+# Fresh interpreter. The parent suite already imported the Teams adapter, and a
+# sys.modules edit in this file is an unprovable namespace write.
+_UNLOADED_CAS = """
+import json, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+root, repo, scratch, snapshot, oid = sys.argv[1:]
+sys.path.insert(0, root)
+from aegis_core import gitsafe, gitsafe_run
+
+def family():
+    return sorted(name for name in sys.modules
+                  if name == "aegis_core.team" or name.startswith("aegis_core.team_"))
+
+def absent():
+    return family() == []
+
+if snapshot != "aegis_core.team_git_snapshot":
+    raise SystemExit("teams family probe is not the snapshot module")
+if not absent():
+    raise SystemExit("teams family loaded before compare-and-swap")
+
+def once(runner, observer, new="ab" * 20, old=None):
+    return gitsafe_run.update_once(
+        "/trusted", "refs/aegis/policy", new, old, b"command",
+        runner=runner, observer=observer, error=gitsafe.GitError, conflict=gitsafe.RefConflict)
+
+def fields(error):
+    return [error.code, error.errno, error.returncode, str(error)]
+
+calls = []
+report = {}
+
+def succeed(args, cwd, *, stdin):
+    calls.append(("ok", tuple(args)))
+    return subprocess.CompletedProcess(args, 0, b"", b"")
+
+def refuse_success(cwd, ref):
+    raise AssertionError("successful compare-and-swap must not observe")
+
+report["success"] = once(succeed, refuse_success)
+report["family_success"] = family()
+report["absent_success"] = report["family_success"] == []
+
+retained = {}
+
+def fail_once(args, cwd, *, stdin):
+    calls.append(("fail", tuple(args)))
+    if len([item for item in calls if item[0] == "fail"]) == 1:
+        exc = gitsafe.GitError("diagnostic text", code="git_failed", process_started=False, errno=28, returncode=9)
+        retained["error"] = exc
+        raise exc
+    return subprocess.CompletedProcess(args, 0, b"", b"")
+
+def observe_errno(cwd, ref):
+    retained["error"].errno = 5
+    return None
+
+try:
+    once(fail_once, observe_errno)
+    report["failed"] = None
+except gitsafe.GitError as error:
+    report["failed"] = fields(error)
+report["family_refused"] = family()
+report["retry"] = once(fail_once, observe_errno)
+report["family_retry"] = family()
+report["mutated_errno"] = retained["error"].errno
+
+def time_out(args, cwd, *, stdin):
+    raise gitsafe.GitError("diagnostic text", code="git_timeout", errno=110)
+
+try:
+    once(time_out, lambda cwd, ref: None)
+    report["unknown"] = None
+except gitsafe.GitError as error:
+    report["unknown"] = fields(error)
+
+def nonzero(args, cwd, *, stdin):
+    result = subprocess.CompletedProcess(args, 128, b"", b"diagnostic text")
+    retained["result"] = result
+    return result
+
+def observe_status(cwd, ref):
+    retained["result"].returncode = 7
+    return None
+
+try:
+    once(nonzero, observe_status)
+    report["exited"] = None
+except gitsafe.GitError as error:
+    report["exited"] = fields(error)
+report["mutated_status"] = retained["result"].returncode
+
+new = "cd" * 20
+report["already"] = once(nonzero, lambda cwd, ref: new, new=new)
+
+try:
+    raise OSError(2, "foreign")
+except OSError:
+    foreign = sys.exc_info()[1]
+    def linked(args, cwd, *, stdin):
+        raise gitsafe.GitError("diagnostic text", code="git_failed", process_started=False) from foreign
+    try:
+        once(linked, lambda cwd, ref: None)
+        report["ambient"] = None
+    except gitsafe.GitError as error:
+        report["ambient"] = fields(error)
+
+barrier = __import__("threading").Barrier(2)
+
+def overlap(kind):
+    def runner(args, cwd, *, stdin):
+        barrier.wait(5)
+        if kind == "ok":
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        raise gitsafe.GitError("diagnostic text", code="git_failed", process_started=False, errno=5)
+    if kind == "ok":
+        return once(runner, refuse_success, new="ef" * 20)
+    try:
+        once(runner, lambda cwd, ref: None, new="12" * 20)
+    except gitsafe.GitError as error:
+        return error.errno
+    return None
+
+with ThreadPoolExecutor(max_workers=2) as pool:
+    ok = pool.submit(overlap, "ok")
+    bad = pool.submit(overlap, "bad")
+    report["overlap"] = [ok.result(timeout=10), bad.result(timeout=10)]
+report["family_transport"] = family()
+report["absent_transport"] = report["family_transport"] == []
+
+scratch_path = Path(scratch)
+scratch_path.mkdir(parents=True, exist_ok=True)
+ref = "refs/aegis/policy-observation"
+with gitsafe.custody(scratch=scratch_path):
+    created = gitsafe.update_ref(repo, ref, oid, None, single_attempt=True)
+    deleted = gitsafe.update_ref(repo, ref, None, oid, single_attempt=True)
+    missing = gitsafe.read_ref(repo, ref)
+    recreated = gitsafe.update_ref(repo, ref, oid, None, single_attempt=True)
+held = gitsafe.read_ref(repo, ref)
+report["recorded"] = [created, deleted, missing, recreated, held]
+report["family_recorded"] = family()
+report["absent_recorded"] = report["family_recorded"] == []
+print("POLICY-OBSERVATION " + json.dumps(report))
+"""
+
+
+def _assert_cas_without_snapshot(repo, tmp_path):
+    """Success, refusal, retry, overlap and a recorded CAS never load a Teams module."""
+    oid = _git(repo, "rev-parse", "HEAD").strip()
+    scratch = tmp_path / "policy-scratch"
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", _UNLOADED_CAS, str(ROOT), str(repo), str(scratch), _SNAPSHOT_MODULE, oid],
+        cwd=tmp_path, env=dict(os.environ), capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    line = next(item for item in child.stdout.splitlines() if item.startswith("POLICY-OBSERVATION "))
+    report = json.loads(line.split(" ", 1)[1])
+    assert report["absent_success"] is True
+    assert report["family_success"] == []
+    assert report["family_refused"] == []
+    assert report["family_retry"] == []
+    assert report["absent_transport"] is True
+    assert report["family_transport"] == []
+    assert report["absent_recorded"] is True
+    assert report["family_recorded"] == []
+    assert report["success"] == "updated"
+    assert report["mutated_errno"] == 5
+    assert report["failed"] == ["ref_update_failed", 28, None, "ref update failed"]
+    assert "diagnostic" not in report["failed"][3]
+    assert report["retry"] == "updated"
+    assert report["unknown"] == ["ref_update_unknown", 110, None, "ref update outcome unknown"]
+    assert "diagnostic" not in report["unknown"][3]
+    assert report["mutated_status"] == 7
+    assert report["exited"] == ["ref_update_failed", None, 128, "ref update failed"]
+    assert report["already"] == "already"
+    assert report["ambient"] == ["ref_update_failed", None, None, "ref update failed"]
+    assert report["overlap"] == ["updated", 5]
+    assert report["recorded"] == ["updated", "updated", None, "updated", oid]
+
+
+def test_nearest_numeric_cause_precedes_deeper_status():
+    _assert_nearest_numeric_cause()
+
+
+def test_ambient_exception_is_excluded_from_numeric_cause():
+    _assert_ambient_exception_excluded()
+
+
+def test_cause_walk_stops_at_depth_cap_then_retries():
+    _assert_depth_cap_retry_and_concurrency()
+
+
+def test_stop_type_is_supplied_by_the_caller():
+    _assert_stop_type_is_caller_supplied()
+
+
+def _assert_teams_refusal_stops_its_own_walk():
+    """The adapter stop is GitRefusal. The policy walker does not assume that type."""
+    from aegis_core.team_git_snapshot import GitRefusal, failure_cause
+    deep = OSError(28, "disk")
+    stop = GitRefusal("size_limit")
+    stop.__cause__ = deep
+    wrap = Exception("wrap")
+    wrap.__cause__ = stop
+    assert failure_cause(wrap) == {}
+    assert _policy_observation(wrap) == (28, None)
+    owned = GitRefusal("git_failed", errno=5, exit_status=128)
+    owned.__cause__ = deep
+    assert failure_cause(owned) == {"errno": 5}
+    assert failure_cause(deep) == {"errno": 28}
+
+
+def test_successful_cas_uses_git_policy_observation_without_teams_snapshot(repo, tmp_path):
+    """Invariant: a generic ref transaction depends on Git policy, not the Teams snapshot."""
+    _assert_cas_without_snapshot(repo, tmp_path)
+    _assert_observation_lives_in_git_policy()
+    _assert_nearest_numeric_cause()
+    _assert_ambient_exception_excluded()
+    _assert_depth_cap_retry_and_concurrency()
+    _assert_stop_type_is_caller_supplied()
+    _assert_teams_refusal_stops_its_own_walk()
+
+
 def test_strict_proof_normalizes_only_empty_type_parameters():
     source = "def checked():\n class Handler: pass\n async def nested(): return 1\n return 1"
     legacy = _census_parse_schema(source, "py39")

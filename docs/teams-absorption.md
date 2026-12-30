@@ -378,9 +378,10 @@ parent, files and directories share one case-folded namespace, including
 directories implied by children. A case alias, a file/directory collision or a
 duplicate archive entry is refused.
 
-Template files under `aegis_core/team_templates/` must be regular files with
-normalized relative POSIX names, a `.json`, `.md` or `.py` suffix and no execute
-bit. The verifier refuses trailing spaces or dots, ZIP Unicode Path extra
+Under `aegis_core/team_templates/`, templates must end in `.json`, `.md` or `.py`.
+Templates and their licence neighbours must be regular files with normalized
+relative POSIX names and no execute bit. The verifier refuses any file or
+directory named `.git` in any letter case, trailing spaces or dots, ZIP Unicode Path extra
 records, `_data` components within the template tree, special members,
 traversal, `__pycache__`, bytecode and forbidden suffixes. Directory entries
 must have consistent metadata, zero bytes and an admitted descendant.
@@ -388,10 +389,17 @@ must have consistent metadata, zero bytes and an admitted descendant.
 Ordinary sdist source files that pass the shared checks are admitted without a
 whole-tree file allowlist. The wheel uses a closed file allowlist covering the
 named driver templates, permitted `.dist-info` entries, explicit assets,
-eligible package `.py` files and admitted team templates. The wheel must contain
+eligible package `.py` files, admitted team templates and their permitted licence
+neighbours. The wheel must contain
 the complete driver-template inventory (`TEMPLATES`), one `.dist-info` root and
 exactly one `METADATA` file bounded to 1 MiB and validated for package name,
 extras and dependency declarations.
+
+Both archives admit `NAME.license` wherever they admit the regular file `NAME`
+in the same archive, except beside licence, metadata or setup files, inside
+the wheel's `.dist-info` folder or beside generated files in `.egg-info`.
+The verifier compares the neighbour's bytes with the checkout, treating CRLF
+and LF as equivalent.
 
 Both commands require exactly one regular wheel and one regular sdist. Extra
 entries with either archive suffix count even when dot-prefixed or differently

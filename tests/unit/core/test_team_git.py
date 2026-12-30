@@ -6842,3 +6842,50 @@ def test_planner_causes_stay_local_across_concurrent_runners(repo, tmp_path, mon
         conflict.result(timeout=60)
         failed.result(timeout=60)
     assert (shared_bytes(repo), shared_bytes(other)) == before
+
+
+def test_teams_refusal_stops_cause_walk_and_keeps_its_own_numbers():
+    """Invariant: only the Teams adapter stops cause traversal at its refusal."""
+    stops = []
+    walker = gitsafe_policy.failure_observation
+
+    def observe(source, ambient=None, *, stop_at=()):
+        stops.append(stop_at)
+        return walker(source, ambient, stop_at=stop_at)
+
+    gitsafe_policy.failure_observation = observe
+    try:
+        deep = OSError(errno.ENOSPC, "disk")
+        stop = team_git_snapshot.GitRefusal("size_limit")
+        stop.__cause__ = deep
+        wrap = Exception("wrap")
+        wrap.__cause__ = stop
+        assert team_git_snapshot.failure_cause(wrap) == {}
+        assert walker(wrap) == (errno.ENOSPC, None)
+        owned = team_git_snapshot.GitRefusal("git_failed", errno=errno.EIO, exit_status=128)
+        owned.__cause__ = deep
+        assert team_git_snapshot.failure_cause(owned) == {"errno": errno.EIO}
+        status = Exception("status")
+        status.returncode = 128
+        assert team_git_snapshot.failure_cause(status) == {"exit_status": 128}
+        ambient = OSError(errno.EACCES, "foreign")
+        linked = Exception("linked")
+        linked.__cause__ = ambient
+        assert team_git_snapshot.failure_cause(linked, ambient) == {}
+        assert team_git_snapshot.failure_cause(linked) == {"errno": errno.EACCES}
+        assert team_git_snapshot.failure_cause(deep) == {"errno": errno.ENOSPC}
+        barrier = Barrier(2)
+
+        def walk(exc, expected):
+            barrier.wait(5)
+            assert team_git_snapshot.failure_cause(exc) == expected
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stopped = pool.submit(walk, wrap, {})
+            numeric = pool.submit(walk, deep, {"errno": errno.ENOSPC})
+            stopped.result(timeout=10)
+            numeric.result(timeout=10)
+    finally:
+        gitsafe_policy.failure_observation = walker
+    assert len(stops) == 8
+    assert all(stop is team_git_snapshot.GitRefusal for stop in stops)

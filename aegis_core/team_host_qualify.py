@@ -2,8 +2,8 @@
 
 The native probe runner is not this module. A receipt stores a bounded report
 digest, the complete reported roles, the owner timestamp and the host version
-from an injected reader. It does not replay the report and it does not qualify
-the host. This module never spawns a program.
+from an injected reader or stated by the user. It does not replay the report
+and it does not qualify the host. This module never spawns a program.
 """
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ __all__ = [
     "FAKE_CLAIM",
     "REPORT_ONLY_CLAIM",
     "VERSION_NOTE",
+    "STATED_NOTE",
     "REFUSALS",
     "NEXT_ACTIONS",
     "MAX_REPORT_BYTES",
@@ -58,6 +59,11 @@ __all__ = [
 ]
 
 VERSION_NOTE = "an upgrade between probe and record is not detectable for this report"
+STATED_NOTE = (
+    "the user stated this host version; no program was asked; "
+    "a wrong statement or an upgrade between probe and record can go unnoticed"
+)
+_VERSION_NOTES = {"reader_at_record": VERSION_NOTE, "report": None, "stated": STATED_NOTE}
 REPORT_ONLY_CLAIM = "report-only"
 _MAX_DEPTH = 16
 _MAX_NODES = 8000
@@ -84,7 +90,7 @@ _UNQUALIFIED = frozenset((
 REFUSALS = {
     "unqualified": "host is unqualified",
     "receipt_recorded": "host report receipt stored",
-    "receipt_current": "host report receipt matches this host version",
+    "receipt_current": "host report receipt matches the given host version",
     "missing_record": "no host qualification record is stored",
     "version_changed": "host version differs from the qualification record",
     "version_unavailable": "host version is unavailable",
@@ -211,8 +217,8 @@ def show_report(probe_root):
     return (0 if passed else 3), info
 
 
-def status(state_root, host, *, version_reader, workspace=None):
-    prepared = _prepare(state_root, host, workspace)
+def status(state_root, host, *, version_reader=None, stated_version=None, workspace=None):
+    prepared = _prepare(state_root, host, workspace, version_reader, stated_version)
     if prepared[1] is not None:
         return prepared[1]
     resolved, relative = prepared[0]
@@ -222,21 +228,23 @@ def status(state_root, host, *, version_reader, workspace=None):
     accepted = _accept_stored(loaded[1], resolved)
     if accepted[0] is not None:
         return _result(_class(accepted[0]), accepted[0], resolved)
-    checked = _matches_reader(version_reader, accepted[1]["host_version"])
-    if checked is not None:
-        return _result(_class(checked), checked, resolved)
+    reason, version = _version_value(version_reader, stated_version)
+    if reason is not None:
+        return _result(_class(reason), reason, resolved)
+    if version != accepted[1]["host_version"]:
+        return _result("unqualified", "version_changed", resolved)
     return _result("unqualified", "receipt_current", resolved, accepted[1])
 
 
-def record(state_root, host, report_bytes, *, version_reader, workspace=None, clock=None):
-    prepared = _prepare(state_root, host, workspace)
+def record(state_root, host, report_bytes, *, version_reader=None, stated_version=None, workspace=None, clock=None):
+    prepared = _prepare(state_root, host, workspace, version_reader, stated_version)
     if prepared[1] is not None:
         return prepared[1]
     resolved, relative = prepared[0]
     accepted = _accept_report(report_bytes, resolved)
     if accepted[0] is not None:
         return _result(_class(accepted[0]), accepted[0], resolved)
-    version = _version_for_record(version_reader, accepted[1])
+    version = _version_for_record(version_reader, stated_version, accepted[1])
     if version[0] is not None:
         return _result(_class(version[0]), version[0], resolved)
     stamped = _clock_stamp(clock)
@@ -245,14 +253,14 @@ def record(state_root, host, report_bytes, *, version_reader, workspace=None, cl
     payload = _payload(resolved, accepted[1], report_bytes, version[1], version[2], stamped)
     if payload is None:
         return _result("refused", "record_invalid", resolved)
-    published = _publish(state_root, relative, payload[0], resolved, version[1])
+    published = _publish(state_root, relative, payload[0], payload[1], accepted[1]["has_version"])
     if published is not None:
         return _result(_class(published), published, resolved)
     return _result("unqualified", "receipt_recorded", resolved, payload[1])
 
 
-def record_file(state_root, host, report_path, *, version_reader, workspace=None, clock=None):
-    prepared = _prepare(state_root, host, workspace)
+def record_file(state_root, host, report_path, *, version_reader=None, stated_version=None, workspace=None, clock=None):
+    prepared = _prepare(state_root, host, workspace, version_reader, stated_version)
     if prepared[1] is not None:
         return prepared[1]
     parts = _absolute_parts(report_path)
@@ -261,7 +269,8 @@ def record_file(state_root, host, report_path, *, version_reader, workspace=None
     loaded = _read_confined(("/", parts), MAX_REPORT_BYTES, report=True)
     if loaded[0] is not None:
         return _result("refused", loaded[0], prepared[0][0])
-    return record(state_root, host, loaded[1], version_reader=version_reader, workspace=workspace, clock=clock)
+    return record(state_root, host, loaded[1], version_reader=version_reader, stated_version=stated_version,
+                  workspace=workspace, clock=clock)
 
 
 def require_qualified(state_root, host, *, version_reader, workspace=None):
@@ -365,7 +374,9 @@ def _root_reason(state_root):
     return None
 
 
-def _prepare(state_root, host, workspace):
+def _prepare(state_root, host, workspace, reader, stated):
+    if stated is not None and (reader is not None or _version_text(stated) is not None):
+        return None, _result("refused", "invalid_usage", None)
     if not descriptor_supported():
         return None, _result("refused", "unsupported_platform", None)
     resolved = _resolved(host)
@@ -495,7 +506,9 @@ def _version_text(value):
     return None
 
 
-def _call_reader(reader):
+def _version_value(reader, stated):
+    if stated is not None:
+        return None, stated
     if not callable(reader):
         return "version_unavailable", None
     try:
@@ -508,28 +521,20 @@ def _call_reader(reader):
     return None, value
 
 
-def _version_for_record(reader, info):
-    """The reader always answers. A supplied report version must equal it; an omission takes the reader."""
-    reason, value = _call_reader(reader)
+def _version_for_record(reader, stated, info):
+    """A report version must agree with the given version, regardless of its source."""
+    reason, value = _version_value(reader, stated)
     if reason is not None:
         return reason, None, None
-    if not info["has_version"]:
-        return None, value, "reader_at_record"
-    supplied = _version_text(info["supplied"])
-    if supplied is not None:
-        return supplied, None, None
-    if info["supplied"] != value:
-        return "version_changed", None, None
-    return None, value, "report"
-
-
-def _matches_reader(reader, expected):
-    reason, value = _call_reader(reader)
-    if reason is not None:
-        return reason
-    if value != expected:
-        return "version_changed"
-    return None
+    if info["has_version"]:
+        supplied = _version_text(info["supplied"])
+        if supplied is not None:
+            return supplied, None, None
+        if info["supplied"] != value:
+            return "version_changed", None, None
+    if stated is not None:
+        return None, value, "stated"
+    return None, value, "report" if info["has_version"] else "reader_at_record"
 
 
 def _clock_stamp(clock):
@@ -565,8 +570,9 @@ def _payload(resolved, info, raw, version, source, stamped):
         "host_version": version,
         "version_source": source,
     }
-    if source == "reader_at_record":
-        body["version_note"] = VERSION_NOTE
+    note = _VERSION_NOTES[source]
+    if note is not None:
+        body["version_note"] = note
     if not info["roles"]:
         body["root_only"] = True
     try:
@@ -619,13 +625,10 @@ def _accept_stored(raw, resolved):
     if body.get("root_only") is True:
         keys.remove("root_only")
     source = body.get("version_source")
-    if source == "reader_at_record":
-        if keys != _NOTE_KEYS or body.get("version_note") != VERSION_NOTE:
-            return "record_invalid", None
-    elif source == "report":
-        if keys != _BASE_KEYS:
-            return "record_invalid", None
-    else:
+    if type(source) is not str or source not in _VERSION_NOTES:
+        return "record_invalid", None
+    note = _VERSION_NOTES[source]
+    if keys != (_BASE_KEYS if note is None else _NOTE_KEYS) or body.get("version_note") != note:
         return "record_invalid", None
     host_reason = _stored_host(body.get("host"), resolved)
     if host_reason is not None:
@@ -660,12 +663,12 @@ def _stored_shape(body):
     return True
 
 
-def _publish(state_root, relative, payload, resolved, version):
+def _publish(state_root, relative, payload, proposed, has_version):
     try:
         with confined_file(state_root, relative, create_parents=True) as handle:
             if not _parent_private(handle):
                 return "record_unsafe"
-            return _locked_decision(handle, relative[-1], payload, resolved, version)
+            return _locked_decision(handle, relative[-1], payload, proposed, has_version)
     except ConfinedFileError as error:
         return _confined_reason(error, report=False)
 
@@ -696,7 +699,7 @@ def _lock_timeout():
     return timeout
 
 
-def _locked_decision(handle, leaf, payload, resolved, version):
+def _locked_decision(handle, leaf, payload, proposed, has_version):
     """One per-host lock from custody and version checks through publication and readback."""
     name = _lock_name(leaf)
     directory = _directory_fd(handle)
@@ -705,7 +708,7 @@ def _locked_decision(handle, leaf, payload, resolved, version):
         return "record_unsafe"
     try:
         with file_lock(name, timeout=timeout, dir_fd=directory):
-            return _decide(handle, leaf, payload, resolved, version)
+            return _decide(handle, leaf, payload, proposed, has_version)
     except LockTimeoutError:
         return "record_busy"
     except ConfinedFileError:
@@ -718,13 +721,13 @@ def _locked_decision(handle, leaf, payload, resolved, version):
         return "record_unsafe"
 
 
-def _decide(handle, leaf, payload, resolved, version):
+def _decide(handle, leaf, payload, proposed, has_version):
     custody = _custody(handle, leaf)
     if custody is False:
         return "record_unsafe"
     if custody is None:
         return _create_record(handle, leaf, payload)
-    return _renew_record(handle, leaf, payload, resolved, version)
+    return _renew_record(handle, leaf, payload, proposed, has_version)
 
 
 def _create_record(handle, name, payload):
@@ -740,14 +743,17 @@ def _create_record(handle, name, payload):
     return None
 
 
-def _renew_record(handle, name, payload, resolved, version):
-    """Replace only when the stored version differs. The caller holds the host lock."""
+def _renew_record(handle, name, payload, proposed, has_version):
+    """Under the host lock, require a new run or a matching version in the report."""
     snapshot = handle.read_bytes(MAX_RECORD_BYTES)
-    reason, stored = _stored_version(snapshot, resolved)
+    reason, stored = _accept_stored(snapshot, proposed["host"])
     if reason is not None:
         return reason
-    if stored == version:
+    if stored["host_version"] == proposed["host_version"]:
         return "record_exists"
+    if not has_version and (stored["report_sha256"] == proposed["report_sha256"]
+                            or stored["probe_id"] == proposed["probe_id"]):
+        return "version_changed"
     if _leaf_bytes(handle) != snapshot:
         return "record_unsafe"
     try:
@@ -764,13 +770,6 @@ def _leaf_bytes(handle):
         return handle.read_bytes(MAX_RECORD_BYTES)
     except ConfinedFileError:
         return None
-
-
-def _stored_version(raw, resolved):
-    accepted = _accept_stored(raw, resolved)
-    if accepted[0] is not None:
-        return accepted[0], None
-    return None, accepted[1]["host_version"]
 
 
 def _parent_private(handle):

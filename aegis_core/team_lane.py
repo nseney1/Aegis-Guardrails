@@ -1,21 +1,27 @@
-"""Read-only lane observations and writer briefs bound to admitted claims.
+"""Lane observations, writer briefs and durable writer admission.
 
-Values from the queue, policy file, and lease records are untrusted. A refusal
-or a successful read leaves queue bytes and lease refs unchanged. Displayed
-text is canonicalized, then redacted, then truncated. Multi-line text is
-omitted, never joined into one line.
+Queue, policy and lease data are untrusted. Queue bytes and refs stay intact.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from hashlib import sha256
+from itertools import chain
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import time
 
-from aegis_core import gitsafe, primitives, storage, team, team_lane_brief, team_profile, team_queue
+from aegis_core import gitsafe, kernel_identity, pathlookup_fence, primitives, storage, team, team_lane_brief, team_paths, team_profile, team_queue
 from aegis_core.redaction import redact_command_secrets
-from aegis_core.storage_confined import ConfinedFile
+from aegis_core.storage_confined import ConfinedFile, open_directory
+from aegis_core.workspace.layout import UserLayout, WorkspaceLayout
+
+if os.name == "posix":
+    import fcntl
+    import pwd
 
 __all__ = [
     "MAX_LANES",
@@ -25,6 +31,7 @@ __all__ = [
     "display_field",
     "list_lanes",
     "status",
+    "writer",
 ]
 
 MAX_TEXT = 80
@@ -87,7 +94,21 @@ _NEXT = {
     "brief_selector_unavailable": "Restore the declared test path in the workspace before rendering.",
     "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
     "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
+    "writer_held": "Resolve the current queue hold before admitting a writer.",
+    "capacity_full": "Wait for writer capacity or reconcile outstanding writer attempts.",
+    "brief_mismatch": "Use the digest of the brief rendered for this claimed round.",
+    "runtime_unavailable": "Check the owner’s external writer state and the private artifact root.",
+    "writer_busy": "Wait for the current writer transition to finish and check the attempt.",
+    "writer_pending": "Recover this attempt and reconcile the writer outcome before another launch.",
+    "writer_red": "Recover the handoff and ask the coordinator to reconcile the failed attempt.",
+    "attempt_mismatch": "Use the original attempt and its admitted round inputs.",
+    "writer_round_consumed": "Use a new authorized round or recover the existing handoff.",
+    "handoff_unavailable": "Restore the matching handoff in the runtime directory and retry recovery.",
+    "writer_proof_unavailable": "Ask the coordinator for terminal evidence for this exact attempt.",
 }
+_WRITER_STATE = ".lane-writers.json"
+_WRITER_CONTROL = ".lane-writer-control.json"
+_WRITER_BYTES = 2 * 1024 * 1024
 _REFTABLE_NEXT = "Use aegis team lane status <lane> to inspect a known lane."
 _REF_STORAGE_NEXT = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
 _sanitize = primitives.sanitize_display
@@ -156,66 +177,30 @@ def _stable_lane(name):
     return team_queue.valid_lane(name) and display_field(name) == name
 
 
-def _cap(count):
-    if count >= MAX_LANES:
-        raise LaneRefusal("observation_limit")
-
-
 def _clock(now):
-    if now is None:
-        now = int(time.time())
-    if type(now) is not int or now < 0 or now > _MAX_CLOCK:
-        raise LaneRefusal("invalid_arguments")
+    now = int(time.time()) if now is None else now
+    _require(type(now) is int and 0 <= now <= _MAX_CLOCK, "invalid_arguments")
     return now
 
 
-def _lane_name(lane):
-    if type(lane) is not str or len(lane) > 64 or _broken(lane) or not _stable_lane(lane):
-        raise LaneRefusal("invalid_arguments")
-    return lane
-
-
-def _non_root_artifact(artifact_root):
-    """A well-formed artifact root whose anchor is not one slash."""
-    if isinstance(artifact_root, Path):
-        spelling = str(artifact_root)
-    elif type(artifact_root) is str:
-        spelling = artifact_root
-    else:
-        return False
-    if not team_queue.valid_workspace_spelling(spelling):
-        return False
-    return Path(spelling).anchor != "/" or spelling.startswith("//")
-
-
-def _workspace(root):
-    if isinstance(root, Path):
-        spelling = str(root)
-    elif type(root) is str:
-        spelling = root
-    else:
-        raise LaneRefusal("invalid_arguments")
-    if not team_queue.valid_workspace_spelling(spelling):
-        raise LaneRefusal("invalid_arguments")
+def _workspace(root, *, artifact=False):
+    spelling = str(root) if isinstance(root, Path) else root
+    _require(team_queue.valid_workspace_spelling(spelling), "invalid_arguments")
     path = Path(spelling)
-    if not path.is_absolute():
-        raise LaneRefusal("invalid_arguments")
+    _require(not artifact or (path.anchor == "/" and not spelling.startswith("//")), "invalid_writer_round")
+    _require(path.is_absolute(), "invalid_arguments")
     return path
 
 
 def _inputs(verb, root, lane):
-    lane_name = _lane_name(lane) if verb == "status" else None
+    _require(verb != "status" or _stable_lane(lane), "invalid_arguments")
     path = _workspace(root)
-    if not descriptor_supported():
-        raise LaneRefusal("unsupported_platform")
-    return path, lane_name
+    _require(descriptor_supported(), "unsupported_platform")
+    return path, lane
 
 
 def _lane_envelope(verb, moment):
-    payload = primitives.envelope(
-        "aegis team lane " + verb, {},
-        schema="aegis.team.lane." + verb + "/v1", now=moment)
-    return payload
+    return primitives.envelope("aegis team lane " + verb, {}, schema="aegis.team.lane." + verb + "/v1", now=moment)
 
 
 def _refused(verb, moment, reason, *, next_action=None):
@@ -229,17 +214,6 @@ def _refused(verb, moment, reason, *, next_action=None):
     return payload
 
 
-def _accepted(verb, moment, policy_state, withheld_count, rows):
-    payload = _lane_envelope(verb, moment)
-    payload.update(refused=False, status="done", exit_code=0,
-                   policy_state=policy_state, withheld_lane_count=withheld_count)
-    if verb == "list":
-        payload["lanes"] = rows
-    else:
-        payload["lane"] = rows[0]
-    return payload
-
-
 def _run(verb, root, lane, now):
     moment = 0
     try:
@@ -250,7 +224,9 @@ def _run(verb, root, lane, now):
         return _refused(verb, moment, refusal.reason, next_action=refusal.next_action)
     if verb == "status" and not rows:
         return _refused(verb, moment, "lane_absent")
-    return _accepted(verb, moment, policy_state, withheld_count, rows)
+    result = {"lanes": rows} if verb == "list" else {"lane": rows[0]}
+    return {**_lane_envelope(verb, moment), "refused": False, "status": "done", "exit_code": 0,
+            "policy_state": policy_state, "withheld_lane_count": withheld_count, **result}
 
 
 def _queue_items(path, moment, lane):
@@ -263,10 +239,8 @@ def _queue_items(path, moment, lane):
         raise LaneRefusal(reason) from None
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
         raise LaneRefusal("queue_io_unavailable") from None
-    if type(items) is not dict:
-        raise LaneRefusal("invalid_queue_state")
-    if len(items) > team_queue.MAX_ITEMS:
-        raise LaneRefusal("queue_size_limit")
+    _require(type(items) is dict, "invalid_queue_state")
+    _require(len(items) <= team_queue.MAX_ITEMS, "queue_size_limit")
     return items
 
 
@@ -304,17 +278,14 @@ def _read_leases(path, *, lane):
         raise LaneRefusal("observation_limit")
     if lane is not None and record_count > 1:
         raise LaneRefusal("lease_io_unavailable")
-    if raw and not raw.endswith(b"\n"):
-        raise LaneRefusal("lease_io_unavailable")
+    _require(not raw or raw.endswith(b"\n"), "lease_io_unavailable")
     refs = []
     for record in raw.splitlines():
         ref, oid, symbolic = _lease_record(record)
         if lane is not None and ref != prefix:
             continue
-        if symbolic:
-            raise LaneRefusal("queue_io_unavailable")
-        if not ref.startswith(team.LANES_REF + "/"):
-            raise LaneRefusal("lease_io_unavailable")
+        _require(not symbolic, "queue_io_unavailable")
+        _require(ref.startswith(team.LANES_REF + "/"), "lease_io_unavailable")
         refs.append((ref, oid))
     if lane is None:
         _reject_loose_symbolic_refs(path)
@@ -352,10 +323,8 @@ def _reject_exact_symbolic_ref(path, ref):
     # With no recursion this reports a declaration even when its target is absent.
     with gitsafe.custody(scratch=Path(path.anchor), stdout_limit=_MAX_REF_BYTES, stderr_limit=4096):
         result = gitsafe.run(["symbolic-ref", "--quiet", "--no-recurse", ref], path)
-    if result.returncode == 0:
-        raise LaneRefusal("queue_io_unavailable")
-    if result.returncode != 1:
-        raise LaneRefusal("lease_io_unavailable")
+    _require(result.returncode != 0, "queue_io_unavailable")
+    _require(result.returncode == 1, "lease_io_unavailable")
 
 
 def _reject_loose_symbolic_refs(path):
@@ -363,8 +332,8 @@ def _reject_loose_symbolic_refs(path):
     # common directory so linked worktrees inspect the same lease namespace.
     raw = _bounded_git(path, ["rev-parse", "--git-common-dir"], _MAX_GIT_PATH_BYTES)
     spelling = os.fsdecode(raw.removesuffix(b"\n"))
-    if not raw.endswith(b"\n") or _broken(spelling) or not team_queue.valid_workspace_spelling(spelling):
-        raise LaneRefusal("lease_io_unavailable")
+    _require(raw.endswith(b"\n") and not _broken(spelling) and team_queue.valid_workspace_spelling(spelling),
+             "lease_io_unavailable")
     common = path / spelling
     probe = (*_LANE_REF_PARTS, "unused")
     try:
@@ -398,43 +367,37 @@ def _scan_loose_refs(common, parts, directory, budget):
     try:
         with os.scandir(directory.parent_fd) as entries:
             for entry in entries:
-                if next(budget, None) is None:
-                    raise LaneRefusal("observation_limit")
+                _require(next(budget, None) is not None, "observation_limit")
                 name = entry.name
                 if name.startswith(".") or name.endswith(".lock"):
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
-                    if len(parts) >= 127:
-                        raise LaneRefusal("observation_limit")
+                    _require(len(parts) < 127, "observation_limit")
                     child_parts = (*parts, name)
                     with storage.confined_file(common, (*child_parts, "unused")) as child:
-                        if _ref_directory_stamp(child.parent_stat()) != _ref_directory_stamp(info):
-                            raise LaneRefusal("evidence_changed")
+                        _require(_ref_directory_stamp(child.parent_stat()) == _ref_directory_stamp(info),
+                                 "evidence_changed")
                         _scan_loose_refs(common, child_parts, child, budget)
                 elif stat.S_ISLNK(info.st_mode):
                     # Git can recognize legacy symbolic refs stored as links.
                     raise LaneRefusal("queue_io_unavailable")
                 elif stat.S_ISREG(info.st_mode):
                     record, _ = ConfinedFile(directory.parent_fd, name).read_checked(_MAX_REF_BYTES)
-                    if record.startswith(b"ref:"):
-                        raise LaneRefusal("queue_io_unavailable")
+                    _require(not record.startswith(b"ref:"), "queue_io_unavailable")
     except FileNotFoundError:
         raise LaneRefusal("evidence_changed") from None
     except storage.ConfinedFileError as error:
         if error.reason in ("missing", "changed"):
             raise LaneRefusal("evidence_changed") from None
         raise
-    if before != _ref_directory_stamp(directory.parent_stat()):
-        raise LaneRefusal("evidence_changed")
+    _require(before == _ref_directory_stamp(directory.parent_stat()), "evidence_changed")
 
 
 def _lease_record(record):
-    if len(record) > _MAX_REF_BYTES:
-        raise LaneRefusal("lease_io_unavailable")
+    _require(len(record) <= _MAX_REF_BYTES, "lease_io_unavailable")
     parts = record.split(b"\x00", 2)
-    if len(parts) != 3 or len(parts[0]) > MAX_FIELD:
-        raise LaneRefusal("lease_io_unavailable")
+    _require(len(parts) == 3 and len(parts[0]) <= MAX_FIELD, "lease_io_unavailable")
     return os.fsdecode(parts[0]), os.fsdecode(parts[1]), bool(parts[2])
 
 
@@ -451,43 +414,28 @@ def _policy(path):
     try:
         with storage.confined_file(path, _POLICY_PARTS) as handle:
             raw = handle.read_bytes(team.MAX_CONFIG_BYTES)
+        lanes = team.parse_team(raw, historical=True).lanes
     except storage.ConfinedFileError as error:
         return (), "absent" if error.reason == "missing" else "unreadable"
-    try:
-        lanes = team.parse_team(raw, historical=True).lanes
     except (team.TeamFileError, ValueError):
         return (), "unreadable"
-    if lanes is None:
-        return (), "absent"
-    return lanes, "present"
-
-
-def _assignment_kind(row):
-    state = row.get("state")
-    expired = row.get("lease_expired")
-    if state == "claimed" and expired is False:
-        return "live"
-    if state == "queued" and expired is True:
-        return "expired"
-    return None
+    return ((), "absent") if lanes is None else (lanes, "present")
 
 
 def _groups(items):
     groups = {}
     for row in items.values():
-        if type(row) is not dict:
-            raise LaneRefusal("invalid_queue_state")
-        kind = _assignment_kind(row)
-        if kind is None:
+        _require(type(row) is dict, "invalid_queue_state")
+        state, expired = row.get("state"), row.get("lease_expired")
+        if state == "claimed" and expired is False:
+            kind = "live"
+        elif state == "queued" and expired is True:
+            kind = "expired"
+        else:
             continue
         lane = row.get("lane")
-        if not team_queue.valid_lane(lane):
-            raise LaneRefusal("invalid_queue_state")
-        bucket = groups.get(lane)
-        if bucket is None:
-            bucket = {"live": [], "expired": []}
-            groups[lane] = bucket
-        chosen = bucket[kind]
+        _require(team_queue.valid_lane(lane), "invalid_queue_state")
+        chosen = groups.setdefault(lane, {"live": [], "expired": []})[kind]
         if len(chosen) < 2:
             chosen.append(row)
     return groups
@@ -496,33 +444,22 @@ def _groups(items):
 def _take(name, names, withheld):
     if type(name) is not str or not name:
         return
-    if len(name) > MAX_FIELD:
-        raise LaneRefusal("observation_limit")
+    _require(len(name) <= MAX_FIELD, "observation_limit")
     target = names if _stable_lane(name) else withheld
     if name not in target:
-        _cap(len(names) + len(withheld))
+        _require(len(names) + len(withheld) < MAX_LANES, "observation_limit")
         target.add(name)
 
 
 def _collect(policy_names, found, groups):
-    names = set()
-    held = set()
-    for name in policy_names:
-        _take(name, names, held)
-    for lease in found.leases:
-        _take(lease.lane, names, held)
-    for bad in found.unreadable:
-        _take(bad.lane, names, held)
-    for name in groups:
+    names, held = set(), set()
+    for name in chain(policy_names, (lease.lane for lease in chain(found.leases, found.unreadable)), groups):
         _take(name, names, held)
     return names, held
 
 
 def _shown_label(value):
-    shown = display_field(value)
-    if type(shown) is not str or shown == "":
-        return None
-    return shown
+    return display_field(value) or None
 
 
 def _identity(row):
@@ -534,33 +471,18 @@ def _identity(row):
 def _item_fields(bucket):
     live = [] if bucket is None else bucket["live"]
     expired = [] if bucket is None else bucket["expired"]
-    if len(live) > 1 or (not live and len(expired) > 1):
-        return {"item_id": None, "title": None, "item_state": "ambiguous"}
-    if len(live) == 1:
-        fields = _identity(live[0])
-        fields["item_state"] = "live"
-        return fields
-    if len(expired) == 1:
-        fields = _identity(expired[0])
-        fields["item_state"] = "expired"
-        return fields
-    return {"item_id": None, "title": None, "item_state": "absent"}
+    chosen = live or expired
+    if len(chosen) == 1:
+        return {**_identity(chosen[0]), "item_state": "live" if live else "expired"}
+    return {"item_id": None, "title": None, "item_state": "ambiguous" if chosen else "absent"}
 
 
 def _stable_oid(value):
-    if type(value) is str and len(value) in (40, 64) and _OID.fullmatch(value) is not None:
-        return value
-    return None
+    return value if type(value) is str and len(value) in (40, 64) and _OID.fullmatch(value) else None
 
 
 def _blank_lease(state):
-    return {
-        "lease_state": state,
-        "lease_oid": None,
-        "lease_expired": None,
-        "lease_owner": None,
-        "lease_branch": None,
-    }
+    return dict(lease_state=state, lease_oid=None, lease_expired=None, lease_owner=None, lease_branch=None)
 
 
 def _lease_fields(lease, bad, moment):
@@ -582,9 +504,7 @@ def _lease_fields(lease, bad, moment):
 
 
 def _one(name, configured, bucket, lease, bad, moment):
-    row = {"lane": name, "configured": configured}
-    row.update(_item_fields(bucket))
-    row.update(_lease_fields(lease, bad, moment))
+    row = {"lane": name, "configured": configured, **_item_fields(bucket), **_lease_fields(lease, bad, moment)}
     row["correspondence"] = _correspondence(row, bucket, lease)
     return row
 
@@ -605,12 +525,8 @@ def _correspondence(row, bucket, lease):
 def _rows(names, configured, groups, found, moment):
     leases = {lease.lane: lease for lease in found.leases if lease.lane in names}
     unread = {bad.lane: bad for bad in found.unreadable if bad.lane in names}
-    rows = []
-    for name in sorted(names):
-        rows.append(_one(
-            name, name in configured, groups.get(name),
-            leases.get(name), unread.get(name), moment))
-    return rows
+    return [_one(name, name in configured, groups.get(name), leases.get(name), unread.get(name), moment)
+            for name in sorted(names)]
 
 
 def _root_identity(handle):
@@ -627,8 +543,7 @@ def _workspace_identity(path, root):
         if error.reason != "unsafe":
             raise
     content, info = root.read_checked(32768)
-    if not content.startswith(b"gitdir: "):
-        raise LaneRefusal("workspace_mismatch")
+    _require(content.startswith(b"gitdir: "), "workspace_mismatch")
     return root_identity, (info.st_dev, info.st_ino), content
 
 
@@ -647,8 +562,7 @@ def _verify_worktree(path):
         raw = _bounded_git(path, ["rev-parse", "--show-toplevel"], _MAX_GIT_PATH_BYTES)
     except (gitsafe.GitError, OSError, ValueError, RuntimeError):
         raise LaneRefusal("workspace_mismatch") from None
-    if raw != os.fsencode(path) + b"\n":
-        raise LaneRefusal("workspace_mismatch")
+    _require(raw == os.fsencode(path) + b"\n", "workspace_mismatch")
 
 
 @gitsafe.scrubbed()
@@ -678,15 +592,20 @@ def _observe(path, moment, lane):
     return policy_state, len(held), _rows(names, configured, groups, found, moment)
 
 
-def _live_brief_claim(root, lane, revision, moment):
+def _claimed_round(root, lane, revision, moment):
     observed = team_queue.list(root, now=moment)
     if observed["refused"]:
         reason = observed["reason"]
         raise LaneRefusal(reason if reason in _QUEUE_REASONS else "queue_io_unavailable")
     matches = [row for row in observed["items"] if row["lane"] == lane and row["state"] == "claimed"]
-    if len(matches) != 1 or matches[0]["revision"] != revision or not matches[0]["conditions_met"]:
-        raise LaneRefusal("claim_mismatch")
-    return matches[0]
+    _require(len(matches) == 1 and matches[0]["revision"] == revision, "claim_mismatch")
+    return matches[0], observed["items"]
+
+
+def _live_brief_claim(root, lane, revision, moment):
+    claim, _ = _claimed_round(root, lane, revision, moment)
+    _require(claim["conditions_met"], "claim_mismatch")
+    return claim
 
 
 def _brief_policy(root):
@@ -714,8 +633,8 @@ def _compose_brief(root, lane, revision, number, base, round_path, round_sha256,
         fields = team_lane_brief.compose(root, claim, policy, workspace_identity=identity[0],
                                         number=number, base=base, round_path=round_path,
                                         round_sha256=round_sha256, verify_directory=_verify_brief_directory)
-        if claim != _live_brief_claim(root, lane, revision, moment) or policy != _brief_policy(root):
-            raise LaneRefusal("evidence_changed")
+        _require(claim == _live_brief_claim(root, lane, revision, moment) and policy == _brief_policy(root),
+                 "evidence_changed")
         _verify_root(root, identity)
     return fields
 
@@ -733,16 +652,12 @@ def brief(root, lane, *, claim_revision, writer_round, artifact_root, round_path
     try:
         moment = _clock(now)
         path, lane_name = _inputs("status", root, lane)
-        if _non_root_artifact(artifact_root):
-            raise LaneRefusal("invalid_writer_round")
-        base = _workspace(artifact_root)
+        base = _workspace(artifact_root, artifact=True)
         if not (team_queue.valid_revision(claim_revision) and team_queue.valid_revision(round_sha256)
                 and type(writer_round) is int and 1 <= writer_round <= 1000000):
             raise LaneRefusal("invalid_arguments")
         root_text = root if type(root) is str else str(root)
-        base_text = artifact_root if type(artifact_root) is str else str(artifact_root)
-        if path.anchor != "/" or base.anchor != "/" or root_text.startswith("//") or base_text.startswith("//"):
-            raise LaneRefusal("invalid_writer_round")
+        _require(path.anchor == "/" and not root_text.startswith("//"), "invalid_writer_round")
         fields = _compose_brief(path, lane_name, claim_revision, writer_round, base, round_path, round_sha256, moment)
     except team_lane_brief.ArtifactRefusal as error:
         return {**_refused("brief", moment, error.reason), "artifact_base": error.base}
@@ -752,3 +667,334 @@ def brief(root, lane, *, claim_revision, writer_round, artifact_root, round_path
         return _refused("brief", moment, "workspace_mismatch")
     payload = _lane_envelope("brief", moment)
     return {**payload, "refused": False, "status": "done", "exit_code": 0, **fields}
+
+
+def _require(condition, reason):
+    if not condition:
+        raise LaneRefusal(reason)
+
+
+def _writer_json(raw):
+    return primitives.strict_loads(primitives.json_preflight(
+        raw, max_bytes=_WRITER_BYTES, max_depth=5, max_nodes=MAX_LANES * (40 + 2 * team_queue.MAX_FIELDS),
+        max_items=MAX_LANES, max_string=MAX_FIELD, max_atom=24))
+
+
+def _read_writer_file(handle, *, missing):
+    try:
+        return handle.read_checked(_WRITER_BYTES, owner_uid=os.geteuid())[0]
+    except storage.ConfinedFileError as error:
+        if error.reason != "missing":
+            raise
+        return missing
+
+
+def _writer_rows(raw):
+    rows = _writer_json(raw)
+    _require(type(rows) is dict and all(_writer_record(key, row) for key, row in rows.items()),
+                    "runtime_unavailable")
+    return rows
+
+
+def _writer_record(key, row):
+    return (team_queue.valid_revision(key) and type(row) is dict and
+            row.keys() == {"lane", "item", "claim", "round", "handoff", "site", "writes", "result", "digest", "proof"} and
+            _stable_lane(row["lane"]) and team_queue.valid_key(row["item"]) and team_queue.valid_revision(row["claim"]) and
+            type(row["round"]) is int and 1 <= row["round"] <= 1000000 and
+            type(row["site"]) is list and len(row["site"]) == 6 and
+            all(type(value) is int and 0 <= value < 2 ** 64 for value in row["site"]) and
+            type(row["writes"]) is list and 0 < len(row["writes"]) <= team_queue.MAX_FIELDS and
+            all(_writer_path(name) for name in row["writes"]) and _writer_path(row["handoff"], locator=True) and
+            row["result"] in ("pending", "red", "done", "resolved") and
+            (team_queue.valid_revision(row["digest"]) if row["result"] == "done" else row["digest"] is None) and
+            (team_queue.valid_revision(row["proof"]) if row["result"] == "resolved" else row["proof"] is None))
+
+
+def _writer_path(value, *, locator=False):
+    if (type(value) is not str or not 0 < len(value) <= MAX_FIELD or
+            re.fullmatch(r"[A-Za-z0-9_. /-]+", value) is None or _sanitize(value, max_len=None) != value or
+            redact_command_secrets(value) != value or locator and any(pattern.search(value) for pattern in
+            (_PARTIAL_CREDENTIAL, _CREDENTIAL_CONTEXT, _DOTTED_CREDENTIAL))):
+        return ()
+    parts = value.split("/")
+    return tuple(parts) if len(parts) < team_queue.MAX_FIELDS and all(
+        0 < len(part) <= 255 and part.strip() == part and part not in (".", "..") and
+        not part.startswith("-") and not part.endswith(".") for part in parts) else ()
+
+
+def _open_writer_directory(name, _flags, *, dir_fd):
+    return pathlookup_fence.open_directory(dir_fd, name)
+
+
+def _writer_handoff(base, root, fenced, runtime, spelling, *, absent=False):
+    parts = _writer_path(spelling, locator=True)
+    _require(parts and not base.joinpath(*parts).is_relative_to(root), "handoff_unavailable")
+    try:
+        with open_directory(_open_writer_directory, base.joinpath(*parts[:-1]), retain_ancestors=True) as parent:
+            chain = [entry[:2] for entry in parent.observations]
+            _require(not any(identity in chain for identity in fenced) and
+                            chain[len(base.parts) - 1] == runtime.identity,
+                            "handoff_unavailable")
+            if absent:
+                try:
+                    os.stat(parts[-1], dir_fd=parent.fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    digest = None
+                else:
+                    raise LaneRefusal("handoff_unavailable")
+            else:
+                raw, info = ConfinedFile(parent.fd, parts[-1]).read_checked(team_profile.MAX_BYTES)
+                _require(raw and info.st_nlink == 1, "handoff_unavailable")
+                digest = sha256(raw).hexdigest()
+            parent.check()
+            return [*runtime.identity, *parent.identity], digest
+    except (storage.ConfinedFileError, OSError):
+        raise LaneRefusal("handoff_unavailable") from None
+
+
+def _writer_evidence(context, lane, request, active, now):
+    root, identity, _, owner, _, _ = context
+    revision, _, _, _, _, attempt, host = request
+    moment = _clock(now)
+    claim, items = _claimed_round(root, lane, revision, moment)
+    lanes, _ = _policy(root)
+    _require(claim["conditions_met"] and lane in lanes, "writer_held")
+    route = claim.get("routes", {}).get(attempt)
+    _require(route is None or (route["role"] == "writer" and route["decision"] == "route" and
+                                      route["proposal"]["host"] == host), "writer_held")
+    try:
+        profile = team_profile.load(root)["profile"]
+        team_profile.plan(profile, "writer", start_host=host)
+    except team_profile.ProfileError:
+        raise LaneRefusal("profile_unavailable") from None
+    leases = _lease_set(root, None)
+    occupied = {item["lane"] for item in items if item["state"] == "claimed"}
+    occupied.update(lease.lane for lease in leases.leases if not lease.expired(moment))
+    occupied.update(row["lane"] for row in active)
+    _require(not leases.unreadable and len(occupied) <= profile["run_config"]["limits"]["writers_max"],
+                    "capacity_full")
+    _verify_root(root, identity)
+    owner.check()
+    return claim, profile, leases, lanes, moment
+
+
+def _writer_control(journal):
+    handle = ConfinedFile(journal.parent_fd, _WRITER_CONTROL)
+    control = _writer_json(_read_writer_file(handle, missing=b'{"rounds":{},"stops":{}}'))
+    _require(type(control) is dict and control.keys() == {"rounds", "stops"} and
+                    all(type(value) is dict for value in control.values()), "runtime_unavailable")
+    return control
+
+
+def _writer_conflict(row, lane, item, writes):
+    if row["lane"] == lane or row["item"] == item:
+        return True
+    paths = (path.casefold() + "/" for path in row["writes"])
+    return any(old.startswith(new) or new.startswith(old) for old in paths for new in writes)
+
+
+def _admit_writer(context, lane, request, key, records, original, now):
+    root, identity, base, owner, journal, runtime = context
+    revision, number, path, digest, brief_digest, _, _ = request
+    active = [row for row in records.values() if row["result"] in ("pending", "red")]
+    for row in active:
+        if row["lane"] == lane:
+            raise LaneRefusal("writer_" + row["result"])
+    _require(key not in records and not any(row["claim"] == revision and row["round"] >= number
+                    and row["result"] == "done" for row in records.values()), "writer_round_consumed")
+    before = _writer_evidence(context, lane, request, active, now)
+    claim, profile, leases, _, moment = before
+    fields = team_lane_brief.compose(root, claim, profile["policy"], workspace_identity=identity[0],
+                                    number=number, base=base, round_path=path, round_sha256=digest,
+                                    verify_directory=_verify_brief_directory)
+    _require(sha256(fields["brief"].encode()).hexdigest() == brief_digest, "brief_mismatch")
+    _require(_writer_control(journal)["rounds"].get(lane) == key, "round_mismatch")
+    writes = fields["writes"]
+    for row in active:
+        if _writer_conflict(row, lane, claim["id"], [name.casefold() + "/" for name in writes]):
+            raise LaneRefusal("writer_" + row["result"])
+    _require(not any(lease.lane != lane and (lease.branch is not None or not lease.expired(moment)) and
+                            any(team_paths.first_match(lease.path_set, name) is not None for name in writes)
+                            for lease in leases.leases), "writer_held")
+    handoff = Path(fields["handoff"]).relative_to(base).as_posix()
+    fence = (identity[0], owner.identity)
+    site, _ = _writer_handoff(base, root, fence, runtime, handoff, absent=True)
+    _require(not any(entry[:2] == runtime.identity for entry in owner.observations), "runtime_unavailable")
+    _require(not any(row["site"][2:4] == site[2:] and Path(row["handoff"]).name.casefold() ==
+                            Path(handoff).name.casefold() for row in records.values()), "handoff_unavailable")
+    row = dict(lane=lane, item=claim["id"], claim=revision, round=number, writes=writes, handoff=handoff,
+               site=[*site, *identity[0]], result="pending", digest=None, proof=None)
+    _publish_writer(owner, journal, {**records, key: row})
+    try:
+        after = _writer_evidence(context, lane, request, active, now)
+        _require(before[:-1] == after[:-1] and _writer_control(journal)["rounds"].get(lane) == key and
+                        _writer_handoff(base, root, fence, runtime, handoff, absent=True)[0] == site,
+                        "evidence_changed")
+    except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+        owner.check()
+        if original is None:
+            journal.remove()
+        else:
+            _writer_rows(original)
+            journal.publish_bytes(original, replace=True)
+        raise LaneRefusal("evidence_changed") from None
+    return {"launch": True}
+
+
+def _publish_writer(owner, journal, records):
+    _require(len(records) <= MAX_LANES, "runtime_unavailable")
+    data = json.dumps(records, separators=(",", ":")).encode("ascii")
+    _writer_rows(data)
+    owner.check()
+    journal.publish_bytes(data, replace=True)
+    owner.check()
+
+
+def _writer_proof(journal, key):
+    evidence = _writer_control(journal)["stops"].get(key)
+    if evidence != {"status": "never_started"}:
+        _require(type(evidence) is dict and evidence.keys() == {"status", "pid", "start_ticks", "scope"}
+                        and evidence["status"] == "stopped" and type(evidence["start_ticks"]) is int
+                        and 0 < evidence["start_ticks"] < 2 ** 64, "writer_proof_unavailable")
+        try:
+            _require(kernel_identity.scope() == evidence["scope"], "writer_proof_unavailable")
+            live = kernel_identity.process_identity(evidence["pid"])
+        except kernel_identity.IdentityError:
+            raise LaneRefusal("writer_proof_unavailable") from None
+        _require(live is None or live["start_ticks"] != evidence["start_ticks"], "writer_proof_unavailable")
+    return sha256(json.dumps(evidence, sort_keys=True).encode("ascii")).hexdigest()
+
+
+def _writer_result(root, base, owner, journal, records, key, transition):
+    row = records.get(key)
+    _require(row is not None, "attempt_mismatch")
+    result = row["result"]
+    if transition == "reconcile":
+        if result != "resolved":
+            _require(result in ("pending", "red"), "writer_round_consumed")
+            proof = _writer_proof(journal, key)
+            _publish_writer(owner, journal, {**records, key: {**row, "result": "resolved", "proof": proof}})
+        return {"outcome": "resolved"}
+    _require(result != "resolved", "writer_round_consumed")
+    fence = (tuple(row["site"][4:]), owner.identity)
+    # Observe the checkout from its parent even when the checkout cannot be listed.
+    try:
+        with open_directory(_open_writer_directory, root.parent, retain_ancestors=True) as parent:
+            info = os.stat(root.name, dir_fd=parent.fd, follow_symlinks=False)
+            parent.check()
+            _require(stat.S_ISDIR(info.st_mode), "runtime_unavailable")
+            fence = ((info.st_dev, info.st_ino), *fence)
+    except (FileNotFoundError, storage.ConfinedFileError) as error:
+        _require(isinstance(error, FileNotFoundError) or
+                 (error.directory_stage == "open" and error.reason == "missing"), "runtime_unavailable")
+    with _writer_base(base, fence, "handoff_unavailable") as runtime:
+        _require(row["site"][:2] == list(runtime.identity), "handoff_unavailable")
+        if transition == "red":
+            _require(result in ("pending", "red"), "writer_round_consumed")
+            if result == "pending":
+                _publish_writer(owner, journal, {**records, key: {**row, "result": "red"}})
+            return {"outcome": "red"}
+        _require(transition != "success" or result != "red", "writer_red")
+        site, digest = _writer_handoff(base, root, fence, runtime, row["handoff"])
+        _require(site == row["site"][:4] and (result != "done" or digest == row["digest"]), "handoff_unavailable")
+    if transition == "success" and result == "pending":
+        _publish_writer(owner, journal, {**records, key: {**row, "result": "done", "digest": digest}})
+        result = "done"
+    return {"outcome": result, "handoff": row["handoff"], "handoff_sha256": digest}
+
+
+@contextmanager
+def _writer_base(base, fence, reason):
+    try:
+        runtime = open_directory(_open_writer_directory, base, retain_ancestors=True)
+    except storage.ConfinedFileError:
+        raise LaneRefusal(reason) from None
+    with runtime:
+        _, _, uid, mode = runtime.observations[-1]
+        _require(uid == os.geteuid() and not mode & 0o077 and
+                 not any(entry[:2] in fence for entry in runtime.observations), reason)
+        yield runtime
+
+
+def _writer_grant(root, lane, base, owner, journal, request, key, records, original, now):
+    with storage.confined_file(root, (".git",)) as directory:
+        identity = _workspace_identity(root, directory)
+    _verify_worktree(root)
+    _require(not any(entry[:2] == identity[0] for entry in owner.observations), "runtime_unavailable")
+    lock_path = WorkspaceLayout(root).lock_file
+    with storage.confined_file(root, lock_path.relative_to(root).parts) as lock:
+        fd = pathlookup_fence.open_leaf(lock.parent_fd, lock_path.name)
+        try:
+            info = os.fstat(fd)
+            _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "queue_io_unavailable")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _verify_root(root, identity)
+            with _writer_base(base, (identity[0], owner.identity), "runtime_unavailable") as runtime:
+                context = root, identity, base, owner, journal, runtime
+                return _admit_writer(context, lane, request, key, records, original, now)
+        except BlockingIOError:
+            raise LaneRefusal("writer_busy") from None
+        finally:
+            os.close(fd)
+
+
+def _writer_home():
+    try:
+        return _workspace(pwd.getpwuid(os.geteuid()).pw_dir)
+    except KeyError:
+        raise LaneRefusal("runtime_unavailable") from None
+
+
+@gitsafe.scrubbed()
+def _writer(root, lane, base, request, transition, now):
+    home = _writer_home()
+    store = UserLayout(home).aegis_dir / "lane-writers" / sha256(os.fsencode(root)).hexdigest()
+    _require(not store.is_relative_to(root), "runtime_unavailable")
+    with open_directory(_open_writer_directory, store, retain_ancestors=True) as owner, \
+            storage.confined_file(store, (_WRITER_STATE,)) as journal:
+        _, _, uid, mode = owner.observations[-1]
+        _require(uid == os.geteuid() and not mode & 0o077 and _root_identity(journal) == owner.identity and
+                 all(entry[2] == uid and not entry[3] & 0o022 for entry in owner.observations[len(home.parts) - 1:]),
+                        "runtime_unavailable")
+        try:
+            fcntl.flock(journal.parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LaneRefusal("writer_busy") from None
+        original = _read_writer_file(journal, missing=None)
+        owner.check()
+        records = _writer_rows(original) if original is not None else {}
+        key = sha256(json.dumps((str(base), lane, *request), separators=(",", ":")).encode("ascii")).hexdigest()
+        if transition == "admit":
+            return _writer_grant(root, lane, base, owner, journal, request, key, records, original, now)
+        return _writer_result(root, base, owner, journal, records, key, transition)
+
+
+def writer(root, lane, *, claim_revision, writer_round, artifact_root, round_path, round_sha256,
+           brief_sha256, attempt, host, transition="admit", now=None):
+    """Reserve a launch or recover it under the external workspace journal lock.
+
+    The user plane's lane-writers directory is keyed by the physical workspace path digest.
+    Attempt keys hash the artifact root, lane and seven request fields as compact ASCII JSON.
+    """
+    moment = 0
+    try:
+        moment = _clock(now)
+        path, lane = _inputs("status", root, lane)
+        base = _workspace(artifact_root)
+        _require(base.anchor == path.anchor == "/" and base != Path("/") and
+                        all(team_queue.valid_revision(value) for value in (claim_revision, round_sha256, brief_sha256)) and
+                        type(writer_round) is int and 1 <= writer_round <= 1000000 and
+                        type(round_path) is str and 0 < len(round_path) <= MAX_FIELD and not _broken(round_path) and
+                        all(team_queue.valid_key(value) and display_field(value) == value for value in (attempt, host)) and
+                        type(transition) is str and len(transition) <= 9 and
+                        transition in ("admit", "recover", "success", "red", "reconcile"), "invalid_arguments")
+        request = claim_revision, writer_round, round_path, round_sha256, brief_sha256, attempt, host
+        fields = _writer(path, lane, base, request, transition, now)
+    except (LaneRefusal, team_lane_brief.BriefRefusal) as error:
+        return _refused("writer", moment, error.reason)
+    except (OSError, ValueError, RuntimeError, gitsafe.GitError):
+        return _refused("writer", moment, "runtime_unavailable")
+    outcome = fields.get("outcome")
+    if outcome in ("pending", "red"):
+        return {**_refused("writer", moment, "writer_" + outcome), **fields, "status": "hold"}
+    return {**_lane_envelope("writer", moment), "refused": False, "status": "done", "exit_code": 0, **fields}
