@@ -1,0 +1,2 @@
+item	route	commit	published_at_utc	note
+cut-over	R1	889e1c9ddfeb364874a294f2850a889b02d2d5fd	2026-12-29T12:35:01Z	First public commit with the Aegis Source-Available License 1.0. Files added by this commit and listed in REUSE.toml are Apache-2.0.

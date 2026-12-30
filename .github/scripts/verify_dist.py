@@ -7,8 +7,13 @@
 `verify` fails if any file is missing, altered, or unlisted, so the files that
 are tested are byte-for-byte the files that are published. It prints the
 verified file paths, one per line, for the caller to use.
+Both commands compare the package with the checkout that holds this script.
+Run them from the commit that built dist/.
 """
+import base64
 from bisect import insort
+from contextlib import ExitStack
+import io
 import hashlib
 import json
 import os
@@ -21,7 +26,15 @@ import tarfile
 from typing import NamedTuple, Optional
 import unicodedata
 import zipfile
+import zlib
 
+try:
+    from lzma import LZMAError
+except ImportError:
+    LZMAError = RuntimeError  # zipfile refuses the unavailable codec.
+
+WHEEL_READ_ERRORS = (OSError, EOFError, zipfile.BadZipFile, zlib.error, LZMAError,
+                     RuntimeError, ValueError, OverflowError)
 SUMS = "SHA256SUMS"
 PACKAGES = {"aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk"}
 TEMPLATE_PREFIX = "aegis_core/ast/drivers/templates/"
@@ -41,14 +54,128 @@ ASSETS.update("aegis_core/_data/skills/" + name + "/SKILL.md" for name in (
     "adaptive-reviewer", "domain-researcher", "genesis", "governance-auditor", "incident-debug",
     "performance-audit", "post-mortem", "readme-writer", "refactoring-pilot", "security-audit",
     "session-monitor", "session-preflight", "spec-synthesizer", "staff-review", "visual-analyst"))
-DIST_INFO = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD",
-             "LICENSE", "NOTICE", "licenses/LICENSE", "licenses/NOTICE"}
-FORBIDDEN_DIRS = {"node_modules", "vendor", "third_party", "__pycache__"}
+ASAL_ID = "LicenseRef-Aegis-Source-Available-1.0"
+LICENSE_EXPRESSION = f"Apache-2.0 AND {ASAL_ID}"
+# Updating NOTICE or a licence document requires a new approved sum here.
+# test_verifier_licence_pins checks all six against the checkout.
+LICENSE_SHA256 = {
+    "LICENSE": "1f38b0b41b57fbfa15e98a2c5b8e58488a06885472bdbb4d2c62d37cbe9c5e3c",
+    "NOTICE": "2cfd46b7c58c07967a76328bf613f2d82ccac552b97d0a90c19d98e65bd36684",
+    "LICENSES/Apache-2.0.txt": "1f38b0b41b57fbfa15e98a2c5b8e58488a06885472bdbb4d2c62d37cbe9c5e3c",
+    f"LICENSES/{ASAL_ID}.txt": "da89e3a6d8636c5fa584547d4c12c8d1c4b6b06e34623b7ddf59d3a8b271b3cf",
+    "docs/licensing.md": "98fa40613e107937028951daaf89a398801312a47e3a72be0a79b1b62b46c5e2",
+    "docs/CONTRIBUTOR-TERMS.md": "1975da8c5023b38d64ef02bf5b76adfe19e6e68971488db08ac2c526aba362f6",
+}
+LICENSE_FILES = tuple(LICENSE_SHA256)
+
+# Measured output of setuptools 68, 79, 80 and 84. A backend change needs
+# review here. test_verifier_metadata_pins checks these against pyproject.toml.
+SUMMARY = "Summary: Project rules and team lanes for AI coding agents (Claude Code, Codex CLI, Antigravity): MCP server, AGENTS.md bootstrap, AST checks, pre-commit hook and CI gate"
+AUTHOR = "Author: Aegis Contributors"
+KEYWORDS = "Keywords: ai-coding-agents,ai-guardrails,coding-agents,guardrails,mcp,mcp-server,model-context-protocol,agents-md,claude-md,claude-code,claude-code-hooks,codex-cli,antigravity,pre-commit,git-hooks,code-review,static-analysis,ast,secret-scanning,llm-guardrails,agentic-coding,agent-teams,team-lanes,work-queue"
+REQUIRES_PYTHON = "Requires-Python: >=3.9"
+PROJECT_URLS = (
+    "Project-URL: Homepage, https://github.com/nseney1/Aegis-Guardrails",
+    "Project-URL: Documentation, https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/how-it-works.md",
+    "Project-URL: Changelog, https://github.com/nseney1/Aegis-Guardrails/blob/main/CHANGELOG.md",
+    "Project-URL: Source, https://github.com/nseney1/Aegis-Guardrails",
+    "Project-URL: Issues, https://github.com/nseney1/Aegis-Guardrails/issues",
+    "Project-URL: Security, https://github.com/nseney1/Aegis-Guardrails/blob/main/SECURITY.md",
+    "Project-URL: Release Notes, https://github.com/nseney1/Aegis-Guardrails/blob/main/CHANGELOG.md",
+)
+CLASSIFIERS = (
+    "Classifier: Development Status :: 5 - Production/Stable",
+    "Classifier: Intended Audience :: Developers",
+    "Classifier: Programming Language :: Python :: 3",
+    "Classifier: Programming Language :: Python :: 3.9",
+    "Classifier: Programming Language :: Python :: 3.10",
+    "Classifier: Programming Language :: Python :: 3.11",
+    "Classifier: Programming Language :: Python :: 3.12",
+    "Classifier: Topic :: Security",
+    "Classifier: Topic :: Software Development :: Libraries :: Python Modules",
+    "Classifier: Topic :: Software Development :: Quality Assurance",
+    "Classifier: Topic :: Software Development :: Testing",
+)
+DEV_REQUIREMENTS = (
+    "pytest",
+    "pytest-xdist>=3.5.0",
+    "ruff",
+    "hypothesis>=6.100.0",
+    "coverage",
+    "pyyaml",
+    "anyio",
+    "build",
+)
+OLD_REQUIREMENTS = (
+    "Requires-Dist: anyio ; extra == 'dev'",
+    "Requires-Dist: build ; extra == 'dev'",
+    "Requires-Dist: coverage ; extra == 'dev'",
+    "Requires-Dist: hypothesis >=6.100.0 ; extra == 'dev'",
+    "Requires-Dist: pytest ; extra == 'dev'",
+    "Requires-Dist: pytest-xdist >=3.5.0 ; extra == 'dev'",
+    "Requires-Dist: pyyaml ; extra == 'dev'",
+    "Requires-Dist: ruff ; extra == 'dev'",
+)
+REQUIREMENTS = (
+    'Requires-Dist: pytest; extra == "dev"',
+    'Requires-Dist: pytest-xdist>=3.5.0; extra == "dev"',
+    'Requires-Dist: ruff; extra == "dev"',
+    'Requires-Dist: hypothesis>=6.100.0; extra == "dev"',
+    'Requires-Dist: coverage; extra == "dev"',
+    'Requires-Dist: pyyaml; extra == "dev"',
+    'Requires-Dist: anyio; extra == "dev"',
+    'Requires-Dist: build; extra == "dev"',
+)
+PINNED_LINES = {
+    "Metadata-Version: 2.1",
+    "Metadata-Version: 2.2",
+    "Metadata-Version: 2.3",
+    "Metadata-Version: 2.4",
+    "Name: aegis-guardrails",
+    SUMMARY,
+    AUTHOR,
+    KEYWORDS,
+    REQUIRES_PYTHON,
+    "Description-Content-Type: text/markdown",
+    "License: " + LICENSE_EXPRESSION,
+    "License-Expression: " + LICENSE_EXPRESSION,
+    *("License-File: " + name for name in LICENSE_FILES),
+    *PROJECT_URLS,
+    *CLASSIFIERS,
+    "Provides-Extra: dev",
+    "Dynamic: license-file",
+    *REQUIREMENTS,
+    *OLD_REQUIREMENTS,
+}
+REPEATABLE = {"Project-URL", "Classifier", "License-File", "Requires-Dist"}
+ENTRY_POINTS = (b"[console_scripts]\n"
+                b"aegis = aegis_cli.cli:main\n"
+                b"aegis-guardrails = aegis_mcp.server:main\n"
+                b"aegis-mcp = aegis_mcp.server:main\n")
+TOP_LEVEL = b"aegis_cli\naegis_core\naegis_mcp\naegis_sdk\n"
+GENERATED_TEXT = {"entry_points.txt": ENTRY_POINTS, "top_level.txt": TOP_LEVEL}
+WHEEL_TEXT = re.compile(
+    rb"Wheel-Version: 1\.0\nGenerator: (?:bdist_wheel|setuptools) \([0-9]+(?:\.[0-9]+)*\)\n"
+    rb"Root-Is-Purelib: true\nTag: py3-none-any\n\n")
+EGG_INFO = "aegis_guardrails.egg-info/"
+EGG_FILES = {"PKG-INFO", "requires.txt", "dependency_links.txt", "SOURCES.txt", *GENERATED_TEXT}
+SOURCE_LIMIT = 4 << 20
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DESCRIPTOR_WALK = (os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+                   and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
+_VERSION_LINE = re.compile(
+    rb'__version__ = "([0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?)"')
+
+# Newer setuptools preserves relative paths. Older releases flatten them.
+LICENSE_MEMBERS = {name: ("licenses/" + name, PurePosixPath(name).name) for name in LICENSE_FILES}
+LICENSE_LEAVES = {flat.casefold() for _, flat in LICENSE_MEMBERS.values()}
+DIST_INFO = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"}
+DIST_INFO.update(member for pair in LICENSE_MEMBERS.values() for member in pair)
+FORBIDDEN_DIRS = {"node_modules", "vendor", "third_party", "__pycache__", ".git"}
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".dll", ".dylib", ".wasm", ".node", ".jar",
                       ".exe", ".pyc", ".pyo"}
-# Bounded pattern for packaged team templates. Suffixes are the ones the
-# package ships (.py, .json) and the markdown roles the later template items
-# add. A new suffix fails the checkout build parity test until this set grows.
+# These suffixes describe the templates themselves. Judge a .license
+# neighbour by the name of its template.
 TEAM_TEMPLATES_PREFIX = "aegis_core/team_templates/"
 TEAM_TEMPLATE_SUFFIXES = {".json", ".md", ".py"}
 NAME_LIMIT = 4096
@@ -359,10 +486,12 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     # An exact asset is a file permission, never a directory exception.
     folded_logical = folded_key.partition("/")[2] if archive_kind == "sdist" else folded_key
     location = _matched_location(folded_logical)
-    if "_data" in parts and (directory or logical not in ASSETS):
+    # The file may follow its neighbour. Check the pair after admission.
+    subject = logical if directory else logical.removesuffix(".license")
+    if "_data" in parts and (directory or subject not in ASSETS):
         fail(unexpected + public_text(name))
     if location == _TEAM_TEMPLATES_LOCATION and not directory:
-        if PurePosixPath(logical).suffix not in TEAM_TEMPLATE_SUFFIXES:
+        if PurePosixPath(subject).suffix not in TEAM_TEMPLATE_SUFFIXES:
             fail(unexpected + public_text(name))
         # pip keeps an execute bit on POSIX. A template is data, not a program.
         if not isinstance(mode, int) or mode & 0o111:
@@ -380,13 +509,13 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
     if directory or archive_kind == "sdist":
         allowed = True
     elif location == _TEMPLATE_LOCATION:
-        allowed = logical in TEMPLATES
+        allowed = subject in TEMPLATES
     elif info:
         allowed = "/".join(parts[1:]) in DIST_INFO
     else:
-        allowed = (logical in ASSETS or
+        allowed = (subject in ASSETS or
                    (location is None and parts[0] in PACKAGES and
-                    PurePosixPath(logical).suffix == ".py") or
+                    PurePosixPath(subject).suffix == ".py") or
                    location == _TEAM_TEMPLATES_LOCATION)
     if not allowed:
         fail(unexpected + public_text(name))
@@ -404,13 +533,388 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
 
 
 def check_metadata(data):
-    metadata = BytesParser().parsebytes(data)
+    metadata = BytesParser().parsebytes(data, headersonly=True)
     if metadata.get_all("Name") != ["aegis-guardrails"] or metadata.get_all("Provides-Extra") != ["dev"]:
         fail("wheel metadata must name aegis-guardrails and only the dev extra")
     for requirement in metadata.get_all("Requires-Dist", []):
-        parts = requirement.split(";", 1)
+        parts = str(requirement).split(";", 1)
         if len(parts) != 2 or not re.fullmatch(r"extra\s*==\s*(['\"])dev\1", parts[1].strip()):
             fail("wheel metadata contains a runtime or unsupported requirement: " + public_text(requirement))
+    return metadata
+
+
+_LICENSE_CLASSIFIER = re.compile(r"\blicense\s*:\s*:", re.IGNORECASE)
+
+
+def _file_list_error(reason, filename, name):
+    # Preserve wheel and root diagnostics. Identify an inner copy without
+    # reproducing any of its header values.
+    if "/" in filename:
+        fail(reason + " License-File in " + public_text(filename))
+    fail(reason + " License-File: " + public_text(name))
+
+
+def _check_license_metadata(metadata, filename):
+    label = public_text(filename)
+    values = metadata.get_all("License", []) + metadata.get_all("License-Expression", [])
+    if values != [LICENSE_EXPRESSION]:
+        fail("expected one approved licence value in " + label)
+    names = metadata.get_all("License-File", [])
+    declared = set()
+    for value in names:
+        name = str(value)
+        if name not in LICENSE_SHA256:
+            _file_list_error("unknown", filename, name)
+        if name in declared:
+            _file_list_error("duplicate", filename, name)
+        declared.add(name)
+    # A source PKG-INFO may omit the file list, never the classifier check.
+    if names or filename == "METADATA":
+        for name in LICENSE_FILES:
+            if name not in declared:
+                _file_list_error("missing", filename, name)
+    if metadata.defects:
+        fail("malformed metadata in " + label)
+    for value in metadata.get_all("Classifier", []):
+        # The project emits plain classifiers. Encoded words could disguise one.
+        if "=?" in str(value) or _LICENSE_CLASSIFIER.search(str(value)):
+            fail("unexpected licence classifier in " + label)
+
+
+def _legal_member_label(name):
+    return ("License-File: " if name in LICENSE_SHA256 else "") + public_text(name)
+
+
+def _read_legal_member(name, size, opener, member):
+    label = _legal_member_label(name)
+    if size > METADATA_LIMIT:
+        fail("oversized " + label)
+    try:
+        with opener(member) as source:
+            # Consume the entire bounded member so ZIP checks its CRC.
+            data = source.read(METADATA_LIMIT)
+    except (*WHEEL_READ_ERRORS, tarfile.TarError):
+        fail("unreadable " + label)
+    if len(data) != size:
+        fail("unreadable " + label)
+    return data
+
+
+def _approved_project(text):
+    # Match this project's literal lines, without depending on a TOML parser
+    # in the release job. Reject escapes and multiline string lookalikes.
+    if any(token in text for token in ("\\", '"""', "'''", "\x00")) or _LICENSE_CLASSIFIER.search(text):
+        return False
+    approved = f'license = {{text = "{LICENSE_EXPRESSION}"}}'
+    file_list = "license-files = [\n" + "".join(f'    "{name}",\n' for name in LICENSE_FILES) + "]"
+    text = ("\n" + text + "\n").replace("\n" + file_list + "\n", "\n", 1)
+    project = found = False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            project = stripped == "[project]"
+        if line == approved and project and not found:
+            found = True
+        elif re.search(r"\blicen[cs]e(?:\b|_)", line, re.IGNORECASE):
+            return False
+        # An external classifier file would bypass the literal-line check.
+        if re.search(r"\bclassifiers\b", line, re.IGNORECASE) and not (
+                project and re.match(r"classifiers\s*=\s*\[", stripped)):
+            return False
+    return found
+
+
+def _check_build_config(name, data):
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        fail("unreadable " + public_text(name))
+    if name == "pyproject.toml":
+        if not _approved_project(text):
+            fail("expected approved project licence in " + public_text(name))
+    elif text.rstrip("\n") != "[egg_info]\ntag_build = \ntag_date = 0":
+        fail("unexpected configuration in " + public_text(name))
+
+
+def _check_legal_member(name, size, opener, member, *, pinned=None):
+    data = _read_legal_member(name, size, opener, member)
+    if PurePosixPath(name).name == "PKG-INFO":
+        headers = BytesParser().parsebytes(data, headersonly=True)
+        _check_license_metadata(headers, name)
+    elif name in ("pyproject.toml", "setup.cfg"):
+        _check_build_config(name, data)
+    elif hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest() != LICENSE_SHA256[pinned or name]:
+        fail("unexpected content for " + _legal_member_label(name))
+
+
+def _is_license_location(name):
+    path = PurePosixPath(name.casefold())
+    return (path.name in {"metadata", "pkg-info", "pyproject.toml", "setup.cfg", "setup.py"} or
+            (path.name == "metadata.json" and path.parent.name.endswith(".dist-info")) or
+            path.name in LICENSE_LEAVES or path.name.endswith((".egg-info", ".license", ".licence")) or
+            "licenses" in path.parts or "licences" in path.parts or
+            re.match(r"(licen[cs]e|copying|notice|copyright)(?:[._-]|$)", path.name) is not None)
+
+
+def _refuse_other_license_location(name, files):
+    if name.endswith(".license"):
+        subject = name.removesuffix(".license")
+        if subject in files and not _is_license_location(subject):
+            return
+    if _is_license_location(name):
+        fail("unexpected licence member: " + public_text(name))
+
+
+def _check_source_metadata(archive, state):
+    # Run only after admission and the required root files. A bundled
+    # dist-info licence copy must match its pinned wheel counterpart too.
+    files = {member.name.partition("/")[2] for member in archive.getmembers() if member.isfile()}
+    for member in archive.getmembers():
+        name = member.name.partition("/")[2]
+        if not member.isfile() or name in LICENSE_SHA256 or name == "PKG-INFO":
+            continue
+        if name in ("pyproject.toml", "setup.cfg") or name.endswith("/PKG-INFO"):
+            _check_legal_member(name, member.size, archive.extractfile, member)
+            continue
+        parent, _, suffix = name.partition("/")
+        if parent.endswith(".dist-info"):
+            pinned = next((key for key, paths in LICENSE_MEMBERS.items() if suffix in paths), None)
+            if pinned:
+                _check_legal_member(name, member.size, archive.extractfile, member, pinned=pinned)
+                continue
+        _refuse_other_license_location(name, files)
+    if state["names"].get(f"{state['root']}/pyproject.toml") != "file":
+        fail("missing sdist " + public_text("pyproject.toml"))
+
+
+def check_licenses(wheel, root, metadata):
+    _check_license_metadata(metadata, "METADATA")
+    # Admission has already checked file types, duplicates and the sole dist-info root.
+    for name in LICENSE_FILES:
+        matches = []
+        for suffix in LICENSE_MEMBERS[name]:
+            try:
+                matches.append(wheel.getinfo(root + "/" + suffix))
+            except KeyError:
+                continue
+        if len(matches) != 1 or not matches[0].file_size:
+            fail("expected one non-empty member for License-File: " + public_text(name))
+        member = matches[0]
+        _check_legal_member(name, member.file_size, wheel.open, member)
+
+
+def _checkout_bytes(name, rule):
+    """Walk admitted POSIX components from this script's own checkout."""
+    parts = name.split("/")
+    try:
+        with ExitStack() as stack:
+            parent = CHECKOUT
+            if DESCRIPTOR_WALK:
+                parent = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, parent)
+            for index, part in enumerate(parts):
+                last = index == len(parts) - 1
+                with os.scandir(parent) as entries:
+                    entry = next((item for item in entries if item.name == part), None)
+                    if entry is None or entry.is_symlink():
+                        raise OSError
+                    if not (entry.is_file if last else entry.is_dir)(follow_symlinks=False):
+                        raise OSError
+                if DESCRIPTOR_WALK:
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+                    parent = os.open(part, flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                else:
+                    # Windows lacks openat. Inspect every component before
+                    # opening the file in binary mode in the trusted checkout.
+                    parent = os.path.join(parent, part)
+                    if last:
+                        parent = os.open(parent, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                        stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_size <= SOURCE_LIMIT:
+                raise OSError
+            data = bytearray()
+            while len(data) < info.st_size:
+                chunk = os.read(parent, min(65536, info.st_size - len(data)))
+                if not chunk:
+                    raise OSError
+                data.extend(chunk)
+            return bytes(data)
+    except (OSError, ValueError, OverflowError):
+        fail(rule + ": unavailable checkout member " + public_text(name))
+
+
+def _checkout_version():
+    data = _checkout_bytes("aegis_core/_version.py", "version").replace(b"\r\n", b"\n")
+    version = None
+    for line in io.BytesIO(data):
+        line = line.removesuffix(b"\n")
+        if line.startswith(b"__version__"):
+            match = _VERSION_LINE.fullmatch(line)
+            if not match or version is not None:
+                fail("version: expected one checkout version")
+            version = match[1].decode("ascii")
+    if version is None:
+        fail("version: expected one checkout version")
+    return version
+
+
+def _compare_checkout(name, data, rule="P4"):
+    expected = _checkout_bytes(name, rule)
+    if data.replace(b"\r\n", b"\n") != expected.replace(b"\r\n", b"\n"):
+        fail(rule + ": differs from checkout member " + public_text(name))
+
+
+def _read_member(name, size, opener, member):
+    if size > SOURCE_LIMIT:
+        fail("P4: oversized checkout member " + public_text(name))
+    try:
+        with opener(member) as stream:
+            data = stream.read(SOURCE_LIMIT)
+    except (*WHEEL_READ_ERRORS, tarfile.TarError):
+        fail("unreadable member " + public_text(name))
+    if len(data) != size:
+        fail("unreadable member " + public_text(name))
+    return data
+
+
+def _check_headers(name, data, version):
+    """P1 operates on physical lines. The email parser can discard or unfold them."""
+    seen, names, spellings = set(), set(), set()
+    stream = io.BytesIO(data)
+    for raw in stream:
+        line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+        if not line:
+            break
+        if not re.fullmatch(rb"[ -~]+", line):
+            fail("P1: non-printable metadata line in " + public_text(name))
+        text = line.decode("ascii")
+        key = text.partition(":")[0]
+        if key == "Requires-Dist":
+            spellings.add(text in OLD_REQUIREMENTS)
+        if ((text not in PINNED_LINES and text != "Version: " + version)
+                or text in seen or (key in names and key not in REPEATABLE) or len(spellings) > 1):
+            fail("P1: unexpected metadata line in " + public_text(name))
+        seen.add(text)
+        names.add(key)
+    return stream.read()
+
+
+def _check_descriptions(metadata, version):
+    # Check all headers first, including those of a second source copy.
+    bodies = [_check_headers(name, data, version) for name, data in metadata.items()]
+    for body in bodies:
+        if body:
+            _compare_checkout("README.md", body, "P2")
+
+
+def _generated_error(name):
+    fail("P3: unexpected generated member " + public_text(name))
+
+
+def _check_listing(name, data, expected):
+    """Consume one unquoted line per file. Only the last LF is optional."""
+    for line in io.BytesIO(data):
+        row = line.removesuffix(b"\n")
+        if row not in expected:
+            _generated_error(name)
+        expected.remove(row)
+    if expected:
+        _generated_error(name)
+
+
+def _check_wheel_contents(wheel, root, metadata):
+    version = _checkout_version()
+    _check_descriptions({"METADATA": metadata}, version)
+    if root != f"aegis_guardrails-{version}.dist-info":
+        fail("P5: unexpected wheel dist-info folder " + public_text(root))
+
+    prefix = root + "/"
+    files = {item.filename: item for item in wheel.infolist() if not item.is_dir()}
+
+    def read(name):
+        item = files[name]
+        return _read_member(name, item.file_size, wheel.open, item)
+
+    for leaf in ("WHEEL", *GENERATED_TEXT):
+        name = prefix + leaf
+        if name in files:
+            text = read(name).replace(b"\r\n", b"\n")
+            if leaf == "WHEEL":
+                if not WHEEL_TEXT.fullmatch(text):
+                    _generated_error(name)
+            elif text != GENERATED_TEXT[leaf]:
+                _generated_error(name)
+    record = prefix + "RECORD"
+    if record in files:
+        data = read(record).replace(b"\r\n", b"\n")
+        expected = {record.encode() + b",,"}
+        for name in files:
+            if name == record:
+                continue
+            content = read(name)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+            expected.add(name.encode() + b",sha256=" + digest + b"," + str(len(content)).encode())
+        _check_listing(record, data, expected)
+
+    # Admission closes the dist-info namespace. P1, P3 and the six pinned
+    # licence copies account for every admitted file in that folder.
+    for name in files:
+        if name.startswith(prefix):
+            continue
+        path = name
+        if name.startswith(("aegis_core/_data/rules/", "aegis_core/_data/skills/")):
+            path = name.removeprefix("aegis_core/_data/")
+        _compare_checkout(path, read(name))
+
+
+def _check_source_contents(archive, root):
+    version = _checkout_version()
+    files = {item.name.partition("/")[2]: item for item in archive.getmembers() if item.isfile()}
+
+    def read(name):
+        item = files[name]
+        return _read_member(name, item.size, archive.extractfile, item)
+
+    inner = EGG_INFO + "PKG-INFO"
+    metadata = {name: read(name) for name in ("PKG-INFO", inner) if name in files}
+    _check_descriptions(metadata, version)
+    if root not in (f"aegis_guardrails-{version}", f"aegis-guardrails-{version}"):
+        fail("P5: unexpected source folder " + public_text(root))
+
+    for item in archive.getmembers():
+        name = item.name.partition("/")[2]
+        if any(part.casefold().endswith(".egg-info") for part in name.split("/")):
+            if item.isdir() and name == EGG_INFO.rstrip("/"):
+                continue
+            if not (item.isfile() and name.startswith(EGG_INFO) and name[len(EGG_INFO):] in EGG_FILES):
+                _generated_error(name)
+    if inner in metadata and metadata[inner] != metadata["PKG-INFO"]:
+        _generated_error(inner)
+    for leaf, expected in {**GENERATED_TEXT, "dependency_links.txt": b"\n"}.items():
+        name = EGG_INFO + leaf
+        if name in files and read(name).replace(b"\r\n", b"\n") != expected:
+            _generated_error(name)
+    requires = EGG_INFO + "requires.txt"
+    if requires in files:
+        lines = read(requires).replace(b"\r\n", b"\n").split(b"\n", len(DEV_REQUIREMENTS) + 3)
+        if (lines[:2] != [b"", b"[dev]"] or lines[-1:] != [b""]
+                or sorted(lines[2:-1]) != sorted(req.encode() for req in DEV_REQUIREMENTS)):
+            _generated_error(requires)
+    sources = EGG_INFO + "SOURCES.txt"
+    if sources in files:
+        data = read(sources).replace(b"\r\n", b"\n")
+        expected = {name.encode() for name in files if name not in ("PKG-INFO", "setup.cfg")}
+        if "setup.cfg" in files and b"\nsetup.cfg\n" in b"\n" + data + b"\n":
+            expected.add(b"setup.cfg")
+        _check_listing(sources, data, expected)
+
+    for name in files:
+        if name not in ("PKG-INFO", "setup.cfg") and not name.startswith(EGG_INFO):
+            _compare_checkout(name, read(name))
 
 
 def check_wheel(path):
@@ -439,8 +943,15 @@ def check_wheel(path):
                 fail("unexpected wheel member: multiple dist-info directories")
             if len(metadata) != 1:
                 fail("wheel metadata must contain exactly one METADATA file")
-            check_metadata(metadata[0])
-    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, OverflowError, NotImplementedError) as exc:
+            headers = check_metadata(metadata[0])
+            root, = state["info_roots"]
+            check_licenses(wheel, root, headers)
+            files = {name for name, kind in state["names"].items() if kind == "file"}
+            for name, kind in state["names"].items():
+                if kind == "file" and not name.startswith(root + "/"):
+                    _refuse_other_license_location(name, files)
+            _check_wheel_contents(wheel, root, metadata[0])
+    except WHEEL_READ_ERRORS as exc:
         fail("invalid wheel: " + public_text(str(exc)))
 
 
@@ -584,7 +1095,15 @@ def check_sdist(path):
                 admit_member("sdist", member.name, member.name, member.type, member.size, state,
                              mode=stat.S_IMODE(permission) if permission is not None else -1)
             _refuse_orphan_directories("sdist", state)
-    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+            for name in (*LICENSE_FILES, "PKG-INFO"):
+                path_in_archive = f"{state['root']}/{name}"
+                if state["names"].get(path_in_archive) != "file":
+                    fail("missing sdist " + _legal_member_label(name))
+                member = archive.getmember(path_in_archive)
+                _check_legal_member(name, member.size, archive.extractfile, member)
+            _check_source_metadata(archive, state)
+            _check_source_contents(archive, state["root"])
+    except (tarfile.TarError, OSError, EOFError, ValueError, OverflowError, zlib.error) as exc:
         fail("invalid sdist: " + public_text(str(exc)))
 
 

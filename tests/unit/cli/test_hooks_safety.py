@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 import io
 from itertools import count
 import json
@@ -10,6 +11,7 @@ import re
 import sys
 from threading import Barrier
 from types import MappingProxyType, SimpleNamespace
+import warnings
 
 import pytest
 
@@ -368,6 +370,83 @@ def test_gate_log_withholds_command_when_prefix_derivation_fails(tmp_path: Path,
     monkeypatch.setattr(redaction_patterns, "SECRET_REDACTIONS", rules)
     assert run_safety_gate(cmd=command, workspace=tmp_path) == expected
     assert [row["command"] for row in _rows(tmp_path)] == [command[:200], "", command[:200]]
+
+
+def _cutoff_backends():
+    version = sys.version_info
+    if version >= (3, 11):
+        from re import _compiler, _parser
+
+        yield pytest.param(version, _parser, _compiler, id="re")
+        if find_spec("sre_parse") is None or find_spec("sre_compile") is None:
+            return
+        version = (3, 10)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import sre_compile
+        import sre_parse
+
+    yield pytest.param(version, sre_parse, sre_compile, id="sre")
+
+
+@pytest.mark.parametrize("version,parser,compiler", list(_cutoff_backends()))
+def test_safety_gate_recovers_from_cold_cutoff_backend_failure(tmp_path: Path, monkeypatch, version, parser, compiler):
+    command = f"echo {_KEY_PREFIX}\x1b[31m{_KEY_BODY}"
+    ordinary = "echo plain"
+    allowed = (0, {"decision": "allow"})
+    ready = Barrier(2, timeout=5)
+
+    def exercise(workspace):
+        (workspace / ".aegis").mkdir(parents=True)
+        failures = []
+
+        def fail_compile(frame, event, arg):
+            # sre_compile can re-export the same function. Check the pair at the call site.
+            if (event == "call" and frame.f_code is compiler.compile.__code__
+                    and frame.f_back is not None
+                    and frame.f_back.f_locals.get("parser") is parser
+                    and frame.f_back.f_locals.get("compiler") is compiler):
+                failures.append(compiler)
+                raise RuntimeError("cutoff compiler unavailable")
+
+        def check_pair():
+            assert run_safety_gate(cmd=ordinary, workspace=workspace) == allowed
+            assert run_safety_gate(cmd=command, workspace=workspace) == allowed
+
+        def with_fault():
+            previous = sys.getprofile()
+            try:
+                sys.setprofile(fail_compile)
+                check_pair()
+            finally:
+                sys.setprofile(previous)
+
+        ready.wait()
+        with_fault()
+        assert failures == [compiler]
+        ready.wait()  # Neither retry may warm the cache before both failures.
+        check_pair()
+        with_fault()  # The successful retry should now serve a warm hit.
+        assert failures == [compiler]
+        check_pair()
+        assert [(row["command"], row["decision"]) for row in _rows(workspace)] == [
+            (ordinary, "ALLOWED"), ("", "ALLOWED"),
+            (ordinary, "ALLOWED"), ("echo ...", "ALLOWED"),
+            (ordinary, "ALLOWED"), ("echo ...", "ALLOWED"),
+            (ordinary, "ALLOWED"), ("echo ...", "ALLOWED"),
+        ]
+
+    # Reset only outside the workers. Keep the same rules and cache across retries.
+    original_sys = redaction_patterns.sys
+    redaction_patterns._command_prefix_rules.cache_clear()
+    try:
+        monkeypatch.setattr(redaction_patterns, "sys", SimpleNamespace(version_info=version))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(exercise, (tmp_path / "first", tmp_path / "second")))
+    finally:
+        monkeypatch.setattr(redaction_patterns, "sys", original_sys)
+        redaction_patterns._command_prefix_rules.cache_clear()
 
 
 def test_gate_log_searches_each_cutoff_pattern_once_when_views_agree(tmp_path: Path):

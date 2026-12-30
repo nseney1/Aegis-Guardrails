@@ -3832,3 +3832,144 @@ def test_mr4_2h_grok_registered_but_still_planned_refuses_host_defaults(setup, m
         with pytest.raises(ValueError, match="^host is planned; Teams support is not qualified$"):
             module.team_settings(setup.base, "grok", {}, "implementer")
     assert unbound(setup, "pilot/lane/f2")
+
+
+@pytest.mark.parametrize("command,host", MR1_R2_ENTRY_POINTS)
+def test_project_models_launch_and_freeze_selected_row(setup, mr1_cli, command, host):
+    from tests.contract.test_model_bindings_parity import project_model, project_models
+    module, call = mr1_cli
+    mr1_plan(setup, host)
+    rows = [project_model("codex-cli", "project-a"), project_model("claude-code", "project-b")]
+    row = next(r for r in rows if r["host"] == host)
+    path = setup.base / "team-models.json"
+    path.write_bytes(project_models(*rows))
+    endpoint = "pilot/lane/f2"
+    options = {"model": row["model"], "effort": "medium"}
+    if command == "add-role":
+        write_team(setup, model=row["model"], reasoning="medium")
+        options = {}
+    else:
+        refused = call(command, mr1_request(setup, command, endpoint, host, model=row["model"]), expect=2)
+        assert refused == {"error": "implementer has no effort; set medium (intent deep, band default) "
+                                    "in request effort or team.json reasoning"}
+        assert not mr1_r12_registered_files(setup)
+    request = mr1_request(setup, command, endpoint, host, **options)
+    first = call(command, dict(request))
+    team = first["team"]
+    assert team["model_from"] == ("request" if options else "team.json")
+    assert team["intent"] == "deep" and team["effort"] == "medium"
+    assert team["model_row_sha256"] == hashlib.sha256(module.encoded(row)).hexdigest()
+    if host == "codex-cli":
+        argv = first["start_argv"] if command == "codex-start" else json.loads(Path(first["wake_profile"]).read_text())["argv"]
+        assert "model=" + json.dumps(row["model"]) in argv
+        assert 'model_reasoning_effort="medium"' in argv
+    else:
+        assert flag(first["start_argv"], "--model") == row["model"]
+        assert flag(first["start_argv"], "--effort") == "medium"
+    if command != "add-role":
+        return
+    before = mr1_r12_registered_files(setup)
+    profile = json.loads(before["sessions/pilot%2Flane%2Ff2-g1.json"])["model_profile"]
+    assert profile["model_row_sha256"] == team["model_row_sha256"]
+    assert profile["bindings_sha256"] == team["bindings_sha256"]
+    for extra in ([], [project_model(host, "another")]):
+        path.write_bytes(project_models(*rows, *extra))
+        assert call(command, dict(request)) == first
+        assert mr1_r12_registered_files(setup) == before
+    row["served_aliases"] = ["another-name"]
+    path.write_bytes(project_models(*rows))
+    assert call(command, dict(request), expect=2) == {
+        "error": "session record for pilot/lane/f2 generation 1 differs from this binding"}
+    assert mr1_r12_registered_files(setup) == before
+    start = "codex-start" if host == "codex-cli" else "claude-start"
+    changed = call(start, mr1_request(setup, start, endpoint, host))["team"]
+    assert changed["model_row_sha256"] == hashlib.sha256(module.encoded(row)).hexdigest()
+    assert changed["model_row_sha256"] != team["model_row_sha256"]
+
+
+def test_project_models_refuse_before_add_role_and_allow_repair(setup, mr1_cli):
+    from tests.contract.test_model_bindings_parity import (
+        project_file_errors, project_model, project_models, project_selection_errors,
+    )
+    _, call = mr1_cli
+    mr1_plan(setup, "codex-cli")
+    endpoint = "pilot/lane/f2"
+    path = setup.base / "team-models.json"
+    before = mr1_r12_registered_files(setup)
+
+    def refuse(error, effort="medium", role=endpoint, model="project-code"):
+        options = {"model": model}
+        if effort is not None:
+            options["effort"] = effort
+        request = mr1_request(setup, "add-role", role, "codex-cli", **options)
+        assert call("add-role", request, expect=2) == {"error": error}
+        assert unbound(setup, role)
+        assert mr1_r12_registered_files(setup) == before
+
+    symlink_or_skip(setup.base / "provision.json", path)
+    refuse("invalid team models %s: symlink paths are not supported: %s; repair team-models.json" % (path, path))
+    path.unlink()
+    for raw, problem in project_file_errors():
+        path.write_bytes(raw)
+        refuse("invalid team models %s: %s; repair team-models.json" % (path, problem))
+    for row, effort, error in project_selection_errors():
+        path.write_bytes(project_models(row))
+        refuse(error, effort, model=row["model"])
+    path.write_bytes(project_models(project_model(**{"class": "frontier"})))
+    refuse("front-door model project-code has class frontier; frontier models are only for isolated turns, "
+           "not long-lived seats", role="pilot/front-door")
+    path.write_bytes(project_models(project_model()))
+    answer = call("add-role", mr1_request(setup, "add-role", endpoint, "codex-cli",
+                                          model="project-code", effort="medium"))
+    assert answer["generation"] == 1 and answer["team"]["intent"] == "deep"
+
+
+@pytest.mark.parametrize("command,host", MR1_R2_ENTRY_POINTS)
+def test_project_models_copies_must_match_even_for_root(setup, mr1_cli, tmp_path_factory, command, host):
+    from tests.contract.test_model_bindings_parity import project_model, project_models
+    _, call = mr1_cli
+    mr1_plan(setup, host)
+    copied = mr1_r4_copy_base(setup, tmp_path_factory)
+    path = setup.base / "team-models.json"
+    local = copied / path.name
+    raw = project_models(project_model(host))
+    local.write_bytes(raw)
+    endpoint = "pilot/lane/f2"
+    request = mr1_r4_request(setup, copied, command, host, endpoint=endpoint, model="project-code", effort="medium")
+    for canonical in (None, raw + b"\n"):
+        if canonical is not None:
+            path.write_bytes(canonical)
+        assert call(command, dict(request), expect=2) == {
+            "error": "copied base team-models.json differs from canonical team-models.json; "
+                     "use the governing mailbox's team-models.json"}
+        assert unbound(setup, endpoint) and not mr1_r12_registered_files(setup)
+        assert not (copied / "profiles").exists() and not (copied / "connections").exists()
+        if host == "codex-cli":
+            root = dict(request, endpoint="pilot/root")
+            assert "copied base team-models.json differs" in call(command, root, expect=2)["error"]
+    path.write_bytes(raw)
+    assert call(command, request)["team"]["model"] == "project-code"
+
+
+def test_project_models_waivers_and_shipped_precedence(setup, mr1_cli):
+    _, call = mr1_cli
+    path = setup.base / "team-models.json"
+    path.write_bytes(b"{")
+    start = mr1_request(setup, "codex-start", model="custom", effort="medium")
+    assert "team" not in call("codex-start", start)
+    mr1_plan(setup, "codex-cli")
+    plan_path = setup.base / "host-plan.json"
+    plan = json.loads(plan_path.read_text())
+    plan["stand_ins"] = {"pilot/front-door": "codex-cli"}
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    request = mr1_request(setup, "add-role", "pilot/front-door", "codex-cli")
+    assert call("add-role", request)["stand_in"] is True
+    for command in ("codex-start", "add-role"):
+        root = mr1_request(setup, command, "pilot/root", "codex-cli")
+        assert call(command, root, expect=2) == {
+            "error": "invalid team models %s: invalid JSON; repair team-models.json" % path}
+        assert unbound(setup, "pilot/root")
+    shipped = mr1_r9_publish_bindings(setup, b"{")
+    assert call("add-role", mr1_request(setup, "add-role", host="codex-cli"), expect=2) == {
+        "error": "invalid model bindings %s: invalid JSON; repair model-bindings.json" % shipped}
+    assert unbound(setup, "pilot/orchestrator")

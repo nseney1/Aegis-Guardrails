@@ -10,25 +10,38 @@ provisioning support is qualified. Native ultra is not accepted in binding rows.
 The legacy team.json ultra alias still resolves to max and is not a native ultra
 capability. Existing role bands stop at max.
 Policy requires team_id, team_family, manager_family, family_hosts (ordered host
-lists), family_order (two families), target_shares, flexible_tasks and review_families
-(task -> stage -> family, including primary). Optional task_intents maps task ->
+lists), family_order, target_shares, flexible_tasks and review_families
+(task -> stage -> family, including primary). The policy must name at least one
+family. family_hosts and target_shares must have the same keys, and family_order
+must list each key exactly once. Optional task_intents maps task ->
 family -> intent. Hosts, models, shares, review families and effort overrides are
 data. Encode T4 correctness, T5 security, T6 lenses and T8 stage declarations in
 policy. T8 primary uses the marker "opposite" and optional second uses "author".
 The core infers no vendor from a name.
 
-T2 writers and T13 helpers stay on team_family; T3 requires lane_family matching
-team_family. Writer roles refuse a supplied lane_family outside team_family. T1 uses
-manager_family. Only explicitly flexible helper tasks split. The chooser ports
-family_split.py for nonzero shares: empty history picks family_order[0]; thereafter
-pick it while its share is strictly below target, otherwise family_order[1]. A
-zero-share flexible family is never chosen: this is an intentional divergence from
-the build tool's 0.0/1.0 quirks; the interior targets retain exact parity.
-Share arithmetic is exact Fraction.
-All reviews require a known author. T4/T5 primaries and T6 stages each cover both
-families; a security lens may share the author's family.
-T8 primary derives the opposite family and second derives the author's family,
-so paired checks always cover both families. Review stage names are closed.
+T1 uses manager_family. Currently T2 writers and T13 helpers use team_family.
+T3 requires a matching lane_family. Writer roles refuse a supplied lane_family
+outside team_family.
+
+Only tasks listed in flexible_tasks use the split. Skip zero-share families
+when choosing, but count all decisions in this split when computing the total.
+With no decisions counted, choose the first positive-share family in family_order.
+Otherwise scan that order up to the last positive-share family. Choose the first
+family whose observed share is strictly below its target, using exact Fraction
+arithmetic. If none qualifies, choose the last positive-share family. For two
+families this preserves the interior targets of family_split.py and the intentional
+exclusion of zero-share families at the endpoints.
+The family set is fixed for each team for the life of its log. Adding a third
+family to a two-family team requires a new log.
+
+All reviews require a known author. With two or more configured families, T4
+and T5 must have distinct primary families and T6 stages must span at least two
+families. Zero-share families count toward review coverage. With one family,
+that family may handle all three tasks. A security lens may share the author's
+family. T8 primary chooses the first family in family_order other than the
+author's. If no such family exists, it returns `opposite_family_unavailable`
+and leaves the decision log unchanged. T8 second uses the author's family,
+even with one family. Review stage names are closed.
 T7 records set author_family to the chosen family and refuse a contradictory
 author, providing the binding for a subsequent T8 check. No Router seat, launch
 or effort update is added.
@@ -177,8 +190,9 @@ Replay checks each new row's chronological counts_before per team/split and the
 split result (including zero-share exclusion); historical observations update
 counts without rechecking their original snapshot against later counts.
 Every reader enforces a fixed family set per team across all policies, including
-when selection is for another team. Recorded T4/T5 primaries under one policy
-identity must remain consistent and cover both families when both appear.
+when selection is for another team. Under one policy identity, each of T4 and T5
+must keep its recorded primary family. When both appear, their families must
+differ unless the team has only one family.
 Selection re-derives same-team history reasons, split eligibility and stage/fixed
 families from the supplied rules only for rows with the current policy_id.
 Older policy rows retain their per-policy structural checks, formal-pair consistency,

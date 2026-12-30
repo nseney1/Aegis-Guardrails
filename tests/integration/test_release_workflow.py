@@ -1,4 +1,4 @@
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 """Release-integrity regression tests (v0.89 audit fixes).
 
 v0.89.0 reused one build artifact but (a) ran every test from the checkout,
@@ -8,11 +8,13 @@ where ``pythonpath = ["."]`` lets source modules shadow the installed wheel,
 """
 import os
 import ast
+import base64
 import binascii
 import contextlib
 from copy import deepcopy
 import cProfile
 from functools import partial
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -25,9 +27,14 @@ import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
+import threading
+import unicodedata
 import zipfile
+import zlib
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
+
+from tests.unit.test_licensing_layers import ASAL, EXPRESSION, LICENCE_FILES
 
 yaml = pytest.importorskip("yaml")
 
@@ -46,12 +53,127 @@ def _runs(job):
     return "\n".join(step.get("run", "") for step in job.get("steps", []))
 
 
-def _verify(*args):
-    return subprocess.run([sys.executable, VERIFY_DIST, *args],
-                          capture_output=True, text=True, timeout=60)
+_ROOT = "aegis_guardrails-0.0.0"
+_VERSION = b'__version__ = "0.0.0"\n'
+_MIRROR_LOCK = threading.Lock()
 
 
-def _dist(tmp_path, extra=(), metadata="", *, typed=(), sdist=None):
+def _checkout_script(checkout):
+    script = checkout / ".github/scripts/verify_dist.py"
+    if not script.exists():
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_bytes(Path(VERIFY_DIST).read_bytes())
+    return script
+
+
+def _mirror_file(checkout, name, data, *, wheel=False):
+    # These older fixtures exercise archive admission, including names that
+    # cannot be materialized. Never extract a link, device or non-relative path.
+    if wheel and name.startswith(("aegis_core/_data/rules/", "aegis_core/_data/skills/")):
+        name = name.removeprefix("aegis_core/_data/")
+    if (len(name) >= 4000 or "\\" in name or ":" in name or "\0" in name
+            or any(part in ("", ".", "..") or part.endswith((" ", "."))
+                   or part.lower() == ".github" or PureWindowsPath(part).is_reserved()
+                   for part in name.split("/"))):
+        return
+    target = checkout
+    try:
+        for part in name.split("/"):
+            if target.is_dir():
+                folded = unicodedata.normalize("NFC", part).casefold()
+                if any(entry != part and unicodedata.normalize("NFC", entry).casefold() == folded
+                       for entry in os.listdir(target)):
+                    return
+            target = target / part
+        if target.exists() and target.read_bytes() == data:
+            return  # Concurrent calls for the same dist must not truncate a file in use.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    except (OSError, UnicodeError):
+        pass  # A malformed fixture or host path limit. Admission still sees the archive.
+
+
+def _mirror(checkout, dist):
+    def archive_order(path):
+        # The wheel supplies the canonical spelling of shared package paths.
+        return (not path.name.lower().endswith(".whl"), path.name)
+
+    with _MIRROR_LOCK:
+        script = _checkout_script(checkout)
+        (checkout / "aegis_core").mkdir(exist_ok=True)
+        if dist.is_dir():
+            for path in sorted(dist.iterdir(), key=archive_order):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    if path.name.lower().endswith(".whl"):
+                        with zipfile.ZipFile(path) as wheel:
+                            for item in wheel.infolist():
+                                if not item.is_dir() and item.file_size <= 4 << 20:
+                                    _mirror_file(checkout, item.orig_filename, wheel.read(item), wheel=True)
+                    elif path.name.lower().endswith(".tar.gz"):
+                        with tarfile.open(path) as source:
+                            for item in source:
+                                if (item.isfile() and item.size <= 4 << 20
+                                        and item.name.startswith(_ROOT + "/")):
+                                    with source.extractfile(item) as stream:
+                                        _mirror_file(checkout, item.name.partition("/")[2], stream.read())
+                except (OSError, ValueError, EOFError, zipfile.BadZipFile, tarfile.TarError,
+                        RuntimeError, zlib.error):
+                    continue  # Damaged archives are inputs to the refusal tests.
+        _mirror_file(checkout, "aegis_core/_version.py", _VERSION)
+        return script
+
+
+_NEW_REFUSALS = tuple(f"verify_dist: {rule}:" for rule in ("P1", "P2", "P3", "P4", "P5", "version"))
+
+
+def _verify(command, directory, *, new_rule=None):
+    dist = Path(directory)
+    script = (_mirror(dist.with_name(dist.name + "-checkout"), dist)
+              if command in ("record", "verify") else _checkout_script(dist / "checkout"))
+    result = subprocess.run([sys.executable, str(script), command, directory],
+                            capture_output=True, text=True, timeout=60)
+    # A later checkout refusal must never satisfy an archive admission test.
+    if new_rule is None:
+        assert not result.stderr.startswith(_NEW_REFUSALS), result.stderr
+    elif result.returncode:
+        assert result.stderr.startswith(f"verify_dist: {new_rule}:"), result.stderr
+    return result
+
+
+_INFO = "aegis_guardrails-0.0.0.dist-info/"
+_LICENSE_VALUE = f"License: {EXPRESSION}\n"
+_LICENSE_FILES = "".join(f"License-File: {name}\n" for name in LICENCE_FILES)
+
+
+def _licence_payloads():
+    return {name: (Path(REPO_ROOT) / name).read_bytes() for name in LICENCE_FILES}
+
+
+def _wheel_licence_entries(files, nested=False):
+    return [(_INFO + ("licenses/" + name if nested else Path(name).name), stat.S_IFREG, data)
+            for name, data in files.items()]
+
+
+def _add_source_licences(archive, files=None, pkg_info=_LICENSE_VALUE, *, include_project=True):
+    payloads = _licence_payloads() if files is None else dict(files)
+    if include_project:
+        payloads["pyproject.toml"] = (Path(REPO_ROOT) / "pyproject.toml").read_bytes()
+    if pkg_info is not None:
+        payloads["PKG-INFO"] = pkg_info.encode()
+    for name, data in payloads.items():
+        member = tarfile.TarInfo(f"{_ROOT}/" + name)
+        member.size = len(data)
+        if "path" in archive.pax_headers:
+            member.pax_headers["path"] = member.name
+        archive.addfile(member, io.BytesIO(data))
+
+
+def _dist(tmp_path, extra=(), metadata="", *, typed=(), sdist=None, licences=None):
+    if licences is None:
+        licences = _wheel_licence_entries(_licence_payloads())
+        metadata += _LICENSE_VALUE + _LICENSE_FILES
     d = tmp_path / "dist"
     d.mkdir()
     with zipfile.ZipFile(d / "aegis_governance-0.0.0-py3-none-any.whl", "w") as wheel:
@@ -59,14 +181,14 @@ def _dist(tmp_path, extra=(), metadata="", *, typed=(), sdist=None):
             wheel.writestr("aegis_core/ast/drivers/templates/" + name, "")
         wheel.writestr("aegis_guardrails-0.0.0.dist-info/METADATA",
                        "Metadata-Version: 2.1\nName: aegis-guardrails\nVersion: 0.0.0\n"
-                       "Provides-Extra: dev\nRequires-Dist: pytest; extra == 'dev'\n" + metadata)
+                       "Provides-Extra: dev\nRequires-Dist: pytest ; extra == 'dev'\n" + metadata)
         for name in extra:
             member = zipfile.ZipInfo(name)
             # Preserve malformed archive bytes: ZipInfo otherwise normalizes
             # backslashes on Windows and truncates names at NUL on every OS.
             member.filename = name
             wheel.writestr(member, "injected")
-        for name, mode, payload in typed:
+        for name, mode, payload in (*typed, *licences):
             member = zipfile.ZipInfo(name)
             member.filename = name
             # Unix type bits live in the archive metadata, not the member name.
@@ -92,13 +214,14 @@ def _write_sums(dist):
 def _hardlink_sdist():
     """In-memory sdist whose team-templates member is a tar hard link."""
     payload = b"{}\n"
-    regular = tarfile.TarInfo("release/aegis_core/team_templates/role-registry.json")
+    regular = tarfile.TarInfo(f"{_ROOT}/aegis_core/team_templates/role-registry.json")
     regular.size = len(payload)
-    link = tarfile.TarInfo("release/aegis_core/team_templates/link.json")
+    link = tarfile.TarInfo(f"{_ROOT}/aegis_core/team_templates/link.json")
     link.type = tarfile.LNKTYPE
     link.linkname = "aegis_core/team_templates/role-registry.json"
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        _add_source_licences(archive)
         archive.addfile(regular, io.BytesIO(payload))
         archive.addfile(link)
     return buf.getvalue()
@@ -798,15 +921,356 @@ def test_record_accepts_the_exact_first_party_ast_corpus(tmp_path):
     assert proc.returncode == 0 and len(proc.stdout.split()) == 2, proc.stderr
 
 
-@pytest.mark.parametrize("prefix", ["", "licenses/"])
-def test_verify_dist_accepts_packaged_first_party_license_and_notice(tmp_path, prefix):
-    d = _dist(tmp_path, extra=["aegis_guardrails-0.0.0.dist-info/" + prefix + name
-                               for name in ("LICENSE", "NOTICE")],
-              metadata="License-File: LICENSE\nLicense-File: NOTICE\n")
-    proc = _verify("record", str(d))
-    assert proc.returncode == 0, proc.stderr
-    proc = _verify("verify", str(d))
-    assert proc.returncode == 0 and len(proc.stdout.split()) == 2, proc.stderr
+def _licence_dist(tmp_path, layout, files, value=_LICENSE_VALUE):
+    if layout == "sdist":
+        return _dist(tmp_path, sdist=_archive_bytes("sdist", [], files=files, pkg_info=value))
+    return _dist(tmp_path, metadata=value + _LICENSE_FILES,
+                 licences=_wheel_licence_entries(files, nested=layout == "nested"))
+
+
+def _licence_refusals(dist):
+    recorded = _verify("record", str(dist))
+    written = (dist / "SHA256SUMS").exists()
+    _write_sums(dist)
+    verified = _verify("verify", str(dist))
+    for result in (recorded, verified):
+        assert result.returncode == 1, result.stderr
+        assert result.stderr.startswith("verify_dist: ") and result.stderr.count("\n") == 1
+        assert "Traceback" not in result.stderr
+    assert not written
+    assert recorded.stderr == verified.stderr
+    return recorded.stderr
+
+
+@pytest.mark.parametrize("layout", ["flat", "nested", "sdist"])
+@pytest.mark.parametrize("value", [
+    "", "License: Apache-2.0\n", f"License-Expression: {Path(ASAL).stem}\n",
+    _LICENSE_VALUE * 2, _LICENSE_VALUE + f"License-Expression: {EXPRESSION}\n",
+    f"License-Expression: {EXPRESSION} OR MIT\n", _LICENSE_VALUE + " continued\n",
+], ids=["none", "apache", "asal", "duplicate", "both", "extra", "folded"])
+def test_record_refuses_wrong_licence_value(tmp_path, layout, value):
+    dist = _licence_dist(tmp_path, layout, _licence_payloads(), value)
+    error = _licence_refusals(dist)
+    filename = "PKG-INFO" if layout == "sdist" else "METADATA"
+    assert error == f"verify_dist: expected one approved licence value in {filename}\n"
+
+
+@pytest.mark.parametrize("layout", ["flat", "nested", "sdist"])
+@pytest.mark.parametrize("name", LICENCE_FILES, ids=lambda name: Path(name).name)
+@pytest.mark.parametrize("defect", ["missing", "letter", "changed", "damaged", "oversize"])
+def test_record_refuses_changed_licence_content(tmp_path, layout, name, defect):
+    files = _licence_payloads()
+    if defect == "missing":
+        del files[name]
+    elif defect == "letter":
+        files[name] = b"x"
+    elif defect == "changed":
+        files[name] = bytes([files[name][0] ^ 1]) + files[name][1:]
+    elif defect == "oversize":
+        files[name] = b"x" * ((1 << 20) + 1)
+    dist = _licence_dist(tmp_path, layout, files)
+    if defect == "damaged":
+        _damage_licence_member(dist, layout, name)
+    error = _licence_refusals(dist)
+    assert "License-File" in error and name in error
+    if defect == "oversize":
+        assert "oversized" in error
+    if defect == "damaged" and layout != "sdist":
+        assert "unreadable" in error
+
+
+def _damage_licence_member(dist, layout, name):
+    """Flip the last byte of this member alone, preserving the original CRC."""
+    if layout == "sdist":
+        path, = dist.glob("*.tar.gz")
+        original = path.read_bytes()
+        data = bytearray(gzip.decompress(original))
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            member = archive.getmember(f"{_ROOT}/" + name)
+            data[member.offset_data + member.size - 1] ^= 1
+        path.write_bytes(gzip.compress(bytes(data))[:-8] + original[-8:])
+    else:
+        path, = dist.glob("*.whl")
+        data = bytearray(path.read_bytes())
+        with zipfile.ZipFile(path) as wheel:
+            member = wheel.getinfo(_INFO + ("licenses/" + name if layout == "nested" else Path(name).name))
+            assert member.compress_type == zipfile.ZIP_STORED
+            offset = member.header_offset
+            length, extra = struct.unpack_from("<HH", data, offset + 26)
+            data[offset + 30 + length + extra + member.file_size - 1] ^= 1
+        path.write_bytes(data)
+
+
+@pytest.mark.parametrize("pkg_info", [None, "", "License: Apache-2.0\n", "x" * ((1 << 20) + 1)],
+                         ids=["missing", "empty", "wrong", "oversize"])
+def test_record_refuses_source_package_without_approved_licences(tmp_path, pkg_info):
+    error = _licence_refusals(_licence_dist(tmp_path, "sdist", _licence_payloads(), pkg_info))
+    assert "PKG-INFO" in error
+    if pkg_info and len(pkg_info) > 1 << 20:
+        assert "oversized" in error
+
+
+@pytest.mark.parametrize("declarations", [
+    "License-File: LICENSE\n", _LICENSE_FILES + "License-File: NOTICE\n",
+    _LICENSE_FILES + "License-File: unknown.txt\n",
+], ids=["partial", "doubled", "unknown"])
+def test_source_package_refuses_conflicting_licence_list(tmp_path, declarations):
+    source = _archive_bytes("sdist", [], pkg_info=_LICENSE_VALUE + declarations)
+    assert "License-File" in _licence_refusals(_dist(tmp_path, sdist=source))
+
+
+_INNER_INFO = "aegis_guardrails.egg-info/PKG-INFO"
+_PROJECT = f'[project]\nlicense = {{text = "{EXPRESSION}"}}\n'.encode()
+_EGG_INFO = b"[egg_info]\ntag_build = \ntag_date = 0\n\n"
+
+
+def _source_dist(tmp_path, members, *, project=True):
+    entries = [(f"{_ROOT}/" + name, tarfile.REGTYPE, data) for name, data in members.items()]
+    return _dist(tmp_path, sdist=_archive_bytes("sdist", entries, include_project=project))
+
+
+@pytest.mark.parametrize("place", ["flat", "nested", "PKG-INFO", _INNER_INFO, "another/deep/PKG-INFO"])
+@pytest.mark.parametrize("headers,reason", [
+    ("License: MIT\n", "expected one approved licence value"),
+    (_LICENSE_VALUE + "License-Expression: MIT\n", "expected one approved licence value"),
+    (_LICENSE_VALUE + "License-File: unknown.txt\n", "unknown License-File"),
+    (_LICENSE_VALUE + "Classifier: License :: OSI Approved :: MIT License\n", "licence classifier"),
+    (_LICENSE_VALUE + "cLassifier:\t LiCENse  : : Apache\n", "licence classifier"),
+    (_LICENSE_VALUE + "Classifier: Topic :: Software\nClassifier:\n License :: MIT\n", "licence classifier"),
+    (_LICENSE_VALUE + "Classifier: =?utf-8?q?License_=3A=3A_MIT?=\n", "licence classifier"),
+    (_LICENSE_VALUE + "Classifier : License :: MIT\n", "malformed metadata"),
+], ids=["foreign", "combined", "unknown", "classifier", "case", "folded", "encoded", "malformed"])
+def test_record_refuses_foreign_licence_statement(tmp_path, place, headers, reason):
+    if place in ("flat", "nested"):
+        members = _wheel_licence_entries(_licence_payloads(), nested=place == "nested")
+        dist = _dist(tmp_path, licences=members, metadata=_LICENSE_FILES + headers)
+        filename = "METADATA"
+    elif place == "PKG-INFO":
+        dist = _dist(tmp_path, sdist=_archive_bytes("sdist", [], pkg_info=headers))
+        filename = place
+    else:
+        dist = _source_dist(tmp_path, {place: headers.encode()})
+        filename = place
+    error = _licence_refusals(dist)
+    assert reason in error and "MIT" not in error
+    if reason != "unknown License-File" or "/" in place:
+        assert filename in error
+
+
+@pytest.mark.parametrize("field,files", [("License", ""), ("License-Expression", _LICENSE_FILES)])
+def test_record_accepts_agreeing_metadata(tmp_path, field, files):
+    headers = f"{field}: {EXPRESSION}\n{files}Classifier: Topic :: Security\n"
+    headers = headers.replace("\n", "\r\n")
+    entries = [(f"{_ROOT}/{_INNER_INFO}", tarfile.REGTYPE, headers.encode()),
+               (f"{_ROOT}/setup.cfg", tarfile.REGTYPE, _EGG_INFO)]
+    dist = _dist(tmp_path, sdist=_archive_bytes("sdist", entries, pkg_info=headers))
+    _assert_both_admission_commands(dist, True)
+
+
+@pytest.mark.parametrize("project", [
+    None, b"", _PROJECT.replace(EXPRESSION.encode(), b"MIT"),
+    _PROJECT.replace(b"[project]", b"[tool.other]"), _PROJECT * 2,
+    _PROJECT + b' "license" = "MIT"\n', _PROJECT + b'[project.license]\ntext = "MIT"\n',
+    b'description = """\n' + _PROJECT + b'"""\n',
+    _PROJECT + b'classifiers = [\n "  licENSE :: MIT",\n]\n',
+    _PROJECT + b'classifiers = ["L\\u0069cense :: MIT"]\n',
+    _PROJECT + b'license-files = ["MIT.txt"]\n', _PROJECT + b"\xff",
+    _PROJECT + b'[tool.setuptools]\nlicense_files = ["MIT.txt"]\n',
+    _PROJECT + b'dynamic = ["classifiers"]\n[tool.setuptools.dynamic]\nclassifiers = {file = "trove.txt"}\n',
+], ids=["absent", "empty", "foreign", "table", "duplicate", "quoted", "dotted", "literal",
+        "classifier", "escaped", "unknown", "encoding", "alias", "dynamic"])
+def test_record_checks_project_licence(tmp_path, project):
+    members = {} if project is None else {"pyproject.toml": project}
+    error = _licence_refusals(_source_dist(tmp_path, members, project=False))
+    assert "pyproject.toml" in error and "MIT" not in error
+
+
+@pytest.mark.parametrize("project", [_PROJECT, (Path(REPO_ROOT) / "pyproject.toml").read_bytes()],
+                         ids=["minimal", "checkout"])
+def test_record_accepts_project_licence(tmp_path, project):
+    crlf = project.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    dist = _source_dist(tmp_path, {"pyproject.toml": crlf}, project=False)
+    _assert_both_admission_commands(dist, True)
+
+
+@pytest.mark.parametrize("extra", [
+    b"[metadata]\nlicense = MIT\n", b"[metadata]\n" + _LICENSE_VALUE.encode(),
+    b"[other]\n", b"classifiers = License :: MIT\n", b"license_files = MIT.txt\n",
+    b"tag_build = MIT\n", b"\xff",
+], ids=["foreign", "approved", "section", "classifier", "unknown", "tag", "encoding"])
+def test_record_checks_setup_cfg(tmp_path, extra):
+    error = _licence_refusals(_source_dist(tmp_path, {"setup.cfg": _EGG_INFO + extra}))
+    assert "setup.cfg" in error and "MIT" not in error
+
+
+@pytest.mark.parametrize("name", ["setup.py", "src/SetUp.py", "src/setup.py", "SETUP.cfg",
+                                  "PyProject.toml", "src/setup.cfg", "src/pyproject.toml",
+                                  "src/pkg-Info", "src/METADATA", "foreign.egg-info",
+                                  "COPYING", "LICENSE-MIT", "LICENSES/MIT.txt", "docs/NOTICE.txt",
+                                  "foreign.dist-info/licenses/LICENSE", _INFO + "licenses/LICENSE",
+                                  _INFO + "NOTICE", "more/LICENCE.rst", "licenses-extra/MIT.license",
+                                  "LICENCES/MIT.txt", "other/licensing.md", "extra/" + Path(ASAL).name,
+                                  "extra/Apache-2.0.txt", "foreign.dist-info/metadata.json",
+                                  ".license", "docs/absent.json.license", "payload.exe.license",
+                                  "LICENSE.license", "NOTICE.license", "LICENSES/Apache-2.0.txt.license",
+                                  "docs/licensing.md.license", "PKG-INFO.license", "pyproject.toml.license"])
+def test_record_refuses_other_licence_locations(tmp_path, name):
+    dist = _source_dist(tmp_path, {name: b"License: MIT\n"}, project=name.casefold() != "pyproject.toml")
+    assert name in _licence_refusals(dist)
+
+
+@pytest.mark.parametrize("payload", [
+    b"", b'setup(license="MIT")', f'setup(license="{EXPRESSION}")'.encode(),
+    f'setup(license="{EXPRESSION}", classifiers=["License :: MIT"])'.encode(),
+    b'setup(license_files=["MIT.txt"])',
+], ids=["empty", "foreign", "approved", "combined", "unknown"])
+def test_record_refuses_setup_script_regardless_of_contents(tmp_path, payload):
+    error = _licence_refusals(_source_dist(tmp_path, {"setup.py": payload}))
+    assert "setup.py" in error and "MIT" not in error
+
+
+@pytest.mark.parametrize("name", ["aegis_core/setup.py", "aegis_cli/deep/SETUP.py",
+                                  "aegis_core/team_templates/LICENSE.md",
+                                  "aegis_core/team_templates/LICENSING.md"])
+def test_record_refuses_wheel_licence_locations(tmp_path, name):
+    assert name in _licence_refusals(_dist(tmp_path, extra=[name]))
+
+
+@pytest.mark.parametrize("name", ["pyproject.toml", "setup.cfg", _INNER_INFO])
+def test_record_bounds_additional_metadata(tmp_path, name):
+    dist = _source_dist(tmp_path, {name: b"x" * ((1 << 20) + 1)}, project=name != "pyproject.toml")
+    assert _licence_refusals(dist) == f"verify_dist: oversized {name}\n"
+
+
+@pytest.mark.parametrize("declaration", ["", "License-File: NOTICE\n", _LICENSE_FILES + "License-File: NOTICE\n"],
+                         ids=["missing", "partial", "duplicate"])
+def test_record_checks_inner_licence_declarations(tmp_path, declaration):
+    headers = _LICENSE_VALUE + declaration if declaration else ""
+    error = _licence_refusals(_source_dist(tmp_path, {_INNER_INFO: headers.encode()}))
+    assert _INNER_INFO in error
+
+
+def test_record_rechecks_repaired_source_alongside_good_package(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    valid = _dist(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    bad = _source_dist(other, {_INNER_INFO: b"License: MIT\n"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for command in ("record", "verify"):
+            if command == "verify":
+                _write_sums(bad)
+            good, refused = pool.map(lambda d: _verify(command, str(d)), (valid, bad))
+            assert good.returncode == 0, good.stderr
+            assert refused.returncode == 1 and _INNER_INFO in refused.stderr
+    source, = bad.glob("*.tar.gz")
+    source.write_bytes(_archive_bytes("sdist", []))
+    _assert_both_admission_commands(bad, True)
+
+
+def test_licence_checks_isolate_simultaneous_archives(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.mkdir()
+    bad.mkdir()
+    valid = _dist(good)
+    missing = _dist(bad, sdist=_archive_bytes("sdist", [], files={}))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for command in ("record", "verify"):
+            if command == "verify":
+                _write_sums(missing)
+            accepted, refused = pool.map(lambda dist: _verify(command, str(dist)), (valid, missing))
+            assert accepted.returncode == 0, accepted.stderr
+            assert refused.returncode == 1
+            assert refused.stderr == "verify_dist: missing sdist License-File: LICENSE\n"
+
+
+@pytest.mark.parametrize("nested,field", [(False, "License"), (True, "License-Expression")])
+def test_record_accepts_both_licence_layouts(tmp_path, nested, field):
+    files = _licence_payloads()
+    crlf = {name: data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n") for name, data in files.items()}
+    members = _wheel_licence_entries(crlf if nested else files, nested=nested)
+    metadata = f"{field}: {EXPRESSION}\n" + _LICENSE_FILES
+    source = _archive_bytes("sdist", [], files=crlf, pkg_info=metadata.replace("\n", "\r\n"))
+    dist = _dist(tmp_path, licences=members, metadata=metadata, sdist=source)
+    for command in ("record", "verify"):
+        result = _verify(command, str(dist))
+        assert result.returncode == 0, result.stderr
+    assert len(result.stdout.splitlines()) == 2
+
+
+@pytest.mark.parametrize("defect,value", [
+    ("missing", "NOTICE"), ("duplicate", "NOTICE"), ("unknown", "unknown.txt"),
+    ("both", "LICENSE"), ("none", "LICENSE"),
+    ("empty", ASAL), ("changed", ASAL), ("oversize", ASAL),
+    ("License", "docs/licensing.md"), ("License-Expression", "docs/licensing.md"),
+    ("empty", "NOTICE"), ("folded", "member-sha256="), ("sensitive", "[REDACTED]"),
+])
+def test_record_refuses_inconsistent_licence_files(tmp_path, defect, value):
+    prefix = "aegis_guardrails-0.0.0.dist-info/"
+    payloads = {Path(name).name: (Path(REPO_ROOT) / name).read_bytes() for name in LICENCE_FILES}
+    declarations = list(LICENCE_FILES)
+    field = "License"
+    if defect == "missing":
+        del payloads[value]
+    elif defect == "none":
+        declarations.clear()
+    elif defect in ("unknown", "duplicate"):
+        declarations.append(value)
+    elif defect == "both":
+        payloads["licenses/" + value] = payloads[value]
+    elif defect == "empty":
+        payloads[Path(value).name] = b""
+    elif defect == "changed":
+        payloads[Path(value).name] += b"!"
+    elif defect == "oversize":
+        payloads[Path(value).name] = b"x" * ((1 << 20) + 1)
+    elif defect == "folded":
+        declarations.append("LICENSE\n continuation")
+    elif defect == "sensitive":
+        declarations.append("token=" + "x" * 32)
+    else:
+        field = defect
+        declarations.remove(value)
+    metadata = f"{field}: {EXPRESSION}\n" + "".join(f"License-File: {name}\n" for name in declarations)
+    members = [(prefix + name, stat.S_IFREG, data) for name, data in payloads.items()]
+    dist = _dist(tmp_path, licences=members, metadata=metadata)
+    result = _verify("record", str(dist))
+    assert result.returncode == 1
+    assert "License-File" in result.stderr and value in result.stderr
+    assert "continuation" not in result.stderr and "x" * 32 not in result.stderr
+    assert "Traceback" not in result.stderr and not (dist / "SHA256SUMS").exists()
+    _write_sums(dist)
+    verified = _verify("verify", str(dist))
+    assert verified.returncode == 1 and verified.stderr == result.stderr
+
+
+def test_record_refuses_damaged_long_licence_member(tmp_path):
+    dist = _dist(tmp_path)
+    assert (Path(REPO_ROOT) / "LICENSE").stat().st_size > 9000
+    _damage_licence_member(dist, "flat", "LICENSE")
+    assert _licence_refusals(dist) == "verify_dist: unreadable License-File: LICENSE\n"
+    repaired = _archive_bytes("wheel", [])
+    next(dist.glob("*.whl")).write_bytes(repaired)
+    assert _verify("record", str(dist)).returncode == 0
+    assert _verify("verify", str(dist)).returncode == 0
+
+
+def test_record_refuses_unreadable_licence_member(tmp_path):
+    files = _licence_payloads()
+    files["NOTICE"] = b"original-notice"
+    dist = _licence_dist(tmp_path, "flat", files)
+    wheel, = dist.glob("*.whl")
+    wheel.write_bytes(wheel.read_bytes().replace(b"original-notice", b"tampered-notice"))
+    result = _verify("record", str(dist))
+    assert result.returncode == 1
+    assert result.stderr == "verify_dist: unreadable License-File: NOTICE\n"
+    assert not (dist / "SHA256SUMS").exists()
+    _write_sums(dist)
+    verified = _verify("verify", str(dist))
+    assert verified.returncode == 1 and verified.stderr == result.stderr
 
 
 def test_verify_dist_rejects_tampered_artifact(tmp_path):
@@ -827,6 +1291,7 @@ def test_verify_dist_rejects_unlisted_artifact(tmp_path):
 
 @pytest.mark.parametrize("name", [
     "aegis_core/node_modules/x.py", "aegis_core/vendor/x.py", "aegis_core/third_party/x.py",
+    "aegis_core/.git/x.py", "aegis_core/.GIT/x.py",
     "aegis_core/x.so", "aegis_core/x.pyd", "aegis_core/x.dll", "aegis_core/x.dylib",
     "aegis_core/x.wasm", "aegis_core/x.node", "aegis_core/x.jar", "aegis_core/x.js",
     "aegis_core/ast/drivers/templates/extra.py", "aegis_core/ast/drivers/templates/nested/x.go",
@@ -908,6 +1373,86 @@ _REJECTED_TEAM_TEMPLATE_MEMBERS = (
     "aegis_core/team_templates/roles/../../team_templatez/x.json",
     "aegis_core/team_templatez/x.json",
 )
+_NEIGHBOUR_PAIRS = (
+    ("aegis_core/team_templates/new.json", "aegis_core/team_templates/new.json"),
+    ("aegis_core/manager_starter.json", "aegis_core/manager_starter.json"),
+    ("aegis_core/__init__.py", "aegis_core/__init__.py"),
+    ("aegis_core/ast/drivers/templates/go.mod", "aegis_core/ast/drivers/templates/go.mod"),
+    ("rules/META.md", "aegis_core/_data/rules/META.md"),
+    ("docs/a.json", None), (".gitignore", None), (".gitattributes", None),
+    ("aegis_core/unlisted.json", None), (_INFO + "extra.txt", None),
+)
+
+
+@pytest.mark.parametrize("neighbour_first", [True, False])
+def test_licence_neighbours_follow_their_files(package, capsys, neighbour_first):
+    for source, wheel in _NEIGHBOUR_PAIRS:
+        target = package.root / source
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"{}\n")
+        data = b"Licence statement\n"
+        (package.root / (source + ".license")).write_bytes(data)
+        for files, name in ((package.source, source), (package.wheel, wheel)):
+            if name is None:
+                continue
+            # Reinsert existing files too, including the mandatory driver template.
+            files.pop(name, None)
+            pair = [(name, target.read_bytes()), (name + ".license", data)]
+            files.update(reversed(pair) if neighbour_first else pair)
+    _lists(package)
+    _check_pair(package, capsys)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize("owner,neighbour", [
+    ("module.py", "Module.py.license"),
+    ("module.py", "module.py.licence"),
+    ("module.py", "module.py.LICENSE"),
+    ("module.py", "module.py.license.license"),
+    ("setup.py", "setup.py.license"),
+    ("NOTICE.py", "NOTICE.py.license"),
+])
+def test_invalid_licence_pairs(tmp_path, kind, owner, neighbour):
+    name = "aegis_core/" + neighbour
+    rows = [(name, "file"), ("aegis_core/" + owner, "file")]
+    if neighbour.endswith(".license.license"):
+        rows.append((name.removesuffix(".license"), "file"))
+    dist = _admission_dist(tmp_path, kind, _namespace_entries(kind, rows))
+    if kind == "wheel" and not name.endswith(".py.license"):
+        _assert_namespace_message(dist, "unexpected wheel member: " + name)
+    else:
+        _assert_namespace_message(dist, "unexpected licence member: " + name)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+def test_licence_neighbour_requires_a_regular_file(tmp_path, kind):
+    name = "aegis_core/module.py"
+    rows = [(name, "directory"), (name + "/child.py", "file"), (name + ".license", "file")]
+    dist = _admission_dist(tmp_path, kind, _namespace_entries(kind, rows))
+    _assert_namespace_message(dist, "unexpected licence member: " + name + ".license")
+
+
+@pytest.mark.parametrize("name", [_INFO + "METADATA", _INFO + "LICENSE", "aegis_core/unlisted.json"])
+def test_wheel_neighbour_cannot_extend_the_allowlist(tmp_path, name):
+    # The standard wheel already includes METADATA and LICENSE.
+    entries = [name + ".license"]
+    if not name.startswith(_INFO):
+        entries.append(name)
+    _assert_namespace_message(_dist(tmp_path, extra=entries), "unexpected wheel member: " + entries[0])
+
+
+@pytest.mark.parametrize("name,rule", [
+    ("setup.cfg.license", "unexpected licence member: setup.cfg.license"),
+    ("aegis_guardrails.egg-info/requires.txt.license", "P3"),
+])
+def test_source_setup_and_generated_neighbours_are_refused(package, capsys, name, rule):
+    package.source[name] = b"statement"
+    _lists(package)
+    _check_pair(package, capsys, rule)
+    del package.source[name]
+    _lists(package)
+    _check_pair(package, capsys)
 
 
 @pytest.mark.parametrize("name", _TEAM_TEMPLATE_ASSETS)
@@ -1344,7 +1889,7 @@ _ADMISSION_MATRIX = tuple(
 )
 
 
-def _archive_bytes(kind, entries):
+def _archive_bytes(kind, entries, *, files=None, pkg_info=_LICENSE_VALUE, include_project=True):
     """Construct metadata in memory; no host symlink or POSIX capability needed."""
     buf = io.BytesIO()
     if kind == "wheel":
@@ -1353,7 +1898,12 @@ def _archive_bytes(kind, entries):
                 archive.writestr("aegis_core/ast/drivers/templates/" + name, "")
             archive.writestr("aegis_guardrails-0.0.0.dist-info/METADATA",
                              "Metadata-Version: 2.1\nName: aegis-guardrails\nVersion: 0.0.0\n"
-                             "Provides-Extra: dev\n")
+                             "Provides-Extra: dev\n" + _LICENSE_VALUE + _LICENSE_FILES)
+            # Admission probes may already supply NOTICE or a nested LICENSE.
+            supplied = {row[0] for row in entries}
+            for path, _, data in _wheel_licence_entries(_licence_payloads()):
+                if path not in supplied and _INFO + "licenses/" + Path(path).name not in supplied:
+                    archive.writestr(path, data)
             for entry in entries:
                 name, mode, payload = entry[:3]
                 member = zipfile.ZipInfo(name)
@@ -1365,7 +1915,8 @@ def _archive_bytes(kind, entries):
                 archive.writestr(member, payload)
     else:
         with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
-            for name, mode, payload in [("release/README.md", tarfile.REGTYPE, b"source"), *entries]:
+            _add_source_licences(archive, files, pkg_info, include_project=include_project)
+            for name, mode, payload in [(f"{_ROOT}/README.md", tarfile.REGTYPE, b"source"), *entries]:
                 member = tarfile.TarInfo(name)
                 member.type = mode
                 member.size = len(payload)
@@ -1373,6 +1924,47 @@ def _archive_bytes(kind, entries):
                     member.linkname = "../../../outside"
                 archive.addfile(member, io.BytesIO(payload))
     return buf.getvalue()
+
+
+def test_mirror_keeps_the_first_spelling(tmp_path):
+    lower = "aegis_core/ast/a.json"
+    upper = "aegis_core/AST/b.json"
+    for folder, first, second in (("lower", lower, upper), ("upper", upper, lower)):
+        checkout = tmp_path / folder
+        checkout.mkdir()
+        _mirror_file(checkout, first, b"first")
+        _mirror_file(checkout, second, b"second")
+        _, parent, leaf = first.split("/")
+        core = checkout / "aegis_core"
+        assert os.listdir(core) == [parent]
+        assert os.listdir(core / parent) == [leaf]
+
+    # Check aliases of the leaf as well as aliases of a directory.
+    _mirror_file(tmp_path, "cafe\u0301.json", b"first")
+    _mirror_file(tmp_path, "CAF\u00c9.json", b"second")
+    assert "CAF\u00c9.json" not in os.listdir(tmp_path)
+    assert (tmp_path / "cafe\u0301.json").read_bytes() == b"first"
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "a.tar.gz").write_bytes(_archive_bytes(
+        "sdist", [(f"{_ROOT}/{upper}", tarfile.REGTYPE, b"second")]))
+    with zipfile.ZipFile(dist / "b.whl", "w") as wheel:
+        wheel.writestr(lower, b"first")
+    checkout = tmp_path / "paired"
+    _mirror(checkout, dist)
+    core = checkout / "aegis_core"
+    assert "ast" in os.listdir(core) and "AST" not in os.listdir(core)
+    assert os.listdir(core / "ast") == ["a.json"]
+
+    single = tmp_path / "single"
+    single.mkdir()
+    with zipfile.ZipFile(single / "only.whl", "w") as wheel:
+        wheel.writestr("AEGIS_CORE/x.json", b"alias")
+    checkout = tmp_path / "reserved"
+    _mirror(checkout, single)
+    assert "aegis_core" in os.listdir(checkout) and "AEGIS_CORE" not in os.listdir(checkout)
+    assert os.listdir(checkout / "aegis_core") == ["_version.py"]
 
 
 def _admission_dist(tmp_path, kind, entries):
@@ -1385,12 +1977,12 @@ def _admission_dist(tmp_path, kind, entries):
     return d
 
 
-def _assert_both_admission_commands(dist, admitted, member=None):
-    recorded = _verify("record", str(dist))
+def _assert_both_admission_commands(dist, admitted, member=None, *, new_rule=None):
+    recorded = _verify("record", str(dist), new_rule=new_rule)
     if not admitted:
         assert not (dist / "SHA256SUMS").exists(), recorded.stderr
     _write_sums(dist)
-    verified = _verify("verify", str(dist))
+    verified = _verify("verify", str(dist), new_rule=new_rule)
     assert recorded.returncode == verified.returncode, (recorded.stderr, verified.stderr)
     for proc in (recorded, verified):
         assert proc.returncode == (0 if admitted else 1), proc.stderr
@@ -1399,11 +1991,19 @@ def _assert_both_admission_commands(dist, admitted, member=None):
             assert proc.stderr.count("\n") == 1
             if member is not None:
                 assert member in proc.stderr
+    return recorded, verified
+
+
+def _assert_checkout_refusal(result):
+    assert result.returncode == 1, result.stderr
+    assert result.stderr.count("\n") == 1, result.stderr
+    assert result.stderr.endswith("\n") and "Traceback" not in result.stderr
+    assert "checkout" in result.stderr, result.stderr
 
 
 def _admission_entries(kind, location, shape, form):
     file_name, directory, child = _ADMISSION_LOCATIONS[location]
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     directory_shape = shape in ("directory", "directory_bytes_no_slash", "regular_with_slash", "directory_bytes")
     name = prefix + (directory if directory_shape else file_name)
     if shape in ("directory", "regular_with_slash", "directory_bytes"):
@@ -1424,12 +2024,15 @@ def _admission_entries(kind, location, shape, form):
                  "device": tarfile.CHRTYPE, "fifo": tarfile.FIFOTYPE, "hardlink": tarfile.LNKTYPE}
     mode = zip_types[shape] if kind == "wheel" else tar_types[shape]
     payload = b"" if shape in ("directory", "regular_with_slash") else b"payload"
+    if location == "dist_info" and shape == "file" and form == "plain":
+        payload = (Path(REPO_ROOT) / "NOTICE").read_bytes()
     entries = [(name, mode, payload)]
     if form == "unicode_path":
         entries = [(name, mode, payload, _unicode_path_extra(name, name + ".alternate"))]
     if shape == "directory" and form == "plain" and _ADMISSION_TABLE[kind][location]:
         child_type = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
-        entries.append((name + child, child_type, b"child"))
+        data = (Path(REPO_ROOT) / "LICENSE").read_bytes() if location == "dist_info" else b"child"
+        entries.append((name + child, child_type, data))
     return entries
 
 
@@ -1444,17 +2047,21 @@ def test_archive_admission_matrix(tmp_path, kind, location, shape, form):
 
 _ADMISSION_REVIEW_CASES = (
     ("wheel", "aegis_core/team_templates/payload.exe", stat.S_IFDIR, b"payload"),
-    ("sdist", "release/aegis_core/team_templates/../../../../outside.py", tarfile.REGTYPE, b"x"),
-    ("sdist", "release/aegis_core/team_templates/payload.exe", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/team_templates/../../../../outside.py", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/team_templates/payload.exe", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/team_templates/_data/payload.py", stat.S_IFDIR, b"x"),
-    ("sdist", "release/aegis_core/team_templates/_data/payload.py", tarfile.REGTYPE, b"x"),
-    ("sdist", "release/aegis_core/team_templates/roles/_data/payload.json", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/team_templates/_data/payload.py", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/team_templates/roles/_data/payload.json", tarfile.REGTYPE, b"x"),
     ("sdist", "../../outside", tarfile.DIRTYPE, b""),
     ("sdist", "../../payload.so", tarfile.REGTYPE, b"x"),
     ("sdist", "/tmp/payload.so", tarfile.REGTYPE, b"x"),
     ("sdist", "C:/Windows/payload.exe", tarfile.REGTYPE, b"x"),
     ("sdist", "aegis_core/team_templates/payload.exe", tarfile.REGTYPE, b"x"),
     ("sdist", "aegis_core/team_templates/roles/__pycache__/x.pyc", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.git/config", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/nested/.git/HEAD", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.GIT/config", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.git", tarfile.REGTYPE, b"x"),
 )
 
 
@@ -1467,7 +2074,7 @@ def test_archive_admission_review_negative_controls(tmp_path, kind, name, mode, 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 def test_archive_admission_refuses_stray_directory(tmp_path, kind):
-    name = ("release/" if kind == "sdist" else "") + "aegis_core/team_templates/empty/"
+    name = (f"{_ROOT}/" if kind == "sdist" else "") + "aegis_core/team_templates/empty/"
     mode = stat.S_IFDIR if kind == "wheel" else tarfile.DIRTYPE
     d = _admission_dist(tmp_path, kind, [(name, mode, b"")])
     _assert_namespace_message(d, f"unexpected {kind} member: {_ORPHAN_DIRECTORY_ADVICE}")
@@ -1523,13 +2130,13 @@ def test_archive_orphan_advice_preserves_checksums_and_allows_retry(tmp_path):
                                      "bad\u0085name.json", "x" * 4097 + ".json"],
                          ids=["dot", "empty", "nfc", "lf", "cr", "unicode-line", "unicode-next-line", "overlong"])
 def test_archive_admission_name_boundaries(tmp_path, kind, fragment):
-    name = ("release/" if kind == "sdist" else "") + "aegis_core/team_templates/" + fragment
+    name = (f"{_ROOT}/" if kind == "sdist" else "") + "aegis_core/team_templates/" + fragment
     mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
     d = _admission_dist(tmp_path, kind, [(name, mode, b"{}")])
     _assert_both_admission_commands(d, False)
 
 
-@pytest.mark.parametrize("name", ["second_root/source.py", "source.py", "release",
+@pytest.mark.parametrize("name", ["second_root/source.py", "source.py", _ROOT,
                                   "aegis_core/team_templates/role-registry.json",
                                   "team_templates/role-registry.json"])
 def test_archive_admission_sdist_requires_one_root(tmp_path, name):
@@ -1540,13 +2147,13 @@ def test_archive_admission_sdist_requires_one_root(tmp_path, name):
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 @pytest.mark.parametrize("directory_first", [False, True])
 def test_archive_admission_directory_order_and_root(tmp_path, kind, directory_first):
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     parent = prefix + "aegis_core/team_templates/roles"
     file_mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
     dir_mode = stat.S_IFDIR if kind == "wheel" else tarfile.DIRTYPE
     entries = [(parent + "/", dir_mode, b""), (parent + "/builder.md", file_mode, b"role")]
     # Include the root itself: tar writers ordinarily omit a directory slash.
-    entries.append(("aegis_core/" if kind == "wheel" else "release", dir_mode, b""))
+    entries.append(("aegis_core/" if kind == "wheel" else _ROOT, dir_mode, b""))
     if not directory_first:
         entries.reverse()
     d = _admission_dist(tmp_path, kind, entries)
@@ -1583,7 +2190,7 @@ def test_archive_admission_zip_compressed_directory_is_refused(tmp_path):
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 @pytest.mark.parametrize("directory", [False, True])
 def test_archive_admission_exact_asset_exception_requires_a_file(tmp_path, kind, directory):
-    name = ("release/" if kind == "sdist" else "") + "aegis_core/_data/rules/META.md"
+    name = (f"{_ROOT}/" if kind == "sdist" else "") + "aegis_core/_data/rules/META.md"
     mode = (stat.S_IFDIR if directory else stat.S_IFREG) if kind == "wheel" else (
         tarfile.DIRTYPE if directory else tarfile.REGTYPE)
     entries = [(name + ("/" if directory else ""), mode, b"" if directory else b"rules")]
@@ -1596,7 +2203,7 @@ def test_archive_admission_exact_asset_exception_requires_a_file(tmp_path, kind,
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 def test_archive_admission_refusal_preserves_existing_sums_then_retries(tmp_path, kind):
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
     d = _admission_dist(tmp_path, kind, [(prefix + "aegis_core/team_templates/roles/_data/x.py", mode, b"x")])
     sums = d / "SHA256SUMS"
@@ -1619,7 +2226,7 @@ def test_archive_admission_concurrent_sdist_records_do_not_share_ancestry(tmp_pa
     good_root, bad_root = tmp_path / "good", tmp_path / "bad"
     good_root.mkdir()
     bad_root.mkdir()
-    parent = "release/aegis_core/team_templates/roles/"
+    parent = f"{_ROOT}/aegis_core/team_templates/roles/"
     good = _admission_dist(good_root, "sdist", [(parent, tarfile.DIRTYPE, b""),
                                               (parent + "builder.md", tarfile.REGTYPE, b"role")])
     bad = _admission_dist(bad_root, "sdist", [(parent, tarfile.DIRTYPE, b"")])
@@ -1661,16 +2268,20 @@ def test_archive_admission_rejects_corrupt_sdist(tmp_path):
 
 
 def test_archive_admission_rejects_duplicate_sdist_members(tmp_path):
-    name = "release/aegis_core/team_templates/roles/builder.md"
+    name = f"{_ROOT}/aegis_core/team_templates/roles/builder.md"
     d = _admission_dist(tmp_path, "sdist", [(name, tarfile.REGTYPE, b"one"),
                                           (name, tarfile.REGTYPE, b"two")])
     _assert_both_admission_commands(d, False, name)
 
 
-@pytest.mark.parametrize("name", ["release/README.rst", "release/pyproject.toml",
-                                  "release/aegis_guardrails-0.0.0.dist-info/source.txt"])
+@pytest.mark.parametrize("name", [f"{_ROOT}/README.rst", f"{_ROOT}/pyproject.toml",
+                                  f"{_ROOT}/aegis_guardrails-0.0.0.dist-info/source.txt"])
 def test_archive_admission_sdist_other_source_has_no_tree_allowlist(tmp_path, name):
-    d = _admission_dist(tmp_path, "sdist", [(name, tarfile.REGTYPE, b"source")])
+    # The default project file is already present with the checkout licence.
+    entries = [] if name == f"{_ROOT}/pyproject.toml" else [(name, tarfile.REGTYPE, b"source")]
+    d = _admission_dist(tmp_path, "sdist", entries)
+    with tarfile.open(next(d.glob("*.tar.gz"))) as archive:
+        assert archive.getmember(name).isfile()
     _assert_both_admission_commands(d, True)
 
 
@@ -1828,8 +2439,9 @@ def test_zip_name_decoding_checks_the_installed_spelling(tmp_path, encoding):
 
 
 @pytest.fixture
-def distribution_verifier():
-    spec = importlib.util.spec_from_file_location("release_distribution_verifier", VERIFY_DIST)
+def distribution_verifier(tmp_path):
+    script = _checkout_script(tmp_path / "checkout")
+    spec = importlib.util.spec_from_file_location("release_distribution_verifier", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1838,7 +2450,7 @@ def distribution_verifier():
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 @pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
 def test_member_admission_requires_one_name(distribution_verifier, capsys, kind, populated):
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     name = prefix + "aegis_core/team_templates/probe.json"
     other = prefix + "aegis_core/team_templates/other.json"
     state = distribution_verifier._admission_state()
@@ -1949,14 +2561,15 @@ _TAR_NAME_STYLES = (
 def _tar_name_archive(style, forbidden):
     """Use public tar writers to exercise every reader name-override family."""
     leaf = "payload.exe" if forbidden else "probe.json"
-    name = "release/aegis_core/team_templates/" + leaf
-    raw = "release/aegis_core/team_templates/raw.json"
+    name = f"{_ROOT}/aegis_core/team_templates/" + leaf
+    raw = f"{_ROOT}/aegis_core/team_templates/raw.json"
     if style in ("gnu-longname", "ustar-prefix"):
-        name = "release/aegis_core/team_templates/" + "r" * 110 + "/" + leaf
+        length = 95 if style == "ustar-prefix" else 110
+        name = f"{_ROOT}/aegis_core/team_templates/" + "r" * length + "/" + leaf
     if style == "utf8":
-        name = "release/aegis_core/team_templates/caf\u00e9/" + leaf
+        name = f"{_ROOT}/aegis_core/team_templates/caf\u00e9/" + leaf
     if style in ("binary-pax", "surrogateescape"):
-        name = "release/aegis_core/team_templates/raw\udcff/" + leaf
+        name = f"{_ROOT}/aegis_core/team_templates/raw\udcff/" + leaf
     member = tarfile.TarInfo(name)
     if style.startswith("pax-") or style == "binary-pax":
         member.name = raw
@@ -1975,7 +2588,7 @@ def _tar_name_archive(style, forbidden):
             member.pax_headers = {"linkpath": member.linkname}
     directory = style in ("old-directory", "directory-slashes")
     if directory:
-        member.name = "release/aegis_core/team_templates/roles/" + ("/" if style == "directory-slashes" else "")
+        member.name = f"{_ROOT}/aegis_core/team_templates/roles/" + ("/" if style == "directory-slashes" else "")
         member.type = tarfile.AREGTYPE if style == "old-directory" else tarfile.DIRTYPE
     payload = b"" if directory or linked else b"{}"
     member.size = len(payload)
@@ -1986,9 +2599,10 @@ def _tar_name_archive(style, forbidden):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=archive_format,
                       encoding="utf-8", errors="surrogateescape", **kwargs) as archive:
+        _add_source_licences(archive)
         archive.addfile(member, io.BytesIO(payload))
         if directory:
-            child = tarfile.TarInfo("release/aegis_core/team_templates/roles/" + leaf)
+            child = tarfile.TarInfo(f"{_ROOT}/aegis_core/team_templates/roles/" + leaf)
             child.size = 2
             archive.addfile(child, io.BytesIO(b"{}"))
     return buf.getvalue()
@@ -1996,7 +2610,7 @@ def _tar_name_archive(style, forbidden):
 
 @pytest.mark.parametrize("style", _TAR_NAME_STYLES)
 @pytest.mark.parametrize("forbidden", [False, True], ids=["allowed-name", "forbidden-name"])
-def test_tar_name_normalizations_use_the_installed_name(tmp_path, style, forbidden):
+def test_tar_name_normalizations_use_the_installed_name(tmp_path, style, forbidden, distribution_verifier):
     d = _admission_dist(tmp_path, "sdist", [])
     next(d.glob("*.tar.gz")).write_bytes(_tar_name_archive(style, forbidden))
     # binary-pax and surrogateescape install a lone surrogate in one component.
@@ -2007,7 +2621,19 @@ def test_tar_name_normalizations_use_the_installed_name(tmp_path, style, forbidd
                 style not in ("pax-symlink", "pax-hardlink", "gnu-longlink"))
     # stderr encodes a lone surrogate with backslashreplace, so the installed
     # component is the ASCII escape. That escape is absent from the ustar name.
-    if surrogate:
+    if sys.platform == "win32" and admitted and style in ("gnu-longname", "ustar-prefix"):
+        with tarfile.open(next(d.glob("*.tar.gz"))) as archive:
+            item = archive.getmembers()[-1]
+            assert len(item.name) > 100
+            assert distribution_verifier.admit_member(
+                "sdist", item.name, item.name, item.type, item.size,
+                distribution_verifier._admission_state(), mode=item.mode) == "admitted"
+        result = _verify("record", str(d), new_rule="P4")
+        assert result.returncode in (0, 1) and "Traceback" not in result.stderr
+        assert len((result.stdout if result.returncode else result.stderr).splitlines()) == 0
+        if result.returncode:
+            _assert_checkout_refusal(result)
+    elif surrogate:
         _assert_both_admission_commands(d, False, "\\udcff")
     else:
         _assert_both_admission_commands(d, admitted)
@@ -2051,13 +2677,13 @@ def test_zip_name_concurrent_records_do_not_share_validation(tmp_path):
 
 @pytest.mark.parametrize("kind,name", [
     ("wheel", "aegis_core/team_templates/.. /.. /probe.py"),
-    ("sdist", "release/payload.exe."),
-    ("sdist", "release/payload.exe "),
+    ("sdist", f"{_ROOT}/payload.exe."),
+    ("sdist", f"{_ROOT}/payload.exe "),
 ], ids=["wheel-parent-spaces", "sdist-executable-dot", "sdist-executable-space"])
 def test_member_admission_refuses_windows_component_aliases(distribution_verifier, capsys, tmp_path, kind, name):
     state = distribution_verifier._admission_state()
     mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     valid = prefix + "aegis_core/probe.py"
     assert distribution_verifier.admit_member(kind, valid, valid, mode, 0, state) == "admitted"
     snapshot = deepcopy(state)
@@ -2075,7 +2701,7 @@ def test_member_admission_refuses_windows_component_aliases(distribution_verifie
 @pytest.mark.parametrize("kind,good_name,bad_name,mode,pattern", [
     ("wheel", "aegis_core/team_templates/roles/probe.json", "aegis_core/team_templates/roles./probe.json",
      stat.S_IFREG, "*.whl"),
-    ("sdist", "release/notes.txt", "release/notes.txt ", tarfile.REGTYPE, "*.tar.gz"),
+    ("sdist", f"{_ROOT}/notes.txt", f"{_ROOT}/notes.txt ", tarfile.REGTYPE, "*.tar.gz"),
 ], ids=["wheel-directory-dot", "sdist-leaf-space"])
 def test_dist_component_refusal_isolated_and_retryable(tmp_path, kind, good_name, bad_name, mode, pattern):
     from concurrent.futures import ThreadPoolExecutor
@@ -2139,7 +2765,8 @@ def _tar_bytes(entries):
     """Sdist bytes with an explicit permission mode on each added member."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
-        for name, typ, payload, perm in [("release/README.md", tarfile.REGTYPE, b"source", 0o644), *entries]:
+        _add_source_licences(archive)
+        for name, typ, payload, perm in [(f"{_ROOT}/README.md", tarfile.REGTYPE, b"source", 0o644), *entries]:
             member = tarfile.TarInfo(name)
             member.type = typ
             member.size = len(payload)
@@ -2149,20 +2776,20 @@ def _tar_bytes(entries):
 
 
 _PORTABLE_REVIEW_MEMBERS = (
-    ("sdist", "release/probe.exe::$DATA", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/probe.exe::$DATA", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/probe.exe::$DATA", stat.S_IFREG, b"x"),
-    ("sdist", "release/aegis_core/TEAM_TEMPLATES/probe.cmd", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/TEAM_TEMPLATES/probe.cmd", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/TEAM_TEMPLATES/probe.cmd", stat.S_IFREG, b"x"),
-    ("sdist", "release/aegis_core/_DATA/payload.py", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/aegis_core/_DATA/payload.py", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/_DATA/payload.py", stat.S_IFREG, b"x"),
     ("wheel", "aegis_core/_DATA/rules/META.md", stat.S_IFREG, b"x"),
-    ("sdist", "release/CON", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/CON", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/team_templates/NUL.json", stat.S_IFREG, b"x"),
-    ("sdist", "release/AUX.txt", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/AUX.txt", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/PRN.py", stat.S_IFREG, b"x"),
-    ("sdist", "release/COM1.json", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/COM1.json", tarfile.REGTYPE, b"x"),
     ("wheel", "aegis_core/LPT9.py", stat.S_IFREG, b"x"),
-    ("sdist", "release/con.txt", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/con.txt", tarfile.REGTYPE, b"x"),
 )
 
 
@@ -2183,7 +2810,7 @@ def test_portable_member_grammar_refuses_review_spellings(tmp_path, kind, name, 
 def test_casefolded_destination_collision_is_refused(tmp_path, kind):
     from concurrent.futures import ThreadPoolExecutor
 
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     mode = tarfile.REGTYPE if kind == "sdist" else stat.S_IFREG
     first = prefix + "aegis_core/team_templates/roles/probe.json"
     second = prefix + "aegis_core/team_templates/ROLES/probe.json"
@@ -2210,11 +2837,58 @@ def test_casefolded_destination_collision_is_refused(tmp_path, kind):
         assert retried.returncode == 0, retried.stderr
 
 
+def test_neighbour_and_git_refusals_preserve_checksums_and_allow_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    template = "aegis_core/team_templates/new.json"
+    neighbour = template + ".license"
+    for kind in ("wheel", "sdist"):
+        prefix = f"{_ROOT}/" if kind == "sdist" else ""
+        pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
+        root = tmp_path / kind
+        root.mkdir()
+        pair = _namespace_entries(kind, [(neighbour, "file"), (template, "file")])
+        good = _admission_dist(root, kind, pair)
+        git = "aegis_core/.GiT/x.py"
+        for subdir in ("git", "orphan", "executable"):
+            (root / subdir).mkdir()
+        forbidden = _admission_dist(root / "git", kind, _namespace_entries(kind, [(git, "file")]))
+        orphan = _admission_dist(root / "orphan", kind, pair[:1])
+        if kind == "wheel":
+            executable = _admission_dist(root / "executable", kind, [
+                (neighbour, stat.S_IFREG | 0o755, b"payload"), pair[1]])
+        else:
+            executable = _dist(root / "executable", sdist=_tar_bytes([(*pair[0], 0o755), (*pair[1], 0o644)]))
+        for bad, message in (
+            (forbidden, f"forbidden {kind} member: " + prefix + git),
+            (orphan, "unexpected licence member: " + neighbour),
+            (executable, f"unexpected {kind} member: " + prefix + neighbour),
+        ):
+            sums = bad / "SHA256SUMS"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                accepted, refused = pool.map(lambda dist: _verify("record", str(dist)), (good, bad))
+                assert (accepted.returncode, refused.returncode) == (0, 1), (accepted.stderr, refused.stderr)
+                assert refused.stderr == "verify_dist: " + message + "\n"
+                assert not sums.exists()
+                _write_sums(bad)
+                preserved = sums.read_bytes()
+                for command in ("record", "verify"):
+                    accepted, refused = pool.map(lambda dist: _verify(command, str(dist)), (good, bad))
+                    assert accepted.returncode == 0, accepted.stderr
+                    assert refused.returncode == 1 and refused.stderr == "verify_dist: " + message + "\n"
+                    assert sums.read_bytes() == preserved
+            next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+            for command in ("record", "verify"):
+                result = _verify(command, str(bad))
+                assert result.returncode == 0, result.stderr
+            assert sums.read_bytes() != preserved
+
+
 def test_team_template_execute_bit_is_refused_then_retries(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     wheel_name = "aegis_core/team_templates/probe.json"
-    tar_name = "release/aegis_core/team_templates/probe.json"
+    tar_name = f"{_ROOT}/aegis_core/team_templates/probe.json"
     good_root, bad_root = tmp_path / "good", tmp_path / "bad"
     good_root.mkdir()
     bad_root.mkdir()
@@ -2409,6 +3083,7 @@ def test_dist_inventory_classifies_windows_scan_open_errors(
             raise error
         return os.stat(directory)
 
+    _mirror(Path(distribution_verifier.__file__).parents[2], dist)
     invoke = distribution_verifier.record if command == "record" else distribution_verifier.verify
     discover = partial(distribution_verifier.dists, scan_directory=scan_directory, stat_directory=stat_directory)
     with pytest.raises(SystemExit) as error:
@@ -2493,6 +3168,7 @@ def test_dist_inventory_confirms_all_negative_entry_types(
         finally:
             events.append("closed")
 
+    _mirror(Path(distribution_verifier.__file__).parents[2], dist)
     invoke = distribution_verifier.record if command == "record" else distribution_verifier.verify
     discover = partial(distribution_verifier.dists, scan_directory=scan_directory)
     with pytest.raises(SystemExit) as error:
@@ -2512,6 +3188,7 @@ def test_dist_inventory_confirms_all_negative_entry_types(
     assert events == ["stat", "closed"]
     assert sums.read_bytes() == original
 
+    _mirror(Path(distribution_verifier.__file__).parents[2], dist)
     invoke(str(dist))
     captured = capsys.readouterr()
     assert captured.err == ""
@@ -2695,7 +3372,7 @@ _AST_TEMPLATE_CASE_VARIANTS = (
 def _ast_case_member(kind, ast_name, drivers_name, templates_name):
     logical = "aegis_core/" + "/".join((ast_name, drivers_name, templates_name)) + "/extra.py"
     if kind == "sdist":
-        return "release/" + logical
+        return f"{_ROOT}/" + logical
     return logical
 
 
@@ -2764,7 +3441,7 @@ def test_wheel_smoke_refuses_when_source_can_shadow_site_packages():
 
 def _namespace_entries(kind, rows):
     """Archive members for one per-parent namespace case. No host symlinks."""
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     file_mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
     dir_mode = stat.S_IFDIR if kind == "wheel" else tarfile.DIRTYPE
     entries = []
@@ -2780,7 +3457,7 @@ def _namespace_entries(kind, rows):
 
 def _namespace_shown(kind, path, shape):
     """The name verify_dist echoes. Zip keeps one directory slash; tar does not."""
-    name = ("release/" if kind == "sdist" else "") + path
+    name = (f"{_ROOT}/" if kind == "sdist" else "") + path
     if shape == "directory" and kind == "wheel" and not name.endswith("/"):
         name += "/"
     return name
@@ -2956,7 +3633,7 @@ def test_per_parent_namespace_retries_and_stays_isolated(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
 def test_component_index_records_spelling_kind_and_explicit_state(distribution_verifier, kind):
-    prefix = "release/" if kind == "sdist" else ""
+    prefix = f"{_ROOT}/" if kind == "sdist" else ""
     file_type = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
     dir_type = stat.S_IFDIR if kind == "wheel" else tarfile.DIRTYPE
     file_name = prefix + "aegis_core/team_templates/roles/probe.json"
@@ -2967,8 +3644,8 @@ def test_component_index_records_spelling_kind_and_explicit_state(distribution_v
         kind, file_name, file_name, file_type, 2, state, mode=0o644) == "admitted"
     packages = state["components"]
     if kind == "sdist":
-        root = packages["release"]
-        assert (root.spelling, root.kind, root.explicit) == ("release", "directory", False)
+        root = packages[_ROOT]
+        assert (root.spelling, root.kind, root.explicit) == (_ROOT, "directory", False)
         packages = root.children
     parent = packages["aegis_core"].children["team_templates"].children
     roles = parent["roles"]
@@ -3034,7 +3711,7 @@ def test_refused_first_sdist_member_leaves_root_available_for_retry(
     detail = _ORPHAN_DIRECTORY_ADVICE if member_type == tarfile.DIRTYPE else name
     assert capsys.readouterr() == ("", "verify_dist: unexpected sdist member: " + detail + "\n")
     assert state == snapshot
-    corrected = "release/child.py"
+    corrected = f"{_ROOT}/child.py"
     assert distribution_verifier.admit_member(
         "sdist", corrected, corrected, tarfile.REGTYPE, 0, state) == "admitted"
 
@@ -3055,7 +3732,7 @@ def test_deep_member_folds_each_component_once(distribution_verifier, kind):
 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
-def test_deep_namespace_works_at_name_limit(tmp_path, kind):
+def test_deep_namespace_works_at_name_limit(tmp_path, kind, distribution_verifier):
     parent = "aegis_core/top/"
     tail = "file.py"
     remaining = 4096 - len(_namespace_shown(kind, parent + tail, "file"))
@@ -3063,7 +3740,13 @@ def test_deep_namespace_works_at_name_limit(tmp_path, kind):
     assert len(_namespace_shown(kind, name, "file")) == 4096
     entries = _namespace_entries(kind, [(parent, "directory"), (name, "file")])
     dist = _admission_dist(tmp_path, kind, entries)
-    _assert_both_admission_commands(dist, True)
+    full = _namespace_shown(kind, name, "file")
+    mode = stat.S_IFREG if kind == "wheel" else tarfile.REGTYPE
+    assert distribution_verifier.admit_member(
+        kind, full, full, mode, 0, distribution_verifier._admission_state()) == "admitted"
+    results = _assert_both_admission_commands(dist, False, "checkout", new_rule="P4")
+    for result in results:
+        _assert_checkout_refusal(result)
 
 
 def test_component_index_threads_do_not_share_state(distribution_verifier):
@@ -3209,3 +3892,725 @@ def test_namespace_exact_name_refusal_consults_only_leaf(distribution_verifier, 
     else:
         message = _namespace_conflict_message(kind, name, (prefix, second), (prefix, first))
     assert capsys.readouterr() == ("", "verify_dist: " + message + "\n")
+
+
+# A second, independent fixture family. Construct the checkout first. Never
+# infer expected bytes from an archive that the test may have altered.
+_EGG = "aegis_guardrails.egg-info/"
+_METADATA = _INFO + "METADATA"
+_PLACES = (_METADATA, "PKG-INFO", _INNER_INFO)
+_RECORD = _INFO + "RECORD"
+_SOURCES = _EGG + "SOURCES.txt"
+_README = b"# Example\n\nBuild instructions.\n"
+_PYPROJECT = (_PROJECT + b'dynamic = ["version"]\nreadme = "README.md"\n'
+              b'description = "Project"\nkeywords = ["test"]\n[project.urls]\n'
+              b'Source = "https://example.org"\n[tool.setuptools.dynamic]\n')
+_EP = (b"[console_scripts]\naegis = aegis_cli.cli:main\naegis-guardrails = aegis_mcp.server:main\n"
+       b"aegis-mcp = aegis_mcp.server:main\n")
+_TOP = b"aegis_cli\naegis_core\naegis_mcp\naegis_sdk\n"
+_DEV = ("pytest", "pytest-xdist>=3.5.0", "ruff", "hypothesis>=6.100.0", "coverage", "pyyaml", "anyio", "build")
+# Measured setuptools output. Keep the fixture independent of the verifier's pins.
+_COMMON = (
+    "Name: aegis-guardrails",
+    "Version: 0.0.0",
+    "Summary: Project rules and team lanes for AI coding agents (Claude Code, Codex CLI, Antigravity): MCP server, AGENTS.md bootstrap, AST checks, pre-commit hook and CI gate",
+    "Author: Aegis Contributors",
+    "Project-URL: Homepage, https://github.com/nseney1/Aegis-Guardrails",
+    "Project-URL: Documentation, https://github.com/nseney1/Aegis-Guardrails/blob/main/docs/how-it-works.md",
+    "Project-URL: Changelog, https://github.com/nseney1/Aegis-Guardrails/blob/main/CHANGELOG.md",
+    "Project-URL: Source, https://github.com/nseney1/Aegis-Guardrails",
+    "Project-URL: Issues, https://github.com/nseney1/Aegis-Guardrails/issues",
+    "Project-URL: Security, https://github.com/nseney1/Aegis-Guardrails/blob/main/SECURITY.md",
+    "Project-URL: Release Notes, https://github.com/nseney1/Aegis-Guardrails/blob/main/CHANGELOG.md",
+    "Keywords: ai-coding-agents,ai-guardrails,coding-agents,guardrails,mcp,mcp-server,model-context-protocol,agents-md,claude-md,claude-code,claude-code-hooks,codex-cli,antigravity,pre-commit,git-hooks,code-review,static-analysis,ast,secret-scanning,llm-guardrails,agentic-coding,agent-teams,team-lanes,work-queue",
+    "Classifier: Development Status :: 5 - Production/Stable",
+    "Classifier: Intended Audience :: Developers",
+    "Classifier: Programming Language :: Python :: 3",
+    "Classifier: Programming Language :: Python :: 3.9",
+    "Classifier: Programming Language :: Python :: 3.10",
+    "Classifier: Programming Language :: Python :: 3.11",
+    "Classifier: Programming Language :: Python :: 3.12",
+    "Classifier: Topic :: Security",
+    "Classifier: Topic :: Software Development :: Libraries :: Python Modules",
+    "Classifier: Topic :: Software Development :: Quality Assurance",
+    "Classifier: Topic :: Software Development :: Testing",
+    "Requires-Python: >=3.9",
+    "Description-Content-Type: text/markdown",
+)
+
+
+def _build_headers(old=False, source=False):
+    lines = ["Metadata-Version: " + ("2.1" if old else "2.4"), *_COMMON]
+    lines.insert(5, _LICENSE_VALUE.rstrip())
+    if old and source:
+        lines.append("Provides-Extra: dev")
+    lines.extend(_LICENSE_FILES.splitlines())
+    if not (old and source):
+        lines.append("Provides-Extra: dev")
+        if old:
+            lines.extend("Requires-Dist: " + req.replace(">=", " >=") + " ; extra == 'dev'"
+                         for req in sorted(_DEV))
+        else:
+            lines.extend(f'Requires-Dist: {req}; extra == "dev"' for req in _DEV)
+            lines.append("Dynamic: license-file")
+    return lines
+
+
+def _record_line(name, data):
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
+    return name.encode() + b",sha256=" + digest + b"," + str(len(data)).encode()
+
+
+def _lists(package, ending=b"\n", include_setup=False):
+    # Recompute these after P4 mutations so P3 cannot mask the intended result.
+    wheel, source = package.wheel, package.source
+    lines = [_record_line(name, data) for name, data in wheel.items() if name != _RECORD]
+    wheel[_RECORD] = ending.join([*lines, _RECORD.encode() + b",,"])
+    source[_SOURCES] = b""
+    source[_SOURCES] = ending.join(
+        name.encode() for name in source if name != "PKG-INFO" and (include_setup or name != "setup.cfg"))
+
+
+@pytest.fixture
+def package(tmp_path, distribution_verifier):
+    root = Path(distribution_verifier.__file__).parents[2]
+    common = {
+        "aegis_core/__init__.py": b"# Module\n", "aegis_core/team_templates/probe.md": b"Role\n",
+        **{"aegis_core/ast/drivers/templates/" + leaf: b"" for leaf in ("__init__.py", "go.mod", "go_ast.go")},
+    }
+    checkout = {
+        **common, **_licence_payloads(), "pyproject.toml": _PYPROJECT, "README.md": _README,
+        "MANIFEST.in": b"include README.md\n", "REUSE.toml": b'version = 1\n[annotations]\n'
+        b'SPDX-License-' + b'Identifier = "Apache-2.0"\n', "rules/META.md": b"Rules\n",
+        "skills/__init__.py": b"# Skills\n", "aegis_core/_version.py": _VERSION,
+        "aegis_cli/PKG-INFO": _LICENSE_VALUE.encode(),
+    }
+    for name, data in checkout.items():
+        target = root / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(data)
+    generated = {"entry_points.txt": _EP, "top_level.txt": _TOP}
+    headers = ("\n".join(_build_headers()) + "\n\n").encode() + _README
+    wheel = {
+        **common, **{path: data for path, _, data in _wheel_licence_entries(_licence_payloads())},
+        **{_INFO + key: value for key, value in generated.items()},
+        _METADATA: headers, _INFO + "WHEEL": b"Wheel-Version: 1.0\nGenerator: setuptools (84.2.1)\n"
+        b"Root-Is-Purelib: true\nTag: py3-none-any\n\n",
+        "aegis_core/_data/rules/META.md": checkout["rules/META.md"],
+        "aegis_core/_data/skills/__init__.py": checkout["skills/__init__.py"],
+    }
+    source = {
+        **checkout, "setup.cfg": _EGG_INFO, "PKG-INFO": headers, _INNER_INFO: headers,
+        **{_EGG + key: value for key, value in generated.items()},
+        _EGG + "dependency_links.txt": b"\n",
+        _EGG + "requires.txt": ("\n[dev]\n" + "\n".join(_DEV) + "\n").encode(),
+    }
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    return SimpleNamespace(root=root, dist=dist, wheel=wheel, source=source, top=_ROOT,
+                           verifier=distribution_verifier)
+
+
+def _pack(package):
+    with zipfile.ZipFile(package.dist / "test.whl", "w") as wheel:
+        for name, data in package.wheel.items():
+            wheel.writestr(name, data)
+    with tarfile.open(package.dist / "test.tar.gz", "w:gz") as archive:
+        for name, data in package.source.items():
+            item = tarfile.TarInfo(f"{package.top}/{name}")
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+
+
+def _check_pair(package, capsys, rule=None):
+    _pack(package)
+    sums = package.dist / "SHA256SUMS"
+    _write_sums(package.dist)
+    original = sums.read_bytes()
+    results = []
+    for command in (package.verifier.record, package.verifier.verify):
+        try:
+            command(str(package.dist))
+        except SystemExit as exc:
+            assert exc.code == 1
+            results.append(capsys.readouterr().err)
+        else:
+            assert capsys.readouterr().err == ""
+            results.append(None)
+    if rule is None:
+        assert results == [None, None]
+    else:
+        assert results[0] == results[1] and results[0] is not None, results
+        assert results[0].startswith("verify_dist: " + rule), results
+        assert results[0].count("\n") == 1 and "Traceback" not in results[0]
+        assert sums.read_bytes() == original
+
+
+@pytest.mark.parametrize("backend", ["bdist_wheel (0.42.0)", "setuptools (79.0.1)",
+                                     "setuptools (80.10.2)", "setuptools (84.2.1)"])
+@pytest.mark.parametrize("crlf", [False, True], ids=["lf", "crlf"])
+@pytest.mark.parametrize("final_lf", [False, True])
+def test_record_accepts_checkout_with_crlf(package, capsys, backend, crlf, final_lf):
+    old = backend.startswith("bdist")
+    if old:
+        package.top = _ROOT.replace("_", "-")
+        package.source[_EGG + "requires.txt"] = ("\n[dev]\n" + "\n".join(sorted(_DEV)) + "\n").encode()
+    key = _INFO + "WHEEL"
+    package.wheel[key] = package.wheel[key].replace(b"setuptools (84.2.1)", backend.encode())
+    for files, name in ((package.wheel, _METADATA), (package.source, "PKG-INFO"), (package.source, _INNER_INFO)):
+        lines = _build_headers(old, files is package.source)
+        files[name] = ("\n".join(lines) + "\n\n").encode() + _README
+    eol = b"\r\n" if crlf else b"\n"
+    for files in (package.source, package.wheel):
+        for key, data in files.items():
+            files[key] = data.replace(b"\r\n", b"\n").replace(b"\n", eol)
+    for target in package.root.rglob("*"):
+        if target.is_file():
+            data = target.read_bytes().replace(b"\r\n", b"\n")
+            target.write_bytes(data if crlf else data.replace(b"\n", b"\r\n"))
+    _lists(package, eol, include_setup=final_lf)
+    if final_lf:
+        package.wheel[_RECORD] += eol
+        package.source[_SOURCES] += eol
+    _check_pair(package, capsys)
+
+
+_EXTRA_HEADERS = {
+    "H01-summary": "Summary: Released under the MIT License",
+    "H02-keywords": "Keywords: mit-license",
+    "H03-home-page": "Home-page: https://opensource.org/license/mit",
+    "H04-download-url": "Download-URL: https://opensource.org/license/mit",
+    "H05-project-url-license": "Project-URL: License, https://opensource.org/license/mit",
+    "H06-project-url-licence": "Project-URL: Licence, https://opensource.org/license/mit",
+    "H07-project-url-other-label": "Project-URL: Legal, https://opensource.org/license/mit",
+    "H08-author": "Author: MIT Licensed Authors",
+    "H09-maintainer": "Maintainer: distributed under GPL-3.0-only",
+    "H10-platform": "Platform: MIT License",
+    "H11-classifier-british": "Classifier: Licence :: OSI Approved :: MIT License",
+    "H12-classifier-no-license-root": "Classifier: OSI Approved :: MIT License",
+    "H13-classifier-single-colon": "Classifier: License : OSI Approved : MIT License",
+    "H14-classifier-cyrillic-i": "Classifier: L\u0456cense :: OSI Approved :: MIT License",
+    "H15-classifier-fullwidth-colon": "Classifier: License \uff1a\uff1a OSI Approved :: MIT License",
+    "H16-classifier-zero-width": "Classifier: Lic\u200bense :: OSI Approved :: MIT License",
+    "H17-classifier-plural": "Classifier: Licenses :: OSI Approved :: MIT License",
+    "H18-description-header": "Description: This project is MIT licensed.",
+    "H19-requires-external": "Requires-External: MIT-License",
+    "H20-obsoletes-dist": "Obsoletes-Dist: mit-license",
+    "H21-provides-dist": "Provides-Dist: mit-licensed",
+    "H22-x-licence": "X-Licence: MIT",
+    "H23-license-url": "License-Url: https://opensource.org/license/mit",
+    "H24-licence": "Licence: MIT",
+    "H25-licence-expression": "Licence-Expression: MIT",
+    "H26-license-underscore": "License_Expression: MIT",
+    "H27-spdx-header": "SPDX-License-" "Identifier: MIT",
+    "H28-continuation-line": "Summary: x\n License: MIT",
+    "H29-formfeed": "Summary: x\x0cLicense: MIT",
+    "H30-u2028": "Summary: x\u2028License: MIT",
+    "H31-unixfrom": "From MIT-Licensed Mon Jan 1 00:00:00 2024",
+    "R3": 'Requires-Dist: mit-license>=1; extra == "dev"',
+    "R4": "Requires-Dist: gpl-3.0-only-licensed",
+    "R5": "Provides-Extra: mit-licensed",
+    "R10": "Summary: MIT",
+    "mix": "Requires-Dist: pytest ; extra == 'dev'",
+    "mix-distinct": "Requires-Dist: pytest ; extra == 'dev'",
+    "two-versions": "Metadata-Version: 2.2",
+    "control": "\tcontinued",
+    "blanks": "   ",
+    "unknown": "Unknown: value",
+    **{name: name + ": unexpected" for name in (
+        "Author-email", "Maintainer-email", "Supported-Platform", "Requires", "Provides",
+        "Obsoletes", "Import-Name", "Import-Namespace",
+    )},
+    "from": "From x",
+}
+
+
+def _header_cases():
+    original = _build_headers()
+    summary_index = next(i for i, line in enumerate(original) if line.startswith("Summary: "))
+    summary = original[summary_index]
+    # With the exceptional byte or spelling removed, each line is pinned.
+    for key, line in (
+        ("form-feed", summary + "\f"),
+        ("line-separator", summary + "\u2028"),
+        ("zero-width", summary.replace("Project", "Pro\u200bject", 1)),
+        ("no-break", summary.replace(": ", ":\u00a0", 1)),
+        ("tab", summary.replace(": ", ":\t", 1)),
+        ("raw-a0", summary + "\udca0"),
+        ("lower", summary.replace("Summary:", "summary:", 1)),
+        ("upper", summary.replace("Summary:", "SUMMARY:", 1)),
+    ):
+        rule = "P1: unexpected" if key in ("lower", "upper") else "P1: non-printable"
+        lines = original.copy()
+        lines[summary_index] = line
+        for label, place in zip(("wheel", "root", "egg"), _PLACES):
+            yield pytest.param(place, lines, rule, id=f"summary-{key}-{label}")
+
+    for key, line in _EXTRA_HEADERS.items():
+        lines = original.copy()
+        if key == "mix-distinct":
+            lines.remove('Requires-Dist: pytest; extra == "dev"')
+        lines.insert(0 if line.startswith("From ") else len(lines), line)
+        places = _PLACES[1:] if key in ("R4", "R5") else _PLACES[:1] if key == "R3" else _PLACES
+        for place in places:
+            label = key if place == places[0] else key + "-" + place.split("/")[0]
+            yield pytest.param(place, lines, "P1", id=label)
+    for key, prefix, line in (
+        ("R1", "Name", "Name: mit-licensed-aegis"),
+        ("R2", "Version", "Version: 4.5.0+mit.license"),
+        ("R6", "Metadata-Version", "Metadata-Version: 2.4 (MIT License)"),
+        ("R7", "Version", "Version: 4.5.0\fLicense: MIT"),
+        ("R8", "Version", "Version: 4.5.0\n License: MIT"),
+        ("R9", "Requires-Dist", "Requires-Dist: pytest\n License: MIT; extra == 'dev'"),
+        ("wrong-version", "Version", "Version: 0.0.1"),
+        ("bare-cr", "Dynamic", "Dynamic: license-file\r"),
+    ):
+        lines = original.copy()
+        lines[next(i for i, v in enumerate(lines) if v.startswith(prefix + ":"))] = line
+        places = _PLACES[1:] if key == "R1" else _PLACES[:1] if key == "R9" else _PLACES
+        for place in places:
+            label = key if place == places[0] else key + "-" + place.split("/")[0]
+            yield pytest.param(place, lines, "P1", id=label)
+
+    # Change one character or repeat each pinned line. The original checks
+    # for required fields and duplicate licence declarations still run first.
+    variants = [original, _build_headers(True)]
+    for version in ("2.2", "2.3"):
+        variants.append(["Metadata-Version: " + version, *original[1:]])
+    variants.append([s.replace("License: ", "License-Expression: ") for s in original])
+    seen = set()
+    for lines in variants:
+        for i, line in enumerate(lines):
+            if line in seen:
+                continue
+            seen.add(line)
+            name, _, value = line.partition(": ")
+            for action in ("change", "repeat"):
+                changed = lines.copy()
+                if action == "repeat":
+                    changed.insert(i, line)
+                else:
+                    changed[i] = name + ": !" + value[1:]
+                for place in _PLACES:
+                    rule = "P1"
+                    if name in ("Name", "Provides-Extra") and place == _METADATA:
+                        rule = "wheel metadata must name"
+                    if name in ("License", "License-Expression"):
+                        rule = "expected one approved licence value"
+                    if name == "License-File":
+                        rule = ("unknown" if action == "change" else "duplicate") + " License-File"
+                    yield pytest.param(place, changed, rule,
+                                       id=f"{action}-{name}-{len(seen)}-{place.split('/')[0]}")
+
+
+@pytest.mark.parametrize("place,lines,rule", _header_cases())
+def test_record_refuses_unpinned_metadata_line(package, capsys, place, lines, rule):
+    files = package.wheel if place == _METADATA else package.source
+    files[place] = "\n".join(lines).encode("utf-8", "surrogateescape")  # Last line has no LF.
+    _lists(package)
+    _check_pair(package, capsys, rule)
+
+
+@pytest.mark.parametrize("version", ["2.2", "2.3"])
+def test_record_accepts_each_pinned_metadata_version(package, capsys, version):
+    for place in _PLACES:
+        files = package.wheel if place == _METADATA else package.source
+        assert files[place].startswith(b"Metadata-Version: 2.4\n")
+        files[place] = files[place].replace(b"Metadata-Version: 2.4", f"Metadata-Version: {version}".encode(), 1)
+    _lists(package)
+    _check_pair(package, capsys)
+
+
+@pytest.mark.parametrize("bad", [None, _VERSION * 2, b'__version__ = "1.2x"\n',
+                                 b'__version__ = "1.2" # comment\n', b'__version__ = "1.2\n.3"\n',
+                                 pytest.param(b"# no assignment\n", id="no-version-line")])
+def test_record_requires_one_checkout_version(package, capsys, bad):
+    # Exercise version discovery independently of the P4 copy check.
+    del package.source["aegis_core/_version.py"]
+    version = package.root / "aegis_core/_version.py"
+    if bad is None:
+        version.unlink()
+    else:
+        version.write_bytes(bad)
+    _lists(package)
+    _check_pair(package, capsys, "version")
+    version.write_bytes(_VERSION)
+    _check_pair(package, capsys)
+
+
+_BODY_CHANGES = {
+    "B01-prose": _README + b"This project is licensed under the MIT License.",
+    "B02-license-line": _README + b"License: MIT",
+    "B03-markdown-link": _README + b"## License\n\n[MIT](https://opensource.org/license/mit)",
+    "B04-badge": _README + b"![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)",
+    "B05-spdx": _README + b"SPDX-License-" b"Identifier: GPL-3.0-only",
+    "extra-lf": _README + b"\n",
+    "second-empty": b"\n",
+    "extra-empty": b"\n" + _README,
+    "different": b"Other description\n",
+}
+
+
+@pytest.mark.parametrize("place,case", [
+    pytest.param(place, case, id=case if place == _METADATA else case + "-" + place.split("/")[0])
+    for case in _BODY_CHANGES for place in _PLACES
+])
+def test_record_refuses_foreign_long_description(package, capsys, place, case):
+    files = package.wheel if place == _METADATA else package.source
+    files[place] = files[place].removesuffix(_README) + _BODY_CHANGES[case]
+    _lists(package)
+    _check_pair(package, capsys, "P2")
+
+
+@pytest.mark.parametrize("kind,case", [
+    ("wheel", "other-version"), ("wheel", "both"), ("sdist", "other-version"),
+    ("sdist", "both"), pytest.param("sdist", "ROOT", id="ROOT"), ("sdist", "release"),
+])
+def test_record_refuses_folder_names_that_differ_from_the_version(package, capsys, kind, case):
+    if case == "both":
+        for place in ([_METADATA] if kind == "wheel" else ["PKG-INFO", _INNER_INFO]):
+            files = package.wheel if place == _METADATA else package.source
+            files[place] = files[place].replace(b"Version: 0.0.0", b"Version: 0.0.1")
+    _lists(package)
+    other = _ROOT.replace("0.0.0", "0.0.1")
+    if kind == "wheel":
+        package.wheel = {k.replace(_ROOT, other): v for k, v in package.wheel.items() if k != _RECORD}
+        record = _RECORD.replace(_ROOT, other)
+        rows = [_record_line(name, data) for name, data in package.wheel.items()]
+        package.wheel[record] = b"\n".join([*rows, record.encode() + b",,"])
+    else:
+        package.top = {"ROOT": "MIT-LICENSE", "release": "release"}.get(case, other)
+    _check_pair(package, capsys, "P1" if case == "both" else "P5")
+
+
+_GENERATED_CHANGES = {
+    "G01-wheel": (_INFO + "WHEEL", b"License: MIT"),
+    "G02-record-row": (_RECORD, b"MIT-LICENSE,,"),
+    "G03-record-text": (_RECORD, b"License: MIT"),
+    "G04-ep-comment": (_INFO + "entry_points.txt", b"# License: MIT"),
+    "G05-ep-section": (_INFO + "entry_points.txt", b"[license]\nMIT = aegis_cli.cli:main"),
+    "G06-top-level": (_INFO + "top_level.txt", b"MIT_LICENSE"),
+    "G07-sources": (_SOURCES, b"MIT-LICENSE"),
+    "G08-requires-comment": (_EGG + "requires.txt", b"# License: MIT"),
+    "G09-requires-section": (_EGG + "requires.txt", b"\n[mit-license]\nanyio"),
+    "G10-dependency-links": (_EGG + "dependency_links.txt", b"https://opensource.org/license/mit"),
+    "G11-egg-entry-points": (_EGG + "entry_points.txt", b"# License: MIT"),
+    "G12-egg-top-level": (_EGG + "top_level.txt", b"MIT_LICENSE"),
+    "G2b": (_RECORD, _record_line("MIT-LICENSE.txt", b"")),
+    "G1c": (_INFO + "WHEEL", b"Tag: mit-license-any"),
+}
+
+
+def _generated_cases():
+    for key, requirements in (
+        ("missing", _DEV[1:]),
+        ("twice-in-place", (*_DEV[:-1], _DEV[0])),
+        ("nine-lines", (*_DEV, _DEV[0])),
+        ("changed-bound", tuple("pytest-xdist>=4.0" if req.startswith("pytest-xdist") else req
+                                for req in _DEV)),
+    ):
+        body = ("\n[dev]\n" + "\n".join(requirements) + "\n").encode()
+        yield pytest.param(_EGG + "requires.txt", "requirements", body, id="requires-" + key)
+    for key, (path, line) in _GENERATED_CHANGES.items():
+        yield pytest.param(path, "add", line, id=key)
+    for path in sorted({p for p, _ in _GENERATED_CHANGES.values()}):
+        for action in ("add", "change", "missing", "comment", "section", "blank"):
+            yield pytest.param(path, action, b"extra", id=path + "-" + action)
+    for action in ("digest", "size", "leading-zero", "quoted", "duplicate", "repeat-record"):
+        yield pytest.param(_RECORD, action, None, id="record-" + action)
+    for key, path in (("S29", _EGG + "MIT-LICENSE"), ("S30", _EGG + "MIT.txt"),
+                      ("nested", _EGG + "other/entry_points.txt"), ("alien", "foo.EGG-INFO/PKG-INFO"),
+                      ("inner", "docs/" + _INNER_INFO), ("case", _EGG.upper() + "extra.txt")):
+        yield pytest.param(path, "extra-egg", None, id=key)
+    yield pytest.param(_INFO + "WHEEL", "generator", None, id="G1b")
+    yield pytest.param(_INNER_INFO, "different", None, id="different-pkg-info")
+    yield pytest.param(_SOURCES, "duplicate", None, id="duplicate-source")
+    yield pytest.param(_EGG + "requires.txt", "no-lf", None, id="no-final-lf")
+
+
+@pytest.mark.parametrize("path,action,line", _generated_cases())
+def test_record_refuses_changed_generated_member(package, capsys, path, action, line):
+    files = package.wheel if path.startswith(_INFO) else package.source
+    if action == "extra-egg":
+        if path.startswith(_EGG.upper()):
+            for key in list(files):
+                if key.startswith(_EGG):
+                    del files[key]
+        files[path] = files["PKG-INFO"] if path.endswith("PKG-INFO") else b"MIT"
+    _lists(package)
+    if path.startswith(_EGG.upper()):
+        del files[_SOURCES]
+    data = files[path]
+    first, _, rest = data.partition(b"\n")
+    if action == "requirements":
+        files[path] = line
+    elif action == "add":
+        files[path] = data.removesuffix(b"\n") + b"\n" + line + b"\n"
+    elif action == "change":
+        files[path] = first + b"!\n" + rest
+    elif action == "missing":
+        files[path] = rest
+    elif action in ("comment", "section", "blank"):
+        insert = {"comment": b"# comment", "section": b"[other]", "blank": b""}[action]
+        files[path] = first + b"\n" + insert + b"\n" + rest
+    elif action == "generator":
+        files[path] = data.replace(b"setuptools (84.2.1)", b"mit_licensed (1.0)")
+    elif action == "duplicate":
+        files[path] = first + b"\n" + data
+    elif action == "repeat-record":
+        files[path] += b"\n" + _RECORD.encode() + b",,"
+    elif action == "different":
+        files[path] = data.replace(b"Metadata-Version: 2.4", b"Metadata-Version: 2.2")
+    elif action == "no-lf":
+        files[path] = data.removesuffix(b"\n")
+    elif action != "extra-egg":
+        name, digest, size = first.split(b",")
+        if action == "digest":
+            digest = _record_line("unused", b"wrong").split(b",")[1]
+        elif action == "quoted":
+            name = b'"' + name + b'"'
+        else:
+            size = b"0" + size if action == "leading-zero" else b"0"
+        files[path] = b",".join((name, digest, size)) + b"\n" + rest
+    if files is package.wheel and path != _RECORD:
+        _lists(package)  # A valid RECORD must not mask a weakened content check.
+    _check_pair(package, capsys, "P3")
+
+
+_EXTRA_MEMBERS = {
+    "S00": "MIT-LICENSE",
+    "S01": "MIT-LICENSE.md",
+    "S02": "MIT_LICENSE.txt",
+    "S03": "docs/MIT-LICENSE",
+    "S04": "docs/mit.licence.md",
+    "S05": "LICENSES.md",
+    "S06": "LICENCES.txt",
+    "S07": "LICENSE2",
+    "S08": "LICENSE+MIT",
+    "S09": "LICENSEMIT",
+    "S10": "UNLICENSE",
+    "S11": "COPYING3",
+    "S12": "PATENTS",
+    "S13": "EULA",
+    "S14": "TERMS",
+    "S15": "LEGAL",
+    "S16": "AUTHORS",
+    "S17": "NOTICES.md",
+    "S18": "COPYRIGHTS",
+    "S19": "THIRD-PARTY-NOTICES.txt",
+    "S20": "MIT.txt",
+    "S21": "GPL-3.0-only.txt",
+    "S22": "rules/MIT.txt",
+    "S23b": "docs/license/MIT.md",
+    "S24": "LICENSE-MIT/text.md",
+    "S50": "docs/MIT-LICENSE.d/text.md",
+    "S25": "docs/_license.md",
+    "S26": "docs/licensing-mit.md",
+    "S27": "skills/MIT-LICENSE",
+    "S28": "packages/x/MIT-LICENSE",
+    "S31": "x.dist-info/MIT.txt",
+    "S32": "L\u0406CENSE",
+    "S33": "docs/LICENS\u0415.md",
+    "S34": "REUSE-MIT.toml",
+    "W00": "aegis_core/team_templates/MIT-LICENSE.md",
+    "W01": "aegis_core/team_templates/UNLICENSE.md",
+    "W02": "aegis_core/team_templates/MIT.md",
+    "W03": "aegis_core/team_templates/GPL-3.0-only.json",
+    "W04": "aegis_core/team_templates/LICENSES.md",
+    "W05": "aegis_core/team_templates/EULA.md",
+    "W06": "aegis_core/team_templates/license/MIT.md",
+    "W07": "aegis_core/team_templates/MIT-LICENSE.py",
+    "W08": "aegis_core/MIT-LICENSE.py",
+    "W09": "aegis_core/unlicense.py",
+    "W10": "aegis_cli/licenses_mit.py",
+    "W11": "aegis_sdk/eula.py",
+    "W12": "aegis_mcp/license_mit/__init__.py",
+    "W13": "aegis_core/team_templates/L\u0406CENSE.md",
+    "M01-extra-pkg-info": "docs/PKG-INFO",
+    "C5": "aegis_core/team_templates/terms-of-use.md",
+    "C6": "docs/guide.md",
+    "C7": "aegis_core/gplv3.py",
+}
+_URL = b'"https://spdx.org/MIT.html"'
+_LINK = b"Licensing = " + _URL + b"\n"
+_DYNAMIC = b'readme = {file = ["MIT.txt"]}\n'
+_STATIC = b'readme = "README.md"\n'
+_URL_TABLE = b'[project.urls]\nSource = "https://example.org"\n'
+_DYNAMIC_README = _PYPROJECT.replace(b'["version"]', b'["version", "readme"]')
+_CONFIG_CHANGES = {
+    **{"P-url-" + name: _PYPROJECT.replace(_URL_TABLE, _URL_TABLE + name.encode() + b" = " + _URL + b"\n")
+       for name in ("Licensing", "Licenses", "Legal", "MIT", "MIT_License")},
+    "P-url-value": _PYPROJECT.replace(b"https://example.org", b"https://mit-licensed.example/MIT"),
+    "P-url-single": _PYPROJECT.replace(_URL_TABLE, _URL_TABLE + b"'Licensing' = 'https://spdx.org/MIT.html'\n"),
+    "P-header-blanks": _PYPROJECT.replace(_URL_TABLE, b"[project.urls]\n[ project.urls ]\n" + _LINK),
+    "P-header-quoted": _PYPROJECT.replace(_URL_TABLE, b'[project.urls]\n[project."urls"]\n' + _LINK),
+    "P2-dotted": _PYPROJECT.replace(_URL_TABLE, b"urls." + _LINK),
+    "P2-inline": _PYPROJECT.replace(_URL_TABLE, b"urls = {" + _LINK.rstrip() + b"}\n"),
+    "P-readme-file": _PYPROJECT.replace(
+        _STATIC, b'readme = {file = "docs/how-it-works.md", content-type = "text/markdown"}\n'),
+    "P-readme-text": _PYPROJECT.replace(
+        _STATIC, b'readme = {text = "Released under MIT.", content-type = "text/plain"}\n'),
+    "P-readme-string": _PYPROJECT.replace(_STATIC, b'readme = "MIT-TERMS.md"\n'),
+    "P-readme-dynamic": _DYNAMIC_README,
+    "P-dyn-readme": _PYPROJECT + _DYNAMIC,
+    "P-dyn-readme-full": _DYNAMIC_README.replace(_STATIC, b"") + _DYNAMIC,
+    "P-description": _PYPROJECT.replace(b'"Project"', b'"MIT licensed. Project"'),
+    "P-keyword": _PYPROJECT.replace(b'["test"]', b'["test", "mit"]'),
+    "P-comment": _PYPROJECT.replace(b"[project]\n", b"[project]\n# MIT License\n"),
+    "P-tool-table": _PYPROJECT + b'[tool.other]\nspdx = "MIT"\n',
+    "P-data-files": _PYPROJECT + b'[tool.setuptools.data-files]\n"share/x" = ["MIT.txt"]\n',
+}
+
+
+def _checkout_cases():
+    for key, path in _EXTRA_MEMBERS.items():
+        yield pytest.param(key, key.startswith("W") or key in ("C5", "C7"), path, id=key)
+    for key in _CONFIG_CHANGES:
+        yield pytest.param(key, False, "pyproject.toml", id=key)
+    for key, wheel, path in (
+        ("MAN", False, "MANIFEST.in"), ("MAN2", False, "MANIFEST.in"), ("C1", False, "README.md"),
+        ("C2", False, "REUSE.toml"), ("C3", True, "aegis_core/__init__.py"),
+        ("C4", True, "aegis_core/_data/rules/META.md"), ("C8", False, "aegis_core/__init__.py"),
+        ("dist-copy", False, "x.dist-info/LICENSE"), ("dist-other", False, "x.dist-info/extra.txt"),
+        ("pinned-source", False, "NOTICE"), ("skill", True, "aegis_core/_data/skills/__init__.py"),
+    ):
+        yield pytest.param(key, wheel, path, id=key)
+    for wheel, path in (
+        (True, "aegis_sdk/probe.py"), (True, "aegis_core/team_templates/probe.md"),
+        (True, "aegis_core/team_templates/probe.md.license"),
+        (False, "rules/META.md.license"),
+        (True, "aegis_core/_data/rules/META.md"), (False, "aegis_cli/probe.py"),
+        (False, "MANIFEST.in"), (False, "pyproject.toml"), (False, "aegis_cli/PKG-INFO"),
+    ):
+        for case in ("missing", "byte", "added", "link", "parent-link", "folder", "case", "large", "crlf"):
+            if case == "parent-link" and "/" not in path:
+                continue
+            yield pytest.param(case, wheel, path, id=case + "-" + path)
+    for wheel in (True, False):
+        yield pytest.param("oversized-member", wheel, "aegis_sdk/probe.py", id="large-" + str(wheel))
+
+
+@pytest.mark.parametrize("case,wheel,path", _checkout_cases())
+def test_record_refuses_member_that_differs_from_checkout(package, capsys, case, wheel, path):
+    files = package.wheel if wheel else package.source
+    checkout_path = path.removeprefix("aegis_core/_data/")
+    target = package.root / checkout_path
+    # Only the archive under test may disagree with this checkout path.
+    if wheel:
+        package.source.pop(checkout_path, None)
+    else:
+        package.wheel.pop(path, None)
+    spdx = b"# SPDX-License-" + b"Identifier: GPL-3.0-only\n"
+    if case == "M01-extra-pkg-info":
+        files[path] = _LICENSE_VALUE.encode() + b"Project-URL: License, https://opensource.org/license/mit\n"
+    elif case in _EXTRA_MEMBERS:
+        files[path] = spdx if case == "C7" else b"MIT License\n"
+    elif case in _CONFIG_CHANGES:
+        files[path] = _CONFIG_CHANGES[case]
+    elif case == "MAN":
+        files[path] += b"# Released under the MIT License\n"
+    elif case == "MAN2":
+        files[path] += b"include MIT-LICENSE\n"
+        files["MIT-LICENSE"] = b"MIT License\n"
+    elif case in ("C3", "C8"):
+        files[path] = spdx + files[path]
+    elif case == "C2":
+        files[path] = files[path].replace(b"Apache-2.0", b"MIT")
+    elif case in ("C1", "C4", "skill", "dist-other"):
+        files[path] = b"MIT License\n"
+    elif case == "dist-copy":
+        files[path] = files["LICENSE"]
+    elif case == "pinned-source":
+        target.unlink()
+    elif case == "oversized-member":
+        # Equal under CRLF normalization. Only the archive exceeds the limit.
+        data = b"\n" * (2 << 20) + b"!"
+        files[path] = data.replace(b"\n", b"\r\n")
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+    else:
+        if path.endswith(("probe.py", ".license")):
+            files[path] = b"# Test module\n"
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(files[path])
+        if case in ("link", "parent-link"):
+            from conftest import symlink_or_skip
+
+            link = target.parent if case == "parent-link" else target
+            moved = link.rename(package.root / "elsewhere")
+            symlink_or_skip(moved, link, target_is_directory=case == "parent-link")
+        elif case == "folder":
+            target.unlink()
+            target.mkdir()
+        elif case == "case":
+            target.rename(target.with_name("temporary")).rename(target.with_name(target.name.swapcase()))
+        elif case == "missing":
+            target.unlink()
+        elif case == "large":
+            with target.open("wb") as stream:
+                stream.truncate((4 << 20) + 1)
+        elif case == "byte":
+            target.write_bytes(b"!" + files[path][1:])
+        elif case == "added":
+            target.write_bytes(files[path] + b"extra\n")
+        else:
+            assert case == "crlf"
+            target.write_bytes(files[path].replace(b"\n", b"\r\n"))
+    _lists(package)
+    rule = "P4"
+    if case == "oversized-member":
+        rule = "P4: oversized checkout member"
+    elif case == "large":
+        rule = "P4: unavailable checkout member"
+    _check_pair(package, capsys, None if case == "crlf" else rule)
+
+
+def test_checkout_without_descriptor_walk(package, capsys):
+    # Windows has no openat. Exercise its spelling and file checks on every host.
+    # Each fixture owns a fresh module_from_spec instance, never a shared import.
+    assert isinstance(package.verifier.DESCRIPTOR_WALK, bool)
+    package.verifier.DESCRIPTOR_WALK = False
+    _lists(package)
+    _check_pair(package, capsys)
+    path = package.root / "README.md"
+    path.rename(package.root / "temporary").rename(package.root / "readme.md")
+    _check_pair(package, capsys, "P2")
+
+
+def test_checkout_comparison_is_local_to_each_run(package):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _lists(package)
+    _pack(package)
+    good = Path(package.verifier.__file__)
+    other = package.root.parent / "other"
+    bad = _checkout_script(other)
+    for path in package.root.rglob("*"):
+        if path.is_file() and path != good:
+            dest = other / path.relative_to(package.root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(path.read_bytes())
+    manifest = other / "MANIFEST.in"
+    manifest.write_bytes(b"changed")
+
+    def check(script, command="verify"):
+        return subprocess.run([sys.executable, str(script), command, str(package.dist)],
+                              cwd=package.root, capture_output=True, timeout=60)
+
+    sums = package.dist / "SHA256SUMS"
+    assert not sums.exists()
+    refused = check(bad, "record")
+    assert refused.returncode == 1 and refused.stderr.startswith(b"verify_dist: P4:")
+    assert not sums.exists()
+    _write_sums(package.dist)
+    original = sums.read_bytes()
+    refused = check(bad, "record")
+    assert refused.returncode == 1 and refused.stderr.startswith(b"verify_dist: P4:")
+    assert sums.read_bytes() == original
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accepted, refused = pool.map(check, (good, bad))
+    assert accepted.returncode == 0, accepted.stderr
+    assert refused.returncode == 1 and refused.stderr.startswith(b"verify_dist: P4")
+    manifest.write_bytes(package.source["MANIFEST.in"])
+    assert check(bad).returncode == 0

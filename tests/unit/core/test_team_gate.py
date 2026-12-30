@@ -2644,3 +2644,32 @@ def test_local_gate_formal_regressions(local_formal_boundary, case):
         reports, evidence = _review_fixture(voting)
         assert runner.withdraw(plan, reviews=reports, review_evidence=evidence)["next_action"] == "retry_review"
         assert boundary.withdrawals == []
+
+
+def test_exact_run_and_diagnostic_share_capacity(local_formal_boundary):
+    boundary = local_formal_boundary
+    runner, jobs, record = boundary.runner, boundary.jobs, boundary.record
+    resolved = team_profile.resolve(preset="pair", repo={"policy": {"landing": {"flake_rerun_count": 1}}})
+    diagnostic = {**record, "job": "lane/diagnostic", "attempt": "c" * 64}
+    plan = runner.admit(resolved, gate="full", selection=(), record=record, diagnostic=diagnostic)
+    detail = dict(cause="load", units="milli_load", current=7037, requested=964, projected=8001,
+                  limit=8000, next_action="wait_for_capacity")
+    calls = []
+
+    def waiting(*args, job, expected_attempt):
+        calls.append(job)
+        return 3, {"rows": [dict(job=job, attempt=expected_attempt, state="waiting",
+                                  reason="capacity_full", measurement=detail)]}
+
+    jobs.run_open = waiting
+    assert runner.run(plan)["measurement"] == detail
+    assert runner.resume(plan)["state"] == "not_started"
+    assert calls == [record["job"]]
+    detail["projected"] = True
+    assert runner.run(plan)["reason"] == "invalid_job_reply"
+    detail["projected"] = 8001
+    jobs.attempt_status = lambda store, job, attempt, wait: (0, dict(job=job, attempt=attempt, state="finished",
+        receipt="receipt-one", exit_code=1, holds_slot=False))
+    failure = dict(job=record["job"], attempt=record["attempt"], receipt="receipt-one", kind="worker_failure")
+    assert runner.retry(plan, failure=failure)["measurement"] == detail
+    assert calls[-1] == diagnostic["job"]

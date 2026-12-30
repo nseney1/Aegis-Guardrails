@@ -6,6 +6,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Breaking changes
 
+- Breaking: Aegis now has two licences. Everything published before this change stays under Apache-2.0, permanently. A file first created after this change is under the Aegis Source-Available License 1.0, unless it contains Apache-2.0 material. See docs/licensing.md and LICENSES/. `REUSE.toml` lists the files that stay under Apache 2.0, and the tests refuse a new file without its licence line.
 - Breaking: `.soma/` workspaces are no longer recognized. Archive them or convert them with v4.x `aegis migrate` before upgrading. Supported `.aegis/` rule maintenance and worktree-ledger merging remain available; retired v3 state is never converted by this version.
 - Breaking: The newly refused retired v3 state paths are `.aegis/receipt_key`, `.aegis/evidence/fitness.jsonl`, `.aegis/evidence/sessions_processed.jsonl` and `.aegis/manifest.json`. Current v4 writers use protected `state/` paths instead.
 - Breaking: Checkpoint test discovery no longer strips a `soma_` prefix when pairing source modules with tests.
@@ -52,6 +53,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Fixed
 
+- `aegis team claim` without `--owner` admits a default `<user>@<hostname>` by shortening or replacing a part the label check would refuse. Finish a pending queue unclaim before upgrading on a computer where that label changes; an interrupted unclaim still reports `unclaim_recovery_required`.
 - Queue claims record an explicit lane branch; audits distinguish missing, unreadable and unknown branch evidence without inferring a branch from workspace HEAD. Compaction preserves completed-ID history and rejects ID reuse, and out-of-scope brief write paths refuse at add time.
 - Signed approval verifiers now require exactly one authority trailer and refuse continued values or unknown Aegis lines; Aegis-Check, Signed-off-by and other ordinary trailers remain allowed. Shared approval-message validation now refuses messages over 64 KiB as UTF-8 (each undecodable byte counts as 3) (`message_too_large`) or lines over 8,192 characters (`message_line_too_long`).
 - The prepare-commit-msg hook skips proven `#` comment lines when collecting candidate text, leaves authority messages without `Aegis-Check`, and prints a one-line notice when it cannot add the trailer to an ordinary message. Both `core.commentChar` and `core.commentString` are honored only when every listed value is `#`; unproved cut-line markers are refused. Without a passing check row it stays silent without querying comment configuration; with a passing row, unsupported markers get the notice even for authority text.
