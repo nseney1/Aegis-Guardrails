@@ -1110,7 +1110,10 @@ def test_record_checks_setup_cfg(tmp_path, extra):
                                   "foreign.dist-info/licenses/LICENSE", _INFO + "licenses/LICENSE",
                                   _INFO + "NOTICE", "more/LICENCE.rst", "licenses-extra/MIT.license",
                                   "LICENCES/MIT.txt", "other/licensing.md", "extra/" + Path(ASAL).name,
-                                  "extra/Apache-2.0.txt", "foreign.dist-info/metadata.json"])
+                                  "extra/Apache-2.0.txt", "foreign.dist-info/metadata.json",
+                                  ".license", "docs/absent.json.license", "payload.exe.license",
+                                  "LICENSE.license", "NOTICE.license", "LICENSES/Apache-2.0.txt.license",
+                                  "docs/licensing.md.license", "PKG-INFO.license", "pyproject.toml.license"])
 def test_record_refuses_other_licence_locations(tmp_path, name):
     dist = _source_dist(tmp_path, {name: b"License: MIT\n"}, project=name.casefold() != "pyproject.toml")
     assert name in _licence_refusals(dist)
@@ -1288,6 +1291,7 @@ def test_verify_dist_rejects_unlisted_artifact(tmp_path):
 
 @pytest.mark.parametrize("name", [
     "aegis_core/node_modules/x.py", "aegis_core/vendor/x.py", "aegis_core/third_party/x.py",
+    "aegis_core/.git/x.py", "aegis_core/.GIT/x.py",
     "aegis_core/x.so", "aegis_core/x.pyd", "aegis_core/x.dll", "aegis_core/x.dylib",
     "aegis_core/x.wasm", "aegis_core/x.node", "aegis_core/x.jar", "aegis_core/x.js",
     "aegis_core/ast/drivers/templates/extra.py", "aegis_core/ast/drivers/templates/nested/x.go",
@@ -1369,6 +1373,86 @@ _REJECTED_TEAM_TEMPLATE_MEMBERS = (
     "aegis_core/team_templates/roles/../../team_templatez/x.json",
     "aegis_core/team_templatez/x.json",
 )
+_NEIGHBOUR_PAIRS = (
+    ("aegis_core/team_templates/new.json", "aegis_core/team_templates/new.json"),
+    ("aegis_core/manager_starter.json", "aegis_core/manager_starter.json"),
+    ("aegis_core/__init__.py", "aegis_core/__init__.py"),
+    ("aegis_core/ast/drivers/templates/go.mod", "aegis_core/ast/drivers/templates/go.mod"),
+    ("rules/META.md", "aegis_core/_data/rules/META.md"),
+    ("docs/a.json", None), (".gitignore", None), (".gitattributes", None),
+    ("aegis_core/unlisted.json", None), (_INFO + "extra.txt", None),
+)
+
+
+@pytest.mark.parametrize("neighbour_first", [True, False])
+def test_licence_neighbours_follow_their_files(package, capsys, neighbour_first):
+    for source, wheel in _NEIGHBOUR_PAIRS:
+        target = package.root / source
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"{}\n")
+        data = b"Licence statement\n"
+        (package.root / (source + ".license")).write_bytes(data)
+        for files, name in ((package.source, source), (package.wheel, wheel)):
+            if name is None:
+                continue
+            # Reinsert existing files too, including the mandatory driver template.
+            files.pop(name, None)
+            pair = [(name, target.read_bytes()), (name + ".license", data)]
+            files.update(reversed(pair) if neighbour_first else pair)
+    _lists(package)
+    _check_pair(package, capsys)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+@pytest.mark.parametrize("owner,neighbour", [
+    ("module.py", "Module.py.license"),
+    ("module.py", "module.py.licence"),
+    ("module.py", "module.py.LICENSE"),
+    ("module.py", "module.py.license.license"),
+    ("setup.py", "setup.py.license"),
+    ("NOTICE.py", "NOTICE.py.license"),
+])
+def test_invalid_licence_pairs(tmp_path, kind, owner, neighbour):
+    name = "aegis_core/" + neighbour
+    rows = [(name, "file"), ("aegis_core/" + owner, "file")]
+    if neighbour.endswith(".license.license"):
+        rows.append((name.removesuffix(".license"), "file"))
+    dist = _admission_dist(tmp_path, kind, _namespace_entries(kind, rows))
+    if kind == "wheel" and not name.endswith(".py.license"):
+        _assert_namespace_message(dist, "unexpected wheel member: " + name)
+    else:
+        _assert_namespace_message(dist, "unexpected licence member: " + name)
+
+
+@pytest.mark.parametrize("kind", ["wheel", "sdist"])
+def test_licence_neighbour_requires_a_regular_file(tmp_path, kind):
+    name = "aegis_core/module.py"
+    rows = [(name, "directory"), (name + "/child.py", "file"), (name + ".license", "file")]
+    dist = _admission_dist(tmp_path, kind, _namespace_entries(kind, rows))
+    _assert_namespace_message(dist, "unexpected licence member: " + name + ".license")
+
+
+@pytest.mark.parametrize("name", [_INFO + "METADATA", _INFO + "LICENSE", "aegis_core/unlisted.json"])
+def test_wheel_neighbour_cannot_extend_the_allowlist(tmp_path, name):
+    # The standard wheel already includes METADATA and LICENSE.
+    entries = [name + ".license"]
+    if not name.startswith(_INFO):
+        entries.append(name)
+    _assert_namespace_message(_dist(tmp_path, extra=entries), "unexpected wheel member: " + entries[0])
+
+
+@pytest.mark.parametrize("name,rule", [
+    ("setup.cfg.license", "unexpected licence member: setup.cfg.license"),
+    ("aegis_guardrails.egg-info/requires.txt.license", "P3"),
+])
+def test_source_setup_and_generated_neighbours_are_refused(package, capsys, name, rule):
+    package.source[name] = b"statement"
+    _lists(package)
+    _check_pair(package, capsys, rule)
+    del package.source[name]
+    _lists(package)
+    _check_pair(package, capsys)
 
 
 @pytest.mark.parametrize("name", _TEAM_TEMPLATE_ASSETS)
@@ -1974,6 +2058,10 @@ _ADMISSION_REVIEW_CASES = (
     ("sdist", "C:/Windows/payload.exe", tarfile.REGTYPE, b"x"),
     ("sdist", "aegis_core/team_templates/payload.exe", tarfile.REGTYPE, b"x"),
     ("sdist", "aegis_core/team_templates/roles/__pycache__/x.pyc", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.git/config", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/nested/.git/HEAD", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.GIT/config", tarfile.REGTYPE, b"x"),
+    ("sdist", f"{_ROOT}/.git", tarfile.REGTYPE, b"x"),
 )
 
 
@@ -2747,6 +2835,53 @@ def test_casefolded_destination_collision_is_refused(tmp_path, kind):
     for command in ("record", "verify"):
         retried = _verify(command, str(bad))
         assert retried.returncode == 0, retried.stderr
+
+
+def test_neighbour_and_git_refusals_preserve_checksums_and_allow_retry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    template = "aegis_core/team_templates/new.json"
+    neighbour = template + ".license"
+    for kind in ("wheel", "sdist"):
+        prefix = f"{_ROOT}/" if kind == "sdist" else ""
+        pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
+        root = tmp_path / kind
+        root.mkdir()
+        pair = _namespace_entries(kind, [(neighbour, "file"), (template, "file")])
+        good = _admission_dist(root, kind, pair)
+        git = "aegis_core/.GiT/x.py"
+        for subdir in ("git", "orphan", "executable"):
+            (root / subdir).mkdir()
+        forbidden = _admission_dist(root / "git", kind, _namespace_entries(kind, [(git, "file")]))
+        orphan = _admission_dist(root / "orphan", kind, pair[:1])
+        if kind == "wheel":
+            executable = _admission_dist(root / "executable", kind, [
+                (neighbour, stat.S_IFREG | 0o755, b"payload"), pair[1]])
+        else:
+            executable = _dist(root / "executable", sdist=_tar_bytes([(*pair[0], 0o755), (*pair[1], 0o644)]))
+        for bad, message in (
+            (forbidden, f"forbidden {kind} member: " + prefix + git),
+            (orphan, "unexpected licence member: " + neighbour),
+            (executable, f"unexpected {kind} member: " + prefix + neighbour),
+        ):
+            sums = bad / "SHA256SUMS"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                accepted, refused = pool.map(lambda dist: _verify("record", str(dist)), (good, bad))
+                assert (accepted.returncode, refused.returncode) == (0, 1), (accepted.stderr, refused.stderr)
+                assert refused.stderr == "verify_dist: " + message + "\n"
+                assert not sums.exists()
+                _write_sums(bad)
+                preserved = sums.read_bytes()
+                for command in ("record", "verify"):
+                    accepted, refused = pool.map(lambda dist: _verify(command, str(dist)), (good, bad))
+                    assert accepted.returncode == 0, accepted.stderr
+                    assert refused.returncode == 1 and refused.stderr == "verify_dist: " + message + "\n"
+                    assert sums.read_bytes() == preserved
+            next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+            for command in ("record", "verify"):
+                result = _verify(command, str(bad))
+                assert result.returncode == 0, result.stderr
+            assert sums.read_bytes() != preserved
 
 
 def test_team_template_execute_bit_is_refused_then_retries(tmp_path):
@@ -4342,6 +4477,8 @@ def _checkout_cases():
         yield pytest.param(key, wheel, path, id=key)
     for wheel, path in (
         (True, "aegis_sdk/probe.py"), (True, "aegis_core/team_templates/probe.md"),
+        (True, "aegis_core/team_templates/probe.md.license"),
+        (False, "rules/META.md.license"),
         (True, "aegis_core/_data/rules/META.md"), (False, "aegis_cli/probe.py"),
         (False, "MANIFEST.in"), (False, "pyproject.toml"), (False, "aegis_cli/PKG-INFO"),
     ):
@@ -4392,7 +4529,7 @@ def test_record_refuses_member_that_differs_from_checkout(package, capsys, case,
         target.parent.mkdir(exist_ok=True)
         target.write_bytes(data)
     else:
-        if path.endswith("probe.py"):
+        if path.endswith(("probe.py", ".license")):
             files[path] = b"# Test module\n"
             target.parent.mkdir(exist_ok=True)
             target.write_bytes(files[path])
