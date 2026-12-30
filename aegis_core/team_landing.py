@@ -19,7 +19,10 @@ from stat import S_ISDIR, S_ISREG
 
 from aegis_core import primitives, storage, team_queue
 from aegis_core.errors import AegisError, LockTimeoutError
+from aegis_core.merge_queue_types import Review
 from aegis_core.storage import confined_file
+from aegis_core.team_landing_registry import LandingProof
+from aegis_core.team_review import FormalReviewRound
 from aegis_core.workspace.layout import WorkspaceLayout
 
 __all__ = ["descriptor_supported", "finalize", "reserve", "status"]
@@ -29,6 +32,9 @@ _MAX_BYTES = 1024 * 1024
 _MAX_SERIAL = (1 << 63) - 1
 _MAX_TEXT = 128
 _MAX_ARGV = 8
+_MAX_LENSES = 11
+_MAX_ROUNDS = 32
+_MAX_LENS_TEXT = 600
 _REVISION = re.compile(r"[0-9a-f]{64}")
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _OPERAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./@+-]*")
@@ -37,6 +43,7 @@ _REQUEST = {"operation_id", "subject", "expected_old", "expected_new"}
 _INTENT = _REQUEST | {"before_revision", "reservation_revision"}
 _OBSERVATION = {"outcome", "effect_ids", "resume_argv"}
 _RECEIPT = _REQUEST | _OBSERVATION | {"before_revision", "after_revision"}
+_REVIEW = {"families", "require_cross_family"}
 _LIVE = {"version", "revision", "base_revision", "checkpoint", "receipts", "intent"}
 _ARCHIVE = {"version", "previous", "receipts"}
 _ARCHIVE_DIR = "landing-archive"
@@ -110,15 +117,79 @@ def _screen_credentials(value, reason, *, limit):
         raise _Refusal("credential_like_text" if reason == "invalid_arguments" else reason)
 
 
+def _operand(text, reason):
+    _line(text, reason)
+    _require(_OPERAND.fullmatch(text) is not None, reason)
+
+
 def _operands(value, reason):
     for field in _REQUEST:
-        text = value[field]
-        _line(text, reason)
-        _require(_OPERAND.fullmatch(text) is not None, reason)
+        _operand(value[field], reason)
+
+
+def _record_fields(value, fields, reason):
+    # A landing without review evidence omits the key, as every older row does.
+    if type(value) is dict and "review" in value:
+        _review(value["review"], reason)
+        fields = fields | {"review"}
+    _fields(value, fields, reason)
+
+
+def _review(value, reason):
+    _fields(value, _REVIEW, reason)
+    families, cross_family = value["families"], value["require_cross_family"]
+    _require(type(families) is dict and 1 <= len(families) <= _MAX_LENSES and type(cross_family) is bool, reason)
+    size = 0
+    for role, family in families.items():
+        _operand(role, reason)
+        _operand(family, reason)
+        size += len(role) + len(family)
+    _require(size <= _MAX_LENS_TEXT, reason)
+    _require(not cross_family or len(set(families.values())) > 1, reason)
+
+
+def _record_rows(value, fields, reason):
+    # As the review ledger keeps them: a list with one dict per round or vote,
+    # whose fields read here are text. Nothing else becomes a dict or set key.
+    _require(type(value) is list and len(value) <= _MAX_ROUNDS, reason)
+    _require(all(type(row) is dict and all(type(row.get(field)) is str for field in fields) for row in value), reason)
+    return value
+
+
+def _review_evidence(request, review):
+    """Reduce one delivery and its passed formal round to the evidence a receipt keeps."""
+    reason = "invalid_arguments"
+    _require(type(review) is tuple and len(review) == 3, reason)
+    proof, formal, result = review
+    _require(type(proof) is LandingProof and type(formal) is FormalReviewRound
+             and type(result) is dict and result.get("refused") is False, reason)
+    record, reviews = result.get("record"), proof.reviews
+    _require(type(record) is dict and type(reviews) is tuple
+             and all(type(item) is Review and type(getattr(item, "tree", None)) is str for item in reviews), reason)
+    votes = _record_rows(
+        record.get("votes"), ("role", "family", "round_id", "review_object", "formal_round_id", "tree"), reason)
+    rounds = _record_rows(record.get("rounds"), ("round_id", "gate_reason"), reason)
+    reviewed = {item.tree for item in reviews}
+    families = {vote["role"]: vote["family"] for vote in votes}
+    # Read the gate of each vote's own round: the record's latest round may be
+    # an advisory lens, which never carries the gate.
+    gates = {row["round_id"]: row["gate_reason"] for row in rounds}
+    _require(all(vote["round_id"] in gates for vote in votes), reason)
+    bound = [(vote["review_object"], vote["formal_round_id"], vote["tree"], gates[vote["round_id"]])
+             for vote in votes]
+    _require((proof.target_ref, proof.target_oid, proof.commit, proof.stack)
+             == (request["subject"], request["expected_old"], request["expected_new"], ()), reason)
+    # proof.tree is the landed merge. It differs from the reviewed tree as soon
+    # as the target has moved, so only the reviews bind the round's tree.
+    _require(reviewed == {formal.tree} and families.keys() == formal.voting_roles
+             and bound == [(formal.review_object, formal.round_id, formal.tree, "pass")] * len(families), reason)
+    evidence = {"families": families, "require_cross_family": formal.require_cross_family}
+    _review(evidence, reason)
+    return evidence
 
 
 def _intent(value, reason):
-    _fields(value, _INTENT, reason)
+    _record_fields(value, _INTENT, reason)
     _operands(value, reason)
     before = _serial(value["before_revision"], reason)
     _require(before % 2 == 0 and before + 2 <= _MAX_SERIAL, reason)
@@ -150,7 +221,7 @@ def _validate_receipts(receipts, base, *, archived=False):
     seen = set()
     blocked = set()
     for index, row in enumerate(receipts):
-        _fields(row, _RECEIPT, "state_unavailable")
+        _record_fields(row, _RECEIPT, "state_unavailable")
         _operands(row, "state_unavailable")
         _observation(row, "state_unavailable")
         operation = row["operation_id"]
@@ -195,8 +266,9 @@ def _decode(raw):
 
 def _encode(document):
     # A row has at most 16 bounded operands, effect IDs and argv values, plus
-    # fixed status and revision fields. Even with JSON escapes it fits below
-    # 4 KiB, so bounding row count and field sizes reserves terminal space.
+    # fixed status and revision fields and the capped review evidence. Even with
+    # JSON escapes it fits below 4 KiB and 64 nodes, so bounding row count and
+    # field sizes reserves terminal space.
     raw = bytearray()
     encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     for chunk in encoder.iterencode(document):
@@ -414,9 +486,9 @@ def _publish(layout, live, raw, committed, identifier, *, archive=False):
             _check_archive_parent(live, handle)
 
 
-def _replay(live, row, request, *, before=None, observation=None):
-    _require(_same_request(row, request) and (before is None or row["before_revision"] == before),
-             "request_conflict")
+def _replay(live, row, request, review, *, before=None, observation=None):
+    _require(_same_request(row, request) and row.get("review") == review
+             and (before is None or row["before_revision"] == before), "request_conflict")
     if observation is not None:
         _require(all(row[field] == observation[field] for field in _OBSERVATION), "request_conflict")
     _require(row["outcome"] != "unknown", "effect_unconfirmed")
@@ -424,25 +496,29 @@ def _replay(live, row, request, *, before=None, observation=None):
     return _result("replayed", receipt=row, revision=row["after_revision"])
 
 
-def _reserved_document(state, request):
+def _reserved_document(state, request, review):
     expect = state["revision"]
     serial = _serial(expect)
     _require(serial + 2 <= _MAX_SERIAL)
     revision = _revision(serial + 1)
     pending = dict(request, before_revision=expect, reservation_revision=revision)
+    if review is not None:
+        pending["review"] = review
     return dict(state, revision=revision, intent=pending)
 
 
-def _reserve(layout, committed, expect, request):
+def _reserve(layout, committed, expect, request, review):
     _require(_hex(expect), "invalid_arguments")
     _fields(request, _REQUEST, "invalid_arguments")
     _operands(request, "invalid_arguments")
-    with _locked_live(layout, initial=_reserved_document(_empty(), request), expect=expect) as live:
+    if review is not None:
+        review = _review_evidence(request, review)
+    with _locked_live(layout, initial=_reserved_document(_empty(), request, review), expect=expect) as live:
         state = _load_live(live)
         intent, receipts = state["intent"], state["receipts"]
         prior = _find(layout, state, request["operation_id"])
         if prior is not None:
-            return _replay(live, prior, request)
+            return _replay(live, prior, request, review)
         if intent is not None:
             _require(intent["subject"] != request["subject"] and intent["operation_id"] != request["operation_id"],
                      "request_conflict")
@@ -456,7 +532,7 @@ def _reserve(layout, committed, expect, request):
                 raise _Refusal("landing_history_limit", checkpoint=checkpoint)
             state = dict(state, checkpoint=checkpoint, base_revision=expect, receipts=[])
         _require(intent is None, "request_conflict")
-        candidate = _reserved_document(state, request)
+        candidate = _reserved_document(state, request, review)
         revision, pending = candidate["revision"], candidate["intent"]
         _validate_live(candidate)
         raw = _encode(candidate)
@@ -466,9 +542,14 @@ def _reserve(layout, committed, expect, request):
     return _result("reserved", committed, revision=revision, intent=pending)
 
 
-def reserve(root, *, expect, request):
-    """Compare-and-swap an intent into a slot, or replay existing evidence."""
-    return _call(root, _reserve, expect, request)
+def reserve(root, *, expect, request, review=None):
+    """Compare-and-swap an intent into a slot, or replay existing evidence.
+
+    ``review`` is None or the ``(LandingProof, FormalReviewRound, review_record
+    result)`` of this landing. The receipt then keeps ``review``: the round's
+    ``require_cross_family`` and the served family of each voting role.
+    """
+    return _call(root, _reserve, expect, request, review)
 
 
 def _finalize(layout, committed, reservation, observation):
@@ -487,11 +568,13 @@ def _finalize(layout, committed, reservation, observation):
         if state["intent"] != reservation:
             prior = _find(layout, state, reservation["operation_id"])
             _require(prior is not None, "request_conflict")
-            return _replay(live, prior, reservation, before=reservation["before_revision"], observation=observation)
+            return _replay(live, prior, reservation, reservation.get("review"),
+                           before=reservation["before_revision"], observation=observation)
         committed.append(reservation["reservation_revision"])
         revision = _revision(before + 2)
-        row = {field: reservation[field] for field in _REQUEST}
-        row.update(observation, before_revision=reservation["before_revision"], after_revision=revision)
+        # The stored intent supplies every fixed field, with its review evidence.
+        row = {field: value for field, value in state["intent"].items() if field != "reservation_revision"}
+        row.update(observation, after_revision=revision)
         candidate = dict(state, revision=revision, intent=None, receipts=[*state["receipts"], row])
         _validate_live(candidate)
         _publish(layout, live, _encode(candidate), committed, revision)
