@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import types
+import uuid
 
 import pytest
 
@@ -15,7 +17,9 @@ from tests.integration.test_hierarchy_team import (
     REVIEWER, TEAM, Run, cli_json, command_bytes, expect_cli, expect_receipts, git, historical_prefix,
     in_process, no_plan_cli, no_plan_main, no_plan_tool, prepare_no_plan, role_turn_result,
 )
-from tests.integration.test_hierarchy_team_homes import CLAUDE, CODEX, cli_environment, files, make, refresh_run
+from tests.integration.test_hierarchy_team_homes import (
+    BUSY, CLAUDE, CODEX, cli_environment, files, make, public_result, refresh_run, state,
+)
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the team runner reads /proc")
@@ -743,3 +747,96 @@ def test_no_plan_purge_checks_historical_large_manifest(run, capsys):
     witness = hashlib.sha256(content).hexdigest() + "  codex-sessions/" + session.name + "\n"
     with manifest.open(encoding="utf-8") as stream:
         assert any(line == witness for line in stream)
+
+
+@pytest.mark.parametrize("concurrent", ["teardown", "operation"])
+def test_fix9_intend_preserves_actual_refusal_and_foreign_state(make, monkeypatch, capsys, concurrent):
+    """A turn that finds teardown or another slot before the model runs refuses that fact and keeps the slot."""
+    run = make(CODEX, CODEX)
+    run.ready("--no-loop")
+    foreign = {"id": uuid.uuid4().hex}
+    cli_environment(run)
+    marker, inserted = run.mailbox().wake_marker(REVIEWER), []
+
+    def opening(path, flags, *args, **kwargs):
+        if not inserted and path == marker and flags & os.O_EXCL:
+            inserted.append(True)
+            current = state(run)
+            if concurrent == "teardown":
+                current["down"]["started_at"] = "fixture-teardown"
+            else:
+                current["operations"] = {REVIEWER: foreign}
+            (run.run / "team-state.json").write_text(json.dumps(current), encoding="utf-8")
+        return os.open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("hierarchy_wake.os", types.SimpleNamespace(**{**vars(os), "open": opening}))
+    code, answer = in_process(run, "turn", REVIEWER, "Check in.", capsys=capsys)
+    assert inserted == [True]
+    assert code == 2, answer
+    if concurrent == "teardown":
+        assert answer["error"] == "teardown has started; a new run needs a new run folder"
+        assert state(run)["down"]["started_at"] == "fixture-teardown"
+    else:
+        assert answer["error"] == (
+            "%s has unresolved operation %s; inspect status, then use approve/turn --reconcile; "
+            "never replay an unknown turn" % (REVIEWER, foreign["id"]))
+        assert answer["operation"] == foreign
+        assert state(run)["operations"][REVIEWER] == foreign
+    assert not run.mailbox().wake_marker(REVIEWER).exists()
+
+
+def pause_first_prompt(run, prompt, ready, release):
+    """Hold the fake role inside its model call until release exists. The gate is the test's own wrapper."""
+    wrapper = run.bin / "codex-wrapper.py"
+    source = wrapper.read_text(encoding="utf-8")
+    start = "def role(argv):\n"
+    assert source.count(start) == 1
+    gate = (
+        "    if argv[-1] == %r:\n"
+        "        import time\n"
+        "        Path(%r).touch()\n"
+        "        deadline = time.monotonic() + 30\n"
+        "        while not Path(%r).exists():\n"
+        "            if time.monotonic() >= deadline:\n"
+        "                raise RuntimeError('fixture: release did not arrive')\n"
+        "            time.sleep(0.02)\n"
+    ) % (prompt, str(ready), str(release))
+    wrapper.write_text(source.replace(start, start + gate, 1), encoding="utf-8")
+
+
+@pytest.mark.parametrize("governed", [False, True])
+def test_snapshot4n_independent_endpoint_dispatch(make, capsys, governed):
+    """Historical endpoints still run together. A governed turn holds the run until it returns."""
+    if governed:
+        run = make(CODEX, CODEX)
+        run.ready("--no-loop")
+    else:
+        run = make(v1=True)
+        prepare_no_plan(run, capsys)
+    ready, release = run.tmp / "dispatch-ready", run.tmp / "dispatch-release"
+    pause_first_prompt(run, "First endpoint.", ready, release)
+    first = subprocess.Popen([sys.executable, "-I", "-B", str(TEAM), "--config", str(run.config_path),
+                              "turn", REVIEWER, "First endpoint."],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run.env())
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists() and first.poll() is None, (first.returncode, ready.exists())
+        code, answer, errors = public_result(run, "turn", "pilot/router", "Second endpoint.")
+        if governed:
+            assert (code, answer, errors) == (2, {"error": BUSY}, "")
+        else:
+            assert (code, errors) == (0, ""), answer
+            assert answer["endpoint"] == "pilot/router"
+            assert not run.mailbox().wake_marker("pilot/router").exists()
+    finally:
+        release.touch()
+        try:
+            stdout, stderr = first.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            first.kill()
+            first.communicate(timeout=10)
+            raise
+    assert first.returncode == 0, (stdout[-2000:], stderr[-2000:])
+    assert not run.mailbox().wake_marker(REVIEWER).exists()

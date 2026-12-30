@@ -236,6 +236,10 @@ def _shares(value, error):
              error + ":target_shares_sum" if error == "invalid_policy" else error)
 
 
+def _review_min(families):
+    return min(2, len(families))
+
+
 def _policy(value, hosts):
     error = "invalid_policy"
     data = _input(value, error)
@@ -249,8 +253,8 @@ def _policy(value, hosts):
     _require(_member(data["manager_family"], families), error + ":manager_family")
     _require(_member(data["team_family"], families), error + ":team_family")
     order = data["family_order"]
-    _require(type(order) is list and len(order) == 2 and all(_member(f, families) for f in order) and
-             len(set(order)) == 2 and set(order) == set(families), error + ":family_order")
+    _require(type(order) is list and len(order) == len(families) and all(_member(f, families) for f in order) and
+             len(set(order)) == len(order), error + ":family_order")
     flexible = data["flexible_tasks"]
     _require(type(flexible) is list and all(_member(t, _FLEXIBLE) for t in flexible) and
              len(set(flexible)) == len(flexible), error + ":flexible_tasks")
@@ -260,13 +264,11 @@ def _policy(value, hosts):
         _require(type(stages) is dict and "primary" in stages and all(_member(s, _STAGES[task]) for s in stages),
                  error + ":review_families:" + task + ":stages")
         if task == "T8":
-            _require(stages["primary"] == "opposite" and stages.get("second", "author") == "author",
-                     error + ":t8_markers")
+            _require(stages["primary"] == "opposite" and stages.get("second", "author") == "author", error + ":t8_markers")
         else:
-            _require(all(_member(f, families) for f in stages.values()),
-                     error + ":review_families:" + task + ":families")
-    _require({reviews["T4"]["primary"], reviews["T5"]["primary"]} == set(families), error + ":formal_primaries")
-    _require(set(reviews["T6"].values()) == set(families), error + ":t6_family_coverage")
+            _require(all(_member(f, families) for f in stages.values()), error + ":review_families:" + task + ":families")
+    _require(len({reviews["T4"]["primary"], reviews["T5"]["primary"]}) == _review_min(families), error + ":formal_primaries")
+    _require(len(set(reviews["T6"].values())) >= _review_min(families), error + ":t6_family_coverage")
     seen = set()
     for names in families.values():
         _require(type(names) is list and bool(names) and all(_token(n) for n in names), error + ":family_hosts_values")
@@ -382,8 +384,8 @@ def _record(record, error):
     _shares(shares, error)
     _require(choice["family"] in shares, error)
     order = record["family_order"]
-    _require(type(order) is list and len(order) == 2 and all(_member(f, shares) for f in order) and
-             len(set(order)) == 2 and set(order) == set(shares), error)
+    _require(type(order) is list and len(order) == len(shares) and all(_member(f, shares) for f in order) and
+             len(set(order)) == len(order), error)
     counts = record["counts_before"]
     _keys(counts, shares, error)
     _require(all(type(v) is int and v >= 0 for v in counts.values()), error)
@@ -407,13 +409,10 @@ def _record(record, error):
 
 
 def _split_family(shares, order, counts):
-    first, second = order
-    if shares[first] == 0:
-        return second
-    if shares[second] == 0:
-        return first
+    active = [f for f in order if shares[f]]
     total = sum(counts.values())
-    return first if total == 0 or Fraction(counts[first], total) < Fraction(str(shares[first])) else second
+    return next((f for f in active[:-1] if total == 0 or
+                 Fraction(counts[f], total) < Fraction(str(shares[f]))), active[-1])
 
 
 class ProbeIdentityConflict(ModelSelectionError):
@@ -533,7 +532,7 @@ class DecisionReplay:
             stages = self.formal.setdefault(policy_key, {})
             task, family = record["task_kind"], record["choice"]["family"]
             _require(stages.setdefault(task, family) == family, "invalid_history")
-            _require(len(stages) != 2 or set(stages.values()) == families, "invalid_history")
+            _require(len(stages) != 2 or len(set(stages.values())) == _review_min(families), "invalid_history")
         key = (team, split_id)
         first = identity not in self.seen
         is_probe = "probe_id" in record
@@ -607,7 +606,8 @@ def _family(data, task, counts, author, lane, stage):
         _require(_member(stage, data["review_families"][task]), "invalid_review_stage")
         family = data["review_families"][task][stage]
         if task == "T8":
-            family = next(f for f in data["family_order"] if f != author) if stage == "primary" else author
+            family = next((f for f in data["family_order"] if f != author), None) if stage == "primary" else author
+            _require(family is not None, "opposite_family_unavailable")
         return family, "review_policy"
     if task in data["flexible_tasks"]:
         return _split_family(data["target_shares"], data["family_order"], counts), "family_split"

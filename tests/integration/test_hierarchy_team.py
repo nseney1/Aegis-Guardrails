@@ -869,7 +869,7 @@ def test_every_interpreter_consumer_refuses_a_relative_default_before_writing(ru
         elif consumer == "preflight":
             hierarchy_team.step_preflight(selected, {"init": {"done": {}}})
         else:
-            hierarchy_team.init(selected, types.SimpleNamespace(resume=False))
+            hierarchy_team.init(selected, types.SimpleNamespace(resume=False, state=None))
     assert refused.value.code == 2
     assert str(refused.value) == (
         "invalid the interpreter running hierarchy_team (sys.executable); run hierarchy_team through an "
