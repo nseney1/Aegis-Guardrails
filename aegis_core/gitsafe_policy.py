@@ -21,6 +21,7 @@ __all__ = [
     "LANE_OPTIONS",
     "LOCAL_ENV",
     "GitError",
+    "failure_observation",
     "build_argv",
     "validate_command",
     "outside_roots",
@@ -65,6 +66,25 @@ class GitError(AegisError):
     """The facade's error hierarchy, shared before any runner can be issued."""
     __module__ = "aegis_core.gitsafe"
 CustodyRefusal = GitError
+_CAUSE_DEPTH = 8
+def failure_observation(source, ambient=None, *, stop_at=()):
+    """Return the nearest observed errno or exit status within this operation."""
+    current = source
+    for _ in range(_CAUSE_DEPTH):
+        if current is None or current is ambient:
+            break
+        os_errno = getattr(current, "errno", None)
+        if type(os_errno) is int:
+            return os_errno, None
+        for name in ("exit_status", "returncode"):
+            status = getattr(current, name, None)
+            if type(status) is int:
+                return None, status
+        if not isinstance(current, BaseException) or isinstance(current, stop_at):
+            break
+        linked = current.__cause__
+        current = current.__context__ if linked is None else linked
+    return None, None
 def outside_roots(path, roots):
     """Check both spellings; an unresolved executable or fence fails closed."""
     if type(path) is not str or not 0 < len(path) <= 16384 or not os.path.isabs(path): return False

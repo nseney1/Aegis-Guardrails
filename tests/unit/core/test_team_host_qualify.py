@@ -806,7 +806,8 @@ def _assert_stored_spelling_refused(state, spec, report, valid, invalid):
     assert path.read_bytes() == invalid
 
     path.write_bytes(valid)
-    retried = _record(state, spec, report, version_reader=newer)
+    fresh = _assert_reader_needs_another_run(state, spec, report, valid)
+    retried = _record(state, spec, fresh, version_reader=newer)
     assert (retried["status"], retried["reason"]) == ("unqualified", "receipt_recorded")
     assert retried["record"]["host_version"] == newer()
     current = qualify.status(str(state), spec.id, version_reader=newer)
@@ -902,6 +903,15 @@ def test_stored_role_endpoint_literal_is_current_and_escaped_is_refused(tmp_path
     assert path.read_bytes() == literal
 
     _assert_stored_spelling_refused(state, spec, report, literal, escaped)
+
+
+def _assert_reader_needs_another_run(state, spec, raw, before):
+    newer = _reader("9.9.9")
+    result = _record(state, spec, raw, version_reader=newer)
+    assert result["reason"] == "version_changed"
+    assert _path(state, spec).read_bytes() == before
+    assert qualify.status(str(state), spec.id, version_reader=newer)["reason"] == "version_changed"
+    return _canonical(dict(json.loads(raw), probe_id="probe-next"))
 
 
 def test_second_record_leaves_bytes_unchanged(tmp_path):
@@ -1780,7 +1790,8 @@ def test_seven_roles_eight_attempts_fit_the_record_budget(tmp_path, monkeypatch)
     assert found["record"]["roles"] == {row["role"]: row for row in emitted["roles"]}
     changed = qualify.status(str(state), spec.id, version_reader=_reader("9.9.9"))
     assert changed["reason"] == "version_changed"
-    renewed = _record(state, spec, payload, version_reader=_reader("9.9.9"))
+    fresh = _assert_reader_needs_another_run(state, spec, payload, encoded)
+    renewed = _record(state, spec, fresh, version_reader=_reader("9.9.9"))
     assert renewed["reason"] == "receipt_recorded"
     assert renewed["record"]["host_version"] == "9.9.9"
     assert renewed["record"]["roles"] == found["record"]["roles"]
@@ -1937,9 +1948,11 @@ def test_producer_root_receipt_records_reads_and_renews(tmp_path, monkeypatch, r
     assert _path(state, spec).read_bytes() == before
     assert _record(state, spec, raw)["reason"] == "record_exists"
     assert _path(state, spec).read_bytes() == before
-    newer = _record(state, spec, raw, version_reader=_reader("9.9.9"))
+    fresh = _assert_reader_needs_another_run(state, spec, raw, before)
+    newer = _record(state, spec, fresh, version_reader=_reader("9.9.9"))
     assert newer["reason"] == "receipt_recorded"
-    assert newer["record"] == {**body, "host_version": "9.9.9"}
+    assert newer["record"] == {**body, "host_version": "9.9.9", "probe_id": "probe-next",
+                              "report_sha256": hashlib.sha256(fresh).hexdigest()}
     assert _path(state, spec).read_bytes() != before
     current = qualify.status(str(state), spec.id, version_reader=_reader("9.9.9"))
     assert current["reason"] == "receipt_current"
@@ -2007,3 +2020,294 @@ def test_invalid_empty_receipt_cannot_be_read_or_replaced(tmp_path, tag):
     assert qualify.status(str(state), spec.id, version_reader=_reader())["reason"] == "record_invalid"
     assert _record(state, spec, report, version_reader=_reader("9.9.9"))["reason"] == "record_invalid"
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("value", [
+    "", " ", " " + CANARY, CANARY + " ", CANARY + "\nb", CANARY + "\rb", CANARY + "\u2028b",
+    CANARY + "\x00b", CANARY + "\tb", CANARY + "\x7fb", CANARY + "\ud800", "x" * 129,
+    1, True, False, b"1", [CANARY], CANARY,
+])
+def test_bad_statement_refused_before_platform_or_io(tmp_path, monkeypatch, value):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid usage reached platform or storage")
+
+    monkeypatch.setattr(qualify, "descriptor_supported", unexpected)
+    monkeypatch.setattr(qualify, "confined_file", unexpected)
+    options = {"stated_version": value}
+    if value == CANARY:
+        options["version_reader"] = _unexpected_version_read
+    root, host = str(tmp_path), _spec().id
+    for result in (
+        qualify.status(root, host, **options),
+        qualify.record(root, host, b"{}", **options),
+        qualify.record_file(root, host, str(tmp_path / "report.json"), **options),
+    ):
+        assert result == {"status": "refused", "reason": "invalid_usage", "host": None,
+                          "next_action": qualify.NEXT_ACTIONS["invalid_usage"]}
+        _quiet(result)
+    assert not _path(tmp_path, _spec()).parent.exists()
+
+
+def test_valid_statement_requires_descriptor_support(tmp_path, monkeypatch):
+    monkeypatch.setattr(qualify, "descriptor_supported", lambda: False)
+    root, host = str(tmp_path), _spec().id
+    for result in (
+        qualify.status(root, host, stated_version=VERSION),
+        qualify.record(root, host, b"{}", stated_version=VERSION),
+        qualify.record_file(root, host, str(tmp_path / "report.json"), stated_version=VERSION),
+    ):
+        assert result["reason"] == "unsupported_platform"
+    assert not _path(tmp_path, _spec()).parent.exists()
+
+
+@pytest.mark.parametrize("version", ["1", "x" * 128, "build [α 2]"])
+@pytest.mark.parametrize("in_report", [False, True])
+def test_stated_version_is_report_only_even_with_matching_report(tmp_path, version, in_report):
+    state, spec = _state(tmp_path), _spec()
+    root, host = str(state), spec.id
+    report = tmp_path / "report.json"
+    report.write_bytes(_report(spec, host_version=version) if in_report else _report(spec))
+    assert qualify.record_file(root, host, str(report), stated_version=" ")["reason"] == "invalid_usage"
+    assert qualify.record_file(root, host, str(report))["reason"] == "version_unavailable"
+    assert qualify.record(root, host, report.read_bytes())["reason"] == "version_unavailable"
+    assert not _path(state, spec).parent.exists()
+
+    result = qualify.record_file(root, host, str(report), stated_version=version, clock=CLOCK)
+    assert (result["status"], result["reason"]) == ("unqualified", "receipt_recorded")
+    body = result["record"]
+    assert set(body) == {
+        "v", "host", "probe_id", "report_sha256", "schema", "passed", "fake", "enforcement_claim",
+        "recorded_at", "roles", "host_version", "version_source", "version_note",
+    }
+    assert (body["v"], body["enforcement_claim"]) == (2, "report-only")
+    assert (body["version_source"], body["host_version"]) == ("stated", version)
+    assert body["version_note"] == qualify.STATED_NOTE == (
+        "the user stated this host version; no program was asked; "
+        "a wrong statement or an upgrade between probe and record can go unnoticed"
+    )
+    assert qualify.status(root, host)["reason"] == "version_unavailable"
+    for options in ({"stated_version": version}, {"version_reader": _reader(version)}):
+        current = qualify.status(root, host, **options)
+        assert (current["status"], current["reason"]) == ("unqualified", "receipt_current")
+        assert current["record"] == body
+    assert qualify.REFUSALS["receipt_current"] == "host report receipt matches the given host version"
+    assert qualify.status(root, host, stated_version="other")["reason"] == "version_changed"
+    assert _path(state, spec).read_bytes() == _canonical(body)
+    with pytest.raises(qualify.HostUnqualified, match="^host is unqualified$"):
+        qualify.require_qualified(root, host, version_reader=_unexpected_version_read)
+
+
+@pytest.mark.parametrize("supplied,reason", [
+    (CANARY, "version_changed"), (CANARY + "\n2", "version_multiline"), (" ", "version_unavailable"),
+])
+def test_statement_cannot_override_report_version(tmp_path, supplied, reason):
+    state, spec = _state(tmp_path), _spec()
+    raw = _report(spec, host_version=supplied)
+    failed = qualify.record(str(state), spec.id, raw, stated_version=VERSION)
+    assert (failed["status"], failed["reason"]) == ("unqualified", reason)
+    _quiet(failed)
+    assert not _path(state, spec).parent.exists()
+    fixed = _report(spec, host_version=VERSION)
+    assert qualify.record(str(state), spec.id, fixed, stated_version=VERSION)["reason"] == "receipt_recorded"
+
+
+@pytest.mark.parametrize("source,note", [
+    ("reader_at_record", "stated"), ("reader_at_record", None),
+    ("stated", "reader"), ("stated", None),
+    ("report", "reader"), ("report", "stated"), ("report", "null"),
+    (CANARY, None), ([], None), ({}, None), (None, None), (True, None), (1, None),
+])
+def test_invalid_source_or_note_blocks_read_and_renewal(tmp_path, source, note):
+    state, spec = _state(tmp_path), _spec()
+    body = _record(state, spec)["record"]
+    body["version_source"] = source
+    if note is None:
+        del body["version_note"]
+    else:
+        body["version_note"] = {"stated": qualify.STATED_NOTE, "reader": qualify.VERSION_NOTE, "null": None}[note]
+    _assert_invalid_receipt_preserved(state, spec, body)
+
+
+def test_statement_cannot_read_or_replace_v1(tmp_path):
+    state, spec = _state(tmp_path), _spec()
+    body = _record(state, spec)["record"]
+    body["v"] = 1
+    _assert_invalid_receipt_preserved(state, spec, body)
+
+
+def _assert_invalid_receipt_preserved(state, spec, body):
+    raw = _canonical(body)
+    path = _path(state, spec)
+    path.write_bytes(raw)
+    fresh = _report(spec, probe_id="probe-next")
+    for options in ({"stated_version": "9.9.9"}, {"version_reader": _reader("9.9.9")}):
+        _assert_refused(qualify.status(str(state), spec.id, **options), "record_invalid", spec)
+        assert path.read_bytes() == raw
+        result = qualify.record(str(state), spec.id, fresh, **options)
+        _assert_refused(result, "record_invalid", spec)
+        assert path.read_bytes() == raw
+
+
+def _version_options(stated, version):
+    return {"stated_version": version} if stated else {"version_reader": _reader(version)}
+
+
+@pytest.mark.parametrize("source", ["reader_at_record", "report", "stated"])
+@pytest.mark.parametrize("stated", [False, True], ids=["reader", "statement"])
+def test_renewal_requires_another_probe_run(tmp_path, source, stated):
+    state, spec = _state(tmp_path), _spec()
+    root, host = str(state), spec.id
+    raw = _report(spec, host_version=VERSION) if source == "report" else _report(spec)
+    first = qualify.record(root, host, raw, **_version_options(source == "stated", VERSION))
+    assert first["record"]["version_source"] == source
+    path = _path(state, spec)
+    before = path.read_bytes()
+    same = _version_options(stated, VERSION)
+    current = qualify.status(root, host, **same)
+    assert current["reason"] == "receipt_current" and current["record"] == first["record"]
+    assert path.read_bytes() == before
+    unversioned = json.loads(raw)
+    unversioned.pop("host_version", None)
+    fresh = _canonical(dict(unversioned, probe_id="probe-next"))
+    for candidate in (raw, raw + b" ", fresh):
+        assert qualify.record(root, host, candidate, **same)["reason"] == "record_exists"
+        assert path.read_bytes() == before
+
+    newer = _version_options(stated, "9.9.9")
+    for candidate, expected in (
+        (raw, "version_changed"), (raw + b" ", "version_changed"),
+        (_canonical(unversioned), "version_changed"),
+        (_canonical(dict(unversioned, host_version=CANARY)), "version_changed"),
+        (_canonical(dict(unversioned, host_version="a\nb")), "version_multiline"),
+        (_canonical(dict(unversioned, host_version=" ")), "version_unavailable"),
+    ):
+        refused = qualify.record(root, host, candidate, **newer)
+        assert (refused["status"], refused["reason"]) == ("unqualified", expected)
+        _quiet(refused)
+        assert path.read_bytes() == before
+        assert qualify.status(root, host, **newer)["reason"] == "version_changed"
+    renewed = qualify.record(root, host, fresh, **newer)
+    assert renewed["reason"] == "receipt_recorded"
+    assert renewed["record"]["version_source"] == ("stated" if stated else "reader_at_record")
+    assert renewed["record"]["probe_id"] == "probe-next"
+    assert renewed["record"]["report_sha256"] == hashlib.sha256(fresh).hexdigest()
+    assert qualify.status(root, host, **newer)["record"] == renewed["record"]
+
+
+@pytest.mark.parametrize("stated", [False, True])
+def test_same_digest_alone_prevents_renewal(tmp_path, stated):
+    state, spec = _state(tmp_path), _spec()
+    raw = _report(spec)
+    body = _record(state, spec, raw)["record"]
+    # A stored digest can still identify the run if its stored id was edited.
+    body["probe_id"] = "other-id"
+    before = _canonical(body)
+    path = _path(state, spec)
+    path.write_bytes(before)
+    newer = _version_options(stated, "9.9.9")
+    assert qualify.record(str(state), spec.id, raw, **newer)["reason"] == "version_changed"
+    assert path.read_bytes() == before
+    assert qualify.status(str(state), spec.id, **newer)["reason"] == "version_changed"
+
+
+@pytest.mark.parametrize("stated", [False, True])
+def test_report_own_matching_version_allows_same_run(tmp_path, stated):
+    state, spec = _state(tmp_path), _spec()
+    original, updated = tmp_path / "original.json", tmp_path / "updated.json"
+    original.write_bytes(_report(spec))
+    updated.write_bytes(_canonical(dict(json.loads(original.read_bytes()), host_version="9.9.9")))
+    first = qualify.record_file(str(state), spec.id, str(original), **_version_options(stated, VERSION))
+    assert first["reason"] == "receipt_recorded"
+    newer = _version_options(stated, "9.9.9")
+    renewed = qualify.record_file(str(state), spec.id, str(updated), **newer)
+    assert renewed["reason"] == "receipt_recorded"
+    assert renewed["record"]["probe_id"] == first["record"]["probe_id"]
+    assert renewed["record"]["version_source"] == ("stated" if stated else "report")
+    assert qualify.status(str(state), spec.id, **newer)["record"] == renewed["record"]
+
+
+def test_old_report_waits_for_lock_before_refusal_and_retry(tmp_path, monkeypatch):
+    state, spec = _state(tmp_path), _spec()
+    raw = _report(spec)
+    assert _record(state, spec, raw)["reason"] == "receipt_recorded"
+    path = _path(state, spec)
+    before = path.read_bytes()
+    _short_lock_wait(monkeypatch)
+    thread, release = _hold_lock(state, spec)
+    try:
+        busy = qualify.record(str(state), spec.id, raw, stated_version="9.9.9")
+    finally:
+        _release_lock(thread, release)
+    _assert_refused(busy, "record_busy", spec)
+    assert path.read_bytes() == before
+    assert qualify.record(str(state), spec.id, raw, stated_version="9.9.9")["reason"] == "version_changed"
+    assert path.read_bytes() == before
+    assert qualify.status(str(state), spec.id, stated_version="9.9.9")["reason"] == "version_changed"
+    fresh = _report(spec, probe_id="probe-next")
+    assert qualify.record(str(state), spec.id, fresh, stated_version="9.9.9")["reason"] == "receipt_recorded"
+
+
+def test_failed_stated_renewal_keeps_prior_bytes_and_retries(tmp_path, monkeypatch):
+    state, spec = _state(tmp_path), _spec()
+    assert _record(state, spec)["reason"] == "receipt_recorded"
+    path = _path(state, spec)
+    before = path.read_bytes()
+    real = qualify.confined_file
+
+    @contextmanager
+    def wrapped(root, parts, create_parents=False):
+        with real(root, parts, create_parents=create_parents) as handle:
+            def publish_bytes(data, replace=False, mode=0o600):
+                assert replace
+                raise qualify.ConfinedFileError("io")
+
+            handle.publish_bytes = publish_bytes
+            yield handle
+
+    fresh = _report(spec, probe_id="probe-next")
+    monkeypatch.setattr(qualify, "confined_file", wrapped)
+    failed = qualify.record(str(state), spec.id, fresh, stated_version="9.9.9")
+    _assert_refused(failed, "record_unsafe", spec)
+    assert path.read_bytes() == before
+    monkeypatch.setattr(qualify, "confined_file", real)
+    assert qualify.status(str(state), spec.id, stated_version="9.9.9")["reason"] == "version_changed"
+    retried = qualify.record(str(state), spec.id, fresh, stated_version="9.9.9")
+    assert retried["reason"] == "receipt_recorded"
+    assert path.read_bytes() == _canonical(retried["record"])
+
+
+@pytest.mark.parametrize("order", ["together", "old-first", "new-first"])
+@pytest.mark.parametrize("stated", [False, True])
+def test_only_new_probe_can_win_renewal(tmp_path, order, stated):
+    state, spec = _state(tmp_path), _spec()
+    raw = _report(spec)
+    fresh = _report(spec, probe_id="probe-next")
+    assert _record(state, spec, raw)["reason"] == "receipt_recorded"
+    path = _path(state, spec)
+    before = path.read_bytes()
+    newer = _version_options(stated, "9.9.9")
+
+    def old_run():
+        return qualify.record(str(state), spec.id, raw, clock=CLOCK, **newer)
+
+    def new_run():
+        return qualify.record(str(state), spec.id, fresh, clock=CLOCK, **newer)
+
+    if order == "together":
+        old, new = _run_workers([old_run, new_run])
+        assert old["reason"] in ("version_changed", "record_exists")
+    elif order == "old-first":
+        old = old_run()
+        assert old["reason"] == "version_changed"
+        assert path.read_bytes() == before
+        assert qualify.status(str(state), spec.id, **newer)["reason"] == "version_changed"
+        new = new_run()
+    else:
+        new = new_run()
+        old = old_run()
+        assert old["reason"] == "record_exists"
+    assert new["reason"] == "receipt_recorded"
+    assert new["record"]["probe_id"] == "probe-next"
+    assert new["record"]["report_sha256"] == hashlib.sha256(fresh).hexdigest()
+    assert path.read_bytes() == _canonical(new["record"])
+    assert qualify.status(str(state), spec.id, **newer)["record"] == new["record"]

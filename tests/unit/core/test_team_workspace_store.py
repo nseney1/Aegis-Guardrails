@@ -25,6 +25,8 @@ from aegis_core.team_workspace_display import WorkspaceRefusal
 from aegis_core.team_workspace_events import validate_envelope
 from aegis_core.team_mailbox_primitives import validate_warnings
 from tools import hierarchy_workspace as legacy
+from aegis_core import team_workspace_capacity as measured_capacity
+from tests.integration.test_hierarchy_workspace import measured_host
 from tests.unit.core.test_team_workspace_display import credential_positions
 
 
@@ -597,7 +599,9 @@ def test_supersede_replay_and_timing_unknown_match_legacy(tmp_path):
 
 def test_legacy_sources_stay_at_claim_bytes_without_git_history():
     root = Path(__file__).resolve().parents[3]
-    expected = {"hierarchy_workspace.py": "89716178d61b79fcc7d1f67d473f71d2847aa3e251237908325cf838fe8a6e5f",
+    # WORKSPACE-HEAVY-SLOT-MEASURED-CAPACITY round 1 re-pinned hierarchy_workspace.py after updating
+    # the live store alongside aegis_core/team_workspace_store.py. TA-4c tests still enforce value parity.
+    expected = {"hierarchy_workspace.py": "e843170a10eab5884bd2bb1a366812f12e00178cbc138d7e7cc7480572152085",
                 "hierarchy_workspace_display.py": "d57ed96be1f41362716e5570d67b9f193d3e8f828cf804ded013bd7ff9abb0ec"}
     for name, digest in expected.items():
         text = (root / "tools" / name).read_text(encoding="utf-8")
@@ -2710,3 +2714,234 @@ def test_append_owns_register_update_and_release_data(tmp_path):
         assert fresh.request("req-00000004")["evidence"] == original_evidence
         assert fresh.initiative("alpha")["lanes"] == ["lane-alpha", "lane-beta"]
         _same_mappings(ledger, indexes)
+
+
+
+def test_remaining_capacity_boundaries(tmp_path, monkeypatch, measured_host):
+    request = {"initiative": "alpha", "kind": "heavy", "holder": "one", "request_id": "req-00000003"}
+    events = [event(1, "init", dict(LIMITS)), event(2, "register", INITIATIVE), event(3, "request", request)]
+    with workspace.WorkspaceStore(make_store(tmp_path, events, "old")) as old:
+        assert workspace.grant_next(old, "heavy")[0] == 0
+        assert json.loads((old.events / "00000004.json").read_bytes())["data"] == {"request_id": request["request_id"]}
+    with workspace.WorkspaceStore(make_store(tmp_path, events, "required"), require_measured=True) as required:
+        code, row = workspace.grant_next(required, "heavy")
+        assert code == 3 and row["measurement"]["field"] == "policy"
+        assert required.load().seq == 3
+    events[0]["data"]["capacity_policy_sha256"] = "a" * 64
+    with workspace.WorkspaceStore(make_store(tmp_path, events)) as store:
+        code, row = workspace.grant_next(store, "heavy")
+        assert code == 3 and row["measurement"]["cause"] == "missing"
+        assert store.load().seq == 3
+
+    root = make_store(tmp_path, events, "measured")
+    host = measured_host(root)
+    host.enroll_fixture()
+    with workspace.WorkspaceStore(root) as store:
+        unlocked = store.load()
+        refused = measured_capacity.reserve(store, unlocked, unlocked.request(request["request_id"]), [])
+        assert refused["cause"] == "scope_unknown"
+        preview = store.remaining_capacity()
+        assert preview["heavy"]["additional"] == 2
+        assert preview["heavy-tests"]["additional"] == 1
+        assert preview["writer"]["fixed"] == 3
+        assert not (root / ".write.lock").exists()
+        assert store.load().seq == 3
+        for cpu, memory, load, count, cause in (
+                (4554, 744087652, 3490, 1, None), (4553, 744087652, 3490, 0, "cpu"),
+                (4554, 744087651, 3490, 0, "memory"), (16000, 10**10, 7036, 1, None),
+                (16000, 10**10, 7037, 0, "load"), (16000, 10**10, 8000, 0, "load")):
+            host.cpu, host.memory, host.load = cpu, memory, load
+            view = store.remaining_capacity()["heavy"]
+            assert view["additional"] == count
+            if cause:
+                code, row = workspace.grant_next(store, "heavy")
+                assert code == 3 and row["measurement"]["cause"] == cause
+                assert store.load().seq == 3
+        for kind in ("worker", "review", "writer"):
+            host.active["charges"].append(dict(kind=kind, identity=str(len(host.active["charges"]) + 1) * 64,
+                cpu=100, memory=100, used_cpu=0, used_memory=0, reflected=False, process=None, request=None))
+        host.load = 6800
+        host.publish()
+        assert store.remaining_capacity()["heavy"]["pressure"] == 7964
+        assert workspace.grant_next(store, "heavy")[1]["measurement"]["projected"] == 8928
+        host.load = 0
+        host.active["observed_ms"] = 5000
+        host.publish()
+        assert workspace.grant_next(store, "heavy")[1]["measurement"]["cause"] == "stale"
+        host.active["observed_ms"] = 9000
+        host.publish()
+        with pytest.raises(WorkspaceRefusal, match="invalid_record"):
+            store.append(store.load(), "grant", {"request_id": request["request_id"]})
+        assert workspace.grant_next(store, "heavy")[0] == 0
+        charge = legacy.Store(root).load().held("heavy")[0]["charge"]
+        assert charge["cpu"] == 964
+        queued = dict(request, holder="two", request_id="req-00000005")
+        store.append(store.load(), "request", queued)
+        forged = dict(request_id=queued["request_id"], charge=dict(charge, seq=5))
+        for client in (store, legacy.Store(root)):
+            with pytest.raises(ValueError, match="invalid_record|measured decision required"):
+                client.append(client.load(), "grant", forged)
+        assert store.load().seq == 5
+        monkeypatch.setattr(measured_capacity, "descriptor_supported", lambda: False)
+        assert store.remaining_capacity()["heavy"]["cause"] == "scope_unknown"
+
+
+@pytest.mark.parametrize("case", ["symlink", "mode", "oversize", "duplicate", "nan", "timeout", "zero",
+                                  "boot", "generation", "expiry", "recipe", "future", "revision", "partial"])
+def test_unproved_measurement_never_grants(tmp_path, measured_host, case):
+    root = make_store(tmp_path, [event(1, "init", LIMITS), event(2, "register", INITIATIVE),
+        event(3, "request", dict(request_id="req-00000003", kind="heavy", holder="one", initiative="alpha"))])
+    host = measured_host(root)
+    host.enroll_fixture()
+    leaf = host.folder / "costs.json"
+    if case == "symlink":
+        leaf.rename(host.folder / "old")
+        symlink_or_skip(host.folder / "old", leaf)
+    elif case == "mode":
+        leaf.chmod(0o644)
+    elif case in ("oversize", "duplicate", "nan"):
+        host.cost_hash = host.write("costs", {"oversize": b" " * 262145, "duplicate": b'{"a":1,"a":2}',
+                                             "nan": b'{"x":NaN}'}[case])
+    elif case in ("boot", "revision", "partial"):
+        host.active.update({"boot": {"boot_id": "other"}, "revision": {"revision": True},
+                            "partial": {"charges": [None]}}[case])
+        host.publish()
+    elif case == "generation":
+        host.policy["generation"] = 2
+        host.publish()
+    else:
+        host.costs["rows"][0].update({"timeout": {"outcome": "timeout"}, "zero": {"elapsed_ms": 0},
+            "expiry": {"expires_ms": 2801000}, "recipe": {"recipe": "0" * 64},
+            "future": {"finished_ms": 2801001}}[case])
+        host.publish()
+    with workspace.WorkspaceStore(root) as store:
+        code, row = workspace.grant_next(store, "heavy")
+        assert code == 3 and row["reason"] == "capacity_full" and row["granted"] is None
+        assert row["measurement"]["cause"] in ("invalid", "stale", "scope_unknown")
+        assert store.load().seq == 3
+
+
+@pytest.mark.parametrize("case,load,available,expected", [
+    ("none", 3490, 1488175204, None),
+    ("none", 3490, 744087652, None),
+    ("none", 3490, 744087651, "memory"),
+    ("none", 7036, 1488175204, None),
+    ("none", 7037, 1488175204, "load"),
+    ("plain", 3490, 1488175204, None),
+    ("plain", 3490, 744087652, None),
+    ("plain", 3490, 744087651, "memory"),
+    ("plain", 7036, 1488175204, None),
+    ("plain", 7037, 1488175204, "load"),
+    ("used-memory", 3490, 744087652, None),
+    ("used-memory", 3490, 744087651, "memory"),
+    ("used-cpu", 7036, 1488175204, None),
+    ("used-cpu", 7037, 1488175204, "load"),
+    ("used-cpu", 8000, 1488175204, "cutoff"),
+    ("peak-memory", 3490, 900000100, None),
+    ("peak-memory", 3490, 900000099, "peak-memory"),
+    ("peak-cpu", 6000, 1488175204, None),
+    ("peak-cpu", 6001, 1488175204, "peak-load"),
+    ("lower", 3490, 744087651, "memory"),
+    ("lower", 7037, 1488175204, "load"),
+    ("higher", 3490, 900000100, None),
+    ("higher", 3490, 900000099, "peak-memory"),
+    ("higher", 6001, 1488175204, "peak-load"),
+    ("shared", 3490, 1488175204, "scope_unknown"),
+    ("ended", 3490, 1488175204, "scope_unknown"),
+    ("own-outside", 3490, 1488175204, "scope_unknown"),
+    ("separate-outside", 3490, 1488175204, None),
+    ("other-attempt", 3490, 1488175204, "invalid"),
+    ("other-request", 3490, 1488175204, "invalid"),
+    ("other-kind", 3490, 1488175204, "invalid"),
+    ("duplicate", 3490, 1488175204, "invalid"),
+])
+def test_retained_active_charge(tmp_path, measured_host, case, load, available, expected):
+    from aegis_core import kernel_identity
+
+    request, attempt, recipe = "req-00000003", "a" * 64, "e" * 64
+    root = make_store(tmp_path, [event(1, "init", LIMITS), event(2, "register", INITIATIVE),
+        event(3, "request", dict(request_id=request, kind="heavy", holder="one", initiative="alpha"))])
+    host = measured_host(root, recipe)
+    host.attempts[("alpha", "one")] = attempt
+    host.enroll_fixture()
+    with workspace.WorkspaceStore(root) as store:
+        assert workspace.grant_next(store, "heavy")[0] == 0
+        ledger = store.load()
+        host.cpu, host.load, host.memory = 16000, load, available
+        identity = "b" * 64
+        row = dict(kind="heavy", identity=identity, request=request, process=None, cpu=964, memory=744087552,
+                   used_cpu=0, used_memory=0, reflected=False)
+        if case in ("used-memory", "used-cpu", "peak-memory", "peak-cpu", "shared", "ended", "own-outside"):
+            row.update(reflected=True, process=kernel_identity.process_identity(os.getpid()),
+                       used_cpu={"used-cpu": 964, "peak-cpu": 2000, "peak-memory": 2000}.get(case, 10),
+                       used_memory={"used-memory": 700000000, "peak-memory": 900000000}.get(case, 0))
+        if case == "ended":
+            row["process"]["start_ticks"] += 1
+        elif case == "lower":
+            row.update(cpu=1, memory=1)
+        elif case == "higher":
+            row.update(cpu=2000, memory=900000000)
+        elif case == "other-kind":
+            row["kind"] = "heavy-tests"
+        charges = host.active["charges"]
+        if case not in ("none", "separate-outside"):
+            charges.append(row)
+            host.owners[identity] = ("req-00000004" if case == "other-request" else request,
+                                     "d" * 64 if case == "other-attempt" else attempt)
+        if case == "duplicate":
+            charges.append(dict(row, identity="c" * 64))
+            host.owners["c" * 64] = (request, attempt)
+        if case in ("shared", "separate-outside"):
+            charges.append(dict(kind="heavy", identity="c" * 64, request=None, cpu=1, memory=1, used_cpu=0,
+                                used_memory=0, reflected=False, process=kernel_identity.process_identity(os.getpid())))
+        host.active["revision"] += 1
+        host.publish()
+        outside = [os.getpid()] if case in ("own-outside", "separate-outside") else []
+        answer = measured_capacity.assess_start(store, ledger, request, "heavy", "one", "alpha", recipe,
+                                                host.pin, attempt, outside=outside)
+        assert store.load().seq == ledger.seq == 4
+        assert answer == {
+            None: None,
+            "invalid": dict(cause="invalid", field="observation", units="evidence", next_action="refresh_evidence"),
+            "scope_unknown": dict(cause="scope_unknown", field="active", units="evidence", next_action="refresh_evidence"),
+            "memory": dict(cause="memory", units="bytes", current=100, requested=744087552, projected=744087652,
+                           limit=744087651, next_action="wait_for_capacity"),
+            "peak-memory": dict(cause="memory", units="bytes", current=100, requested=900000000, projected=900000100,
+                                limit=900000099, next_action="wait_for_capacity"),
+            "load": dict(cause="load", units="milli_load", current=7037, requested=964, projected=8001,
+                         limit=8000, next_action="wait_for_capacity"),
+            "peak-load": dict(cause="load", units="milli_load", current=6001, requested=2000, projected=8001,
+                              limit=8000, next_action="wait_for_capacity"),
+            "cutoff": dict(cause="load", units="milli_load", current=8000, requested=0, projected=8000,
+                           limit=8000, next_action="wait_for_capacity"),
+        }[expected]
+
+
+def test_last_margin_is_serialized(tmp_path, measured_host):
+    root = make_store(tmp_path, [event(1, "init", LIMITS), event(2, "register", INITIATIVE),
+        event(3, "request", dict(request_id="req-00000003", kind="heavy", holder="one", initiative="alpha")),
+        event(4, "request", dict(request_id="req-00000004", kind="heavy-tests", holder="two", initiative="alpha"))])
+    host = measured_host(root)
+    host.enroll_fixture()
+    host.memory = 744087652
+    with workspace.WorkspaceStore(root) as store:
+        def grant(module, client, kind):
+            try:
+                return module.grant_next(client, kind)[0]
+            except ValueError as error:
+                assert "busy" in str(error)
+                return 3
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(grant, workspace, store, "heavy"),
+                     pool.submit(grant, legacy, legacy.Store(root), "heavy-tests")]
+            assert sorted(call.result(timeout=10) for call in calls) == [0, 3]
+        ledger = store.load()
+        held, = [row for row in ledger.requests.values() if row["state"] == "granted"]
+        other = "heavy-tests" if held["kind"] == "heavy" else "heavy"
+        assert workspace.grant_next(store, other)[1]["measurement"]["cause"] == "memory"
+        release = dict(request_id=held["request_id"], evidence=dict(path=str(root / "result"), sha256="a" * 64))
+        store.append(ledger, "release", release)
+        assert workspace.grant_next(store, other)[0] == 0
+        with pytest.raises(WorkspaceRefusal, match="invalid_record"):
+            store.append(store.load(), "release", release)
+        assert len(store.load().held(other)) == 1

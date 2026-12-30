@@ -24,8 +24,11 @@ from conftest import symlink_or_skip
 
 
 @pytest.fixture
-def writer_brief_case(make_repo, tmp_path):
+def writer_brief_case(make_repo, tmp_path, monkeypatch):
     root = make_repo()
+    home = Path.home()
+    monkeypatch.setattr(team_lane, "_writer_home", lambda: home)
+    _writer_store(root).mkdir(mode=0o700, parents=True)
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     (evidence / "handoffs").mkdir()
@@ -2465,3 +2468,617 @@ def test_reftable_symbolic_lease_refusal(make_repo, monkeypatch):
     _assert_refusal(team_lane.status(root, "unconfigured", now=105), "lane_absent", "status")
     assert reads == []
     assert (_aegis_bytes(root), _refs(root)) == before
+
+
+def test_writer_admission_and_restart(writer_brief_case):
+    root, evidence, _, _, revision, _, authorize, render = writer_brief_case
+    evidence.chmod(0o700)
+    profile = root / ".aegis" / "team" / "profile.json"
+    original_profile = json.loads(profile.read_text(encoding="utf-8"))
+
+    def configure(limit):
+        profile.write_text(json.dumps({**original_profile,
+            "run_config": {"limits": {"writers_max": limit}}}), encoding="utf-8")
+
+    digest = authorize()
+    brief = render(digest)
+    assert brief["status"] == "done"
+    args = dict(claim_revision=revision, writer_round=2, artifact_root=evidence,
+                round_path="current.json", round_sha256=digest, attempt="round-two-a",
+                brief_sha256=sha256(brief["brief"].encode()).hexdigest(), host="primary", now=101)
+
+    def writer(**changes):
+        return team_lane.writer(root, "south", **{**args, **changes})
+
+    def refuse(reason, **changes):
+        report = writer(**changes)
+        assert report["refused"] is True and report["reason"] == reason, report
+        assert report["next_action"] and "launch" not in report
+        return report
+
+    before = sorted(evidence.iterdir())
+    refuse("claim_mismatch", claim_revision="a" * 64)
+    refuse("claim_mismatch", now=130)
+    refuse("brief_artifact_unavailable", round_path="absent.json")
+    refuse("evidence_changed", round_sha256="a" * 64)
+    refuse("brief_mismatch", brief_sha256="b" * 64)
+    refuse("profile_unavailable", host="unbound")
+    refuse("invalid_arguments", attempt="signed\nvalue")
+    refuse("runtime_unavailable", artifact_root=root)
+    configure(2)
+    item = _item("WORK-2", "Revise the source", ["src/**"])
+    item.update(brief_paths=["src/main.py"], hold_until=[{"kind": "lease_free", "paths": ["notes/**"]}])
+    other = team_queue.add(root, item, now=100)
+    north = _claim(root, "WORK-2", other["item"]["revision"], "north")
+    assert not north["refused"]
+    configure(1)
+    refuse("capacity_full")
+    assert sorted(evidence.iterdir()) == before
+    configure(2)
+
+    _writer_control(root, "south", args)
+    workspace = (_aegis_bytes(root), _refs(root))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [job.result(timeout=15) for job in (pool.submit(writer), pool.submit(writer))]
+    assert sum(result.get("launch") is True for result in results) == 1
+    assert all(result.get("launch") is True or result["reason"] in ("writer_busy", "writer_pending")
+               for result in results)
+    refuse("writer_pending")
+    refuse("writer_pending", attempt="round-two-b")
+    refuse("handoff_unavailable", transition="recover")
+    refuse("attempt_mismatch", transition="recover", attempt="round-two-b")
+
+    handoff = evidence / "handoffs" / "second.md"
+    handoff.write_bytes(b"Writer left evidence.\n")
+    (evidence / "current.json").unlink()
+    recovered = writer(transition="recover", now=132)
+    assert recovered["status"] == "hold" and recovered["reason"] == "writer_pending"
+    assert recovered["handoff"] == "handoffs/second.md"
+    assert recovered["handoff_sha256"] == sha256(handoff.read_bytes()).hexdigest()
+    assert writer(transition="red")["reason"] == "writer_red"
+    assert writer(transition="recover")["reason"] == "writer_red"
+    refuse("writer_red", transition="success")
+    refuse("writer_red")
+    assert (_aegis_bytes(root), _refs(root)) == workspace
+
+    north_revision = north["item"]["revision"]
+    north_digest = authorize(item_id="WORK-2", lane="north", number=1, claim_revision=north_revision,
+                             writes=["src/main.py"], prior=None, handoff="handoffs/north.md")
+    north_args = {**args, "claim_revision": north_revision, "writer_round": 1, "round_sha256": north_digest}
+    north_brief = team_lane.brief(root, "north", **{key: north_args[key] for key in (
+        "claim_revision", "writer_round", "artifact_root", "round_path", "round_sha256", "now")})
+    assert north_brief["status"] == "done", north_brief
+    north_args.update(brief_sha256=sha256(north_brief["brief"].encode()).hexdigest(), attempt="north-one")
+    _writer_control(root, "north", north_args)
+    _assert_writer_success_and_hold(root, evidence, north_args)
+
+
+def _assert_writer_success_and_hold(root, evidence, args):
+    def writer(**changes):
+        return team_lane.writer(root, "north", **{**args, **changes})
+
+    covering = team.claim(root, "east", ["notes/**"], owner="keeper", now=101)
+    held = writer()
+    assert held["refused"] is True and held["reason"] == "writer_held"
+    team.release(root, "east", covering.oid)
+    workspace = (_aegis_bytes(root), _refs(root))
+    lock = root / ".aegis" / "state" / "lock"
+    lock_mode = lock.stat().st_mode
+    assert writer()["launch"] is True
+    assert writer(transition="success")["reason"] == "handoff_unavailable"
+
+    directory = evidence / "handoffs"
+    backup = evidence / "saved-handoffs"
+    directory.rename(backup)
+    directory.mkdir()
+    handoff = directory / "north.md"
+    handoff.write_bytes(b"A different parent cannot complete this attempt.\n")
+    assert writer(transition="success")["reason"] == "handoff_unavailable"
+    handoff.unlink()
+    directory.rmdir()
+    symlink_or_skip(backup, directory, target_is_directory=True)
+    (backup / "north.md").write_bytes(b"Writer finished.\n")
+    assert writer(transition="recover")["reason"] == "handoff_unavailable"
+    directory.unlink()
+    backup.rename(directory)
+    with handoff.open("wb") as stream:
+        stream.truncate(1024 * 1024)
+    assert writer(transition="success")["reason"] == "handoff_unavailable"
+    handoff.write_bytes(b"Writer finished.\n")
+    expected = sha256(handoff.read_bytes()).hexdigest()
+    result = writer(transition="success")
+    assert result["status"] == "done" and result["handoff_sha256"] == expected
+    assert result == writer(transition="success") == writer(transition="recover")
+    assert writer(attempt="duplicate-north")["reason"] == "writer_round_consumed"
+    handoff.write_bytes(b"A changed successful result is refused.\n")
+    assert writer(transition="recover")["reason"] == "handoff_unavailable"
+    assert (_aegis_bytes(root), _refs(root)) == workspace
+    assert lock.stat().st_mode == lock_mode
+
+
+def test_writer_admission_unsupported_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(team_lane, "descriptor_supported", lambda: False)
+    report = team_lane.writer(tmp_path / "absent", "south", claim_revision="a" * 64,
+                              writer_round=2, artifact_root=tmp_path / "evidence", round_path="round.json",
+                              round_sha256="b" * 64, attempt="round-two-a", brief_sha256="c" * 64,
+                              host="primary", now=101)
+    _assert_refusal(report, "unsupported_platform", "writer")
+    assert list(tmp_path.iterdir()) == []
+
+
+def _writer_input(root, base, revision, digest, *, lane="south", number=2, attempt="trial", now=101):
+    args = dict(claim_revision=revision, writer_round=number, artifact_root=base,
+                round_path="current.json", round_sha256=digest, now=now)
+    rendered = team_lane.brief(root, lane, **args)
+    assert rendered["status"] == "done", rendered
+    return dict(args, brief_sha256=sha256(rendered["brief"].encode()).hexdigest(), attempt=attempt, host="primary")
+
+
+def _writer_key(lane, args):
+    values = [str(args["artifact_root"]), lane, *(args[name] for name in (
+        "claim_revision", "writer_round", "round_path", "round_sha256", "brief_sha256", "attempt", "host"))]
+    return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _writer_store(root):
+    return Path.home() / ".aegis" / "lane-writers" / sha256(os.fsencode(root)).hexdigest()
+
+
+def _writer_control(root, lane, args, *, stops=None):
+    store = _writer_store(root)
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    control = store / ".lane-writer-control.json"
+    data = json.loads(control.read_bytes()) if control.exists() else {"rounds": {}, "stops": {}}
+    data["rounds"][lane] = _writer_key(lane, args)
+    if stops:
+        data["stops"].update(stops)
+    control.touch(mode=0o600, exist_ok=True)
+    control.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.fixture
+def writer_recheck(writer_brief_case):
+    root, base, _, _, revision, _, authorize, _ = writer_brief_case
+    base.chmod(0o700)
+    args = _writer_input(root, base, revision, authorize())
+    _writer_control(root, "south", args)
+    return root, base, args, authorize
+
+
+def test_writer_recheck_configured_lane(writer_recheck):
+    root, _, args, _ = writer_recheck
+    config = root / ".aegis" / "team.json"
+    data = json.loads(config.read_bytes())
+    del data["lanes"]["south"]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    assert team_lane.writer(root, "south", **args).get("reason") == "writer_held"
+
+
+def test_writer_recheck_checkout_handoff(writer_recheck, tmp_path):
+    root, base, args, authorize = writer_recheck
+    tmp_path.chmod(0o700)
+    digest = authorize(handoff=f"{root.name}/handoff.md")
+    for name in ("current.json", "chosen.md", "first.md"):
+        shutil.copyfile(base / name, tmp_path / name)
+    inside = _writer_input(root, tmp_path, args["claim_revision"], digest)
+    _writer_control(root, "south", inside)
+    assert team_lane.writer(root, "south", **inside).get("reason") == "handoff_unavailable"
+
+
+def test_writer_recheck_alternate_root_keeps_pending(writer_recheck, tmp_path):
+    root, base, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    alternate = tmp_path / "other-evidence"
+    shutil.copytree(base, alternate, ignore=shutil.ignore_patterns(".lane-writers.json"))
+    substitute = _writer_input(root, alternate, args["claim_revision"], args["round_sha256"])
+    _writer_control(root, "south", substitute)
+    assert team_lane.writer(root, "south", **substitute).get("reason") == "writer_pending"
+
+
+def test_writer_recheck_superseded_round(writer_recheck):
+    root, base, args, authorize = writer_recheck
+    old = base / "current.json"
+    previous = old.read_bytes()
+    new = _writer_input(root, base, args["claim_revision"], authorize(number=3), number=3)
+    _writer_control(root, "south", new)
+    old.write_bytes(previous)
+    assert team_lane.writer(root, "south", **args).get("reason") == "round_mismatch"
+
+
+@pytest.mark.parametrize("decision", ["hold", "stopped", "wrong-host"])
+def test_writer_recheck_attempt_route(writer_recheck, decision):
+    root, _, args, _ = writer_recheck
+    route = dict(attempt=args["attempt"], session="run-one", role="writer",
+                 decision="route" if decision == "wrong-host" else decision, reservation=None,
+                 stop=None, proposal=None, configured_weight="unknown", measurement="unknown", execution="unknown")
+    if decision == "stopped":
+        route["stop"] = {"type": "operator", "disposition": "stopped"}
+    elif decision == "wrong-host":
+        route.update(proposal=dict(tier="other", host="other", model="other", family="other"),
+                     configured_weight=1, measurement={"credits_left": 10})
+    record = team_queue.route(root, "WORK-1", expect=args["claim_revision"], attempt=args["attempt"],
+                              decision=route, now=101)
+    assert not record["refused"], record
+    assert team_lane.writer(root, "south", **args).get("reason") == "writer_held"
+
+
+def test_writer_recheck_rollback_on_lease_drift(writer_recheck, monkeypatch):
+    root, _, args, _ = writer_recheck
+    publish = team_lane._publish_writer
+    covering = []
+
+    def change_lease(*parameters, **options):
+        result = publish(*parameters, **options)
+        if not covering:
+            covering.append(team.claim(root, "east", ["notes/**"], owner="keeper", now=101))
+        return result
+
+    monkeypatch.setattr(team_lane, "_publish_writer", change_lease)
+    assert team_lane.writer(root, "south", **args).get("reason") == "evidence_changed"
+    assert not (_writer_store(root) / ".lane-writers.json").exists()
+    team.release(root, "east", covering[0].oid)
+    assert team_lane.writer(root, "south", **args)["launch"]
+
+
+@pytest.mark.parametrize("same_item", [True, False])
+def test_writer_recheck_cross_lane_item(writer_recheck, same_item):
+    root, base, args, authorize = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    profile = root / ".aegis" / "team" / "profile.json"
+    settings = json.loads(profile.read_bytes())
+    settings["run_config"] = {"limits": {"writers_max": 2}}
+    profile.write_text(json.dumps(settings), encoding="utf-8")
+    identifier = "WORK-1" if same_item else "WORK-2"
+    if same_item:
+        added = team_queue.list(root, now=131)["items"][0]
+    else:
+        item = _item(identifier, "Write the guide", ["docs/**"])
+        added = team_queue.add(root, {**item, "brief_paths": ["docs/guide.md"]}, now=131)["item"]
+    claimed = _claim(root, identifier, added["revision"], "north", now=131)
+    assert not claimed["refused"], claimed
+    revision = claimed["item"]["revision"]
+    digest = authorize(item_id=identifier, lane="north", claim_revision=revision, number=3, handoff="handoffs/later.md")
+    new = _writer_input(root, base, revision, digest, lane="north", number=3, now=132)
+    _writer_control(root, "north", new)
+    assert team_lane.writer(root, "north", **new).get("reason") == "writer_pending"
+
+
+def test_writer_recheck_reconcile(writer_recheck):
+    root, _, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    reconcile = dict(args, transition="reconcile")
+    assert team_lane.writer(root, "south", **reconcile)["reason"] == "writer_proof_unavailable"
+    key = _writer_key("south", args)
+    _writer_control(root, "south", args, stops={key: {"status": "never_started"}})
+    result = team_lane.writer(root, "south", **reconcile)
+    assert result["outcome"] == "resolved"
+    assert result == team_lane.writer(root, "south", **reconcile)
+    assert team_lane.writer(root, "south", **args)["reason"] == "writer_round_consumed"
+
+
+def test_writer_recheck_long_locator(writer_recheck):
+    root, base, args, authorize = writer_recheck
+    locator = "handoffs/" + "quarterly-review-" * 7 + ".md"
+    args = _writer_input(root, base, args["claim_revision"], authorize(handoff=locator))
+    _writer_control(root, "south", args)
+    assert team_lane.writer(root, "south", **args)["launch"]
+    (base / locator).write_bytes(b"Review outcome.\n")
+    (base / "current.json").unlink()
+    assert team_lane.writer(root, "south", **args, transition="recover")["handoff"] == locator
+
+
+def test_writer_recheck_live_stop_proof(writer_recheck):
+    from aegis_core import kernel_identity
+
+    if not kernel_identity.descriptor_supported():
+        pytest.skip("requires kernel process identity")
+    root, _, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    current = kernel_identity.process_identity(os.getpid())
+    assert current is not None
+    proof = dict(status="stopped", scope=kernel_identity.scope(), **current)
+    _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
+    refused = team_lane.writer(root, "south", **args, transition="reconcile")
+    assert refused["reason"] == "writer_proof_unavailable"
+    assert team_lane.writer(root, "south", **args)["reason"] == "writer_pending"
+
+
+def test_writer_recheck_keeps_completed_attempt_after_lane_reuse(writer_recheck):
+    root, base, args, authorize = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    (base / "handoffs" / "second.md").write_bytes(b"First result.\n")
+    finished = team_lane.writer(root, "south", **args, transition="success")
+    assert finished["status"] == "done"
+    digest = authorize(number=3, handoff="handoffs/next.md")
+    next_args = _writer_input(root, base, args["claim_revision"], digest, number=3, attempt="next-trial")
+    _writer_control(root, "south", next_args)
+    assert team_lane.writer(root, "south", **next_args)["launch"]
+    assert team_lane.writer(root, "south", **args, transition="recover") == finished
+
+
+@pytest.mark.parametrize("prior", [227, 255, 256])
+def test_writer_recheck_journal_limits(writer_recheck, prior):
+    root, _, args, _ = writer_recheck
+    journal = _writer_store(root) / ".lane-writers.json"
+    state = {format(i, "064x"): dict(lane="north", item="OTHER", claim="a" * 64, round=1,
+             writes=["src/notes.md"], handoff=f"handoffs/result-{i}.md", site=[1, 2, 3, 4, 5, 6],
+             result="done", digest="b" * 64, proof=None) for i in range(prior)}
+    before = json.dumps(state).encode()
+    journal.touch(mode=0o600)
+    journal.write_bytes(before)
+    result = team_lane.writer(root, "south", **args)
+    if prior == 256:
+        assert result.get("reason") == "runtime_unavailable"
+        assert journal.read_bytes() == before
+    else:
+        assert result["launch"]
+        assert len(json.loads(journal.read_bytes())) == prior + 1
+        assert team_lane.writer(root, "south", **args)["reason"] == "writer_pending"
+
+
+def _disposable_writer_case(writer_brief_case, topology):
+    root, base, _, _, revision, _, authorize, _ = writer_brief_case
+    base.chmod(0o700)
+    digest = authorize()
+    if topology == "linked":
+        command = ["git", "-C", str(root)]
+        subprocess.run([*command, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture", "--allow-empty"], check=True, timeout=20)
+        linked = root.parent / "linked"
+        subprocess.run([*command, "worktree", "add", "-q", "--detach", str(linked), "HEAD"], check=True, timeout=20)
+        for directory in (".aegis", "docs", "checks"):
+            shutil.copytree(root / directory, linked / directory)
+        root = linked
+    elif topology == "nested":
+        root = root.rename(base / "checkout")
+    args = _writer_input(root, base, revision, digest)
+    _writer_control(root, "south", args)
+    return root, base, args
+
+
+def test_recovery_after_lost_reply_survives_checkout_recreation(writer_brief_case):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    content = b"Result from the admitted attempt.\n"
+    (base / "handoffs" / "second.md").write_bytes(content)
+    shutil.rmtree(root)
+    _init_git(root)
+    result = team_lane.writer(root, "south", **args, transition="recover")
+    assert result.get("handoff") == "handoffs/second.md", result
+    assert result["handoff_sha256"] == sha256(content).hexdigest()
+    assert result["reason"] == "writer_pending"
+
+
+def test_journal_never_lives_under_checkout_git_dir(writer_brief_case):
+    root, _, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    assert not (root / ".git" / ".lane-writers.json").exists()
+    assert not (root / ".git" / ".lane-writer-control.json").exists()
+    assert (_writer_store(root) / ".lane-writers.json").is_file()
+    assert (_writer_store(root) / ".lane-writer-control.json").is_file()
+
+
+def _attest_unstarted(root, args):
+    _writer_control(root, "south", args, stops={_writer_key("south", args): {"status": "never_started"}})
+
+
+def _assert_reconciled(root, args):
+    result = team_lane.writer(root, "south", **args, transition="reconcile")
+    assert result.get("outcome") == "resolved", result
+    assert team_lane.writer(root, "south", **args, transition="reconcile") == result
+
+
+def test_never_started_receipt_reconciles_after_artifact_dir_removed(writer_brief_case):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    successor = base.with_name("successor-evidence")
+    shutil.copytree(base, successor)
+    next_args = _writer_input(root, successor, args["claim_revision"], args["round_sha256"], attempt="next")
+    _writer_control(root, "south", next_args)
+    shutil.rmtree(base)
+    assert team_lane.writer(root, "south", **next_args)["reason"] == "writer_pending"
+    _attest_unstarted(root, next_args)
+    assert team_lane.writer(root, "south", **args, transition="reconcile")["reason"] == "writer_proof_unavailable"
+    _attest_unstarted(root, args)
+    _assert_reconciled(root, args)
+    _writer_control(root, "south", next_args)
+    assert team_lane.writer(root, "south", **next_args)["launch"]
+
+
+def test_never_started_receipt_reconciles_after_artifact_dir_recreated(writer_brief_case):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    base.rename(base.with_name("displaced-evidence"))
+    base.mkdir(mode=0o755)
+    _attest_unstarted(root, args)
+    _assert_reconciled(root, args)
+    assert base.stat().st_mode & 0o777 == 0o755
+    assert list(base.iterdir()) == []
+
+
+def test_writer_runtime_stopped_receipt_without_artifacts(writer_brief_case, monkeypatch):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    scope = {"boot_id": "a" * 32, "pid_namespace": "pid:[42]"}
+    observed = []
+
+    def original_absent(pid):
+        observed.append(pid)
+        return None
+
+    kernel = SimpleNamespace(scope=lambda: scope, process_identity=original_absent,
+                             IdentityError=team_lane.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+    shutil.rmtree(base)
+    proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
+    _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
+    _assert_reconciled(root, args)
+    assert observed == [42]
+
+
+def test_writer_runtime_binding_refuses_symlink(writer_brief_case):
+    root, _, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    store = _writer_store(root)
+    moved = store.rename(store.with_name("displaced-writer-store"))
+    symlink_or_skip(moved, store, target_is_directory=True)
+    result = team_lane.writer(root, "south", **args)
+    assert result["reason"] == "runtime_unavailable"
+    assert not (moved / ".lane-writers.json").exists()
+    store.unlink()
+    moved.rename(store)
+    assert team_lane.writer(root, "south", **args)["launch"]
+
+
+def test_writer_runtime_binding_refuses_disposable_ancestor(writer_brief_case):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    ancestor = root.parent
+    ancestor.chmod(0o700)
+    for name in ("current.json", "chosen.md", "first.md"):
+        shutil.copyfile(base / name, ancestor / name)
+    (ancestor / "handoffs").mkdir()
+    incoming = _writer_input(root, ancestor, args["claim_revision"], args["round_sha256"])
+    _writer_control(root, "south", incoming)
+    result = team_lane.writer(root, "south", **incoming)
+    assert result.get("reason") == "runtime_unavailable", result
+    assert not (_writer_store(root) / ".lane-writers.json").exists()
+
+
+@pytest.mark.parametrize("topology", ["ordinary", "linked", "nested"])
+@pytest.mark.parametrize("cleanup", ["remove-checkout", "recreate-checkout", "remove-artifacts", "recreate-artifacts"])
+@pytest.mark.parametrize("started", [False, True], ids=["before-start", "after-start"])
+def test_writer_runtime_disposal_matrix(writer_brief_case, topology, cleanup, started):
+    root, base, args = _disposable_writer_case(writer_brief_case, topology)
+    assert team_lane.writer(root, "south", **args)["launch"]
+    content = b"An admitted writer left this handoff.\n"
+    if started:
+        (base / "handoffs" / "second.md").write_bytes(content)
+    else:
+        _attest_unstarted(root, args)
+    removed = root if cleanup.endswith("checkout") else base
+    removed.rename(removed.with_name(removed.name + "-displaced"))
+    if cleanup.startswith("recreate"):
+        if removed == root:
+            _init_git(root)
+        else:
+            base.mkdir(mode=0o755)
+    if not started:
+        _assert_reconciled(root, args)
+    else:
+        result = team_lane.writer(root, "south", **args, transition="recover")
+        if removed == root:
+            assert result.get("handoff_sha256") == sha256(content).hexdigest(), result
+            assert result["reason"] == "writer_pending"
+        else:
+            assert result["reason"] == "handoff_unavailable"
+
+
+@pytest.mark.parametrize("topology", ["ordinary", "linked", "nested"])
+@pytest.mark.parametrize("mode", [0o111, 0o511], ids=["0111", "0511"])
+@pytest.mark.parametrize("started", [False, True], ids=["before-start", "after-start"])
+@pytest.mark.parametrize("transition", ["recover", "success", "red"])
+def test_writer_recreated_checkout_mode(writer_brief_case, topology, mode, started, transition):
+    if mode == 0o111 and os.geteuid() == 0:
+        pytest.skip("root can read an execute-only checkout")
+    root, base, args = _disposable_writer_case(writer_brief_case, topology)
+    assert team_lane.writer(root, "south", **args)["launch"]
+    content = b"External result after a lost reply.\n"
+    if started:
+        (base / "handoffs" / "second.md").write_bytes(content)
+    root.rename(root.with_name(root.name + "-displaced"))
+    _init_git(root)
+    original_mode = root.stat().st_mode & 0o777
+    try:
+        root.chmod(mode)
+        result = team_lane.writer(root, "south", **args, transition=transition)
+        if transition == "red":
+            assert result.get("reason") == "writer_red", result
+            assert result["status"] == "hold" and result["outcome"] == "red"
+        elif not started:
+            assert result.get("reason") == "handoff_unavailable", result
+            assert result["refused"] is True
+        else:
+            assert result.get("handoff") == "handoffs/second.md", result
+            assert result["handoff_sha256"] == sha256(content).hexdigest()
+            if transition == "recover":
+                assert result["status"] == "hold" and result["reason"] == "writer_pending"
+            else:
+                assert result["status"] == "done" and result["outcome"] == "done"
+        if not started:
+            _attest_unstarted(root, args)
+            _assert_reconciled(root, args)
+    finally:
+        root.chmod(original_mode)
+
+
+@pytest.mark.parametrize("transition", ["recover", "success", "red"])
+def test_writer_checkout_symlink_after_admission(writer_brief_case, transition):
+    root, base, args = _disposable_writer_case(writer_brief_case, "ordinary")
+    assert team_lane.writer(root, "south", **args)["launch"]
+    (base / "handoffs" / "second.md").write_bytes(b"External result.\n")
+    moved = root.rename(root.with_name("displaced"))
+    symlink_or_skip(moved, root, target_is_directory=True)
+    result = team_lane.writer(root, "south", **args, transition=transition)
+    assert result.get("reason") == "runtime_unavailable", result
+    assert result["refused"] is True
+    root.unlink()
+    moved.rename(root)
+    assert team_lane.writer(root, "south", **args, transition="recover")["reason"] == "writer_pending"
+
+
+def _assert_resolved_writer_refused(root, args, transition):
+    journal = _writer_store(root) / ".lane-writers.json"
+    original = journal.stat()
+    before = journal.read_bytes()
+    result = team_lane.writer(root, "south", **args, transition=transition)
+    assert result.get("reason") == "writer_round_consumed", result
+    _assert_refusal(result, "writer_round_consumed", "writer",
+                    next_action="Use a new authorized round or recover the existing handoff.")
+    assert os.path.samestat(original, journal.stat())
+    assert journal.read_bytes() == before
+
+
+def test_resolved_writer_rejects_red_handoff(writer_recheck, monkeypatch):
+    root, base, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    handoff = base / "handoffs" / "second.md"
+    content = b"Partial result from a failed writer.\n"
+    handoff.write_bytes(content)
+    assert team_lane.writer(root, "south", **args, transition="red")["reason"] == "writer_red"
+    scope = {"boot_id": "a" * 32, "pid_namespace": "pid:[42]"}
+    kernel = SimpleNamespace(scope=lambda: scope, process_identity=lambda pid: None,
+                             IdentityError=team_lane.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+    proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
+    _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
+    _assert_reconciled(root, args)
+    _assert_resolved_writer_refused(root, args, "recover")
+    assert handoff.read_bytes() == content
+
+
+def test_resolved_writer_rejects_later_handoff(writer_recheck):
+    root, base, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    _attest_unstarted(root, args)
+    _assert_reconciled(root, args)
+    handoff = base / "handoffs" / "second.md"
+    content = b"Written after reconciliation.\n"
+    handoff.write_bytes(content)
+    _assert_resolved_writer_refused(root, args, "recover")
+    assert handoff.read_bytes() == content
+
+
+@pytest.mark.parametrize("transition", ["recover", "success", "red"])
+@pytest.mark.parametrize("cleanup", ["removed", "recreated"])
+def test_resolved_writer_after_artifact_cleanup(writer_recheck, cleanup, transition):
+    root, base, args, _ = writer_recheck
+    assert team_lane.writer(root, "south", **args)["launch"]
+    _attest_unstarted(root, args)
+    _assert_reconciled(root, args)
+    base.rename(base.with_name("displaced-evidence"))
+    if cleanup == "recreated":
+        base.mkdir(mode=0o755)
+    _assert_resolved_writer_refused(root, args, transition)
+    if cleanup == "recreated":
+        assert list(base.iterdir()) == []
+    else:
+        assert not base.exists()

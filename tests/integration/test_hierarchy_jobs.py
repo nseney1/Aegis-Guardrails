@@ -35,7 +35,7 @@ import hierarchy_router
 from tests.integration.test_hierarchy_mailbox import ROOT, git, invoke
 from tests.integration import test_hierarchy_provision as provision_fixtures
 from tests.integration.test_hierarchy_provision import INITIATIVE, LANES, Setup, provision
-from tests.integration.test_hierarchy_workspace import write_lease
+from tests.integration.test_hierarchy_workspace import measured_host, write_lease
 from tests.conftest import symlink_or_skip
 
 
@@ -1109,7 +1109,7 @@ def request_kind_job(shop, kind):
     shop.recipes["recipes"]["heavy-touch"] = shop.command(["$python", "-c", touch], heavy=True,
                                                           heavy_tests=kind == "heavy-tests")
     shop.save_recipes()
-    shop.request_job("job-1", "heavy-touch")
+    return shop.request_job("job-1", "heavy-touch")
 
 
 def fill_with_other_holders(shop, kind):
@@ -9575,3 +9575,287 @@ def test_attempt_status_refuses_unbound_launch(shop, capsys, interrupted):
     unavailable = (2, {"error": "job_status_unavailable"})
     assert outcomes == [(unavailable, unavailable)] * 2
     assert status(request["sha256"]) == unavailable
+
+
+@pytest.mark.parametrize("kind", ["heavy", "heavy-tests"])
+@pytest.mark.parametrize("boundary", ["reserve", "retained", "claim", "step", "second", "attempt"])
+def test_matching_grant_rechecks_before_effect(kind_shop, measured_host, kind, boundary):
+    shop = kind_shop
+    shop.recipes["census_outside_policy"] = "ignore" if boundary == "retained" else "report"
+    request = request_kind_job(shop, kind)
+    if boundary == "second":
+        shop.recipes["recipes"]["heavy-touch"]["steps"].insert(0, ["$python", "-c", "print(1)"])
+        shop.save_recipes()
+    jobs = jobs2_module
+    root = shop.workspace.store
+    digest = hashlib.sha256(shop.recipes_path.read_bytes()).hexdigest()
+    recipe = hashlib.sha256(jobs.encoded([digest, "heavy-touch"])).hexdigest()
+    host = measured_host(root, recipe, "pilot")
+    host.attempts[("pilot", JOB_HOLDER)] = request["sha256"]
+    host.enroll_fixture()
+    (shop.root.parent / "host-plan.json").write_text(json.dumps(host.plan))
+    census = shop.tmp / "capacity-census.json"
+    census.write_text("[]")
+    if boundary == "retained":
+        shop.workspace.ask("pilot", kind, JOB_HOLDER)
+        assert jobs.grant_next(jobs.Store(root), kind)[0] == 0
+    host.samples = [3490] * {"reserve": 0, "retained": 0, "claim": 1, "step": 2, "second": 3, "attempt": 1}[boundary]
+    if boundary == "attempt":
+        host.attempts[("pilot", JOB_HOLDER)] = "0" * 64
+    host.load = 8000
+
+    def run():
+        return jobs.run_open(str(root), str(shop.recipes_path), [], 1, str(census), 0, digest, job="pilot/job-1")
+
+    code, body = run()
+    row, = body["rows"]
+    assert not shop.sentinel.exists()
+    if boundary == "attempt":
+        assert row["measurement"]["field"] == "grant" and row["measurement"]["cause"] == "invalid"
+        host.attempts[("pilot", JOB_HOLDER)] = request["sha256"]
+    else:
+        assert row["measurement"]["cause"] == "load" and row["measurement"]["limit"] == 8000
+    if boundary in ("step", "second"):
+        assert row["state"] == "failed"
+        assert len(recorded(shop, "job-1")["steps"]) == int(boundary == "second")
+        assert shop.heavy()["used"] == 0
+    else:
+        assert code == 3 and row["state"] == "waiting" and row["reason"] == "capacity_full"
+        assert not (root / "jobs" / "pilot" / "job-1" / "claim.json").exists()
+        host.load = 3490
+        assert run()[1]["rows"][0]["state"] == "completed"
+        assert shop.sentinel.read_text() == "ran\n"
+        assert len([event for event in shop.events() if event["kind"] == "grant"]) == 1
+
+
+@pytest.fixture
+def outside_heavy_pid(tmp_path):
+    pid, _ = spawn_fake_heavy(tmp_path, "pytest")
+    try:
+        yield pid
+    finally:
+        os.kill(pid, signal.SIGKILL)
+        assert finished(pid)
+
+
+def retained_heavy_start(shop, measured_host, policy, outside=None, *, after_claim=False):
+    shop.workspace.run("set-limits", {"source": "owner test", "heavy_limit": 1})
+    shop.recipes["census_outside_policy"] = policy
+    request = request_kind_job(shop, "heavy")
+    census = shop.tmp / "outside-census.json"
+    roots = json.dumps([] if outside is None else [outside])
+    census.write_text("[]" if after_claim else roots)
+    if after_claim:
+        # The first command makes the outside process visible only to the next census.
+        expose = "from pathlib import Path; Path(%r).write_text(%r)" % (str(census), roots)
+        shop.recipes["recipes"]["heavy-touch"]["steps"].insert(0, ["$python", "-c", expose])
+        shop.save_recipes()
+
+    jobs = jobs2_module
+    root = shop.workspace.store
+    digest = recipes_sha256(shop)
+    recipe = hashlib.sha256(jobs.encoded([digest, "heavy-touch"])).hexdigest()
+    host = measured_host(root, recipe, "pilot")
+    host.attempts[("pilot", JOB_HOLDER)] = request["sha256"]
+    host.enroll_fixture()
+    (shop.root.parent / "host-plan.json").write_text(json.dumps(host.plan))
+    shop.workspace.ask("pilot", "heavy", JOB_HOLDER)
+    assert jobs.grant_next(jobs.Store(root), "heavy")[0] == 0
+
+    def run():
+        code, body = jobs.run_open(str(root), str(shop.recipes_path), [], 1, str(census), 0, digest, job="pilot/job-1")
+        row, = body["rows"]
+        return code, row
+
+    return run, census
+
+
+def assert_outside_count_refusal(row):
+    assert row["reason"] == "capacity_full"
+    assert row["measurement"] == {"cause": "count", "units": "jobs", "current": 1, "requested": 1,
+                                  "projected": 2, "limit": 1, "next_action": "wait_for_capacity"}
+
+
+def test_retained_grant_counts_outside_before_claim(kind_shop, measured_host, outside_heavy_pid):
+    shop = kind_shop
+    run, census = retained_heavy_start(shop, measured_host, "count", outside_heavy_pid)
+    code, row = run()
+    assert not shop.sentinel.exists(), (code, row["state"])
+    assert code == 3 and row["state"] == "waiting"
+    assert_outside_count_refusal(row)
+    assert not (shop.workspace.store / "jobs/pilot/job-1/claim.json").exists()
+    census.write_text("[]")
+    assert run()[1]["state"] == "completed"
+    assert shop.sentinel.read_text() == "ran\n"
+    assert sum(event["kind"] == "grant" for event in shop.events()) == 1
+
+
+def test_retained_grant_counts_outside_before_next_step(kind_shop, measured_host, outside_heavy_pid):
+    shop = kind_shop
+    run, census = retained_heavy_start(shop, measured_host, "count", outside_heavy_pid, after_claim=True)
+    code, row = run()
+    assert json.loads(census.read_text()) == [outside_heavy_pid]
+    assert not shop.sentinel.exists(), (code, row["state"])
+    assert code == 0 and row["state"] == "failed"
+    assert_outside_count_refusal(row)
+    assert len(recorded(shop)["steps"]) == 1
+    assert shop.heavy()["used"] == 0
+
+
+def test_retained_grant_with_empty_outside_census(kind_shop, measured_host):
+    run, _ = retained_heavy_start(kind_shop, measured_host, "count")
+    code, row = run()
+    assert code == 0 and row["state"] == "completed"
+    assert kind_shop.sentinel.read_text() == "ran\n"
+
+
+def test_retained_grant_with_own_active_charge(kind_shop, measured_host):
+    hosts = []
+
+    def capture_host(root, recipe, initiative):
+        host = measured_host(root, recipe, initiative)
+        hosts.append(host)
+        return host
+
+    run, _ = retained_heavy_start(kind_shop, capture_host, "count", after_claim=True)
+    host, = hosts
+    request, = requests_of(kind_shop, "heavy")
+    identity = "a" * 64
+    host.owners[identity] = (request, host.attempts[("pilot", JOB_HOLDER)])
+    host.active["charges"].append(dict(kind="heavy", identity=identity, request=request, process=None,
+                                       cpu=964, memory=744087552, used_cpu=0, used_memory=0, reflected=False))
+    host.active["revision"] += 1
+    host.publish()
+
+    code, row = run()
+    assert (code, row["state"]) == (0, "completed"), row
+    result = recorded(kind_shop)
+    assert result["exit_code"] == 0 and [step["exit_code"] for step in result["steps"]] == [0, 0]
+    assert kind_shop.sentinel.read_text() == "ran\n"
+    assert sum(event["kind"] == "grant" for event in kind_shop.events()) == 1
+
+
+def test_retained_grant_ignores_outside_by_policy(kind_shop, measured_host, outside_heavy_pid):
+    run, _ = retained_heavy_start(kind_shop, measured_host, "ignore", outside_heavy_pid)
+    code, row = run()
+    assert code == 0 and row["state"] == "completed"
+    assert kind_shop.sentinel.read_text() == "ran\n"
+
+
+def test_legacy_heavy_limit_counts_outside_until_clear(kind_shop, outside_heavy_pid):
+    shop = kind_shop
+    shop.workspace.run("set-limits", {"source": "owner test", "heavy_limit": 1})
+    shop.recipes["census_outside_policy"] = "count"
+    request_kind_job(shop, "heavy")
+    row, = shop.run_open(census=[outside_heavy_pid], expect=3)["rows"]
+    assert row["state"] == "waiting" and row["reason"] == "capacity_full"
+    assert row["z_census"]["limit"] == row["z_census"]["outside_count"] == 1
+    assert "measurement" not in row and not shop.sentinel.exists()
+    assert shop.run_open(census=[])["rows"][0]["state"] == "completed"
+    assert shop.sentinel.read_text() == "ran\n"
+
+
+def measured_lock_job(shop, measured_host, *, second_step=False):
+    shop.workspace.run("set-limits", {"source": "owner test", "heavy_limit": 2})
+    request = request_kind_job(shop, "heavy")
+    if second_step:
+        first = "open(%r, 'a').write('first\\n')" % str(shop.sentinel)
+        shop.recipes["recipes"]["heavy-touch"]["steps"].insert(0, ["$python", "-c", first])
+        shop.save_recipes()
+    root = shop.workspace.store
+    recipe = hashlib.sha256(jobs2_module.encoded([recipes_sha256(shop), "heavy-touch"])).hexdigest()
+    host = measured_host(root, recipe, "pilot")
+    host.attempts[("pilot", JOB_HOLDER)] = request["sha256"]
+    host.enroll_fixture()
+    (shop.root.parent / "host-plan.json").write_text(json.dumps(host.plan))
+    shop.workspace.ask("pilot", "heavy", JOB_HOLDER)
+    assert jobs2_module.grant_next(jobs2_module.Store(root), "heavy")[0] == 0
+    # Allow one observation at open, one at claim and one per command. A replay hits the cutoff.
+    host.samples = [host.load] * (4 if second_step else 3)
+    host.load = 8000
+    return host
+
+
+def run_with_measured_lock_peer(shop, host, capsys, *, remaining, timeout=False):
+    from threading import Event
+    import hierarchy_workspace
+
+    root = shop.workspace.store
+    lock = root / ".write.lock"
+    start, ready, release = Event(), Event(), Event()
+    collisions = []
+
+    def peer():
+        assert start.wait(10), "runner never reached the selected recheck"
+        with jobs2_module.Store(root).lock():
+            ready.set()
+            assert release.wait(10), "runner did not finish its bounded lock wait"
+
+    def open_store(path, flags, *args, **kwargs):
+        # The meter has observed the retained grant, but not yet the selected effect.
+        if path != lock or not flags & os.O_EXCL or len(host.samples) != remaining:
+            return os.open(path, flags, *args, **kwargs)
+        if not start.is_set():
+            start.set()
+            assert ready.wait(5), "peer did not acquire the store lock"
+        try:
+            return os.open(path, flags, *args, **kwargs)
+        except FileExistsError:
+            collisions.append(True)
+            if not timeout:
+                # Release after the real collision, before the runner can retry.
+                release.set()
+                worker.result(timeout=5)
+            raise
+
+    argv = shop.argv("run-open", census=[], lock_wait=0.2 if timeout else 5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(peer)
+        try:
+            with jobs2_patch.object(hierarchy_workspace, "os", SimpleNamespace(**{**vars(os), "open": open_store})):
+                code = jobs2_module.main(argv[3:])
+        finally:
+            release.set()
+            worker.result(timeout=5)
+    assert collisions and not lock.exists()
+    return code, json.loads(capsys.readouterr().out), len(collisions)
+
+
+def test_measured_later_step_waits_for_store_lock(kind_shop, measured_host, capsys):
+    shop = kind_shop
+    host = measured_lock_job(shop, measured_host, second_step=True)
+    code, report, _ = run_with_measured_lock_peer(shop, host, capsys, remaining=1)
+    result = recorded(shop)
+    assert (result["state"], result["exit_code"]) == ("completed", 0)
+    assert code == 0 and job_row(report)["state"] == "completed"
+    assert [step["exit_code"] for step in result["steps"]] == [0, 0]
+    assert not host.samples and shop.sentinel.read_text() == "first\nran\n"
+    assert shop.states("job-1") == ["started", "completed"] and release_count(shop) == 1
+
+
+def test_measured_retained_claim_waits_for_store_lock(kind_shop, measured_host, capsys):
+    shop = kind_shop
+    host = measured_lock_job(shop, measured_host)
+    code, report, _ = run_with_measured_lock_peer(shop, host, capsys, remaining=2)
+    row, = report["rows"]
+    assert (code, row["state"]) == (0, "completed")
+    assert not host.samples and shop.sentinel.read_text() == "ran\n"
+    assert shop.states("job-1") == ["started", "completed"] and release_count(shop) == 1
+
+
+def test_measured_claim_timeout_keeps_grant_for_retry(kind_shop, measured_host, capsys):
+    shop = kind_shop
+    host = measured_lock_job(shop, measured_host)
+    held = requests_of(shop, "heavy")
+    code, report, collisions = run_with_measured_lock_peer(shop, host, capsys, remaining=2, timeout=True)
+    assert code == 3 and report == {"rows": [
+        {"job": "pilot/job-1", "state": "waiting", "kind": "heavy", "reason": "store_busy"}
+    ]}
+    assert collisions > 1 and len(host.samples) == 2
+    assert_did_not_run(shop)
+    assert requests_of(shop, "heavy") == held and list(held.values()) == ["granted"]
+    host.load = 3490
+    assert jobs2_module.main(shop.argv("run-open", census=[], lock_wait=1)[3:]) == 0
+    assert job_row(json.loads(capsys.readouterr().out))["state"] == "completed"
+    assert shop.sentinel.read_text() == "ran\n" and shop.states("job-1") == ["started", "completed"]
+    assert requests_of(shop, "heavy") == {next(iter(held)): "released"}

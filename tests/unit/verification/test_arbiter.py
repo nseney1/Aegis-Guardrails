@@ -334,6 +334,7 @@ class TestUnverifiedReasons:
 class TestVendorProvenance:
     SAME = "Same-vendor arbiter provides prompt isolation only, not model independence."
     UNKNOWN = "Vendor independence unverified: generating host is unknown."
+    UNKNOWN_REVIEWER = "Vendor independence unverified: the reviewing model's company is unknown."
     UNVERIFIED = "Vendor independence unverified: explicit family is not a canonical vendor."
 
     @pytest.mark.parametrize("declared,host,reviewer,generator,want", [
@@ -349,7 +350,15 @@ class TestVendorProvenance:
         ("openrouter", "openrouter", ("anthropic", "claude-x"), ("openai", "gpt-y"), ""),
         ("claude", "claude-code", ("first", "model-a"), ("first", "model-b"), SAME),
         ("claude", "claude-code", ("first", "model-a"), ("second", "model-b"), ""),
-        ("claude", "claude-code", ("claude", "model-a"), ("anthropic", "model-b"), ""),
+        ("claude", "claude-code", ("claude", "model-a"), ("anthropic", "model-b"), SAME),
+        (None, None, ("openai", "a"), ("codex", "b"), SAME),
+        (None, None, ("gemini", "a"), ("google", "b"), SAME),
+        (None, None, (" XAI ", "a"), (" Grok ", "b"), SAME),
+        (None, None, ("grok", "a"), ("claude", "b"), ""),
+        (None, None, ("grok", "shared"), ("claude", "shared"), SAME),
+        (None, None, ("grok-4", "a"), ("xai", "b"), ""),
+        (None, None, ("antigravity", "a"), ("google", "b"), ""),
+        (None, None, ("codex-claude", "a"), ("claude", "b"), ""),
     ])
     def test_explicit_identity_overrides_labels(self, declared, host, reviewer, generator, want):
         assert arbiter.vendor_warning(
@@ -360,7 +369,7 @@ class TestVendorProvenance:
     @pytest.mark.parametrize("declared,host,want", [
         ("claude", "claude-code", SAME),
         ("anthropic", "claude-code", SAME),
-        ("google", "antigravity", SAME),
+        ("google", "antigravity", UNKNOWN),
         ("gemini", "gemini-cli", SAME),
         ("openai", "codex-cli", SAME),
         ("codex", "openai", SAME),
@@ -368,7 +377,32 @@ class TestVendorProvenance:
         ("google", "custom-gemini-proxy", SAME),
         ("openai", "custom-codex-proxy", SAME),
         ("gemini", "claude-code", ""),
-        ("unlisted-lab", "codex-cli", ""),
+        ("unlisted-lab", "codex-cli", UNKNOWN_REVIEWER),
+        ("unlisted-lab", "claude-code", UNKNOWN_REVIEWER),
+        ("antigravity", "claude-code", UNKNOWN_REVIEWER),
+        ("cursor", "claude-code", UNKNOWN_REVIEWER),
+        ("vertexai-proxy", "claude-code", UNKNOWN_REVIEWER),
+        ("ngrok-proxy", "claude-code", UNKNOWN_REVIEWER),
+        ("groks", "claude-code", UNKNOWN_REVIEWER),
+        ("xailab", "claude-code", UNKNOWN_REVIEWER),
+        ("2grok", "claude-code", UNKNOWN_REVIEWER),
+        ("2xai", "claude-code", UNKNOWN_REVIEWER),
+        ("claude", "ngrok-proxy", UNKNOWN),
+        ("claude", "vertexai-proxy", UNKNOWN),
+        ("grok", "claude-code", ""),
+        ("xai", "grok-build", SAME),
+        ("grok", "grok-build", SAME),
+        ("grok-4", "xai", SAME),
+        ("grok4", "xai2", SAME),
+        ("x-ai/grok-4.7", "custom-grok-proxy", SAME),
+        (" XAI ", " GROK-4 ", SAME),
+        ("grok-xai", "grok", SAME),
+        ("codex-openai", "openai", SAME),
+        ("codex-claude", "codex", UNKNOWN_REVIEWER),
+        ("claude", "codex-claude", UNKNOWN),
+        ("grok-google", "xai", UNKNOWN_REVIEWER),
+        ("ngrok-proxy", "claude-grok", UNKNOWN),
+        ("claude", "  ", UNKNOWN),
         ("unlisted-lab", "cursor", UNKNOWN),
         ("claude", "cursor", UNKNOWN),
         ("claude", "copilot", UNKNOWN),
@@ -378,7 +412,7 @@ class TestVendorProvenance:
         (None, "claude-code", ""),
         ("  ", "unknown-host", ""),
     ])
-    def test_label_results_are_byte_identical_without_provenance(self, declared, host, want):
+    def test_labels_require_one_known_company_per_side(self, declared, host, want):
         assert arbiter.vendor_warning(declared, host) == want
         assert arbiter.vendor_warning(
             declared, host, reviewer_provenance=None, generator_provenance=None,
@@ -393,15 +427,21 @@ class TestVendorProvenance:
         ("anthropic", "cursor", None, ("anthropic", "model-a"), SAME),
         ("anthropic", None, None, ("anthropic", "model-a"), SAME),
         (None, "codex-cli", ("openai", "model-b"), None, SAME),
-        ("unlisted-lab", "codex-cli", None, ("openai", "model-a"), ""),
+        ("unlisted-lab", "codex-cli", None, ("openai", "model-a"), UNKNOWN_REVIEWER),
         ("anthropic", "cursor", ("anthropic", "model-a"), None, UNKNOWN),
         (None, None, None, ("openai", "model-a"), ""),
         ("anthropic", "codex-cli", ("unlisted-family", "model-a"), None, UNVERIFIED),
         ("anthropic", "claude-code", None, ("unlisted-family", "model-a"), UNVERIFIED),
-        ("claude", "claude-code", None, ("claude", "m"), UNVERIFIED),
+        ("claude", "claude-code", None, ("claude", "m"), SAME),
         ("anthropic", "codex-cli", None, ("first", "m"), UNVERIFIED),
         ("anthropic", "codex-cli", ("first", "m"), None, UNVERIFIED),
-        (None, "codex-cli", ("codex", "gpt-5"), None, UNVERIFIED),
+        (None, "codex-cli", ("codex", "gpt-5"), None, SAME),
+        ("grok", "antigravity", None, (" XAI ", "m"), SAME),
+        ("antigravity", "claude-code", ("grok", "m"), None, ""),
+        ("codex-claude", "google", None, ("gemini", "m"), UNKNOWN_REVIEWER),
+        ("xai", "codex-claude", ("grok", "m"), None, UNKNOWN),
+        ("vertexai-proxy", None, None, ("grok", "m"), UNKNOWN_REVIEWER),
+        (None, "ngrok-proxy", ("xai", "m"), None, UNKNOWN),
         (None, "codex-cli", None, ("first", "m"), ""),
         ("  ", "codex-cli", None, ("first", "m"), ""),
     ])
@@ -417,16 +457,22 @@ class TestVendorProvenance:
         ("openai", "codex-cli", SAME),
         ("anthropic", "claude-code", SAME),
         ("google", "gemini-cli", SAME),
-        ("codex", "codex-cli", UNVERIFIED),
-        ("claude", "claude-code", UNVERIFIED),
-        ("gemini", "gemini-cli", UNVERIFIED),
+        ("codex", "codex-cli", SAME),
+        ("claude", "claude-code", SAME),
+        ("gemini", "gemini-cli", SAME),
+        ("grok", "xai", SAME),
+        ("xai", "grok-build", SAME),
+        (" Grok ", " CLAUDE-CODE ", ""),
+        ("grok-4", "grok-build", UNVERIFIED),
+        ("custom-xai", "xai", UNVERIFIED),
+        ("codex-claude", "claude-code", UNVERIFIED),
         ("antigravity", "antigravity", UNVERIFIED),
         ("first", "codex-cli", UNVERIFIED),
         ("openai-proxy", "codex-cli", UNVERIFIED),
         ("anthropic-proxy", "claude-code", UNVERIFIED),
         ("google-proxy", "gemini-cli", UNVERIFIED),
     ])
-    def test_mixed_provenance_requires_an_exact_canonical_vendor(self, side, family, label, want):
+    def test_mixed_provenance_requires_an_exact_family_alias(self, side, family, label, want):
         records = {side + "_provenance": arbiter.ModelProvenance(family, "m")}
         assert arbiter.vendor_warning(label, label, **records) == want
 
