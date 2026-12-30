@@ -248,3 +248,190 @@ def test_a_new_file_outside_the_workspace_is_still_refused(ws, monkeypatch):
     is_error, payload = _scan(["../outside/new.py"])
     assert is_error and "path traversal blocked" in payload["error"]
     assert _rows(ws) == []
+
+
+def _hex_revision(value):
+    import re
+    assert isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), value
+    return value
+
+
+def test_every_registered_host_records_the_same_rules_revision(ws, monkeypatch, clock):
+    """Slot profiles differ by host. The row's rules_revision does not."""
+    from aegis_core.hosts import HOSTS
+
+    _pin(monkeypatch, ws)
+    rule = ws / ".aegis" / "rules" / "traps" / "trap-x.md"
+    rule.write_text(dump_frontmatter(
+        {"id": "trap-x", "type": "trap", "target_paths": ["src/*.py"], "hypothesis": "h", "prediction": "p"},
+        body="Use ${SLOT.TOOL_READ}.\n",
+    ), encoding="utf-8")
+    guidances = []
+    for host in HOSTS:
+        monkeypatch.setattr(server, "env_client", lambda host_id=host.id: host_id)
+        _initialize("claude-code")
+        is_error, payload = _scan(["src/a.py"])
+        assert not is_error, payload
+        guidances.append(payload.get("guidance"))
+        assert _rows(ws)[-1]["host"] == host.id
+    revisions = [_hex_revision(row["rules_revision"]) for row in _rows(ws)]
+    assert revisions == [revisions[0]] * len(HOSTS)
+    assert len(set(guidances)) > 1
+
+
+@pytest.mark.parametrize("mutate", ["text", "target_paths", "forbid_ast", "enforcement", "add", "retire"])
+def test_a_changed_served_rule_writes_a_new_row_at_once(ws, monkeypatch, clock, mutate):
+    _pin(monkeypatch, ws)
+    _initialize()
+    assert _scan(["src/a.py"])[0] is False
+    path = ws / ".aegis" / "rules" / "traps" / "trap-x.md"
+    base = {"id": "trap-x", "type": "trap", "target_paths": ["src/*.py"], "hypothesis": "h", "prediction": "p"}
+    if mutate == "text":
+        path.write_text(dump_frontmatter(base, body="Body changed\n"), encoding="utf-8")
+    elif mutate == "target_paths":
+        path.write_text(dump_frontmatter({**base, "target_paths": ["src/**"]}, body="Body\n"), encoding="utf-8")
+    elif mutate == "forbid_ast":
+        path.write_text(dump_frontmatter({**base, "forbid_ast": {"calls": ["eval"]}}, body="Body\n"), encoding="utf-8")
+    elif mutate == "enforcement":
+        path.write_text(dump_frontmatter({**base, "enforcement": "gate"}, body="Body\n"), encoding="utf-8")
+    elif mutate == "add":
+        (path.parent / "trap-y.md").write_text(dump_frontmatter(
+            {**base, "id": "trap-y"}, body="Body\n"), encoding="utf-8")
+    else:
+        path.unlink()
+    assert _scan(["src/a.py"], 2)[0] is False
+    rows = _rows(ws)
+    assert len(rows) == 2
+    assert _hex_revision(rows[0]["rules_revision"]) != _hex_revision(rows[1]["rules_revision"])
+
+
+def test_a_change_and_change_back_inside_the_window_writes_three_rows(ws, monkeypatch, clock):
+    _pin(monkeypatch, ws)
+    _initialize()
+    path = ws / ".aegis" / "rules" / "traps" / "trap-x.md"
+    original = path.read_bytes()
+    assert _scan(["src/a.py"])[0] is False
+    path.write_bytes(original.replace(b"Body\n", b"Other\n"))
+    assert _scan(["src/a.py"], 2)[0] is False
+    path.write_bytes(original)
+    assert _scan(["src/a.py"], 3)[0] is False
+    rows = _rows(ws)
+    assert len(rows) == 3
+    assert rows[0]["rules_revision"] == rows[2]["rules_revision"] != rows[1]["rules_revision"]
+
+
+def test_an_unchanged_rule_set_records_one_row_with_a_rules_revision(ws, monkeypatch, clock):
+    _pin(monkeypatch, ws)
+    _initialize()
+    assert _scan(["src/a.py"])[0] is False
+    assert _scan(["src/a.py"], 2)[0] is False
+    rows = _rows(ws)
+    assert len(rows) == 1
+    _hex_revision(rows[0]["rules_revision"])
+
+
+_BAD_REVISIONS = [
+    "",
+    "A" * 64,
+    "g" * 64,
+    "a" * 63,
+    "a" * 65,
+    "line-one\nline-two-not-a-single-joined-revision",
+    "not-a-digest",
+    12345,
+    b"a" * 64,
+]
+
+
+@pytest.mark.parametrize("bad", _BAD_REVISIONS, ids=[
+    "empty", "upper", "nonhex", "short", "long", "multiline", "words", "int", "bytes",
+])
+def test_record_refuses_a_malformed_rules_revision_and_writes_nothing(ws, bad):
+    scan_compliance.record(ws, "scan", host="claude-code", session="s", files=["src/a.py"])
+    path = ws / ".aegis" / "state" / "activity.jsonl"
+    before = path.read_bytes()
+    with pytest.raises(ValueError) as err:
+        scan_compliance.record(
+            ws, "scan", host="claude-code", session="s2", files=["src/a.py"], rules_revision=bad)
+    message = str(err.value)
+    assert message == "rules_revision must be 64 lower-case hex digits"
+    assert "\n" not in message
+    shown = bad.decode("ascii", "replace") if isinstance(bad, bytes) else str(bad)
+    assert not shown or shown not in message
+    assert path.read_bytes() == before
+
+
+def test_record_writes_rules_revision_only_when_a_value_is_given(ws):
+    omitted = scan_compliance.record(
+        ws, "scan", host="claude-code", session="s0", files=["src/a.py"], rules_revision=None)
+    assert "rules_revision" not in omitted
+    good = "ab" * 32
+    written = scan_compliance.record(
+        ws, "scan", host="claude-code", session="s1", files=["src/a.py"], rules_revision=good)
+    assert written["rules_revision"] == good
+    assert [row["rules_revision"] if "rules_revision" in row else None for row in _rows(ws)] == [None, good]
+
+
+def test_two_sessions_record_rules_revisions_at_the_same_time(ws):
+    import threading
+
+    revision = "cd" * 32
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def write(session):
+        try:
+            barrier.wait(5)
+            scan_compliance.record(
+                ws, "scan", host="claude-code", session=session, files=["src/a.py"], rules_revision=revision)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write, args=(name,)) for name in ("s-1", "s-2")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert thread.is_alive() is False
+    assert errors == []
+    rows = _rows(ws)
+    assert sorted(row["session"] for row in rows) == ["s-1", "s-2"]
+    assert {row["rules_revision"] for row in rows} == {revision}
+
+
+def test_a_plain_dictionary_result_records_no_rules_revision(ws):
+    from aegis_core.workspace.base import Workspace
+    from aegis_mcp.handlers.core import _record_scan
+
+    _record_scan(Workspace(root=ws), {"_session": "sess", "_host": "claude-code"}, ["src/a.py"], {"guidance": "plain"})
+    (row,) = _rows(ws)
+    assert row["files"] == ["src/a.py"] and "rules_revision" not in row
+
+
+def test_a_bad_revision_on_the_result_does_not_fail_the_scan_and_is_retried(ws, capsys):
+    from aegis_core.guidance_projection import GuidanceResult
+    from aegis_core.workspace.base import Workspace
+    from aegis_mcp.handlers.core import _record_scan
+
+    class _Result(GuidanceResult):
+        def __init__(self, revision):
+            super().__init__({})
+            self._revision = revision
+
+        def with_registry(self, registry):
+            return self
+
+        def ruleset_revision(self):
+            return self._revision
+
+    workspace = Workspace(root=ws)
+    args = {"_session": "sess", "_host": "claude-code"}
+    _record_scan(workspace, args, ["src/a.py"], _Result("nope"))
+    assert _rows(ws) == []
+    err = capsys.readouterr().err
+    assert "scan event not recorded" in err and "nope" not in err
+    assert err.split("scan event not recorded:", 1)[-1].count("\n") == 1
+    good = "ef" * 32
+    _record_scan(workspace, args, ["src/a.py"], _Result(good))
+    (row,) = _rows(ws)
+    assert row["rules_revision"] == good

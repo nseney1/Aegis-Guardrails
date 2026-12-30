@@ -1009,12 +1009,94 @@ def test_repository_policy_is_settable_through_governance_path():
     {"policy": {"review": {"cap": None}}},
     {"policy": {"gates": []}},
     {"policy": {"landing": {"batch_max": 1}}},
+    {"policy": {"write_boundary": {"unproven_writers": ["codex-cli"]}}},
     {"run_config": {"autopilot": {"queue_full_on_ready": True}}},
     {"run_config": {"limits": {"writers_max": 1}}},
-], ids=["review", "gates", "landing", "autopilot", "limits"])
+], ids=["review", "gates", "landing", "write-boundary", "autopilot", "limits"])
 def test_policy_blocks_are_repository_only(layer, document):
     with pytest.raises(profile.ProfileError, match="governance policy is repository-only"):
         profile.resolve(**{layer: document})
+
+
+WRITER_LIST = "policy.write_boundary.unproven_writers"
+
+
+def test_writer_boundary_default_and_reviewer_only():
+    default = {"unproven_writers": ["codex-cli", "claude-code"]}
+    assert profile.PRESET_DATA["defaults"]["policy"]["write_boundary"] == default
+    resolved = profile.resolve(preset="pair")
+    assert resolved["profile"]["policy"]["write_boundary"] == default
+    assert resolved["values"][WRITER_LIST]["layer"] == "defaults"
+    restricted = profile.resolve(preset="pair", repo={"policy": {"write_boundary": {
+        "unproven_writers": ["codex-cli"]}}})
+    assert restricted["values"][WRITER_LIST]["value"] == ["codex-cli"]
+    assert restricted["values"][WRITER_LIST]["layer"] == "repo"
+    assert restricted["profile"]["model_settings"] == resolved["profile"]["model_settings"]
+    assert restricted["write_scope"] == resolved["write_scope"]
+
+
+@pytest.mark.parametrize("state", [True, False, None, 1, "unknown"])
+@pytest.mark.parametrize("listed", [[], ["other"], ["kind"]], ids=["empty", "other", "listed"])
+def test_writer_boundary_requires_exact_proof_or_listing(state, listed):
+    assert profile_schema.writer_boundary_allowed({"os_enforced": state}, "kind", listed) is (
+        state is True or "kind" in listed)
+
+
+@pytest.mark.parametrize("value,reason,suffix", [
+    (["unknown"], "invalid value", ".0"), ([True], "wrong type", ".0"),
+    ("codex-cli", "wrong type", ""), (["codex-cli"] * 65, "profile array size limit exceeded", ""),
+    (["codex-cli", "codex-cli"], "duplicate writer kind", ""),
+])
+def test_writer_boundary_list_validation(value, reason, suffix):
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(preset="ci-only", repo={"policy": {"write_boundary": {"unproven_writers": value}}})
+    error = refused.value
+    assert (str(error), error.path, error.exit_code, error.layer, error.file) == (
+        reason + ": " + WRITER_LIST + suffix, WRITER_LIST + suffix, 1, "repo", ".aegis/team/profile.json")
+
+
+def test_writer_boundary_closed_and_cannot_qualify_a_host():
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo={"policy": {"write_boundary": {"extra": []}}})
+    assert str(refused.value) == "unknown key: policy.write_boundary.extra"
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo={"policy": {"write_boundary": {"unproven_writers": ["codex"]}},
+                              "model_settings": {"hosts": {"primary": {"kind": "codex"}}}})
+    assert str(refused.value) == "host kind not qualified for team-run roles"
+
+
+@pytest.mark.parametrize("case", ["direct", "fallback", "rebind"])
+def test_writer_boundary_preserves_declared_routes(case):
+    repo = {"preset": "pair", "policy": {"review": {"require_cross_family": case == "direct"}}}
+    flags = None
+    if case == "fallback":
+        repo["model_settings"] = {"capacity": {"primary": {"fallback": {"writer": ["review"]}}}}
+    if case == "rebind":
+        flags = {"model_settings": {"roles": {"writer": {"hosts": ["review"]}}}}
+    baseline = profile.resolve(repo=repo, flags=flags)
+    repo["policy"]["write_boundary"] = {"unproven_writers": []}
+    restricted = profile.resolve(repo=repo, flags=flags)
+    assert restricted["profile"]["model_settings"] == baseline["profile"]["model_settings"]
+    assert restricted["write_scope"] == baseline["write_scope"]
+    assert profile.plan(restricted["profile"], "writer") == profile.plan(baseline["profile"], "writer")
+
+
+def test_stopped_writer_family_still_excluded_from_review():
+    repo = {"preset": "pair", "policy": {"write_boundary": {"unproven_writers": []}}}
+    assert profile.resolve(repo=repo)["profile"]["policy"]["review"]["require_cross_family"] is True
+    repo["model_settings"] = {"roles": {"reviewer.correctness": {"hosts": ["primary"]}}}
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo=repo)
+    assert str(refused.value) == "cross-family review route reaches the writer family"
+
+
+def test_doctor_skips_installed_writer_without_default_permission(monkeypatch):
+    rows = profile.PRESET_DATA["hosts"]
+    candidate = {**rows["codex"], "writer": True, "boundary": "unknown"}
+    monkeypatch.setattr(profile, "PRESET_DATA", {**profile.PRESET_DATA, "hosts": {**rows, "codex": candidate}})
+    monkeypatch.setattr(profile, "pathlookup", SimpleNamespace(which=lambda *args, **kw: "/installed/cli"))
+    result = profile.doctor(profile.resolve())
+    assert {item["host"] for item in result["runnable_bindings"]} == {None, "codex-cli", "claude-code"}
 
 
 def test_registry_data_matches_tracked_registry():
@@ -1035,6 +1117,7 @@ def test_registry_data_matches_tracked_registry():
     for kind in candidates - kinds:
         assert profile.PRESET_DATA["hosts"][kind]["writer"] is False
         assert profile.PRESET_DATA["hosts"][kind]["boundary"] is None
+        assert profile.PRESET_DATA["hosts"][kind]["os_enforced"] is None
     registry = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Name) and target.id == "_HOSTS" for target in node.targets))
     for key, value in zip(registry.keys, registry.values):
@@ -1042,6 +1125,7 @@ def test_registry_data_matches_tracked_registry():
         fields = {key.value: value for key, value in zip(value.keys, value.values)}
         scope = ast.literal_eval(fields["write_scope"])
         expected = {"family": ast.literal_eval(fields["family"]),
+                    "os_enforced": scope["os_enforced"] if scope is not None else None,
                     "boundary": scope["boundary"] if scope is not None else None,
                     "writer": ast.literal_eval(fields["qualification"])["writer"] != "refused"}
         assert {name: profile.PRESET_DATA["hosts"][kind][name] for name in expected} == expected

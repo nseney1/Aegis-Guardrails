@@ -772,7 +772,11 @@ def _display_property_cases():
     yield "escape-splice:21", r"token\x3..AKIA_REDACTED", None, None
 
 
-@pytest.mark.parametrize("shard", range(3))
+# The number must have no common factor with the number of message templates, because each part has to visit every template.
+DISPLAY_SHARDS = 8
+
+
+@pytest.mark.parametrize("shard", range(DISPLAY_SHARDS))
 def test_generated_display_safety_across_redactions_frames_receipts_and_formats(shard):
     import re
     import unicodedata
@@ -782,7 +786,7 @@ def test_generated_display_safety_across_redactions_frames_receipts_and_formats(
     frames = list(approval_policy.MESSAGE_TEMPLATES.items())
     visited = set()
     for index, (family, value, secret, encoded) in enumerate(cases):
-        if index % 3 != shard:
+        if index % DISPLAY_SHARDS != shard:
             continue
         limit = (int(family.rsplit(":", 1)[1]) if family.startswith(("mask-whitespace:", "oversized-receipt:", "escape-splice:")) else
                  400 if family.startswith("existing-mask:") else 40)
