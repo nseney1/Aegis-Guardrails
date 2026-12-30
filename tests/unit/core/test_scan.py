@@ -17,6 +17,7 @@ import aegis_core.scan as scan_service
 import aegis_core.scan_simulation as simulation_service
 from aegis_core import credit, fitness, storage, sync
 from aegis_core.scan import MANDATORY_SLOT_CAP, NO_CHANGES_TEXT, RULE_CACHE, scan
+from aegis_core.workspace.layout import UserLayout
 from aegis_core.telemetry_engine import ledger
 from tests.conftest import symlink_or_skip
 
@@ -1557,3 +1558,165 @@ def test_installed_and_cold_failure_reasons_agree_then_recover(tmp_path, monkeyp
         recovered["cold_b"] = "scan simulation: would be selected in all profiles at cold start"
     assert _simulate(repo.root) == recovered
     assert _simulate(repo.root) == recovered
+
+
+def _ruleset_revision():
+    from aegis_core.rule_integrity import ruleset_revision
+    return ruleset_revision
+
+
+def _canonical_revision(rules):
+    """The spec of ruleset_revision, written out so the test does not call the product to expect itself."""
+    import hashlib
+    import json
+
+    rows = []
+    for rule in sorted(rules, key=lambda item: item.id):
+        if not rule.served:
+            continue
+        rows.append({
+            "digest": rule.digest,
+            "enforcement": rule.enforcement,
+            "forbid_ast": rule.meta.get("forbid_ast"),
+            "id": rule.id,
+            "target_paths": sorted(set(rule.target_paths)),
+            "type": rule.type,
+        })
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def test_ruleset_revision_tracks_served_fields_and_keeps_the_digest(tmp_path):
+    """A composed rule keeps the reviewed digest while target_paths, forbid_ast or enforcement change."""
+    from dataclasses import replace
+    from aegis_core.rules import RuleSet, load_rules
+
+    _rule(tmp_path, "kept")
+    (rule,) = load_rules(tmp_path).rules
+    revision = _ruleset_revision()
+    original = revision(RuleSet((rule,)))
+    assert original == _canonical_revision((rule,))
+    assert rule.digest
+    for field, value in (
+        ("target_paths", ["lib/**", "src/**", "lib/**"]),
+        ("forbid_ast", {"calls": ["eval"]}),
+        ("enforcement", "gate"),
+    ):
+        changed = replace(rule, meta={**dict(rule.meta), field: value})
+        assert changed.digest == rule.digest
+        assert revision(RuleSet((changed,))) != original
+        assert revision(RuleSet((changed,))) == _canonical_revision((changed,))
+    widened = replace(rule, meta={**dict(rule.meta), "target_paths": ["lib/**", "src/**", "lib/**"]})
+    ordered = replace(rule, meta={**dict(rule.meta), "target_paths": ["src/**", "lib/**"]})
+    assert revision(RuleSet((widened,))) == revision(RuleSet((ordered,)))
+    moved = replace(rule, path="/var/not/a/rule/input.md")
+    assert revision(RuleSet((moved,))) == original
+
+
+def test_ruleset_revision_ignores_order_and_crlf(tmp_path):
+    import hashlib
+    from aegis_core.rules import RuleSet, load_rules
+
+    revision = _ruleset_revision()
+    assert revision(RuleSet(())) == hashlib.sha256(b"[]").hexdigest()
+    _rule(tmp_path, "b-rule")
+    _rule(tmp_path, "a-rule")
+    loaded = load_rules(tmp_path)
+    assert revision(loaded) == revision(RuleSet(tuple(reversed(loaded.rules))))
+    assert revision(loaded) == _canonical_revision(loaded.rules)
+    lf = (
+        b"---\nid: one\ntype: trap\nenforcement: advisory\nhypothesis: h\n"
+        b"target_paths:\n- src/*.py\n---\nBody\n"
+    )
+    left, right = tmp_path / "lf", tmp_path / "crlf"
+    for root, content in ((left, lf), (right, lf.replace(b"\n", b"\r\n"))):
+        path = root / ".aegis" / "rules" / "traps" / "one.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+    assert revision(load_rules(left)) == revision(load_rules(right))
+    changed = left / ".aegis" / "rules" / "traps" / "one.md"
+    changed.write_bytes(lf.replace(b"Body\n", b"Body changed\n"))
+    assert revision(load_rules(left)) != revision(load_rules(right))
+
+
+def test_ruleset_revision_omits_an_expired_rule(tmp_path):
+    from dataclasses import replace
+    from aegis_core.rules import RuleSet, load_rules
+
+    _rule(tmp_path, "kept")
+    (rule,) = load_rules(tmp_path).rules
+    revision = _ruleset_revision()
+    expired = replace(rule, meta={**dict(rule.meta), "expired_at": "2020-01-01"})
+    assert expired.served is False
+    assert revision(RuleSet((expired,))) == revision(RuleSet(()))
+    assert revision(RuleSet((rule,))) != revision(RuleSet(()))
+
+
+def test_a_served_scan_keeps_its_ruleset_revision_out_of_the_json(tmp_path):
+    import json
+    from aegis_core.guidance_projection import estimate_tokens
+    from aegis_core.rules import load_rules
+    from aegis_core.skills.slots import scan_registry
+
+    _rule(tmp_path, "kept")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("value = 1\n", encoding="utf-8")
+    revision = _ruleset_revision()
+    expected = revision(load_rules(tmp_path))
+    claude = scan(tmp_path, ["src/a.py"], registry=scan_registry("claude-code", tmp_path))
+    codex = scan(tmp_path, ["src/a.py"], registry=scan_registry("codex-cli", tmp_path), max_tokens=80)
+    assert claude.ruleset_revision() == expected
+    assert codex.ruleset_revision() == expected
+    rendered = claude.with_registry(scan_registry("codex-cli", tmp_path))
+    assert rendered.ruleset_revision() == expected
+    for result in (claude, codex, rendered):
+        encoded = json.dumps(result, sort_keys=True)
+        assert "rules_revision" not in result and "ruleset_revision" not in result
+        assert "rules_revision" not in encoded and "ruleset_revision" not in encoded
+        assert result["stats"]["estimated_tokens"] == estimate_tokens(json.dumps(result))
+
+
+def test_a_simulation_and_a_user_layer_scan_have_no_ruleset_revision(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from aegis_core.rule_inventory import inventory_rules
+    from aegis_core.rules import load_rules
+    from aegis_core.scan_simulation import SimulationCache
+
+    _rule(tmp_path, "kept")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("value = 1\n", encoding="utf-8")
+    inventory = inventory_rules(tmp_path)
+    ruleset = load_rules(tmp_path, inventory=inventory)
+    captured = scan_service._scan(
+        tmp_path, ["src/a.py"], None, None, None, SimulationCache(inventory, ruleset))
+    assert captured.ruleset_revision() is None
+    monkeypatch.setattr(UserLayout, "current", staticmethod(lambda: SimpleNamespace(
+        rules_dir=tmp_path / ".aegis" / "rules", home=tmp_path)))
+    layer = scan_service.scan_user_layer(["src/a.py"])
+    assert layer.ruleset_revision() is None
+    assert scan(tmp_path, ["src/a.py"]).ruleset_revision() == _ruleset_revision()(ruleset)
+
+
+def test_a_weakened_reviewed_mandatory_rule_keeps_the_revision_and_a_stricter_one_changes_it(tmp_path):
+    """The reviewed rule is served when the working copy is weaker; a stricter copy changes the revision."""
+    from aegis_core.rule_integrity import effective_ruleset
+
+    repo = _git_repo(tmp_path)
+    _write_rule(repo, "kept", "invariant", targets=("src/**",))
+    repo.write("src/a.py", "value = 1\n")
+    repo.commit("base")
+    repo.branch("work")
+    reviewed = scan(repo.root, ["src/a.py"])
+    reviewed_rev = reviewed.ruleset_revision()
+    reviewed_digest = effective_ruleset(repo.root).get("kept").digest
+    _write_rule(repo, "kept", "invariant", targets=("src/a.py",))
+    weakened = scan(repo.root, ["src/a.py"])
+    assert weakened.ruleset_revision() == reviewed_rev
+    assert effective_ruleset(repo.root).get("kept").digest == reviewed_digest
+    _write_rule(repo, "kept", "invariant", targets=("src/**", "lib/**"))
+    stricter = scan(repo.root, ["src/a.py"])
+    served = effective_ruleset(repo.root).get("kept")
+    assert served.digest == reviewed_digest
+    assert "lib/**" in served.target_paths
+    assert stricter.ruleset_revision() != reviewed_rev
+    assert stricter.ruleset_revision() == _ruleset_revision()(effective_ruleset(repo.root))

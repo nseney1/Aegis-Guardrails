@@ -159,7 +159,7 @@ check supplements that verification by refusing a verified live writer even when
 you pass `--writer-stopped`.
 [`test_unclaim_releases_intersecting_lease_and_records_once`](../tests/unit/core/test_team_claims.py#L617),
 [`test_operator_must_acknowledge_stopped_writer`](../tests/unit/core/test_team_claims.py#L854),
-[`test_cli_unclaim_live_binding_defeats_stop_acknowledgement`](../tests/unit/cli/test_cli_team_queue.py#L648).
+[`test_cli_unclaim_live_binding_defeats_stop_acknowledgement`](../tests/unit/cli/test_cli_team_queue.py#L795).
 
 `list --capability` names capabilities available to the team: list items whose
 requirements are all satisfied. Repeat it to supply multiple capabilities.
@@ -187,7 +187,7 @@ caller assertions, not authenticated identities or OS permissions.
 Read the top-level `reason` and `next_action` in the JSON response. When
 `blockers` includes a recovery command, resolve the reported cause and use
 the recorded caller, item, lane and revision. The command can include an
-explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L3003).
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L3010).
 
 | State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
 | --- | --- | --- | --- | --- | --- | --- |
