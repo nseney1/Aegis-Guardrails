@@ -2843,3 +2843,148 @@ def test_replay_preserves_legacy_bytes_at_the_line_limit(bindings, policy, tmp_p
                                          host_kinds=("codex-cli", "claude-code"), subject="next")
     assert path.read_bytes() == expected + legacy_line(next_row)
     assert read_decisions(path) == [row, next_row]
+
+
+def family_inputs(bindings, policy, shares):
+    names = ["first", "second", "third", "fourth"][:len(shares)]
+    row = next(r for r in bindings["hosts"] if r["class"] == "coding" and r.get("host_status") != "planned")
+    hosts = [name + "-host" for name in names]
+    registry = dict(bindings, hosts=[dict(row, host=h, model=f + "-model") for f, h in zip(names, hosts)])
+    reviews = dict(policy["review_families"], T4={"primary": names[-1]}, T6={"primary": "first", "whole": names[-1]})
+    rules = dict(policy, manager_family=names[-1], family_order=names, target_shares=dict(zip(names, shares)),
+                 flexible_tasks=["T9"], family_hosts={f: [h] for f, h in zip(names, hosts)}, review_families=reviews)
+    del rules["task_intents"]
+    return registry, rules, hosts
+
+
+@pytest.mark.parametrize("shares,expected", [
+    ((0.5, 0.3, 0.2), "first second third first second first third first second first"),
+    ((0.5, 0, 0.5), "first third third first third first third first third first"),
+    ((0.4, 0.3, 0.2, 0.1), "first second third first second fourth first second first third"),
+    ((1,), "first first first first first first first first first first"),
+], ids=["three", "zero", "four", "one"])
+def test_ordered_family_split_replays_each_prefix(bindings, policy, shares, expected):
+    registry, rules, hosts = family_inputs(bindings, policy, shares)
+    history = []
+    for i, family in enumerate(expected.split()):
+        choice, row = select_model(registry, rules, "T9", "implementer", history, subject=str(i), host_kinds=hosts)
+        assert choice["family"] == family
+        history.append(row)
+    for i, row in enumerate(history):
+        assert select_model(registry, rules, "T9", "implementer", history[:i], subject=str(i),
+                            host_kinds=hosts) == (row["choice"], row)
+    for i in range(10, 20):
+        _, row = select_model(registry, rules, "T9", "implementer", history, subject=str(i), host_kinds=hosts)
+        history.append(row)
+    _, after = select_model(registry, rules, "T9", "implementer", history, host_kinds=hosts)
+    assert after["counts_before"] == {name: int(target * 20) for name, target in rules["target_shares"].items()}
+
+
+def test_two_family_record_replays_but_adding_a_family_needs_a_new_log(bindings, policy):
+    # Canonical row produced by the two-family selector at 8b78efaa.
+    original = (
+        '{"admission":"admitted","author_family":null,"choice":{"admission":"admitted","class":"coding",'
+        '"family":"first","host":"first-host","level":"high","model":"first-model","reason":"family_split"},'
+        '"counts_before":{"first":0,"second":0},'
+        '"decision_id":"486c1b076a972019306b92e1362bf3cc3cf50f3c3f9120055e306b5b1f3ce1aa",'
+        '"family_order":["first","second"],"intent":"deep","outcome":null,'
+        '"policy_id":"fef7199df8f671fdf6c820ef900cfdce71ab5852b2cdd9373d8285c9f44e4198",'
+        '"previous_decision_id":"","review_stage":null,"role_kind":"implementer",'
+        '"schema":"aegis.model-decision/v1","split_eligible":true,'
+        '"split_id":"817b0f93bb0472ac78aee3d67cd7920c64b4f3a02dd4091536480e18df177aed",'
+        '"subject":"lane-one","target_shares":{"first":0.5,"second":0.5},"task_kind":"T9","team_id":"team-one"}\n')
+    registry, rules, hosts = family_inputs(bindings, policy, (0.5, 0.5))
+    assert json.dumps(choose(registry, rules, host_kinds=hosts)[1], sort_keys=True, separators=(",", ":")) + "\n" == original
+    history = [json.loads(original)]
+    assert select_model(registry, rules, "T9", "implementer", history, host_kinds=hosts)[0]["family"] == "second"
+    registry, rules, hosts = family_inputs(bindings, policy, (0.5, 0.5, 0))
+    with pytest.raises(ModelSelectionError, match="^invalid_history$"):
+        select_model(registry, rules, "T9", "implementer", history, host_kinds=hosts)
+
+
+def test_order_is_an_exact_permutation_in_policy_and_history(bindings, policy):
+    for shares in ((1,), (0.5, 0.5), (0, 0, 1), (0, 1, 0, 0)):
+        registry, rules, hosts = family_inputs(bindings, policy, shares)
+        names = rules["family_order"]
+        _, row = choose(registry, rules, host_kinds=hosts)
+        for order in (names[0], names[:-1], names + names[:1], names[:-1] + ["unknown"], names[:-1] + [[]]):
+            with pytest.raises(ModelSelectionError, match="^invalid_policy:family_order$"):
+                choose(registry, dict(rules, family_order=order), host_kinds=hosts)
+            forged = dict(row, family_order=order)
+            reidentify_record(forged)
+            with pytest.raises(ModelSelectionError, match="^invalid_history$"):
+                core.DecisionReplay.checked_size(forged)
+
+
+def test_review_coverage_includes_zero_share_families_and_replays_formal_pairs(bindings, policy):
+    for shares in ((1,), (1, 0), (1, 0, 0), (1, 0, 0, 0)):
+        registry, rules, hosts = family_inputs(bindings, policy, shares)
+        history = []
+        for task in ("T4", "T5", "T6"):
+            _, row = select_model(registry, rules, task, "reviewer", history, author_family="first", host_kinds=hosts)
+            history.append(row)
+        if len(shares) == 1:
+            continue
+        forged = dict(history[1], choice=history[0]["choice"])
+        reidentify_record(forged)
+        with pytest.raises(ModelSelectionError, match="^invalid_history$"):
+            select_model(registry, rules, "T9", "implementer", [history[0], forged], host_kinds=hosts)
+        for task, code in (("T4", "formal_primaries"), ("T6", "t6_family_coverage")):
+            reviews = dict(rules["review_families"], **{task: {"primary": "first"}})
+            with pytest.raises(ModelSelectionError, match="^invalid_policy:" + code + "$"):
+                choose(registry, dict(rules, review_families=reviews), host_kinds=hosts)
+
+
+def test_t8_uses_first_non_author_even_without_split_share(bindings, policy):
+    registry, rules, hosts = family_inputs(bindings, policy, (1, 0, 0))
+    rules["family_order"] = ["third", "first", "second"]
+    history = []
+    for author, other in (("first", "third"), ("second", "third"), ("third", "first")):
+        for stage, expected in (("primary", other), ("second", author)):
+            choice, row = select_model(registry, rules, "T8", "reviewer", history, host_kinds=hosts,
+                                       author_family=author, review_stage=stage)
+            assert choice["family"] == expected
+            history.append(row)
+    registry, rules, hosts = family_inputs(bindings, policy, (1,))
+    with pytest.raises(ModelSelectionError, match="^opposite_family_unavailable$"):
+        select_model(registry, rules, "T8", "reviewer", [], author_family="first", host_kinds=hosts)
+
+
+def test_t8_route_for_another_non_author_is_not_consumed(bindings, policy):
+    authority, effect, hosts = routed_model_inputs(bindings, policy)
+    author, routed = policy["family_order"]
+    route = effect.route
+    extra = dict(next(r for r in bindings["hosts"] if r["host"] == route["host"]), host="third-host")
+    bindings["hosts"].append(extra)
+    policy["target_shares"]["third"] = 0
+    policy["family_hosts"]["third"] = [extra["host"]]
+    policy["family_order"] = [author, "third", routed]
+    request = dict(host_kinds=hosts + (extra["host"],), subject=route["attempt"], author_family=author, now=99,
+                   route=authority.selection(route, role="reviewer.correctness", voting=True))
+    before = authority.state
+    with pytest.raises(ModelSelectionError, match="^invalid_route$"):
+        select_model(bindings, policy, "T8", "reviewer", [], **request)
+    assert authority.state is before
+    policy["family_order"] = [author, routed, "third"]
+    choice, _ = select_model(bindings, policy, "T8", "reviewer", [], **request)
+    assert choice["host"] == route["host"]
+
+
+@requires_anchored_io
+def test_three_family_competing_appends_require_fresh_selection(bindings, policy, tmp_path):
+    if not core._DIR_FD_SUPPORTED:
+        pytest.skip("anchored I/O unavailable")
+    registry, rules, hosts = family_inputs(bindings, policy, (0.5, 0.3, 0.2))
+    path = tmp_path / "log"
+    rows = [choose(registry, rules, subject=name, host_kinds=hosts)[1] for name in ("a", "b")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(append_decision, path, row) for row in rows]
+        errors = [attempt.exception(timeout=15) for attempt in attempts]
+    assert errors.count(None) == 1
+    stale = 1 - errors.index(None)
+    assert isinstance(errors[stale], ModelSelectionError) and str(errors[stale]) == "stale_decision"
+    assert read_decisions(path) == [rows[1 - stale]]
+    choice, retry = core.select_and_append(path, registry, rules, "T9", "implementer",
+                                           subject=rows[stale]["subject"], host_kinds=hosts)
+    assert choice["family"] == "second"
+    assert read_decisions(path) == [rows[1 - stale], retry]
