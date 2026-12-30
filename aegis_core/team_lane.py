@@ -14,7 +14,7 @@ import re
 import stat
 import time
 
-from aegis_core import gitsafe, kernel_identity, pathlookup_fence, primitives, storage, team, team_lane_brief, team_paths, team_profile, team_queue
+from aegis_core import gitsafe, kernel_identity, pathlookup_fence, primitives, storage, team, team_hosts, team_lane_brief, team_paths, team_profile, team_queue
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage_confined import ConfinedFile, open_directory
 from aegis_core.workspace.layout import UserLayout, WorkspaceLayout
@@ -95,6 +95,7 @@ _NEXT = {
     "brief_artifact_unavailable": "Check the artifact's declared base, confinement and size before retrying.",
     "invalid_brief_body": "Supply safe text with unambiguous fences and the admitted write declaration.",
     "writer_held": "Resolve the current queue hold before admitting a writer.",
+    "writer_unproven": "Name the host kind in policy.write_boundary.unproven_writers or choose another writer.",
     "capacity_full": "Wait for writer capacity or reconcile outstanding writer attempts.",
     "brief_mismatch": "Use the digest of the brief rendered for this claimed round.",
     "runtime_unavailable": "Check the owner’s external writer state and the private artifact root.",
@@ -691,8 +692,7 @@ def _read_writer_file(handle, *, missing):
 
 def _writer_rows(raw):
     rows = _writer_json(raw)
-    _require(type(rows) is dict and all(_writer_record(key, row) for key, row in rows.items()),
-                    "runtime_unavailable")
+    _require(type(rows) is dict and all(_writer_record(key, row) for key, row in rows.items()), "runtime_unavailable")
     return rows
 
 
@@ -765,14 +765,14 @@ def _writer_evidence(context, lane, request, active, now):
     try:
         profile = team_profile.load(root)["profile"]
         team_profile.plan(profile, "writer", start_host=host)
+        _require(team_hosts.writer_refusal(profile, host) is None, "writer_unproven")
     except team_profile.ProfileError:
         raise LaneRefusal("profile_unavailable") from None
     leases = _lease_set(root, None)
     occupied = {item["lane"] for item in items if item["state"] == "claimed"}
     occupied.update(lease.lane for lease in leases.leases if not lease.expired(moment))
     occupied.update(row["lane"] for row in active)
-    _require(not leases.unreadable and len(occupied) <= profile["run_config"]["limits"]["writers_max"],
-                    "capacity_full")
+    _require(not leases.unreadable and len(occupied) <= profile["run_config"]["limits"]["writers_max"], "capacity_full")
     _verify_root(root, identity)
     owner.check()
     return claim, profile, leases, lanes, moment

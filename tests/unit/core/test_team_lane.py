@@ -919,6 +919,7 @@ def test_writer_brief_refuses_unsupported_platform_without_reading(tmp_path, mon
 
 
 NEXT = {
+    "writer_unproven": "Name the host kind in policy.write_boundary.unproven_writers or choose another writer.",
     "invalid_arguments": "Use an absolute workspace, a single-line lane name, and a whole-second clock.",
     "unsupported_platform": "Use a platform supporting descriptor-relative no-follow file operations.",
     "queue_io_unavailable": "Check the trusted workspace and queue paths, then list lanes before retrying.",
@@ -2643,6 +2644,27 @@ def writer_recheck(writer_brief_case):
     args = _writer_input(root, base, revision, authorize())
     _writer_control(root, "south", args)
     return root, base, args, authorize
+
+
+def test_writer_boundary_blocks_only_new_launch(writer_recheck):
+    root, _, args, _ = writer_recheck
+    path = root / ".aegis/team/profile.json"
+    journal = _writer_store(root) / ".lane-writers.json"
+    original = path.read_bytes()
+    restricted = json.loads(original)
+    restricted["policy"]["write_boundary"] = {"unproven_writers": []}
+    path.write_text(json.dumps(restricted), encoding="utf-8")
+    for _ in range(2):
+        _assert_refusal(team_lane.writer(root, "south", **args), "writer_unproven", "writer")
+        assert not journal.exists()
+    path.write_bytes(original)
+    assert team_lane.writer(root, "south", **args)["launch"] is True
+    before = journal.read_bytes()
+    (args["artifact_root"] / "handoffs/second.md").write_bytes(b"Writer left evidence.\n")
+    path.write_text(json.dumps(restricted), encoding="utf-8")
+    recovery = team_lane.writer(root, "south", transition="recover", **args)
+    assert recovery["status"] == "hold" and recovery["reason"] == "writer_pending"
+    assert "launch" not in recovery and journal.read_bytes() == before
 
 
 def test_writer_recheck_configured_lane(writer_recheck):

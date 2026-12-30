@@ -112,6 +112,9 @@ def _role_tier(profile, registry, role, observations, seconds, writer_families):
         family = _family(settings, host)
         if independent and family in writer_families:
             continue
+        if role == "writer" and team_hosts.writer_refusal(profile, host):
+            result["held_tiers"].append(name)
+            continue
         result["decision"] = "unavailable"
         usage, held = _tier_measurement(observations[host]["usage"], window,
                                         settings["capacity"].get(host, {}), threshold)
