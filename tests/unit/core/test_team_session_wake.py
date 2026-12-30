@@ -7,8 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
-from threading import Event
+from threading import Barrier, Event
 import time
 from types import SimpleNamespace
 
@@ -860,6 +861,247 @@ def test_stop_group_reaps_or_returns_fixed_refusal(tmp_path, monkeypatch, signal
         assert not child.waited
     else:
         assert core.stop_group(child) is None and child.waited
+
+
+class StubGroup:
+    """Stands in for os.killpg. `ends` says when the group goes away; None is a group that stays."""
+    def __init__(self, ends, denied):
+        self.ends, self.denied, self.signals = ends, denied, []
+        self.gone = ends == "before"
+
+    def killpg(self, pid, number):
+        if self.ends == "between" and number == signal.SIGKILL:
+            self.gone = True
+        if self.gone:
+            raise ProcessLookupError(errno.ESRCH, "private-process")
+        if number == 0:
+            if self.signals[-1] in self.denied:
+                raise PermissionError(errno.EPERM, "private-process")
+            return
+        self.signals.append(signal.Signals(number).name)
+        if self.signals[-1] == self.ends:
+            self.gone = True
+
+
+class GroupLeader(StubProcess):
+    """`kind` is "reaped", "unreaped" (its wait runs into the limit while the group stays) or "stand-in"."""
+    def __init__(self, group, kind="reaped", *, code=0, turn="ended"):
+        super().__init__(timeout=turn == "timed_out")
+        self.group, self.kind, self.returncode, self.turn = group, kind, code, turn
+
+    def communicate(self, **options):
+        super().communicate(**options)
+        if self.turn == "interrupted":
+            raise KeyboardInterrupt
+
+    def poll(self):
+        return self.returncode if self.kind == "reaped" else None
+
+    def wait(self, timeout=None):
+        if self.kind == "unreaped" and not self.group.gone:
+            raise subprocess.TimeoutExpired("private-command", timeout)
+        return super().wait(timeout)
+
+
+def stub_group(monkeypatch, ends=None, denied=()):
+    if os.name != "posix":
+        pytest.skip("POSIX process groups required")
+    group = StubGroup(ends, denied)
+    monkeypatch.setattr(core, "os", SimpleNamespace(**{**vars(os), "killpg": group.killpg}))
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.1)
+    return group
+
+
+def wake_states(tmp_path):
+    return sorted(json.loads(path.read_text(encoding="utf-8"))["state"]
+                  for path in (tmp_path / "delivery").rglob("*.json"))
+
+
+def launch_case(tmp_path, monkeypatch, child, reader=None):
+    """launch_background with the real stop_group; the settlement only notes what it was told."""
+    root, settled = make_store(tmp_path), []
+    publish(root)
+    _, request = profile(tmp_path)
+    if reader is not None:
+        request["launch_ack"] = core.LAUNCH_ACK_PROTOCOL
+    def settle(profile, may_exist, *, host_entry=None):
+        settled.append(may_exist)
+        return None, True
+    monkeypatch.setattr(core, "start_turn", lambda *args: (child, {}))
+    monkeypatch.setattr(core, "settle_failed_launch", settle)
+    def run():
+        with mail.Mailbox(root, **OPTIONS) as box:
+            marker = core.claim_wake(box, TARGET)
+            failure, _ = core.launch_background(
+                box, tmp_path / "delivery", request, {}, "wake-one", marker, tmp_path / "logs",
+                {"message_ids": ["note"]}, failed_receipt(box, tmp_path / "delivery", request, "wake-one"),
+                "prompt", read_launch_ack=reader)
+            return failure
+    return SimpleNamespace(run=run, settled=settled, locked=lambda: bool(list(root.glob(".wake-*"))))
+
+
+LEADERS = ["reaped", "unreaped", "stand-in"]
+
+
+@pytest.mark.parametrize("kind", LEADERS)
+def test_stop_group_refuses_while_the_group_still_answers(monkeypatch, kind):
+    group = stub_group(monkeypatch)
+    child = GroupLeader(group, kind)
+    with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$") as caught:
+        core.stop_group(child)
+    assert group.signals == ["SIGTERM", "SIGKILL"]
+    shown = str(caught.value) + json.dumps(caught.value.as_dict())
+    assert str(child.pid) not in shown and "private" not in shown
+
+
+@pytest.mark.parametrize("kind", LEADERS)
+@pytest.mark.parametrize("ends,signals", [
+    ("before", []), ("SIGTERM", ["SIGTERM"]), ("between", ["SIGTERM"]), ("SIGKILL", ["SIGTERM", "SIGKILL"])])
+def test_stop_group_returns_once_the_group_is_gone(monkeypatch, kind, ends, signals):
+    group = stub_group(monkeypatch, ends)
+    child = GroupLeader(group, kind)
+    assert core.stop_group(child) is None
+    assert child.waited and group.signals == signals
+
+
+def test_stop_group_may_be_tried_again_after_a_refusal(monkeypatch):
+    group = stub_group(monkeypatch)
+    child = GroupLeader(group, "unreaped")
+    for _ in range(2):
+        with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$"):
+            core.stop_group(child)
+    group.gone = True
+    assert core.stop_group(child) is None and child.waited
+    assert group.signals == ["SIGTERM", "SIGKILL"] * 2
+
+
+@pytest.mark.parametrize("denied,reason", [
+    (("SIGTERM", "SIGKILL"), "io"), (("SIGKILL",), "io"), (("SIGTERM",), "stop_unconfirmed")])
+def test_last_answer_about_the_group_decides_the_refusal(monkeypatch, denied, reason):
+    group = stub_group(monkeypatch, denied=denied)
+    with pytest.raises(core.WakeRefusal, match="^wake refused: " + reason + "$"):
+        core.stop_group(GroupLeader(group))
+    assert group.signals == ["SIGTERM", "SIGKILL"]
+
+
+@pytest.mark.parametrize("ends", [None, "before", "SIGTERM", "SIGKILL"])
+def test_two_threads_that_stop_one_group_agree(monkeypatch, ends):
+    child, together = GroupLeader(stub_group(monkeypatch, ends), "unreaped"), Barrier(2)
+    def stop(_):
+        together.wait(timeout=2)
+        try:
+            return core.stop_group(child)
+        except core.WakeRefusal as error:
+            return error.reason
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(stop, range(2))) == ["stop_unconfirmed" if ends is None else None] * 2
+
+
+@pytest.mark.parametrize("turn", ["ended", "timed_out", "interrupted"])
+def test_finish_turn_reports_an_end_only_for_a_group_that_is_gone(monkeypatch, turn):
+    settings = {"prompt_via": "argv", "timeout_seconds": 1}
+    # An interruption that leaves a test ends the whole run, so it is caught here and then told apart.
+    with pytest.raises((core.WakeRefusal, KeyboardInterrupt)) as caught:
+        core.finish_turn(GroupLeader(stub_group(monkeypatch), turn=turn), settings, "prompt")
+    assert str(caught.value) == "wake refused: stop_unconfirmed"
+    child = GroupLeader(stub_group(monkeypatch, "SIGKILL"), turn=turn)
+    if turn == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            core.finish_turn(child, settings, "prompt")
+    else:
+        assert core.finish_turn(child, settings, "prompt") == (0, turn == "timed_out")
+    assert child.waited
+
+
+@pytest.mark.parametrize("ends,turn", [
+    (None, "ended"), (None, "timed_out"), (None, "interrupted"), ("SIGTERM", "ended"), ("SIGKILL", "timed_out")])
+def test_print_wake_keeps_its_lock_while_the_group_stays(tmp_path, monkeypatch, ends, turn):
+    root, launched = make_store(tmp_path), []
+    publish(root)
+    path, _ = profile(tmp_path)
+    group = stub_group(monkeypatch, ends)
+    def popen(*args, **kwargs):
+        launched.append(GroupLeader(group, turn=turn))
+        return launched[-1]
+    monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
+    monkeypatch.setattr(core, "process_names_session", lambda session: False)
+    try:
+        code, result = invoke(root, path)
+    except KeyboardInterrupt:
+        pytest.fail("the wake must name the group that stays")
+    if ends is not None:
+        assert (code, result["timed_out"]) == (3, turn == "timed_out")
+        assert wake_states(tmp_path) == sorted(["started", "timed_out" if turn == "timed_out" else "exited"])
+        assert not list(root.glob(".wake-*"))
+        return
+    assert (code, result.get("reason")) == (2, "stop_unconfirmed")
+    assert list(root.glob(".wake-*")) and wake_states(tmp_path) == ["started"]
+    code, result = invoke(root, path)
+    assert (code, result["reason"], len(launched)) == (2, "busy", 1)
+
+
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_unrecorded_start_keeps_its_lock_while_the_group_stays(tmp_path, monkeypatch, ends):
+    root = make_store(tmp_path)
+    publish(root)
+    path, _ = profile(tmp_path)
+    class FailingMailbox(mail.Mailbox):
+        def write_delivery_receipt(self, *args):
+            raise OSError(errno.ENOSPC, "private")
+    child = GroupLeader(stub_group(monkeypatch, ends))
+    monkeypatch.setattr(core, "Mailbox", FailingMailbox)
+    monkeypatch.setattr(core, "process_names_session", lambda session: False)
+    monkeypatch.setattr(core, "start_turn", lambda *args: (child, {}))
+    code, result = invoke(root, path)
+    assert (code, result["reason"]) == ((2, "stop_unconfirmed") if ends is None else (3, "launch_failed"))
+    assert bool(list(root.glob(".wake-*"))) is (ends is None)
+    assert wake_states(tmp_path) == []
+
+
+@pytest.mark.parametrize("ends,code,turn,may_exist", [
+    (None, 7, "ended", True), (None, 0, "timed_out", True),
+    ("SIGTERM", 7, "ended", False), ("SIGTERM", 0, "timed_out", True)])
+def test_failed_launcher_may_have_left_a_session_while_its_group_stays(tmp_path, monkeypatch, ends, code, turn, may_exist):
+    child = GroupLeader(stub_group(monkeypatch, ends), code=code, turn=turn)
+    launch = launch_case(tmp_path, monkeypatch, child)
+    status, answer = launch.run()
+    assert (status, answer["error"], launch.settled) == (3, "launch_failed", [may_exist])
+    assert wake_states(tmp_path) == ["failed_to_start"]
+
+
+def interrupted_launch(tmp_path, monkeypatch, group, place):
+    def reader(wake_id, log):
+        raise KeyboardInterrupt
+    child = GroupLeader(group, code=7 if place == "reader" else 0, turn="ended" if place == "reader" else "interrupted")
+    launch = launch_case(tmp_path, monkeypatch, child, reader=reader if place == "reader" else None)
+    with pytest.raises(KeyboardInterrupt):
+        launch.run()
+    assert launch.settled == [] and launch.locked() and wake_states(tmp_path) == []
+
+
+@pytest.mark.parametrize("place", ["launcher", "reader"])
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_interrupted_launch_goes_on_and_keeps_its_lock(tmp_path, monkeypatch, place, ends):
+    group = stub_group(monkeypatch, ends)
+    interrupted_launch(tmp_path, monkeypatch, group, place)
+    assert group.signals == (["SIGTERM", "SIGKILL"] if ends is None else ["SIGTERM"])
+
+
+@pytest.mark.parametrize("place", ["launcher", "reader"])
+def test_interrupted_launch_goes_on_when_the_question_is_denied(tmp_path, monkeypatch, place):
+    group = stub_group(monkeypatch, denied=("SIGTERM", "SIGKILL"))
+    interrupted_launch(tmp_path, monkeypatch, group, place)
+
+
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_launcher_reason_stands_beside_a_group_that_stays(tmp_path, monkeypatch, ends):
+    child = GroupLeader(stub_group(monkeypatch, ends), code=7)
+    launch = launch_case(tmp_path, monkeypatch, child, reader=lambda wake_id, log: (
+        wake_id, "refused", "The job folder is missing.", "Create the job folder."))
+    status, answer = launch.run()
+    assert (status, answer["error"], launch.settled) == (3, "launch_failed", [ends is None])
+    assert answer["launch_refusal"] == {
+        "exit_code": 7, "reason": "The job folder is missing.", "next_action": "Create the job folder."}
 
 
 def test_runtime_verification_port_precedes_host_effects(tmp_path):
