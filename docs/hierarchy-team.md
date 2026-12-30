@@ -110,6 +110,41 @@ Teams excludes planned hosts from routing regardless of admission labels.
 Routing on a `selectable` host requires an admitted level within the role's band. The shipped role bands have
 ceilings at or below `max`.
 
+For a planned run, the project owner can add models in `<base>/team-models.json` after `init` and before
+`up`. Put the file beside the governing mailbox. `up` writes `team.json` from the config. To select a project
+model, name it in the config's `team.model` or in a role request. The shipped row remains the class default.
+
+For example, this model offers two levels. An Implementer can request `project-code` at `high` for `deep`.
+
+```json
+{
+  "schema": "aegis.team-models/v1",
+  "hosts": [
+    {
+      "host": "codex-cli",
+      "class": "coding",
+      "model": "project-code",
+      "levels": {"standard": "medium", "deep": "high"},
+      "admission": {"standard": "admitted", "deep": "admitted"}
+    }
+  ]
+}
+```
+
+Marking a level `admitted` is the owner's statement that they have tried the model at that level.
+Use `unprobed` for an untried level and `rejected` for one that failed. The level must be supported,
+admitted and within the role's band. A project row cannot change a role's class or qualify a planned host.
+
+Provision checks the pinned shipped bytes first. It then accepts up to 64 project rows in a regular file
+of at most 262144 bytes, with no symlinks. Omit the file or use an empty list for shipped choices alone.
+Only `effort_encoding` and `served_aliases` may be added to the example row. Invalid JSON, duplicate keys,
+unknown fields or hosts, and overlapping model names, aliases or suffixes on one host stop provisioning
+before binding. A copied base may omit the file or carry a byte-identical copy.
+
+Changing the selected row requires a new generation for a role running with it. Adding unrelated rows
+leaves the generation's recorded digest unchanged. If a later Aegis version ships the same model on the
+same host, remove the project row. Provision refuses the duplicate until you do.
+
 ## Quick start
 
 ```sh
