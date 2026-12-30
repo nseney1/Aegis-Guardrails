@@ -34,7 +34,7 @@ def test_registry_row_and_candidate_profile_kind(adapter):
     assert isinstance(adapter, team_hosts.HostAdapter)
     assert hosts.get("antigravity").team_adapter == "aegis_core.team_host_agy"
     assert team_profile.PRESET_DATA["hosts"]["antigravity"] == {
-        "cli": "agy", "family": "google", "writer": False, "boundary": None}
+        "cli": "agy", "family": "google", "writer": False, "boundary": None, "os_enforced": None}
     assert "antigravity" in team_profile.USER_JSON_SCHEMA["properties"]["model_settings"]["properties"]["hosts"]["properties"]
     assert team_profile.resolve(repo={"version": 1, "preset": "mixed"})["profile"]["model_settings"]["roles"]["lens.extra"]["hosts"] == []
 
