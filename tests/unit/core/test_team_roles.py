@@ -379,6 +379,30 @@ def test_resource_read_error_closes_stream_and_allows_retry(monkeypatch):
     assert roles.registry() == BASE
 
 
+@pytest.mark.parametrize("factory,reason", [
+    (lambda: MailboxRefusal("too_large"), "too_large"),
+    (lambda: MailboxRefusal("io"), "not_permitted"),
+    (lambda: OSError("private-marker"), "policy_io"),
+    (lambda: roles.RoleRefusal("unknown_key"), "unknown_key"),
+])
+def test_git_capabilities_preserves_operation_refusals(monkeypatch, factory, reason):
+    error = factory()
+    failures = [error]
+
+    def registry():
+        if failures:
+            raise failures.pop()
+        return BASE
+
+    monkeypatch.setattr(roles, "registry", registry)
+    with pytest.raises(roles.RoleRefusal) as caught:
+        roles.git_capabilities("root")
+    assert caught.value.as_dict() == roles.RoleRefusal(reason).as_dict()
+    if isinstance(error, roles.RoleRefusal):
+        assert caught.value is error
+    assert roles.git_capabilities("root") == tuple(BASE["git_capabilities"]["root"])
+
+
 def test_mailbox_observation_error_is_typed_and_valid_retry_succeeds():
     box = mailbox({})
     def unavailable(name):
