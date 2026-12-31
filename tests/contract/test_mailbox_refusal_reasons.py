@@ -18,6 +18,7 @@ import ast
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -165,16 +166,187 @@ def test_reviewed_mailbox_forwarders_have_advice(mailbox_sources):
     assert errors == [], "\n".join(errors)
 
 
-BOUNDARY_HANDLERS = (('aegis_core/team_board.py', 'board_operation.decorate.call'),
+SERVICE_BOUNDARIES = {
+    "aegis_core/team_board.py": "board_operation.decorate.call",
+    "aegis_core/team_mailbox_pager.py": "_boundary.call",
+    "aegis_core/team_mailbox_service.py": "operation.decorate.call",
+    "aegis_core/team_roles.py": "_operation.decorate.call",
+}
+
+
+def service_call(tree, scope):
+    for name in scope.split("."):
+        matches = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
+        if len(matches) != 1:
+            return None
+        tree, = matches
+    return tree
+
+
+def service_boundary_errors(filename, tree):
+    scope = SERVICE_BOUNDARIES[filename]
+    function = service_call(tree, scope)
+    if function is None:
+        return [f"{filename}: missing or duplicate {scope}"]
+    name = "refusal_boundary"
+    imports = [alias for node in tree.body if isinstance(node, ast.ImportFrom)
+               and not node.level and node.module == "aegis_core.team_mailbox_refusals"
+               for alias in node.names if alias.name == name and alias.asname is None]
+    errors = []
+    # Require a single direct binding. An alias, local definition or reassignment
+    # cannot stand in for the shared context manager.
+    bindings = [node for node in ast.walk(tree) if (
+        isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) in {name, "*"}
+        or isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)
+        or isinstance(node, ast.arg) and node.arg == name
+        or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler))
+        and node.name == name)]
+    if len(imports) != 1 or bindings != imports:
+        errors.append(f"{filename}: unresolved refusal_boundary binding")
+    uses = [node for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == name]
+    # Check only the boundary's own with for an early diagnostic. Nested managers
+    # such as locks are legitimate. The runtime probe checks all seven modes for
+    # extra mappings, including those inside the boundary.
+    boundaries = [node for node in function.body if isinstance(node, ast.With) and len(node.items) == 1
+                  and isinstance(call := node.items[0].context_expr, ast.Call)
+                  and call.func in uses and not call.args and all(keyword.arg for keyword in call.keywords)]
+    if len(uses) != 1 or len(boundaries) != 1:
+        errors.append(f"{filename}: {scope} requires one with refusal_boundary")
+    if any(isinstance(node, ast.ExceptHandler) for node in ast.walk(function)):
+        errors.append(f"{filename}: {scope} has local exception handlers")
+    return errors
+
+
+# A wrapper can map an error in more ways than a guard can list: another manager, a wrapped function, a changed
+# decorator. So each whole wrapper is reviewed. After a change, check that only refusal_boundary maps errors there
+# and that its siblings still give the same answer; then enter the new SHA-256 of the function's source lines.
+# Those lines begin at def. So a wrapper has no decorator, and its name is bound only once.
+REVIEWED_WRAPPERS = {
+    "aegis_core/team_board.py": ("board_operation", "f6e0ab39fc8e18d7628b6219a4486de9eb498e822d1ec1fd517e783417368f87"),
+    "aegis_core/team_mailbox_pager.py": ("_boundary", "827752c23e63ca02cf010095ca029eec9775b68d1343da45ed9bd9ed9eaf3502"),
+    "aegis_core/team_mailbox_service.py": ("operation", "d87eeaa306e8d1d55418ed77f8ff873b01e1ebfe611fcce4b78bdeaa24c0ff94"),
+    "aegis_core/team_roles.py": ("_operation", "e87530a364e639fbe324823958ac9a3274c66cab760bf6183da8e93e1a80e815"),
+}
+
+
+def wrapper_errors(filename, text):
+    name, reviewed = REVIEWED_WRAPPERS[filename]
+    tree = ast.parse(text)
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    lines = [ast.get_source_segment(text, node).splitlines() for node in functions]
+    if [sha256("\n".join(part).encode()).hexdigest() for part in lines] != [reviewed]:
+        return [f"{filename}: the reviewed wrapper {name} changed"]
+    rebound = any(isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)
+                  for node in ast.walk(tree))
+    if rebound or functions[0].decorator_list:
+        return [f"{filename}: the reviewed wrapper {name} is wrapped again"]
+    return []
+
+
+def service_sources():
+    sources = source_bytes((REPO / path for path in SERVICE_BOUNDARIES), REPO, MAX_MODULES)
+    return {path: parse_source(path, raw) for path, raw in sources.items()}
+
+
+def test_services_share_one_refusal_boundary():
+    errors = [error for path, tree in service_sources().items() for error in service_boundary_errors(path, tree)]
+    assert errors == [], "\n".join(errors)
+
+
+def test_service_wrappers_are_the_reviewed_ones():
+    assert REVIEWED_WRAPPERS.keys() == SERVICE_BOUNDARIES.keys()
+    sources = source_bytes((REPO / path for path in REVIEWED_WRAPPERS), REPO, MAX_MODULES)
+    errors = [error for path, raw in sources.items() for error in wrapper_errors(path, raw.decode("utf-8"))]
+    assert errors == [], "\n".join(errors)
+
+
+@pytest.mark.parametrize("filename", REVIEWED_WRAPPERS, ids=lambda path: Path(path).stem)
+@pytest.mark.parametrize("old, new", [
+    ("with refusal_boundary(", "with map_new_error(), refusal_boundary("),
+    ("function(", "map_new_error(function)("),
+    ("        @wraps(function)\n", "        function = map_new_error(function)\n        @wraps(function)\n"),
+], ids=["manager", "call", "decorator"])
+def test_a_new_error_mapping_in_a_wrapper_is_seen(filename, old, new):
+    raw, = source_bytes([REPO / filename], REPO, MAX_MODULES).values()
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    if filename.endswith("pager.py"):
+        old, new = old.replace("        ", "    "), new.replace("        ", "    ")
+    head, start, body = text.partition(f"def {REVIEWED_WRAPPERS[filename][0]}(")
+    assert old in body
+    changed = head + start + body.replace(old, new, 1)
+    ast.parse(changed)
+    assert wrapper_errors(filename, text) == []
+    assert wrapper_errors(filename, changed) != []
+
+
+@pytest.mark.parametrize("filename", REVIEWED_WRAPPERS, ids=lambda path: Path(path).stem)
+def test_a_wrapper_that_is_wrapped_again_is_seen(filename):
+    raw, = source_bytes([REPO / filename], REPO, MAX_MODULES).values()
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    name = REVIEWED_WRAPPERS[filename][0]
+    head, start, body = text.partition(f"def {name}(")
+    for changed in (f"{head}@map_new_error\n{start}{body}", f"{text}\n{name} = map_new_error({name})\n"):
+        assert wrapper_errors(filename, changed) == [f"{filename}: the reviewed wrapper {name} is wrapped again"]
+
+
+def test_service_guard_requires_direct_binding_around_the_call():
+    filename = "aegis_core/team_mailbox_pager.py"
+    direct = "from aegis_core.team_mailbox_refusals import refusal_boundary"
+    for binding, expression in [
+        ("", "refusal_boundary()"),
+        (direct + " as alias", "alias()"),
+        ("from adapter import refusal_boundary", "refusal_boundary()"),
+        (direct + "\nrefusal_boundary = alternate", "refusal_boundary()"),
+        (direct + "\nclass Child(Base): pass", "Child.refusal_boundary()"),
+        (direct, "refusal_boundary(*args)"),
+        (direct, "refusal_boundary(), refusal_boundary()"),
+        (direct, "refusal_boundary(), map_type_error()"),
+        (direct, "map_type_error(), refusal_boundary()"),
+    ]:
+        tree = ast.parse(f"{binding}\ndef _boundary(function):\n def call():\n  with {expression}:\n   return function()")
+        assert service_boundary_errors(filename, tree), (binding, expression)
+
+
+@pytest.mark.parametrize("filename", SERVICE_BOUNDARIES, ids=lambda path: Path(path).stem)
+@pytest.mark.parametrize("position", ["front", "behind"])
+def test_service_guard_rejects_a_second_boundary_item(filename, position):
+    tree = service_sources()[filename]
+    scope = SERVICE_BOUNDARIES[filename]
+    function = service_call(tree, scope)
+    boundary, = [node for node in function.body if isinstance(node, ast.With)]
+    extra = ast.parse("with map_type_error(): pass").body[0].items[0]
+    boundary.items.insert(0 if position == "front" else 1, extra)
+    assert service_boundary_errors(filename, tree) == [f"{filename}: {scope} requires one with refusal_boundary"]
+    boundary.items.remove(extra)
+    assert service_boundary_errors(filename, tree) == []
+
+
+@pytest.mark.parametrize("filename,scope", SERVICE_BOUNDARIES.items())
+def test_service_guard_rejects_local_handlers_and_missing_boundary(filename, scope):
+    tree = service_sources()[filename]
+    function = service_call(tree, scope)
+    boundary, = [node for node in function.body if isinstance(node, ast.With)]
+    original = boundary.body
+    copied = ast.parse("try:\n pass\nexcept OSError:\n raise\nexcept (ValueError, KeyError):\n raise").body[0]
+    copied.body = original
+    boundary.body = [copied]
+    assert service_boundary_errors(filename, tree) == [f"{filename}: {scope} has local exception handlers"]
+    boundary.body = original
+    assert service_boundary_errors(filename, tree) == []
+    index = function.body.index(boundary)
+    function.body[index:index + 1] = original
+    assert service_boundary_errors(filename, tree) == [f"{filename}: {scope} requires one with refusal_boundary"]
+
+
+BOUNDARY_HANDLERS = (
  ('aegis_core/team_host_plan.py', '_read_json'),
  ('aegis_core/team_host_registry.py', 'guarded.call'),
  ('aegis_core/team_lifecycle.py', 'boundary.call'),
  ('aegis_core/team_mailbox.py', 'Mailbox.host_call'),
  ('aegis_core/team_mailbox.py', 'Mailbox.messages'),
  ('aegis_core/team_mailbox_delivery.py', 'MailboxDelivery.delivery_receipts'),
- ('aegis_core/team_mailbox_pager.py', '_boundary.call'),
  (REFUSALS, 'manifest_field'),
- ('aegis_core/team_mailbox_service.py', 'operation.decorate.call'),
+ (REFUSALS, 'refusal_boundary'),
  ('aegis_core/team_mailbox_primitives.py', 'strict_json'),
  ('aegis_core/team_mailbox_primitives.py', 'validation.call'),
  ('aegis_core/team_mailbox_records.py', 'Records.call'),
@@ -184,8 +356,7 @@ BOUNDARY_HANDLERS = (('aegis_core/team_board.py', 'board_operation.decorate.call
  ('aegis_core/team_mailbox_store.py', 'Store.lock'),
  ('aegis_core/team_mailbox_store.py', 'Store.publication_lock'),
  ('aegis_core/team_mailbox_store.py', '_account_home'),
- ('aegis_core/team_roles.py', '_endpoint_key'),
- ('aegis_core/team_roles.py', '_operation.decorate.call'))
+ ('aegis_core/team_roles.py', '_endpoint_key'))
 
 # Additional renderer boundaries found by the package census.
 BOUNDARY_HANDLERS += (
@@ -193,6 +364,7 @@ BOUNDARY_HANDLERS += (
     ("aegis_cli/team_mail.py", "run_mail"),
     ("aegis_core/team_lifecycle_writers.py", "_refusals"),
     ("aegis_core/team_mailbox_doctor.py", "inspect_mailbox"),
+    ("aegis_mcp/mail_server.py", "_call"),
 )
 
 # These catches translate to their own domain, recover locally, or propagate to
