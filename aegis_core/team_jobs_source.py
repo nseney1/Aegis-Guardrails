@@ -2,9 +2,10 @@
 
 The owner supplies absolute checkout and export-parent paths and the trusted
 Git read policy. Metadata capture is capped before allocation. Commit and blob
-reads use gitsafe's public readers inside bounded custody. Paths and Git
-output are untrusted. Refusals contain static diagnostics. A path refusal
-identifies the caller's original array position out of band.
+reads use gitsafe's public readers inside bounded custody. The export walks
+proved folder objects and streams large blobs. Paths and Git output are
+untrusted. Refusals contain static diagnostics. A path refusal identifies the
+caller's original array position out of band.
 """
 from contextlib import ExitStack, contextmanager
 from functools import partial, wraps
@@ -25,6 +26,7 @@ from aegis_core.storage_confined import (
     descriptor_supported as storage_descriptor_supported,
     open_directory,
 )
+from aegis_core.team_jobs_tree import proved_files
 from aegis_core.team_jobs_witness_config import (
     MAX_CONFIG as _MAX_CONFIG,
     OBJECT_READ_PIN_KEYS as _OBJECT_READ_PIN_KEYS,
@@ -320,67 +322,16 @@ def _status_records(raw):
             names += (previous,)
         yield state, names
 
-def _size(raw, reason):
-    _require(0 < len(raw) <= 20 and raw.isdigit(), reason)
-    return int(raw)
-
-
-def _tree_entries(raw, deadline, env):
-    entries, file_names = [], set()
-    size = link_bytes = admitted_frame = 0
-    for row in _rows(raw):
-        _clock(deadline)
-        _require(len(entries) < _MAX_ENTRIES, "export_limit")
-        meta, sep, path = row.partition(b"\t")
-        _require(sep and len(meta) <= _MAX_GIT_RECORD_BYTES, "git_protocol")
-        fields = meta.split()
-        _require(len(fields) == 4 and _OID.fullmatch(fields[2]), "git_protocol")
-        mode, kind, oid, length = fields
-        _require(kind != b"commit", "submodule")
-        _require(kind == b"blob" and mode in _MODES, "unsafe_tree")
-        parts = _parts(path, "unsafe_tree")
-        _require(path not in file_names, "unsafe_tree")
-        file_names.add(path)
-        length = _size(length, "missing_object")
-        size += length
-        _require(size <= _MAX_EXPORT_BYTES, "export_limit")
-        if (frame := _frame_size(oid, "blob", length)) > admitted_frame:
-            _check_capture(frame, env, "export_blob_limit")
-            admitted_frame = frame
-        if mode == b"120000":
-            _require(0 < length <= _MAX_LINK, "unsafe_link")
-            link_bytes += length
-            _require(link_bytes <= _MAX_LINK_BYTES, "export_limit")
-        entries.append((parts, mode, oid, length))
-    directories, previous = 0, ()
-    for path in sorted(file_names):
-        _clock(deadline)
-        current = path.split(b"/")[:-1]
-        shared = 0
-        for old, new in zip(previous, current):
-            if old != new:
-                break
-            shared += 1
-        directories += len(current) - shared
-        _require(directories <= _MAX_ENTRIES, "export_limit")
-        previous = current
-        parent, sep, _ = path.rpartition(b"/")
-        while sep:
-            _require(parent not in file_names, "unsafe_tree")
-            parent, sep, _ = parent.rpartition(b"/")
-    return entries, size
-
-
 def _reader_reason(error, overflow):
     code = error.code
     message = error.message if type(error.message) is str else ""
     if code == "git_timeout" or "timed out" in message:
         return "git_timeout"
-    if "does not match" in message:
-        return "invalid_object"
-    if "cannot read object" in message:
+    if code == "object_missing" or "cannot read object" in message:
         return "missing_object"
-    if code == "git_output_limit":
+    if code in ("object_mismatch", "object_incomplete", "invalid_object") or "does not match" in message:
+        return "invalid_object"
+    if code == "git_object_limit" or code == "git_output_limit":
         return overflow
     return "git_failed"
 
@@ -430,22 +381,22 @@ def _read_commit(checkout, commit, deadline, env, program):
     return data
 
 def _preflight_blobs(checkout, entries, deadline, env, program):
-    declared = {}
-    for _parts, _mode, oid, length in entries:
-        text = oid.decode("ascii")
-        previous = declared.get(text)
-        _require(previous is None or previous == length, "git_protocol")
-        declared[text] = length
-    if not declared:
+    wanted = list(dict.fromkeys(oid for _parts, _mode, oid in entries))
+    if not wanted:
         return {}
-    sizes = _object_reader(gitsafe.blob_sizes, checkout, declared, "blob", deadline, env, program)
-    for oid, length in declared.items():
+    sizes = _object_reader(gitsafe.blob_sizes, checkout, wanted, "blob", deadline, env, program)
+    total = link_bytes = 0
+    for _parts, mode, oid in entries:
         _clock(deadline)
         actual = sizes.get(oid)
         _require(type(actual) is int, "missing_object")
-        if actual != length:
-            _check_capture(_frame_size(oid, "blob", actual), env, "export_blob_limit")
-            raise JobSourceRefusal("git_protocol")
+        _require(actual <= _MAX_EXPORT_BYTES, "export_blob_limit")
+        total += actual
+        _require(total <= _MAX_EXPORT_BYTES, "export_limit")
+        if mode == b"120000":
+            _require(0 < actual <= _MAX_LINK, "unsafe_link")
+            link_bytes += actual
+            _require(link_bytes <= _MAX_LINK_BYTES, "export_limit")
     return sizes
 
 def _object_batches(sizes):
@@ -470,14 +421,17 @@ def _write_file(parent, name, mode, data, deadline):
     except FileExistsError:
         raise JobSourceRefusal("unsafe_tree") from None
     try:
-        payload = memoryview(data)
-        for offset in range(0, len(payload), _CHUNK):
-            _clock(deadline)
-            view = payload[offset:offset + _CHUNK]
-            while view:
-                written = os.write(fd, view)
+        def emit(chunk):
+            payload = memoryview(chunk)
+            while payload:
+                _clock(deadline)
+                written = os.write(fd, payload[:_CHUNK])
                 _require(written > 0, "export_io")
-                view = view[written:]
+                payload = payload[written:]
+        if callable(data):
+            data(emit)
+        else:
+            emit(data)
     finally:
         os.close(fd)
 
@@ -490,13 +444,60 @@ def _place_entry(root, parts, mode, data, links, deadline, created):
         else:
             _write_file(parent, parts[-1], _MODES[mode], data, deadline)
 
+def _proved_read(read, sink):
+    failed = []
+
+    def guarded(chunk):
+        try:
+            sink(chunk)
+        except Exception as error:
+            failed.append(error)
+            raise
+
+    try:
+        return read(sink=guarded)
+    except Exception:
+        if failed:
+            raise failed[0] from None
+        raise
+
+def _stream_into(checkout, oid, kind, sink, max_bytes, deadline, env, program, overflow):
+    def read(*, sink):
+        return _call_reader(gitsafe.stream_bounded_object, checkout, oid, env=env, program=program,
+                            stdout_limit=0, kind=kind, sink=sink, max_bytes=max_bytes, overflow=overflow,
+                            timeout=_GIT_CAPTURE_SECONDS, deadline=deadline)
+    return _proved_read(read, sink)
+
+def _tree_bytes(checkout, oid, max_bytes, deadline, env, program):
+    parts = []
+    count = _stream_into(checkout, oid, "tree", parts.append, max_bytes, deadline, env, program, "export_limit")
+    body = b"".join(parts)
+    _require(type(count) is int and count == len(body), "invalid_object")
+    return body
+
+def _proved_rows(checkout, tree, deadline, env, program):
+    def read(oid, max_bytes):
+        return _tree_bytes(checkout, oid, max_bytes, deadline, env, program)
+    return proved_files(tree, read, lambda: _clock(deadline), _require, entries=_MAX_ENTRIES, path=_MAX_PATH,
+                        components=_MAX_COMPONENTS, listing=_MAX_LIST)
+
+def _blob_stream(checkout, oid, size, deadline, env, program):
+    def produce(writer, oid=oid, size=size):
+        count = _stream_into(checkout, oid, "blob", writer, size, deadline, env, program, "invalid_object")
+        _require(count == size, "invalid_object")
+    return produce
+
 def _write_blobs(checkout, root, entries, sizes, deadline, env, program, created):
-    grouped, links = {}, {}
-    for parts, mode, oid, _length in entries:
-        grouped.setdefault(oid.decode("ascii"), []).append((parts, mode))
-    for batch in _object_batches(sizes):
+    grouped, links, large = {}, {}, []
+    for parts, mode, oid in entries:
+        if mode != b"120000" and sizes[oid] >= _READ_BATCH_BYTES:
+            large.append((parts, mode, oid))
+        else:
+            grouped.setdefault(oid, []).append((parts, mode))
+    small = {oid: sizes[oid] for oid in grouped}
+    for batch in _object_batches(small):
         _clock(deadline)
-        objects = _object_reader(gitsafe.read_blobs, checkout, batch, "blob", deadline, env, program, sizes)
+        objects = _object_reader(gitsafe.read_blobs, checkout, batch, "blob", deadline, env, program, small)
         for oid in batch:
             _require(oid in objects and oid in grouped, "missing_object")
             data = objects.pop(oid)
@@ -505,6 +506,9 @@ def _write_blobs(checkout, root, entries, sizes, deadline, env, program, created
                 _place_entry(root, parts, mode, data, links, deadline, created)
             del data
         del objects
+    for parts, mode, oid in large:
+        _place_entry(root, parts, mode, _blob_stream(checkout, oid, sizes[oid], deadline, env, program),
+                     links, deadline, created)
     return links
 
 
@@ -806,11 +810,10 @@ class JobSource:
         self._no_partial_clone(checkout, planned, deadline)
         env = self._environment(planned)
         _commit_tree(_read_commit(checkout, commit, deadline, env, self._program), tree)
-        code, raw = self._read(checkout, "ls-tree", "-r", "-z", "-l", "--full-tree", tree,
-                               planned=planned, timeout=_clock(deadline))
-        _require(code == 0, "git_failed")
-        entries, size = _tree_entries(raw, deadline, env)
+        rows = _proved_rows(checkout, tree, deadline, env, self._program)
+        entries = [(_parts(path, "unsafe_tree"), mode, oid) for path, mode, oid in rows]
         sizes = _preflight_blobs(checkout, entries, deadline, env, self._program)
+        size = sum(sizes[oid] for _path, _mode, oid in entries)
         export_root = os.fsencode(os.fspath(target))
         with open_directory(_directory, target.parent, retain_ancestors=True) as parent:
             with _staged_export(parent, target.name, deadline) as root:
