@@ -14,10 +14,10 @@ from collections.abc import Sized
 from functools import wraps
 
 from aegis_core.team_mailbox_primitives import (
-    render_mailbox_refusal,
     MAX_BYTES, MAX_INBOX_RESPONSE_BYTES, MAX_RECORDS, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_JSON_ITEMS, SLUG,
     MailboxRefusal, bounded_tree, integer, matching, require, text, validation,
 )
+from aegis_core.team_mailbox_refusals import refusal_boundary
 
 __all__ = ["InboxPager", "InboxRequest", "assemble_inbox", "bounded_inbox", "parse_inbox_time", "ordered_history"]
 
@@ -39,14 +39,8 @@ MAX_DECODED_BRIEF_BYTES = (MAX_PAGE_RECORDS + MAX_CHECKPOINT_REFS) * STORED_RECO
 def _boundary(function):
     @wraps(function)
     def call(*args, **kwargs):
-        try:
+        with refusal_boundary():
             return function(*args, **kwargs)
-        except MailboxRefusal as error:
-            render_mailbox_refusal(error, reraise=True)
-        except OSError:
-            raise MailboxRefusal("io") from None
-        except (ValueError, KeyError, UnicodeError, RecursionError, OverflowError, AttributeError):
-            raise MailboxRefusal("invalid_record") from None
     return call
 
 
