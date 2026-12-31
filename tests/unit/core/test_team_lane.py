@@ -1310,6 +1310,106 @@ def test_single_expired_claim_stays_visible(make_repo):
     assert team_lane.status(root, "north", now=120)["lane"] == north
 
 
+@pytest.mark.parametrize("policy,expected", [
+    pytest.param({"lanes": {"docs": ["docs/**"], "core": []}}, "present", id="ordinary"),
+    pytest.param({"lanes": {"ab12" * 5: []}}, "opaque_label", id="hex"),
+    pytest.param({"lanes": {"docs": [], "ab12" * 5: [], "core": []}}, "opaque_label", id="mixed"),
+    pytest.param({"lanes": {".".join(["abcd"] * 5): []}}, "opaque_label", id="dotted-hex"),
+    pytest.param({"lanes": {"_".join(["abcd"] * 5): []}}, "opaque_label", id="underscored-hex"),
+    pytest.param({"lanes": {"fix-" + "-".join(["abcd"] * 6): []}}, "opaque_label", id="dashed-hex"),
+    pytest.param({"lanes": {"g1" * 9 + "g": []}}, "present", id="flat-19"),
+    pytest.param({"lanes": {"g1" * 10: []}}, "opaque_label", id="flat-20"),
+    pytest.param({"lanes": {"a" * 40: []}}, "opaque_label", id="repeated-hex"),
+    pytest.param({"lanes": {"g" * 40: []}}, "present", id="repeated-nonhex"),
+    pytest.param({"lanes": {"prefixghp_" + "short": []}}, "present", id="withheld"),
+    pytest.param({}, "absent", id="no-lanes"),
+    pytest.param({"lanes": {}}, "present", id="empty-lanes"),
+    pytest.param({"lanes": {"bad/name": []}}, "unreadable", id="bad-name"),
+    pytest.param({"extra": 1}, "unreadable", id="unknown-key"),
+    pytest.param({"lanes": {"a" * 20: []}, "extra": 1}, "unreadable", id="opaque-unknown-key"),
+    pytest.param({"lanes": {"a" * 20: [], "docs": [""]}}, "unreadable", id="opaque-then-bad-glob"),
+    pytest.param({"lanes": {"a" * 20: [], "bad/name": []}}, "unreadable", id="opaque-then-bad-name"),
+    pytest.param(b"{", "unreadable", id="invalid-json"),
+    pytest.param("oversize", "unreadable", id="oversize"),
+    pytest.param("linked", "unreadable", id="linked"),
+    pytest.param("missing", "absent", id="missing"),
+])
+def test_policy_state_matches_strict_reader(tmp_path, policy, expected):
+    if not team_queue.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    path = tmp_path / team.TEAM_FILE
+    path.parent.mkdir()
+    lanes = ()
+    if policy == "missing":
+        assert team.load_team(tmp_path).lanes is None
+    elif policy in ("linked", "oversize"):
+        raw = b'{"v":1,"lanes":{}}'
+        if policy == "linked":
+            target = tmp_path / "target.json"
+            target.write_bytes(raw)
+            symlink_or_skip(target, path)
+            reason = "is a symlink"
+        else:
+            path.write_bytes(raw.ljust(team.MAX_CONFIG_BYTES + 1))
+            reason = f"larger than {team.MAX_CONFIG_BYTES // 1024} KiB"
+        with pytest.raises(team.TeamFileError) as caught:
+            team.load_team(tmp_path)
+        assert caught.value.reason == reason
+    else:
+        raw = policy if isinstance(policy, bytes) else json.dumps({"v": 1, **policy}).encode()
+        path.write_bytes(raw)
+        if expected == "unreadable":
+            with pytest.raises(team.TeamFileError) as historical:
+                team.parse_team(raw, historical=True)
+            with pytest.raises(team.TeamFileError) as strict:
+                team.parse_team(raw)
+            # The strict reader can stop before a later malformed entry.
+            if historical.value.reason.startswith("lanes entry 2 "):
+                assert strict.value.reason == "opaque_label"
+            else:
+                assert strict.value.reason == historical.value.reason
+        elif expected == "opaque_label":
+            lanes = team.parse_team(raw, historical=True).lanes
+            with pytest.raises(team.TeamFileError) as strict:
+                team.parse_team(raw)
+            assert strict.value.reason == "opaque_label"
+        else:
+            parsed = team.parse_team(raw)
+            assert (parsed.lanes is None) == (expected == "absent")
+            if parsed.lanes is not None:
+                lanes = parsed.lanes
+    assert team_lane._policy(tmp_path) == (lanes, expected)
+
+
+def test_opaque_policy_state_follows_rename_without_changing_lane_rows(make_repo):
+    root = make_repo(lanes=False)
+    opaque = ".".join(["abcd"] * 5)
+    for name, state in ((opaque, "opaque_label"), ("core", "present"), (opaque, "opaque_label")):
+        policy = {"v": 1, "lanes": {"docs": ["docs/**"], name: ["src/**"]}}
+        (root / team.TEAM_FILE).write_text(json.dumps(policy), encoding="utf-8")
+        before = _aegis_bytes(root), _refs(root)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(team_lane.list_lanes, root, now=100)
+            ordinary = team_lane.status(root, "docs", now=100)
+            listed = pending.result(timeout=30)
+        other = team_lane.status(root, name, now=100)
+        assert (_aegis_bytes(root), _refs(root)) == before
+        for report in (listed, ordinary, other):
+            assert report["refused"] is False
+            assert report["status"] == "done"
+            assert report["exit_code"] == 0
+            assert report["withheld_lane_count"] == 0
+        rows = [
+            {"lane": lane, "configured": True, "item_id": None, "title": None, "item_state": "absent",
+             "lease_state": "absent", "lease_oid": None, "lease_expired": None, "lease_owner": None,
+             "lease_branch": None, "correspondence": "unknown"}
+            for lane in (name, "docs")
+        ]
+        assert listed["lanes"] == rows
+        assert [other["lane"], ordinary["lane"]] == rows
+        assert listed["policy_state"] == ordinary["policy_state"] == other["policy_state"] == state
+
+
 def test_corrupt_policy_still_joins_and_symlink_is_not_followed(make_repo):
     root = make_repo()
     revision = _add(root, "WORK-1", "Write the notes", ["docs/**"])
@@ -1761,6 +1861,7 @@ def test_admitted_ordinary_labels_stay_visible_with_historical_lanes(make_repo, 
     before = _aegis_bytes(root), _refs(root)
     listed = team_lane.list_lanes(root, now=105)
     row = team_lane.status(root, name, now=105)["lane"]
+    assert listed["policy_state"] == "opaque_label"
     assert row == _index(listed)[name]
     assert (row["configured"], row["lease_owner"], row["lease_branch"]) == (True, owner, branch)
     assert team_lane.status(root, opaque, now=105)["lane"] == _index(listed)[opaque]
