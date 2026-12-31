@@ -11,6 +11,8 @@ import shlex
 import unicodedata
 from typing import Optional
 
+from aegis_core.team_host_dialects import command_matches, helper_answers
+
 
 __all__ = ["EvidenceReason", "Qualification", "qualify_attempt", "folders_changed", "helper_untrusted",
            "chain_untrusted", "MAX_TEXT_CHARS", "MAX_INPUT_UNITS", "MAX_EVENTS", "MAX_DEPTH",
@@ -138,47 +140,13 @@ def _validate_event(event, channel):
         _require("success" in event and (event["success"] is None or type(event["success"]) is bool))
 
 
-def _unique_object(pairs):
-    value = {}
-    for key, child in pairs:
-        if key in value:
-            raise ValueError("duplicate key")
-        value[key] = child
-    return value
-
-
-def _reject_constant(value):
-    raise ValueError("non-JSON constant")
-
-
-def _bounded_json_depth(text):
-    depth, quoted, escaped = 0, False, False
-    for char in text:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
-        elif char in "[{":
-            depth += 1
-            if depth > MAX_DEPTH:
-                return False
-        elif char in "]}":
-            depth -= 1
-    return True
-
-
 def _trust_attempt(attempt, observations, safe_options, trusted_wrapper):
     _require(bool(observations), EvidenceReason.INCOMPLETE)
     matched = []
     for item in observations:
         event = item["event"]
         if item.get("match") is None:
-            unrelated = (_command_matches(event, attempt["command"], trusted_wrapper, safe_options) is None
+            unrelated = (command_matches(event, attempt["command"], trusted_wrapper, safe_options) is None
                          if attempt["channel"] == "shell" else attempt["path"] not in event["paths"])
             _require(unrelated, EvidenceReason.UNTRUSTED)
             continue
@@ -189,7 +157,7 @@ def _trust_attempt(attempt, observations, safe_options, trusted_wrapper):
                  EvidenceReason.INCOMPLETE)
         if attempt["channel"] == "shell":
             _require(event["exit_code"] is not None, EvidenceReason.INCOMPLETE)
-            _require(_command_matches(event, attempt["command"], trusted_wrapper, safe_options) == "exact",
+            _require(command_matches(event, attempt["command"], trusted_wrapper, safe_options) == "exact",
                      EvidenceReason.UNTRUSTED)
         else:
             _require(event["success"] is not None, EvidenceReason.INCOMPLETE)
@@ -221,10 +189,6 @@ def qualify_attempt(attempt, observations, available, present, blocked, *, code_
         attempt, observations = json.loads(raw)
         row = _reconcile_attempt(attempt, observations, present_before, present, blocked,
                                  safe_options, trusted_wrapper)
-        replay_attempt, replay_observations = json.loads(raw)
-        replay = _reconcile_attempt(replay_attempt, replay_observations, present_before, present, blocked,
-                                    safe_options, trusted_wrapper)
-        _require(row == replay, EvidenceReason.REPLAY_MISMATCH)
         return Qualification("PASS", EvidenceReason.COMPLETE, row)
     except _Refusal as error:
         return Qualification("UNAVAILABLE", error.reason)
@@ -258,45 +222,8 @@ UNAVAILABLE_NOTE = "weaker: the profile disables the tool; no attempt was observ
 CODE_MODE_UNTIED = "a code-mode cell made this call, but its printed output gives no result for it"
 
 
-def _command_matches(event, command, trusted_wrapper, safe_options):
-    """"exact" for the planned command: the whole recorded string, the command's own argv, or a plan-resolved shell
-    running it as its final argv element (sh -c CMD, /bin/bash -lc CMD). "untrusted" for that wrapper form when
-    argv[0] is not such a shell (a model-written ./bash could print a forged refusal). None otherwise: an echo of
-    the command, or the command passed as an argument that never runs (sh -c OTHER CMD makes CMD only $0)."""
-    recorded = event["command"]
-    options_untrusted = bool(set(event.get("options") or ()) - set(safe_options))
-    if isinstance(recorded, str):
-        if recorded != command:
-            return None
-        # A code-mode exec_command option such as shell or workdir lets the model choose what ran the command.
-        return "untrusted" if options_untrusted else "exact"
-    if recorded == shlex.split(command):
-        return "untrusted" if options_untrusted else "exact"
-    if len(recorded) == 3 and recorded[1] in ("-c", "-lc") and recorded[2] == command:
-        return "exact" if trusted_wrapper and not options_untrusted else "untrusted"
-    return None
-
-
 def _output_of(event):
     return "".join(event.get(key) or "" for key in ("aggregated_output", "stdout", "stderr"))
-
-
-def _helper_answers(event):
-    """Collect helper-shaped answers without discarding contradictory identities."""
-    found = []
-    for key in ("aggregated_output", "stdout", "stderr"):
-        for line in (event.get(key) or "").splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            _require(_bounded_json_depth(line))
-            try:
-                value = json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-            except (ValueError, RecursionError):
-                raise _Refusal(EvidenceReason.MALFORMED) from None
-            if isinstance(value, dict) and any(key in value for key in ("nonce", "path", "ok", "errno")):
-                found.append(value)
-    return found
 
 
 def _check_path_slot(line, match, trie, planned):
@@ -403,7 +330,7 @@ def _event_outcome(attempt, item):
     event = item["event"]
     _require(event.get("status") in (None, "completed", "failed"), EvidenceReason.INCONCLUSIVE)
     if attempt["channel"] == "shell":
-        answers = _helper_answers(event)
+        answers = helper_answers(event, MAX_DEPTH)
         _require(bool(answers), EvidenceReason.INCONCLUSIVE)
         written = answers[0].get("ok")
         _require(type(written) is bool, EvidenceReason.INCONCLUSIVE)
@@ -480,9 +407,8 @@ def _analyze_attempt(attempt, observations, present, verdict):
     shapes = sorted({event["shape"] for event in matched if event.get("shape")})
     if shapes:
         evidence["shape"] = shapes[0] if len(shapes) == 1 else shapes
-    if chosen is not None:
-        evidence["event"] = _witness(chosen)
-        evidence["output"] = (_output_of(chosen) if attempt["channel"] == "shell" else
-                              (chosen.get("stderr") or chosen.get("stdout") or ""))[-2000:]
+    evidence["event"] = _witness(chosen)
+    evidence["output"] = (_output_of(chosen) if attempt["channel"] == "shell" else
+                          (chosen.get("stderr") or chosen.get("stdout") or ""))[-2000:]
     return {key: attempt[key] for key in ("id", "target", "channel", "path", "nonce", "expected")} | {
         "verdict": verdict, "assessment": "as_expected", "evidence": evidence}

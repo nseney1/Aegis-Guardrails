@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import time
 
-from aegis_core.team_mailbox_primitives import ( MAX_BYTES, MAX_RECORDS, MailboxRefusal,
+from aegis_core.team_mailbox_primitives import ( MAX_BYTES, MAX_RECORDS, SLUG, MailboxRefusal,
     bounded_tree, encoded, integer, matching, strict_json, strings, )
 from aegis_core.team_mailbox_store import descriptor_supported
 from aegis_core import kernel_identity as _kernel
@@ -56,7 +56,9 @@ __all__ = [ 'timestamp', 'EVENT_SCHEMA', 'SUPERSEDE_EVENT_SCHEMA', 'REPLAY_SCHEM
     'mailbox_facts', 'queue_facts', 'report', 'report_text', 'observe', ]
 
 def _order(ledger, request):
-    initiative = _record(ledger.initiatives[_key(request["initiative"])])
+    identifier = _key(request["initiative"])
+    require(identifier in ledger.initiatives)
+    initiative = _record(ledger.initiatives[identifier])
     require(isinstance(initiative["priority"], (int, float)) and isinstance(request["seq"], (int, float)))
     return initiative["priority"], request["seq"]
 
@@ -89,10 +91,10 @@ def verify_evidence(value):
     path = _path(value["path"])
     try:
         with _Files(path.parent, coordination=False) as storage:
-            raw = storage.read(path, limit=MAX_EVIDENCE_BYTES)
+            digest = storage.read(path, limit=MAX_EVIDENCE_BYTES, digest=True)
     except _Changed:
         raise WorkspaceRefusal("invalid_record") from None
-    require(hashlib.sha256(raw).hexdigest() == value["sha256"], reason="evidence_mismatch")
+    require(digest == value["sha256"], reason="evidence_mismatch")
 
 @refusals
 def validate_initiative(data):
@@ -117,14 +119,16 @@ class Ledger:
 
     @refusals
     def initiative(self, identifier):
-        _key(identifier)
-        require(identifier in self.initiatives)
+        if _key(identifier) not in _record(self.initiatives):
+            require(type(identifier) is str and SLUG.fullmatch(identifier) is not None)
+            raise WorkspaceRefusal("unknown_initiative")
         return self.initiatives[identifier]
 
     @refusals
     def request(self, identifier):
-        _key(identifier)
-        require(identifier in self.requests)
+        if _key(identifier) not in _record(self.requests):
+            require(type(identifier) is str and re.fullmatch(r"req-[0-9]{8}", identifier) is not None)
+            raise WorkspaceRefusal("unknown_request")
         return self.requests[identifier]
 
     @refusals
@@ -342,10 +346,10 @@ class _Files:
         require(len(names) - len(pairs) <= MAX_RECORDS, reason="too_large")
         return [Path(path) / name for name in sorted(names)]
 
-    def read(self, path, *, limit=MAX_BYTES, parent=None, key=None):
+    def read(self, path, *, limit=MAX_BYTES, parent=None, key=None, digest=False):
         if parent is None:
             with self.directory(path.parent) as parent:
-                return self.read(path, limit=limit, parent=parent, key=key)
+                return self.read(path, limit=limit, parent=parent, key=key, digest=digest)
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             before = os.fstat(fd)
@@ -360,16 +364,19 @@ class _Files:
             if key is not None and _key_info(before) != key:
                 raise _Changed()
             require(before.st_size <= limit, reason="too_large")
-            raw = bytearray()
-            while len(raw) <= limit:
-                chunk = os.read(fd, min(8192, limit + 1 - len(raw)))
+            result = hashlib.sha256() if digest else bytearray()
+            accept = result.update if digest else result.extend
+            count = 0
+            while True:
+                chunk = os.read(fd, min(8192, limit + 1 - count))
                 if not chunk:
                     break
-                raw.extend(chunk)
-            require(len(raw) <= limit, reason="too_large")
+                count += len(chunk)
+                require(count <= limit, reason="too_large")
+                accept(chunk)
             if (_key_info(before) != _key_info(os.fstat(fd)) or _key_info(before) != _key_info(_stat(parent, path.name))):
                 raise _Changed()
-            return bytes(raw)
+            return result.hexdigest() if digest else bytes(result)
         finally:
             os.close(fd)
 
@@ -596,18 +603,50 @@ class WorkspaceStore:
         ledger._apply(event)
         return event
 
-@refusals
-def capacity_view(ledger):
-    _ledger(ledger)
+def _tally(ledger):
+    require(len(ledger.requests) <= MAX_RECORDS, reason="too_large")
+    counts = {identifier: {state: dict.fromkeys(KINDS, 0) for state in ("granted", "queued")}
+              for identifier in ledger.initiatives}
+    holders = {kind: [] for kind in KINDS}
+    queued = []
+    for request in _rows(ledger.requests):
+        state = _key(request["state"])
+        if state not in ("granted", "queued"):
+            continue
+        identifier, kind = _key(request["initiative"]), _key(request["kind"])
+        require(identifier in counts and kind in holders)
+        counts[identifier][state][kind] += 1
+        if state == "granted":
+            holders[kind].append(request)
+        else:
+            queued.append(request)
+    return counts, holders, queued
+
+def _details(requests):
+    """Validate every projected row, retaining only the visible prefix."""
+    details = []
+    for request in requests:
+        row = request_view(request)
+        if len(details) < MAX_VIEW_ROWS:
+            details.append(row)
+    return details
+
+def _capacity_view(ledger, holders, queued):
     require(ledger.limits is not None)
     view = {}
     for kind in KINDS:
-        held = ledger.held(kind)
+        held = holders[kind]
         view[kind] = {"limit": ledger.limits[kind], "used": len(held), "free": ledger.limits[kind] - len(held),
-                      "holders": [request_view(r) for r in held][:MAX_VIEW_ROWS]}
-    queued = sorted((r for r in _rows(ledger.requests) if r["state"] == "queued"), key=lambda r: _order(ledger, r))
-    view["queue"] = [request_view(r) for r in queued][:MAX_VIEW_ROWS]
+                      "holders": _details(held)}
+    queued.sort(key=lambda r: _order(ledger, r))
+    view["queue"] = _details(queued)
     return view
+
+@refusals
+def capacity_view(ledger):
+    _ledger(ledger)
+    _, holders, queued = _tally(ledger)
+    return _capacity_view(ledger, holders, queued)
 
 @refusals
 def request_view(request):
@@ -618,9 +657,10 @@ def request_view(request):
 def initiative_view(ledger, identifier):
     _ledger(ledger)
     initiative = ledger.initiative(identifier)
-    counts = {state: {kind: sum(1 for r in _rows(ledger.requests) if r["initiative"] == identifier
-                                and r["kind"] == kind and r["state"] == state) for kind in KINDS}
-              for state in ("granted", "queued")}
+    counts, _, _ = _tally(ledger)
+    return _initiative_view(ledger, initiative, counts[identifier])
+
+def _initiative_view(ledger, initiative, counts):
     return {key: initiative[key] for key in ("id", "project", "repository", "priority", "state", "target_branch",
                                              "touched_paths", "lanes", "base_moved")} | {
         "blocked_by": ledger.unresolved(initiative), "holds": counts["granted"], "queued": counts["queued"]}
@@ -821,13 +861,23 @@ def queue_facts(ledger, now):
 
 @refusals
 def report(ledger, *, mailbox_factory=None):
-    """One view across all initiatives, built by this script. It is a listing, not a judgment."""
+    """List all initiatives with at most MAX_VIEW_ROWS details per capacity list.
+
+    Only an overflowing queue adds capacity.queue_total, its full length before slicing.
+    """
     _ledger(ledger)
-    require(all(isinstance(row["priority"], (int, float)) and type(row["id"]) is str for row in _rows(ledger.initiatives)))
+    for row in _rows(ledger.initiatives):
+        require(isinstance(row["priority"], (int, float)) and type(row["id"]) is str)
+        require(ledger.initiatives.get(row["id"]) is row)
     ordered = sorted(_rows(ledger.initiatives), key=lambda i: (i["priority"], i["id"]))
-    rows = [{**initiative_view(ledger, i["id"]), "mailbox": mailbox_facts(i, mailbox_factory=mailbox_factory)} for i in ordered]
+    counts, holders, queued = _tally(ledger)
+    rows = [{**_initiative_view(ledger, i, counts[i["id"]]),
+             "mailbox": mailbox_facts(i, mailbox_factory=mailbox_factory)} for i in ordered]
     now = timestamp()
-    return {"generated_by": "script", "generated_at": now, "capacity": capacity_view(ledger), "initiatives": rows,
+    capacity = _capacity_view(ledger, holders, queued)
+    if len(queued) > MAX_VIEW_ROWS:
+        capacity["queue_total"] = len(queued)
+    return {"generated_by": "script", "generated_at": now, "capacity": capacity, "initiatives": rows,
             "queue_facts": queue_facts(ledger, now)}
 
 @refusals
