@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from aegis_core.metrics import calculate_coverage, calculate_governance_grade, letter_grade
+from aegis_core.workspace.layout import RETIRED_WORKSPACE_DIRNAME
 
 
 def test_letter_grade_thresholds() -> None:
@@ -23,6 +24,15 @@ def test_letter_grade_thresholds() -> None:
     assert letter_grade(61.0) == "D"
     assert letter_grade(59.9) == "F"
     assert letter_grade(0.0) == "F"
+
+
+def test_calculate_coverage_skips_retired_workspace(tmp_path: Path) -> None:
+    (tmp_path / "app.py").touch()
+    retired = tmp_path / RETIRED_WORKSPACE_DIRNAME
+    retired.mkdir()
+    (retired / "old.py").touch()
+
+    assert calculate_coverage(str(tmp_path))["total_files"] == 1
 
 
 def test_calculate_coverage_shape(tmp_path: Path) -> None:

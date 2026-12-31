@@ -1,7 +1,9 @@
 """Public process-port parity, refusal, resource and concurrency contracts."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+from copy import deepcopy
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -230,6 +232,159 @@ def test_descriptor_validation_matches_legacy_without_mutation(tmp_path):
     spec = descriptor(tmp_path)
     assert bridge.validate_process_provider(spec) == legacy(spec)
     assert list(tmp_path.iterdir()) == []
+
+
+def _provider_reply(call, root, method, handle, *, evidence="proof", echo_change=None, result_change=None):
+    """Run one echo child and check the original frame, stdout and published receipt."""
+    root.mkdir(mode=0o700)
+    program = """import json, os, sys
+with open('started', 'a') as marker:
+    print(os.getpid(), file=marker)
+frame = json.load(sys.stdin)
+frame.update(json.loads(sys.argv[2]))
+print(json.dumps(dict(frame, result=json.loads(sys.argv[1]))))
+"""
+    spec = descriptor(root, program)
+    request = {"id": "work-one", "source": {}}
+    pair = handle or {"thread_id": "Thread", "turn_id": "Turn"}
+    if method == "inspect":
+        association = digest = None
+        reply = {"qualified": True, "mode": "fixture", "source": {}, "reason": "",
+                 "gates": dict.fromkeys(("source", "capability", "lease", "capacity", "observer", "job"), 0)}
+    else:
+        association = {"request_id": "work-one", "request_sha256": HASH, "source": {},
+                       "provider": "fixture", "endpoint_id": "endpoint", "thread_id": pair["thread_id"]}
+        digest = hashlib.sha256(json.dumps(association, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        reply = {"association_sha256": digest, "provider_state": "running", "provider_handle": handle,
+                 "exit_code": None, "evidence": [evidence], "quiescent": False}
+    reply.update(result_change or {})
+    changes = echo_change or {}
+    spec["argv"].extend([json.dumps(reply), json.dumps(changes)])
+    options = dict(actor="operator", generation=1, association=association,
+                   provider_handle=pair if method == "cancel" else None,
+                   reason="stop" if method == "cancel" else None)
+    original = deepcopy((spec, request, options))
+    answer = call(spec, method, request, HASH, **options, deadline=time.monotonic() + 4, evidence_only=True)
+    assert (spec, request, options) == original
+    process = answer["process"]
+    assert set(process) == {"pid", "returncode", "reaped", "group_signalled"}
+    assert type(process["group_signalled"]) is bool
+    assert process["reaped"] is True and process["returncode"] == 0
+    assert (root / "started").read_text().splitlines() == [str(process["pid"])]
+    folder, = (root / "evidence").iterdir()
+    assert answer["evidence_dir"] == str(folder)
+    frame = json.loads((folder / "request.json").read_bytes())
+    assert frame == dict(options, schema="aegis.fixture-process-call/v1", method=method, call_id=frame["call_id"],
+                         request=request, request_sha256=HASH, association_sha256=digest)
+    assert json.loads((folder / "stdout").read_bytes()) == {**frame, **changes, "result": reply}
+    assert json.loads((folder / "result.json").read_bytes()) == answer
+    assert answer["native_qualified"] is False
+    return answer, reply
+
+
+def _assert_legacy_received(answer, raw):
+    assert answer == {"schema": "aegis.fixture-process-call-result/v1", "transport": "received",
+                      "reason": "", "result": raw, "native_qualified": False,
+                      "process": answer["process"], "evidence_dir": answer["evidence_dir"]}
+
+
+def _assert_provider_answer(answer, result, reason=""):
+    assert answer == {
+        "schema": "aegis.fixture-process-call-result/v1", "transport": "uncertain" if reason else "received",
+        "reason": reason, "result": result, "native_qualified": False,
+        "next_action": "Inspect retained evidence and reconcile possible effects before retrying." if reason else "",
+        "process": answer["process"], "evidence_dir": answer["evidence_dir"],
+    }
+
+
+@pytest.mark.parametrize("method", ["submit", "observe", "cancel"])
+@pytest.mark.parametrize("handle,changed", [
+    pytest.param({"thread_id": "Thread\nline", "turn_id": "Turn"}, True, id="thread_id"),
+    pytest.param({"thread_id": "Thread", "turn_id": "Turn\nline"}, True, id="turn_id"),
+    pytest.param({"thread_id": "Thread line", "turn_id": "Turn"}, False, id="thread-space"),
+    pytest.param({"thread_id": "Thread", "turn_id": "Turn line"}, False, id="turn-space"),
+    pytest.param({"thread_id": "Ab" * 128, "turn_id": "Cd" * 128}, False, id="boundary"),
+    pytest.param(None, False, id="absent"),
+])
+def test_provider_handle_screening_parity_exception(build, tmp_path, method, handle, changed):
+    """Owner ruling 2026-11-21 permits uncertainty only for changed handle IDs."""
+    from tools.hierarchy_watch_bridge import process_provider_call as legacy
+
+    old, raw = _provider_reply(legacy, tmp_path / "legacy", method, handle)
+    current, _ = _provider_reply(bridge.process_provider_call, tmp_path / "current", method, handle)
+    _assert_legacy_received(old, raw)
+    assert current["schema"] == old["schema"] and current["native_qualified"] is old["native_qualified"]
+    if changed:
+        _assert_provider_answer(current, None, "process provider handle changed by display screening")
+    else:
+        _assert_provider_answer(current, raw)
+        for key in ("transport", "reason", "result"):
+            assert current[key] == old[key]
+
+
+@pytest.mark.parametrize("method", ["submit", "observe", "cancel"])
+@pytest.mark.parametrize("handle", [None, {"thread_id": "Thread", "turn_id": "Turn"}], ids=["absent", "safe"])
+def test_provider_screening_keeps_handle_when_only_evidence_changes(build, tmp_path, method, handle):
+    from tools.hierarchy_watch_bridge import process_provider_call as legacy
+
+    old, raw = _provider_reply(legacy, tmp_path / "legacy", method, handle, evidence="proof\nline")
+    current, _ = _provider_reply(bridge.process_provider_call, tmp_path / "current", method, handle,
+                                 evidence="proof\nline")
+    _assert_legacy_received(old, raw)
+    _assert_provider_answer(current, dict(raw, evidence=["proof line"]))
+    assert old["result"]["provider_handle"] == current["result"]["provider_handle"] == handle
+    assert old["result"]["evidence"] == ["proof\nline"]
+
+
+def test_provider_screening_preserves_inspection_without_handle(build, tmp_path):
+    from tools.hierarchy_watch_bridge import process_provider_call as legacy
+
+    old, raw = _provider_reply(legacy, tmp_path / "legacy", "inspect", None)
+    _assert_legacy_received(old, raw)
+    answer, _ = _provider_reply(bridge.process_provider_call, tmp_path / "inspection", "inspect", None)
+    _assert_provider_answer(answer, raw)
+
+
+@pytest.mark.parametrize("echo_change,result_change,reason", [
+    ({"generation": True}, {}, "process bridge response correlation mismatch"),
+    ({}, {"association_sha256": "bad"}, "invalid process provider observation"),
+    ({}, {"provider_handle": {"thread_id": "Thread\nline"}}, "invalid process provider handle"),
+    ({}, {"provider_handle": {"thread_id": "Other\nline", "turn_id": "Turn"}},
+     "process provider handle correlation mismatch"),
+    ({}, {"provider_handle": {"thread_id": "Thread\nline", "turn_id": "Other"}},
+     "process provider handle correlation mismatch"),
+], ids=["echo", "digest", "shape", "thread", "turn"])
+def test_provider_rejects_invalid_reply_before_screening(build, tmp_path, echo_change, result_change, reason):
+    handle = {"thread_id": "Thread\nline", "turn_id": "Turn"}
+    answer, _ = _provider_reply(bridge.process_provider_call, tmp_path / "invalid", "cancel", handle,
+                                echo_change=echo_change, result_change=result_change)
+    _assert_provider_answer(answer, None, reason)
+
+
+@pytest.mark.parametrize("field", ["thread_id", "turn_id"])
+@pytest.mark.parametrize("invalid", ["", 1, "x" * 257], ids=["empty", "number", "oversize"])
+def test_provider_checks_each_id_before_screening(build, tmp_path, field, invalid):
+    handle = {"thread_id": "Thread\nline", "turn_id": "Turn\nline"}
+    change = {"provider_handle": {**handle, field: invalid}}
+    answer, _ = _provider_reply(bridge.process_provider_call, tmp_path / "invalid", "cancel", handle,
+                                result_change=change)
+    _assert_provider_answer(answer, None, "invalid process provider handle")
+
+
+def test_concurrent_provider_replies_and_explicit_retry_keep_distinct_handles(build, tmp_path):
+    def observe(name, turn):
+        handle = {"thread_id": "Thread", "turn_id": turn}
+        return _provider_reply(bridge.process_provider_call, tmp_path / name, "observe", handle)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        changed = pool.submit(observe, "changed", "Turn\nline")
+        safe = pool.submit(observe, "safe", "Turn line")
+        answer, _ = changed.result(timeout=6)
+        received, raw = safe.result(timeout=6)
+    _assert_provider_answer(answer, None, "process provider handle changed by display screening")
+    _assert_provider_answer(received, raw)
+    retry, _ = observe("retry", "Turn\nline")
+    _assert_provider_answer(retry, None, "process provider handle changed by display screening")
 
 
 @pytest.mark.parametrize("field,value", [("argv", ["relative"]), ("argv", ["x"] * 65),

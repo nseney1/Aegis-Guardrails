@@ -26,7 +26,7 @@ from aegis_core.team_claims import valid_revision
 from aegis_core.team_queue_holds import (
     ReleaseTarget, block as _block, blockers as _blockers, capacity as _capacity,
     claim_constraints as _claim_constraints, claim_index as _claim_index, foreign_lease as _foreign_lease,
-    claimable as _claimable, live as _live, release_condition, validate_holds,
+    claimable as _claimable, compare_migration, live as _live, release_condition, validate_holds,
 )
 from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.team_queue_references import (
@@ -39,7 +39,7 @@ __all__ = [
     "descriptor_supported", "valid_workspace_spelling", "valid_key", "valid_lane", "valid_revision",
     "check_capabilities", "normalize_branch", "parse_item", "list_argument_refusal", "refusal", "add", "list", "claim", "claim_next",
     "release", "unclaim", "done", "audit", "compact", "route",
-    "read_assignments", "install_recorder",
+    "read_assignments", "install_recorder", "preview_migration",
 ]
 
 MAX_BYTES = 1048576
@@ -791,27 +791,29 @@ def _arguments(verb, valid_clock, caller, arguments):
              "invalid_arguments")
     if verb == "add":
         arguments["item"] = _item(arguments["item"])
-    if verb in ("claim", "release", "unclaim", "done", "route"):
+    if verb in ("claim", "preview", "release", "unclaim", "done", "route"):
         _require(valid_key(arguments.get("identifier")) and valid_revision(arguments.get("expect")), "invalid_arguments")
     if verb == "route":
         _require(team_hosts.valid_queued_route(arguments["attempt"], arguments["decision"]), "invalid_arguments")
     capabilities = arguments.get("capabilities")
-    _require(verb not in ("claim", "claim-next") or capabilities is not None, "invalid_arguments")
+    candidate = verb in ("claim", "claim-next", "preview")
+    _require(not candidate or capabilities is not None, "invalid_arguments")
     if capabilities is not None:
         try:
             check_capabilities(capabilities)
         except QueueRefusal:
             raise QueueRefusal("invalid_arguments") from None
-    if verb in ("claim", "claim-next", "release", "unclaim", "done"):
+    if candidate or verb in ("release", "unclaim", "done"):
         lane = arguments.get("lane")
-        _require((lane is None and verb not in ("claim", "claim-next", "unclaim")) or valid_lane(lane), "invalid_arguments")
+        _require((lane is None and verb in ("release", "done")) or valid_lane(lane), "invalid_arguments")
     if verb == "unclaim":
         _require(type(arguments.get("writer_stopped")) is bool, "invalid_arguments")
     if verb in ("claim", "claim-next"):
         ttl = arguments.get("ttl_s")
         _require(type(ttl) is int and 1 <= ttl <= team.MAX_TTL_S, "invalid_arguments")
+    if candidate:
         arguments["branch"] = normalize_branch(arguments.get("branch"))
-    write = verb not in ("list", "audit") and (verb != "route" or arguments["decision"] is not None)
+    write = verb not in ("list", "audit", "preview") and (verb != "route" or arguments["decision"] is not None)
     if write and verb not in ("unclaim", "route"):
         try:
             caller = _text(team.default_owner() if caller is None else caller, 256)
@@ -867,8 +869,8 @@ def _run(root, verb, now=None, caller=None, **arguments):
                            for key, row in state["items"].items()} if verb != "route" else {}
             comparisons = team_paths.ScopeComparisons()
             installs = receipts.observe(root, valid_key)
-            lanes = _lanes(root) if claiming or verb in ("list", "audit") else None
-            leases_checked = claiming or verb == "audit"
+            leases_checked = claiming or verb in ("audit", "preview")
+            lanes = _lanes(root) if leases_checked or verb == "list" else None
             found = team.read_leases(root) if leases_checked else team.LeaseSet((), ())
             if verb == "list":
                 found, leases_checked = team_claims.observe_leases(root)
@@ -884,6 +886,13 @@ def _run(root, verb, now=None, caller=None, **arguments):
                 _require(arguments["identifier"] not in state["completed"], "item_done")
                 _require(row is not None, "item_missing")
                 _require(row["revision"] == arguments["expect"], "stale_revision")
+            if verb == "preview":
+                _require(row["state"] != "done", "item_done")
+                compare_migration(payload, root, state, row, lanes, found, moment, queue_paths, comparisons, installs,
+                                  lane=arguments["lane"], capabilities=capabilities, branch=arguments["branch"],
+                                  validate=_item, limit=MAX_FIELDS, check=_check_claim,
+                                  observation=_claim_observation, refusal=QueueRefusal)
+                return _project(payload)
             if verb == "route":
                 _require(row["state"] == "claimed", "not_claimed")
                 routes = row.setdefault("routes", {})
@@ -963,6 +972,12 @@ def audit(root, *, view="full", now=None):
 def claim(root, identifier, *, expect, lane, capabilities=(), ttl_s=3600, branch=None, now=None, caller=None):
     return _run(root, "claim", now, caller=caller, identifier=identifier, expect=expect, lane=lane,
                 capabilities=[] if capabilities == () else capabilities, ttl_s=ttl_s, branch=branch)
+
+
+def preview_migration(root, identifier, *, expect, lane, capabilities=(), branch=None, now=None):
+    """Compare claim eligibility without publishing a conversion or granting release."""
+    return _run(root, "preview", now, identifier=identifier, expect=expect, lane=lane,
+                capabilities=[] if capabilities == () else capabilities, branch=branch)
 
 
 def claim_next(root, *, lane, capabilities=(), ttl_s=3600, branch=None, now=None, caller=None):

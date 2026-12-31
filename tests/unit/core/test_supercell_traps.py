@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The antipattern rules derived from the Supercell (Citadel) Cycle 1 RCA.
 
 Every one exists in this repository's .aegis/rules, loads cleanly through the one
@@ -13,7 +14,7 @@ REPO_ROOT = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.
 
 
 # Supercell Cycle 1 RCA rules; prose-only traps became advisory in the 4.5 catalog review.
-SUPERCELL_CELLS = {
+SUPERCELL_TRAPS = {
     # Security antipatterns (from S1, S2)
     "trap-format-code-injection": {
         "domain": "security",
@@ -68,7 +69,7 @@ def ruleset():
     return load_rules(REPO_ROOT)
 
 
-@pytest.mark.parametrize("rule_id,spec", list(SUPERCELL_CELLS.items()))
+@pytest.mark.parametrize("rule_id,spec", list(SUPERCELL_TRAPS.items()))
 def test_rule_loads_as_a_trap_with_the_rca_fields(ruleset, rule_id, spec):
     rule = ruleset.get(rule_id)
     assert rule is not None, f"{rule_id} is missing or cannot be loaded"
