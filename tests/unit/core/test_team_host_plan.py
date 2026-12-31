@@ -1,5 +1,6 @@
 """Host-plan public parity, refusal mapping, retry and descriptor confinement."""
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,62 @@ def test_successful_pure_values_and_records_match_legacy(tmp_path):
     assert core.session_record_path(tmp_path, "alpha/root", 1) == legacy.session_record_path(
         tmp_path, "alpha/root", 1)
     assert core.require_binding(None, "untrusted-marker", "untrusted-marker", None) is None
+
+
+def test_team_start_mode_uses_registered_kind_and_supplied_modes():
+    from aegis_core import team_wake_adapters as adapters
+
+    class Kind(str):
+        pass
+
+    def unexpected(*args):
+        pytest.fail("planning must never bind or observe a session")
+
+    def answer(*args, **kwargs):
+        try:
+            return core.team_start_mode(*args, **kwargs)
+        except HostRefusal as error:
+            return error.as_dict()
+
+    invalid = {"status": "refused", "code": 1, "reason": "invalid_record",
+               "next_action": "Correct the input against the host or session schema."}
+    unknown = {"status": "refused", "code": 1, "reason": "unknown_host",
+               "next_action": "Choose a declared host kind."}
+    ordinary = {legacy.CODEX: "exec", legacy.CLAUDE: "print", legacy.NATIVE: None}
+    for host, start in ordinary.items():
+        for kind in (host, Kind(host)):
+            assert answer(kind, False) == start
+            assert answer(kind, False, True) == ("background" if host == legacy.CLAUDE else invalid)
+            for background in (True, False):
+                assert answer(kind, True, background) is None
+    for host in ("review", "grok-cli", "antigravity", None):
+        for stand_in in (False, True):
+            for background in (False, True):
+                assert answer(host, stand_in, background) == unknown
+
+    rows = adapters.defaults()
+    rows[legacy.CODEX] = replace(rows[legacy.CODEX], modes=("background",), bind=unexpected)
+    rows[legacy.CLAUDE] = replace(rows[legacy.CLAUDE], modes=("print",), bind=unexpected)
+    rows["review"] = replace(rows[legacy.CODEX], host="review")
+    assert {
+        "codex enabled": answer(legacy.CODEX, False, True, rows),
+        "claude disabled": answer(legacy.CLAUDE, False, True, rows),
+        "unknown supplied": answer("review", False, True, rows),
+        "bad table ordinary": answer(legacy.CODEX, False, False, []),
+        "bad table stand-in": answer(legacy.CLAUDE, True, True, []),
+        "bad table background": answer(legacy.CLAUDE, False, True, []),
+    } == {
+        "codex enabled": "background", "claude disabled": invalid, "unknown supplied": unknown,
+        "bad table ordinary": "exec", "bad table stand-in": None, "bad table background": invalid,
+    }
+    for table in ({}, rows):
+        for host, start in ordinary.items():
+            assert answer(host, False, False, table) == start
+            assert answer(host, True, True, table) is None
+            expected = "background" if table and host == legacy.CODEX else invalid
+            assert answer(Kind(host), False, True, wake_adapters=table) == expected
+        assert answer("review", True, True, table) == unknown
+    assert answer(legacy.CLAUDE, False, True) == "background"
 
 
 def test_missing_and_governing_plans_match_legacy(tmp_path):
