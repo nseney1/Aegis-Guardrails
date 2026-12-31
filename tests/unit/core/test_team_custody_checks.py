@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,8 @@ import pytest
 
 from aegis_core import gitsafe, gitsafe_run, team, team_git, team_gitops, team_qualify, team_queue
 from aegis_core import team_custody_checks as checks
+from aegis_core import storage_confined, team_lease_custody
+from aegis_core.errors import AegisValidationError
 from tests.conftest import symlink_or_skip
 from tests.helpers_team_git import IDENTITY, copied_rig, make_store, rig_template, state
 from tests.helpers_team_git import owned_git as git
@@ -627,3 +630,288 @@ def test_collection_protocol_errors_have_fixed_input_free_refusal(rig, phase):
             raise OSError("token=never-echo-this")
     refusal(rig, "invalid_paths", read_paths=lambda old, new: Broken(["src/a.py"]))
     assert run(rig) == rig.options["tested_tree"]
+
+
+_DIRECTORY_ACTIONS = {
+    "directory_invalid": "Supply a physical directory and a trusted owner identity.",
+    "directory_owner": "Choose an executable directory owned by the run owner.",
+    "directory_other_write": "Remove other write access from the executable directory.",
+    "group_not_private": "Remove group write access or use the owner's private group.",
+    "group_unknown": "Restore readable, consistent account records or remove group write access.",
+}
+
+
+def directory_refusal(info, reason, owner=141):
+    with pytest.raises(AegisValidationError) as caught:
+        team_lease_custody.check_executable_directory_write(info, owner_uid=owner)
+    error = caught.value
+    assert type(error) is AegisValidationError
+    assert error.args == (reason,)
+    assert str(error) == error.message == error.code == error.reason == reason
+    assert error.next_action == _DIRECTORY_ACTIONS[reason]
+    assert error.__cause__ is None and error.__suppress_context__ is True
+    fields = (error.message, error.code, error.reason, error.next_action, str(error), repr(error))
+    assert all("lookup-marker" not in field for field in fields)
+
+
+def status_for(mode, uid=141, gid=273):
+    return os.stat_result((mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+
+
+def user_row(name="birch", uid=141, gid=273):
+    return SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid)
+
+
+def group_row(name="birch", gid=273, members=()):
+    return SimpleNamespace(gr_name=name, gr_gid=gid, gr_mem=list(members))
+
+
+def account_records(name="birch", uid=141, gid=273):
+    records = SimpleNamespace(user=user_row(name, uid, gid), group=group_row(name, gid),
+                              users=[user_row(name, uid, gid)], groups=[group_row(name, gid)],
+                              calls=[], failure=None)
+
+    def observe(call, result):
+        records.calls.append(call)
+        if records.failure and call == records.failure[0]:
+            raise records.failure[1]("lookup-marker")
+        return result
+
+    def reader():
+        users = SimpleNamespace(getpwuid=lambda key: observe(("getpwuid", key), records.user),
+                                getpwall=lambda: observe("getpwall", records.users))
+        groups = SimpleNamespace(getgrgid=lambda key: observe(("getgrgid", key), records.group),
+                                 getgrall=lambda: observe("getgrall", records.groups))
+        return observe("modules", (users, groups))
+
+    records.modules = reader
+    return records
+
+
+def accounts(monkeypatch, *args, **kwargs):
+    records = account_records(*args, **kwargs)
+    monkeypatch.setattr(team_lease_custody, "_account_modules", records.modules)
+    return records
+
+
+@pytest.mark.parametrize("name,uid,gid,mode", [
+    ("birch", 141, 273, 0o775), ("elm", 582, 749, 0o775), ("birch", 141, 273, 0o2775),
+    ("elm", 0, 749, 0o4775), ("birch", 141, 0, 0o1775),
+], ids=["private", "different", "setgid", "setuid", "sticky"])
+def test_private_program_directory(monkeypatch, name, uid, gid, mode):
+    check = team_lease_custody.check_executable_directory_write
+    assert "check_executable_directory_write" in team_lease_custody.__all__
+    records = accounts(monkeypatch, name, uid, gid)
+    records.users.insert(0, user_row("oak", 97, 85))
+    records.groups.append(group_row("oak", 85, ["pine"]))
+    assert check(status_for(stat.S_IFDIR | mode, uid, gid), owner_uid=uid) is None
+    assert records.calls == ["modules", ("getpwuid", uid), ("getgrgid", gid), "getpwall", "getgrall"]
+
+
+@pytest.mark.parametrize("info,owner", [
+    (None, 141), (SimpleNamespace(st_mode=0o40755, st_uid=141, st_gid=273), 141),
+    (status_for(stat.S_IFREG | 0o755), 141), (status_for(stat.S_IFLNK | 0o777), 141),
+    (status_for(stat.S_IFIFO | 0o700), 141), (status_for(0o775), 141),
+    (status_for(-1), 141), (status_for(0o40755 | (1 << 20)), 141),
+    (status_for(1 << 32), 141), (status_for(True), 141), (status_for(None), 141),
+    (status_for(0o40755, True), 141), (status_for(0o40755, -1), 141),
+    (status_for(0o40755, None), 141), (status_for(0o40755, gid=True), 141),
+    (status_for(0o40755, gid=-1), 141), (status_for(0o40755, gid=None), 141),
+    (status_for(0o40755), True), (status_for(0o40755), -1),
+    (status_for(0o40755), "141"), (status_for(0o40755), None),
+], ids=["missing", "lookalike", "file", "link", "fifo", "no-kind", "negative", "extra-bit",
+        "overflow", "bool-mode", "missing-mode", "bool-uid", "negative-uid", "missing-uid",
+        "bool-gid", "negative-gid", "missing-gid", "bool-owner", "negative-owner",
+        "string-owner", "missing-owner"])
+def test_invalid_program_directory(monkeypatch, info, owner):
+    records = accounts(monkeypatch)
+    directory_refusal(info, "directory_invalid", owner)
+    assert records.calls == []
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o755, 0o775, 0o777], ids=oct)
+def test_program_directory_owner_first(monkeypatch, mode):
+    records = accounts(monkeypatch)
+    directory_refusal(status_for(stat.S_IFDIR | mode, 142), "directory_owner")
+    assert records.calls == []
+
+
+@pytest.mark.parametrize("mode", [0o702, 0o757, 0o777, 0o1777], ids=oct)
+def test_other_write_before_accounts(monkeypatch, mode):
+    records = accounts(monkeypatch)
+    directory_refusal(status_for(stat.S_IFDIR | mode), "directory_other_write")
+    assert records.calls == []
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o755, 0o1755], ids=oct)
+def test_no_group_write_needs_no_accounts(monkeypatch, mode):
+    records = accounts(monkeypatch)
+    records.failure = ("modules", ImportError)
+    info = status_for(stat.S_IFDIR | mode, gid=981)
+    assert team_lease_custody.check_executable_directory_write(info, owner_uid=141) is None
+    assert records.calls == []
+
+
+@pytest.mark.parametrize("primary,folder,name,members", [
+    (284, 273, "birch", []), (273, 284, "birch", []), (273, 273, "elm", []),
+    (273, 273, "Birch", []), (273, 273, "birch", ["birch"]), (273, 273, "birch", ["elm"]),
+], ids=["primary", "folder", "name", "case", "owner-member", "other-member"])
+def test_group_must_be_private(monkeypatch, primary, folder, name, members):
+    records = accounts(monkeypatch)
+    records.user.pw_gid = primary
+    records.group = group_row(name, folder, members)
+    directory_refusal(status_for(0o40775, gid=folder), "group_not_private")
+    expected = ["modules", ("getpwuid", 141)]
+    if primary == folder:
+        expected.append(("getgrgid", folder))
+    assert records.calls == expected
+
+
+@pytest.mark.parametrize("position", [0, 4999], ids=["first", "last"])
+def test_shared_primary_group(monkeypatch, position):
+    records = accounts(monkeypatch)
+    records.users.extend(user_row(f"user{i}", i, 98) for i in range(1000, 5998))
+    records.users.insert(position, user_row("elm", 142))
+    directory_refusal(status_for(0o40775), "group_not_private")
+    assert records.calls[-1] == "getgrall"
+
+
+def test_successful_listing_cannot_reveal_omitted_directory_service_user(monkeypatch):
+    accounts(monkeypatch)
+    assert team_lease_custody.check_executable_directory_write(status_for(0o40775), owner_uid=141) is None
+
+
+@pytest.mark.parametrize("user,group", [
+    (user_row(uid=142), group_row()), (user_row(), group_row(gid=274)),
+    (user_row(""), group_row()), (user_row("a:b"), group_row()),
+    (user_row("a\0b"), group_row()), (user_row("a\rb"), group_row()),
+    (user_row("a\nb"), group_row()), (user_row(None), group_row()),
+    (user_row(uid=True), group_row()), (user_row(gid=-1), group_row()),
+    (user_row(), group_row("")), (user_row(), group_row("a:b")),
+    (user_row(), group_row(gid=True)), (user_row(), group_row(members=[None])),
+    (user_row(), group_row(members=["a\nb"])), (SimpleNamespace(), group_row()),
+    (user_row(), SimpleNamespace()),
+    (user_row(), SimpleNamespace(gr_name="birch", gr_gid=273, gr_mem=None)),
+    (user_row(), SimpleNamespace(gr_name="birch", gr_gid=273, gr_mem=())),
+], ids=["wrong-uid", "wrong-gid", "empty", "colon", "nul", "cr", "lf", "non-string",
+        "bool-uid", "negative-primary", "empty-group", "group-colon", "bool-gid", "member-type",
+        "member-lf", "missing-user-fields", "missing-group-fields", "null-members", "tuple-members"])
+def test_broken_account_lookup(monkeypatch, user, group):
+    records = accounts(monkeypatch)
+    records.user, records.group = user, group
+    directory_refusal(status_for(0o40775), "group_unknown")
+    assert "getpwall" not in records.calls
+
+
+@pytest.mark.parametrize("users", [
+    [], (user_row(),), [user_row("elm", 142, 274)], [user_row(), user_row()],
+    [user_row(), user_row(uid=142)], [user_row(), user_row("elm")],
+    [user_row(gid=274)], [user_row(), user_row("elm", 142, False)],
+    [user_row(), user_row("elm", -1, 274)], [user_row(), SimpleNamespace()],
+], ids=["empty", "tuple", "missing", "duplicate", "same-name", "same-id", "primary-changed",
+        "bad-primary", "bad-uid", "broken-stranger"])
+def test_inconsistent_user_listing(monkeypatch, users):
+    records = accounts(monkeypatch)
+    records.users = users
+    directory_refusal(status_for(0o40775), "group_unknown")
+    assert records.calls[-1] == "getpwall"
+
+
+@pytest.mark.parametrize("groups", [
+    [], (group_row(),), [group_row("elm", 274)], [group_row(), group_row()],
+    [group_row(), group_row(gid=274)], [group_row(), group_row("elm")],
+    [group_row(members=["elm"])], [group_row(), group_row("elm", 274, [""])],
+    [group_row(), group_row("elm", -1)], [group_row(), SimpleNamespace()],
+], ids=["empty", "tuple", "missing", "duplicate", "same-name", "same-id", "members-changed",
+        "bad-member", "bad-gid", "broken-stranger"])
+def test_inconsistent_group_listing(monkeypatch, groups):
+    records = accounts(monkeypatch)
+    records.groups = groups
+    directory_refusal(status_for(0o40775), "group_unknown")
+
+
+def test_broken_group_list_precedes_shared_primary(monkeypatch):
+    records = accounts(monkeypatch)
+    records.users.append(user_row("elm", 142))
+    records.groups = []
+    directory_refusal(status_for(0o40775), "group_unknown")
+
+
+_ACCOUNT_CALLS = ["modules", ("getpwuid", 141), ("getgrgid", 273), "getpwall", "getgrall"]
+
+
+@pytest.mark.parametrize("call", _ACCOUNT_CALLS, ids=["modules", "user", "group", "users", "groups"])
+@pytest.mark.parametrize("failure", [ImportError, OSError, TimeoutError, KeyError, AttributeError,
+                                     ValueError, OverflowError], ids=lambda error: error.__name__)
+def test_account_error_is_fixed_and_retryable(monkeypatch, call, failure):
+    records = accounts(monkeypatch)
+    records.failure = (call, failure)
+    info = status_for(0o40775)
+    directory_refusal(info, "group_unknown")
+    assert records.calls == _ACCOUNT_CALLS[:_ACCOUNT_CALLS.index(call) + 1]
+    records.failure = None
+    records.calls.clear()
+    assert team_lease_custody.check_executable_directory_write(info, owner_uid=141) is None
+    assert records.calls == _ACCOUNT_CALLS
+
+
+def test_real_account_modules():
+    pwd = pytest.importorskip("pwd")
+    grp = pytest.importorskip("grp")
+    assert team_lease_custody._account_modules() == (pwd, grp)
+
+
+def test_program_directory_documents_limits():
+    description = " ".join(team_lease_custody.check_executable_directory_write.__doc__.split())
+    assert "access control list" in description
+    assert "directory-service account" in description
+
+
+def test_held_program_directory_rechecks_membership(tmp_path, monkeypatch):
+    if os.name != "posix" or not storage_confined.descriptor_supported():
+        pytest.skip("requires POSIX modes and held directories")
+    folder = tmp_path / "programs"
+    folder.mkdir()
+    folder.chmod(0o775)
+    owner = os.geteuid()
+    with storage_confined.open_directory(None, folder, retain_ancestors=True) as held:
+        before = os.fstat(held.fd)
+        assert stat.S_IMODE(before.st_mode) == 0o775
+        records = accounts(monkeypatch, uid=owner, gid=before.st_gid)
+        check = team_lease_custody.check_executable_directory_write
+        assert check(os.fstat(held.fd), owner_uid=owner) is None
+        records.group.gr_mem.append("elm")
+        directory_refusal(os.fstat(held.fd), "group_not_private", owner)
+        records.group.gr_mem.clear()
+        assert check(os.fstat(held.fd), owner_uid=owner) is None
+        assert held.check() is None
+        after = os.fstat(held.fd)
+        assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+        assert list(folder.iterdir()) == []
+
+
+def test_parallel_program_checks_keep_distinct_account_observations(monkeypatch):
+    private = account_records()
+    shared = account_records()
+    shared.users.append(user_row("elm", 142))
+    started = Event()
+    release = Event()
+
+    def reader():
+        if not started.is_set():
+            started.set()
+            assert release.wait(10)
+            return private.modules()
+        return shared.modules()
+
+    monkeypatch.setattr(team_lease_custody, "_account_modules", reader)
+    info = status_for(0o40775)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(team_lease_custody.check_executable_directory_write, info, owner_uid=141)
+        try:
+            assert started.wait(10)
+            directory_refusal(info, "group_not_private")
+        finally:
+            release.set()
+        assert pending.result(timeout=10) is None
+    assert private.calls == shared.calls == _ACCOUNT_CALLS

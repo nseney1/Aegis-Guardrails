@@ -29,7 +29,8 @@ import stat
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, storage_confined
 from aegis_core.errors import AegisValidationError
 
-__all__ = ["custody", "verify", "next_action", "descriptor_supported"]
+__all__ = ["custody", "verify", "next_action", "descriptor_supported",
+           "check_executable_directory_write"]
 
 _ACTIVE = ContextVar("aegis_lease_repository", default=None)
 _SCRATCH = "aegis-lease-scratch"
@@ -442,3 +443,115 @@ def verify(root):
         _refuse()
     except (OSError, ValueError, RuntimeError):
         _refuse()
+
+
+def _account_modules():
+    import pwd
+    import grp
+    return pwd, grp
+
+
+def _directory_error(reason):
+    actions = {
+        "directory_invalid": "Supply a physical directory and a trusted owner identity.",
+        "directory_owner": "Choose an executable directory owned by the run owner.",
+        "directory_other_write": "Remove other write access from the executable directory.",
+        "group_not_private": "Remove group write access or use the owner's private group.",
+        "group_unknown": "Restore readable, consistent account records or remove group write access.",
+    }
+    raise AegisValidationError(reason, code=reason, reason=reason, next_action=actions[reason]) from None
+
+
+def _valid_number(value):
+    return type(value) is int and value >= 0
+
+
+def _account_name(value):
+    return type(value) is str and bool(value) and not any(c in value for c in "\0\n\r:")
+
+
+def _user_record(row):
+    name, uid, gid = row.pw_name, row.pw_uid, row.pw_gid
+    if not (_account_name(name) and _valid_number(uid) and _valid_number(gid)):
+        _directory_error("group_unknown")
+    return name, uid, gid
+
+
+def _group_record(row):
+    name, gid, members = row.gr_name, row.gr_gid, row.gr_mem
+    if not (_account_name(name) and _valid_number(gid) and type(members) is list
+            and all(_account_name(member) for member in members)):
+        _directory_error("group_unknown")
+    return name, gid, members
+
+
+def _check_listing(rows, read_record, expected, *, primary_gid=None):
+    """Require one exact match without name or ID aliases, even after a match."""
+    if type(rows) is not list or not rows:
+        _directory_error("group_unknown")
+    found = shared = False
+    for row in rows:
+        record = read_record(row)
+        if record[0] == expected[0] or record[1] == expected[1]:
+            if found or record != expected:
+                _directory_error("group_unknown")
+            found = True
+        elif primary_gid is not None and record[2] == primary_gid:
+            shared = True
+    if not found:
+        _directory_error("group_unknown")
+    return shared
+
+
+def _check_private_group(owner_uid, gid):
+    pwd, grp = _account_modules()
+    owner = _user_record(pwd.getpwuid(owner_uid))
+    if owner[1] != owner_uid:
+        _directory_error("group_unknown")
+    if owner[2] != gid:
+        _directory_error("group_not_private")
+    group = _group_record(grp.getgrgid(gid))
+    if group[1] != gid:
+        _directory_error("group_unknown")
+    if group[0] != owner[0] or group[2]:
+        _directory_error("group_not_private")
+
+    shared = _check_listing(pwd.getpwall(), _user_record, owner, primary_gid=gid)
+    _check_listing(grp.getgrall(), _group_record, group)
+    if shared:
+        _directory_error("group_not_private")
+
+
+def check_executable_directory_write(info: os.stat_result, *, owner_uid: int) -> None:
+    """Check write access to one POSIX program directory.
+
+    Pass a fresh status of the directory held open by the caller. Supply the
+    owner's user ID from a trusted source, never from the directory itself.
+    None grants no permission for a file, script, scratch directory, state
+    directory or chain of directories.
+
+    The mode does not show an access control list. The caller must check it.
+    A directory-service account sharing the primary group cannot be detected
+    if a successful listing omits it.
+    """
+    if type(info) is not os.stat_result or not all(
+            _valid_number(n) for n in (owner_uid, info.st_mode, info.st_uid, info.st_gid)):
+        _directory_error("directory_invalid")
+    mode = info.st_mode
+    try:
+        if mode != (stat.S_IFDIR | stat.S_IMODE(mode)):
+            _directory_error("directory_invalid")
+    except OverflowError:
+        _directory_error("directory_invalid")
+    if info.st_uid != owner_uid:
+        _directory_error("directory_owner")
+    if mode & stat.S_IWOTH:
+        _directory_error("directory_other_write")
+    if not mode & stat.S_IWGRP:
+        return None
+    try:
+        _check_private_group(owner_uid, info.st_gid)
+    except AegisValidationError:
+        raise
+    except (ImportError, OSError, LookupError, AttributeError, ValueError, OverflowError):
+        _directory_error("group_unknown")
