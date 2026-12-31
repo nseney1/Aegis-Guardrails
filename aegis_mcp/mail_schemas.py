@@ -57,8 +57,25 @@ PUBLISH_PROPERTIES = {
     "acknowledgment": {"type": "string", "enum": sorted(STAGES)},
     "readiness": READINESS_SCHEMA, "result": RESULT_SCHEMA, "receipt": {"type": "object"},
 }
+INBOX_DESCRIPTION = (
+    "Read this endpoint's inbox; include_briefs adds verified texts. After a flushed response of moderate size, "
+    "later responses carry only brief checks and a short binding. Use briefs=full after compaction or truncation. "
+    "binding_only returns just the binding, a hash check per checkpoint brief and the message count. Receipts cover "
+    "returned messages only.")
 # Name -> (reads only, description, properties, required).
 MAIL_TOOLS = {
+    "mailbox_inbox": (True, INBOX_DESCRIPTION, {
+        "include_briefs": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "after_message_id": {"type": "string", "maxLength": 80, "description":
+                             "Exclusive; keep order and since fixed. On refusal, restart without this cursor."},
+        "binding_only": {"type": "boolean", "description": "true, and no other argument"},
+        "order": {"type": "string", "enum": ["oldest", "newest"],
+                  "description": "Default oldest; newest reverses (created_at, message_id)."},
+        "since": {"type": "string", "enum": ["current_generation"],
+                  "description": "Only mail from the start of this binding, plus pending ids; counts what it leaves "
+                                 "out. On refusal, read oldest without since."},
+        "briefs": {"type": "string", "enum": ["full"],
+                   "description": "Forces texts and the full binding; implies include_briefs."}}, []),
     "mailbox_publish": (False, PUBLISH_DESCRIPTION, PUBLISH_PROPERTIES, ["message_id", "to", "type", "body"]),
     "mailbox_ack_handoff": (
         False, "Acknowledge this configured successor's checkpoint; grants no owner approval.",
