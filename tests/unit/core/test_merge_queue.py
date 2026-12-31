@@ -27,6 +27,9 @@ from tests.helpers_team_git import owned_commit as commit, owned_git as git
 from tests.unit.core.test_team_custody import rig as custody_rig
 from tests.unit.core.test_team_custody_checks import rig as custody_checks_rig
 
+# Today's repository values, held only as test data. The product has no default list.
+LEGS = ("linux-3.12", "linux-3.9")
+
 
 class StateBackend:
     """Atomic owner-storage boundary retained across queue instances in tests."""
@@ -127,8 +130,18 @@ class StateBackend:
         return mq.QueueStorage(self.load, self.save, self.lane, self.commit, self.begin, self.health)
 
 
+def landing_policy(required=LEGS, *, target="integration", present=True):
+    """Resolved policy.landing. Absent required_legs stays absent."""
+    landing = {"target_branch": target}
+    if present:
+        landing["required_legs"] = list(required)
+    return team_profile.resolve(repo={"policy": {"landing": landing}})["profile"]["policy"]["landing"]
+
+
 def fresh_queue(rig, *, backend=None, initialize=True, **config):
     backend = backend or StateBackend()
+    if "landing" not in config:
+        config["landing"] = landing_policy()
     q = mq.MergeQueue("integration", storage=backend.port(), **config)
     rig.backends[q] = backend
     if initialize and backend.state is None:
@@ -896,7 +909,7 @@ def test_concurrent_sequence_stores_release_independent_scratches(tmp_path, requ
     assert state(merge_queue_template) == merge_queue_template.baseline
 
 
-def passing(rig, tree=None, head=None, legs=mq.REQUIRED_LEGS):
+def passing(rig, tree=None, head=None, legs=LEGS):
     tree, head = tree or rig.tree, head or rig.head
     for leg in legs:
         if qual.qualified(rig.store, tree, (leg,)):
@@ -1007,7 +1020,7 @@ def test_model_checkpoint_json_fields_load_through_queue():
     from aegis_core import merge_queue_model as model
 
     commit = "a" * 40
-    recorded = mq.QueueState("integration", mq.REQUIRED_LEGS, ("linux-3.12",),
+    recorded = mq.QueueState("integration", LEGS, LEGS[:1],
                              health_commit=commit, health_result=mq.HostedResult(commit, True),
                              health_order=1, green_order=1, serial=1)
     fields = json.loads(json.dumps(asdict(recorded)))
@@ -1020,7 +1033,7 @@ def test_model_checkpoint_json_fields_load_through_queue():
 
     backend = StateBackend()
     backend.state = recovered
-    queue = mq.MergeQueue("integration", storage=backend.port())
+    queue = mq.MergeQueue("integration", landing=landing_policy(), storage=backend.port())
     assert queue.hosted_result(commit, passed=False, attempt=1) == "target-red"
     assert backend.state.health_result == model.HostedResult(commit, False, 1)
     assert backend.state.generation == 1
@@ -1177,10 +1190,9 @@ def _synthetic_entry(lane, parents=()):
 def _validated_state(entries, cleanup=None, serial=0):
     from aegis_core import merge_queue_model as model
 
-    state = model.QueueState("integration", model.REQUIRED_LEGS, ("linux-3.12",),
+    state = model.QueueState("integration", LEGS, LEGS[:1],
                              entries=tuple(entries), cleanup=cleanup, serial=serial)
-    return model.validate_state(state, "integration", model.REQUIRED_LEGS, ("linux-3.12",),
-                                model.MAX_ENTRIES)
+    return model.validate_state(state, "integration", LEGS, model.MAX_ENTRIES)
 
 
 def _cleanup_state(resolution, result=None):
@@ -1416,7 +1428,7 @@ def _bind_direct_cleanup(rig, backend, baseline, resolution, result=None):
     planted = replace(baseline, reconciliation_required=baseline.reconciliation_required or backend.dirty,
                       cleanup=replace(baseline.cleanup, resolution=resolution, result=result))
     backend.state = planted
-    opened = mq.MergeQueue("integration")
+    opened = mq.MergeQueue("integration", landing=landing_policy())
     opened._storage = backend.port()
     opened._state = planted
     opened._repo = rig.store.repo
@@ -1458,7 +1470,7 @@ def test_direct_undeclared_cleanup_resolution_refuses_without_reopen(rig, monkey
         for result in (None, mq.HostedResult(receipt.commit, True, 3)):
             planted = replace(baseline, cleanup=replace(baseline.cleanup, resolution=resolution, result=result))
             refused("state_unavailable", lambda planted=planted: real_validate(
-                planted, "integration", model.REQUIRED_LEGS, ("linux-3.12",), model.MAX_ENTRIES))
+                planted, "integration", LEGS, model.MAX_ENTRIES))
             opened = _bind_direct_cleanup(rig, backend, baseline, resolution, result)
             before = _recovery_snapshot(rig, opened, backend)
             recover_all(opened)
@@ -2311,7 +2323,7 @@ def test_merge_requires_both_legs_on_exact_combined_tree_and_replans_on_tip_move
     passing(rig)
     merged = prepare(q, rig, rig.other)
     assert merged.status == "pending" and merged.tree != rig.tree
-    assert merged.missing_legs == mq.REQUIRED_LEGS
+    assert merged.missing_legs == LEGS
     raw = rig.store.object(merged.commit, "commit")
     assert ("parent " + rig.other + "\nparent " + rig.head).encode() in raw
     passing(rig, merged.tree, merged.commit, ("linux-3.12",))
@@ -2323,7 +2335,7 @@ def test_merge_requires_both_legs_on_exact_combined_tree_and_replans_on_tip_move
     refused("stale_candidate", lambda: q.revalidate(rig.store, ready,
         read_target=lambda _: new_tip, read_mode=lambda *args: "none", identity=IDENTITY, now=100))
     newer = prepare(q, rig, new_tip)
-    assert newer.tree != merged.tree and newer.missing_legs == mq.REQUIRED_LEGS
+    assert newer.tree != merged.tree and newer.missing_legs == LEGS
     assert prepare(q, rig, new_tip) == newer
 
 
@@ -2335,14 +2347,14 @@ def _proved_queue(rig):
     git(rig.repo, "checkout", "-qb", "reviewed", base)
     rig.head = commit(rig.repo, path, b"a|reviewed\nm|base\n")
     rig.tree = git(rig.repo, "rev-parse", "HEAD^{tree}").decode().strip()
-    legs = (*mq.REQUIRED_LEGS, "audit")
-    q = fresh_queue(rig, required_legs=legs)
-    passing(rig, legs=q.entry_legs)
-    assert q.enqueue(rig.store, entry(rig)) == "queued"
+    legs = (*LEGS, "audit")
     landing = team_profile.resolve(repo={"policy": {"landing": {
         "target_branch": target, "requalify_repeats": 2, "required_legs": list(legs),
         "registries": [{"path": path, "encoding": "whole_file", "key": "lookup", "separator": "|"}],
     }}})["profile"]["policy"]["landing"]
+    q = fresh_queue(rig, landing=landing)
+    passing(rig, legs=q.entry_legs)
+    assert q.enqueue(rig.store, entry(rig)) == "queued"
     rows = (registry.RegistryRow(path, "work", "source-one", "set", "a", "reviewed"),)
     return q, base, tip, landing, rows
 
@@ -2442,7 +2454,7 @@ def test_proved_admission_issues_only_the_latest_qualified_tree(rig):
     latest = proofs[-1]
     previous = tuple(proof.attempt_id for proof in proofs[:-1])
     backend = rig.backends[q]
-    q = fresh_queue(rig, backend=backend, initialize=False, required_legs=q.required_legs)
+    q = fresh_queue(rig, backend=backend, initialize=False, landing=landing)
     refused("observation_failed", lambda: admit(q, latest, previous_attempts=previous))
     _restore_proved_tip(q, rig, latest.target_oid)
     checkpoint = backend.state
@@ -2591,12 +2603,12 @@ def test_concurrent_duplicate_admission_and_prepare_have_one_candidate(rig):
 
 @pytest.mark.parametrize("value", [None, [], "../escape", "a\nb", "x" * 257, "ghp_" + "x" * 36])
 def test_invalid_target_is_fixed_refusal(value):
-    refused("invalid_request", lambda: mq.MergeQueue(value))
+    refused("invalid_request", lambda: mq.MergeQueue(value, landing=landing_policy()))
 
 
 def test_unsupported_platform_probe_precedes_store_access(monkeypatch):
     monkeypatch.setattr(mq, "descriptor_supported", lambda: False)
-    q = mq.MergeQueue("integration")
+    q = mq.MergeQueue("integration", landing=landing_policy())
     refused("unsupported_platform", lambda: q.enqueue(None, None))
     refused("unsupported_platform", lambda: q.prepare(None, read_target=None, read_mode=None, identity=None))
     refused("unsupported_platform", lambda: q.admit_proved(
@@ -2891,14 +2903,14 @@ def test_pending_dependency_checkpoint_at_capacity():
     entries = tuple(_synthetic_entry(lane, (parent,))
                     for lane, parent in zip(lanes, lanes[1:] + ("external",)))
     backend = StateBackend()
-    checkpoint = mq.QueueState("integration", mq.REQUIRED_LEGS, ("linux-3.12",), entries=entries)
+    checkpoint = mq.QueueState("integration", LEGS, LEGS[:1], entries=entries)
     backend.state = checkpoint
 
     def unexpected_write(*args):
         pytest.fail("opening a checkpoint attempted a durable write")
 
     def open_queue():
-        return mq.MergeQueue("integration", storage=port)
+        return mq.MergeQueue("integration", landing=landing_policy(), storage=port)
 
     def concurrent_attempts(attempt):
         barrier = Barrier(2)
@@ -2974,15 +2986,10 @@ def test_reloaded_cycle_refuses_issued_check_until_repaired_restart(rig):
                                   read_mode=lambda *args: "none", now=100) is True
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"required_legs": ()}, {"required_legs": ("linux-3.12",)},
-    {"required_legs": mq.REQUIRED_LEGS * 2}, {"required_legs": ["linux-3.12", "linux-3.9"]},
-    {"entry_legs": ("../escape",)}, {"entry_legs": ("missing",)},
-    {"required_legs": ("x",) * 33}, {"capacity": 0}, {"capacity": True},
-    {"capacity": mq.MAX_ENTRIES + 1},
-])
-def test_configuration_bounds_refuse_before_git(kwargs):
-    refused("invalid_request", lambda: mq.MergeQueue("integration", **kwargs))
+@pytest.mark.parametrize("capacity", [0, True, mq.MAX_ENTRIES + 1])
+def test_configuration_bounds_refuse_before_git(capacity):
+    refused("invalid_request", lambda: mq.MergeQueue(
+        "integration", landing=landing_policy(), capacity=capacity))
 
 
 @pytest.mark.parametrize("changes", [
@@ -3329,7 +3336,7 @@ def test_stale_service_instance_cannot_overwrite_checkpoint(rig):
 
 
 def test_no_storage_port_never_issues_a_candidate(rig):
-    q = mq.MergeQueue("integration")
+    q = mq.MergeQueue("integration", landing=landing_policy())
     refused("state_unavailable", lambda: q.enqueue(rig.store, entry(rig)))
 
 
@@ -4217,3 +4224,251 @@ def test_bounded_exhaustive_state_sequences_preserve_i1_i2_i3(rig, monkeypatch, 
                             else:
                                 assert outcome == "not_applied", sequence
                         assert probe.issued is None, sequence
+
+
+class _QuietBackend(StateBackend):
+    """Counts begin and save. A refusal must do neither and keep the same state."""
+
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def begin(self, target, expected, observation, recovering):
+        self.events.append("begin")
+        return super().begin(target, expected, observation, recovering)
+
+    def save(self, target, expected, state, completion):
+        self.events.append("save")
+        return super().save(target, expected, state, completion)
+
+
+def _sealed_storage(saved):
+    """Holds a saved queue and fails the test if any storage method is called."""
+
+    def fail(op):
+        def called(*_args, **_kwargs):
+            pytest.fail(op + " called")
+            return saved
+        return called
+
+    return mq.QueueStorage(*(fail(name) for name in (
+        "load", "save", "lane", "commit", "begin", "health")))
+
+
+def _planted(recorded, entry_legs):
+    backend = _QuietBackend()
+    backend.state = mq.QueueState(
+        "integration", recorded, entry_legs, entries=(_synthetic_entry("lane"),))
+    return backend
+
+
+_POLICY_LISTS = (
+    ("unit",),
+    ("unit", "audit"),
+    LEGS,
+    tuple("n%d" % index for index in range(qual.MAX_LEGS)),
+)
+_SAVED_LISTS = (("unit",), ("unit", "audit"), LEGS)
+
+
+@pytest.mark.parametrize("names", _POLICY_LISTS)
+def test_queue_opens_only_from_the_landing_policy(names):
+    """The landing policy is the only source of required tests and the entry name."""
+    queue = mq.MergeQueue("integration", landing=landing_policy(names))
+    assert queue.required_legs == names
+    assert queue.entry_legs == names[:1]
+
+
+def _invalid_policy(kind):
+    if kind == "absent":
+        return landing_policy(present=False)
+    if kind == "empty":
+        return landing_policy(())
+    if kind == "twice":
+        return landing_policy(("unit", "unit"))
+    if kind == "over":
+        return landing_policy(tuple("n%d" % index for index in range(qual.MAX_LEGS + 1)))
+    if kind == "space":
+        return landing_policy(("a b",))
+    if kind == "dots":
+        return landing_policy(("a..b",))
+    policy = dict(landing_policy(("unit",)))
+    policy["required_legs"] = ["unit\nmore"]
+    return policy
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "twice", "over", "space", "dots", "newline"])
+@pytest.mark.parametrize("sealed", [False, True])
+def test_invalid_required_tests_refuse_before_storage(kind, sealed):
+    """A bad setting refuses twice, with and without a saved queue, before storage."""
+    saved = mq.QueueState("integration", LEGS, LEGS[:1], entries=(_synthetic_entry("lane"),))
+    port = _sealed_storage(saved) if sealed else None
+    for _attempt in (1, 2):
+        refusal = refusal_of("required_tests_invalid", lambda: mq.MergeQueue(
+            "integration", landing=_invalid_policy(kind), storage=port))
+        assert "policy.landing.required_legs" in str(refusal)
+        assert saved.required_legs == LEGS
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_landing_that_is_not_a_policy_refuses_before_storage(sealed):
+    saved = mq.QueueState("integration", LEGS, LEGS[:1])
+    port = _sealed_storage(saved) if sealed else None
+    oversized = dict(landing_policy(("unit",)))
+    while len(oversized) <= 32:
+        oversized["pad%d" % len(oversized)] = "x"
+    for landing in (None, oversized):
+        for _attempt in (1, 2):
+            refused("invalid_request", lambda landing=landing: mq.MergeQueue(
+                "integration", landing=landing, storage=port))
+
+
+def test_one_named_test_enters_and_lands(rig):
+    """A repository that names only unit asks for no other test."""
+    queue = fresh_queue(rig, landing=landing_policy(("unit",)))
+    passing(rig, legs=("unit",))
+    assert queue.enqueue(rig.store, entry(rig)) == "queued"
+    ready = prepare(queue, rig)
+    assert (ready.status, ready.missing_legs) == ("ready", ())
+    published = issue(queue, rig, ready)
+    assert published.issuance > 0 and published.missing_legs == ()
+    assert queue.check_issued(rig.store, published, read_target=lambda _: rig.base,
+                              read_mode=lambda *args: "none", now=100) is True
+
+
+@pytest.mark.parametrize("passed,queued", [("linux-3.12", False), ("linux-3.9", True)])
+def test_entry_uses_the_first_name_only(rig, passed, queued):
+    """Order is the setting: only the first name admits, and landing waits for the rest."""
+    names = ("linux-3.9", "linux-3.12")
+    queue = fresh_queue(rig, landing=landing_policy(names))
+    assert (queue.required_legs, queue.entry_legs) == (names, names[:1])
+    passing(rig, legs=(passed,))
+    if not queued:
+        for _attempt in (1, 2):
+            refused("not_qualified", lambda: queue.enqueue(rig.store, entry(rig)))
+        assert rig.backends[queue].state.entries == ()
+        return
+    assert queue.enqueue(rig.store, entry(rig)) == "queued"
+    pending = prepare(queue, rig)
+    assert pending.status == "pending" and pending.missing_legs == ("linux-3.12",)
+
+
+def _other_lists(names):
+    rows = [("longer", names + ("extra",)), ("foreign", ("foreign",))]
+    if len(names) > 1:
+        rows.append(("shorter", names[:1]))
+        rows.append(("reordered", names[::-1]))
+    return rows
+
+
+@pytest.mark.parametrize("names", _SAVED_LISTS)
+def test_saved_queue_opens_when_the_list_matches(names):
+    backend = _planted(names, names[:1])
+    original = backend.state
+    queue = mq.MergeQueue("integration", landing=landing_policy(names), storage=backend.port())
+    assert (queue.required_legs, queue.entry_legs) == (names, names[:1])
+    assert queue._state.entries == original.entries
+    assert backend.state is original and backend.events == []
+
+
+@pytest.mark.parametrize("names", _SAVED_LISTS)
+def test_saved_list_change_refuses_and_the_old_list_reopens(names):
+    """Another name, length or order leaves the record untouched, then the old list reopens."""
+    for _label, other in _other_lists(names):
+        backend = _planted(names, names[:1])
+        original = backend.state
+        for _attempt in (1, 2):
+            refusal = refusal_of("required_tests_changed", lambda other=other: mq.MergeQueue(
+                "integration", landing=landing_policy(other), storage=backend.port()))
+            assert "policy.landing.required_legs" in str(refusal)
+            assert backend.state is original and backend.events == []
+        reopened = mq.MergeQueue(
+            "integration", landing=landing_policy(names), storage=backend.port())
+        assert reopened._state.entries == original.entries
+        assert backend.state is original and backend.events == []
+
+
+@pytest.mark.parametrize("names", _SAVED_LISTS)
+@pytest.mark.parametrize("damage", ["none", "empty", "list", "twice", "entry"])
+def test_damaged_saved_list_is_unavailable_and_unwritten(names, damage):
+    if damage == "none":
+        recorded, entry_legs = None, ()
+    elif damage == "empty":
+        recorded, entry_legs = (), ()
+    elif damage == "list":
+        recorded, entry_legs = list(names), names[:1]
+    elif damage == "twice":
+        recorded, entry_legs = names[:1] * 2, names[:1]
+    else:
+        recorded, entry_legs = names, ()
+    backend = _planted(recorded, entry_legs)
+    original = backend.state
+    for _attempt in (1, 2):
+        refused("state_unavailable", lambda: mq.MergeQueue(
+            "integration", landing=landing_policy(names), storage=backend.port()))
+        assert backend.state is original and backend.events == []
+
+
+def test_concurrent_changed_list_writes_nothing():
+    backend = _planted(LEGS, LEGS[:1])
+    original = backend.state
+    other = landing_policy(("linux-3.9", "linux-3.12"))
+    barrier = Barrier(2)
+
+    def attempt(_index):
+        barrier.wait(timeout=10)
+        try:
+            mq.MergeQueue("integration", landing=other, storage=backend.port())
+        except mq.QueueRefused as exc:
+            return exc.code
+        return "opened"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(attempt, (0, 1))) == ["required_tests_changed"] * 2
+    assert backend.state is original and backend.events == []
+    reopened = mq.MergeQueue("integration", landing=landing_policy(), storage=backend.port())
+    assert reopened._state.entries == original.entries
+
+
+def test_check_issued_closes_when_the_stored_list_changes(rig):
+    """A list that changes under an open queue takes the normal close path."""
+    q = queue(rig)
+    passing(rig)
+    receipt = issue(q, rig, prepare(q, rig))
+    backend = rig.backends[q]
+    changed = replace(backend.state, required_legs=("unit",), entry_legs=("unit",))
+    backend.state = changed
+    refused("required_tests_changed", lambda: q.check_issued(
+        rig.store, receipt, read_target=lambda _: rig.base,
+        read_mode=lambda *args: "none", now=100))
+    assert q._faulted is True and backend.state is changed
+    refused("state_unavailable", lambda: q.check_issued(
+        rig.store, receipt, read_target=lambda _: rig.base,
+        read_mode=lambda *args: "none", now=100))
+    refused("state_unavailable", lambda: q.enqueue(rig.store, entry(rig, lane="later")))
+    assert backend.state.required_legs == ("unit",)
+
+
+def test_admit_proved_refuses_another_required_list(rig):
+    """A proof policy with another list issues nothing and leaves the record."""
+    queue, base, tip, landing, rows = _proved_queue(rig)
+    _restore_proved_tip(queue, rig, tip)
+    proof = _prove(rig, landing, rows, base, tip, "landing/policy@one")
+    recorded = list(queue.required_legs)
+    policies = (
+        ("required_tests_invalid", {key: value for key, value in landing.items() if key != "required_legs"}),
+        ("required_tests_changed", dict(landing, required_legs=recorded[:1])),
+        ("required_tests_changed", dict(landing, required_legs=recorded + ["extra"])),
+        ("required_tests_changed", dict(landing, required_legs=list(reversed(recorded)))),
+    )
+    backend = rig.backends[queue]
+    checkpoint = backend.state
+    before = shared_bytes(rig.repo)
+    for code, policy in policies:
+        for _attempt in (1, 2):
+            refusal = refusal_of(code, lambda policy=policy: queue.admit_proved(
+                rig.store, proof, landing=policy, rows=rows, read_target=lambda _: tip,
+                read_mode=lambda *_args: "none", recorded_attempts=(proof.attempt_id,), now=100))
+            assert "policy.landing.required_legs" in str(refusal)
+            assert queue.issued is None and backend.state is checkpoint
+            assert shared_bytes(rig.repo) == before

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from aegis_core.pathlookup import which
-from aegis_core.workspace.layout import AEGIS_DIRNAME, LEGACY_SOMA_DIRNAME as _RETIRED_DIRNAME, WorkspaceLayout
+from aegis_core.workspace.layout import AEGIS_DIRNAME, RETIRED_WORKSPACE_DIRNAME as _RETIRED_DIRNAME, WorkspaceLayout
 
 __all__ = [
     "detect_project_languages",

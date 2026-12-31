@@ -105,6 +105,8 @@ def _display(value):
 
 
 _NEXT = {
+    "unknown_initiative": "Check the workspace and select a registered initiative ID.",
+    "unknown_request": "Check the workspace and select a registered request ID.",
     "invalid_record": "Reconcile the input and stored history against the workspace schema.",
     "unsafe_path": "Use an absolute path without traversal or symlinks under the trusted root.",
     "busy": "Wait for the writer; inspect an abandoned lock before a bounded retry.",
@@ -266,6 +268,9 @@ def _report_shape(data):
     require(type(data["generated_at"]) is str and type(data["initiatives"]) is list)
     capacity = _report_record(data["capacity"])
     require(type(capacity["queue"]) is list)
+    if "queue_total" in capacity:
+        total = capacity["queue_total"]
+        require(type(total) is int and len(capacity["queue"]) < total <= MAX_RECORDS)
     for kind in _REPORT_KINDS:
         row = _report_record(capacity[kind])
         require(all(isinstance(row[name], (int, float)) for name in ("used", "limit")))
@@ -293,7 +298,7 @@ def render_report(data):
              "Writers %d/%d, heavy jobs %d/%d, Heavy-Tests %d/%d, queued %d" % (
                  capacity["writer"]["used"], capacity["writer"]["limit"], capacity["heavy"]["used"],
                  capacity["heavy"]["limit"], capacity["heavy-tests"]["used"], capacity["heavy-tests"]["limit"],
-                 len(capacity["queue"])), ""]
+                 capacity.get("queue_total", len(capacity["queue"]))), ""]
     for row in data["initiatives"]:
         notes = []
         if row["blocked_by"]:

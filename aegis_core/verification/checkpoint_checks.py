@@ -9,7 +9,7 @@ from typing import List
 
 from aegis_core.match import is_test_path
 from aegis_core.taxonomy import RULE_TYPES
-from aegis_core.workspace.layout import AEGIS_DIRNAME, LEGACY_SOMA_DIRNAME as _RETIRED_DIRNAME
+from aegis_core.workspace.layout import AEGIS_DIRNAME, RETIRED_WORKSPACE_DIRNAME as _RETIRED_DIRNAME
 
 
 HARDCODED_PATH_RE = re.compile(r'''(?:"|')(/home/|/Users/|/tmp/)''')
