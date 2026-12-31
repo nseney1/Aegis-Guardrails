@@ -188,6 +188,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_meter_reducers": 0,
     "aegis_core.team_metrics": 1,
     "aegis_core.team_native_authority": 1,
+    "aegis_core.team_native_binding": 1,
     "aegis_core.team_native_bridge": 1,
     "aegis_core.team_native_codemode": 0,
     "aegis_core.team_native_events": 0,
