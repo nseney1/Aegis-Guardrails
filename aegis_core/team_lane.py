@@ -89,6 +89,7 @@ _NEXT = {
     "handoff_unavailable": "Restore the matching handoff in the runtime directory and retry recovery.",
     "writer_proof_unavailable": "Ask the coordinator for terminal evidence for this exact attempt.",
 }
+_BLOCKED = "Ask the coordinator to reconcile the blocking attempt."
 _REFTABLE_NEXT = "Use aegis team lane status <lane> to inspect a known lane."
 _REF_STORAGE_NEXT = "Inspect the repository's Git metadata for extensions.refStorage, then retry."
 _read_assignments = team_queue.read_assignments
@@ -639,8 +640,11 @@ def _writer_evidence(context, lane, request, active, now):
     leases = _lease_set(root, None)
     occupied = {item["lane"] for item in items if item["state"] == "claimed"}
     occupied.update(lease.lane for lease in leases.leases if not lease.expired(moment))
-    occupied.update(row["lane"] for row in active)
-    _require(not leases.unreadable and len(occupied) <= profile["run_config"]["limits"]["writers_max"], "capacity_full")
+    occupied.update(row["lane"] for row in active.values())
+    if leases.unreadable:
+        action = "Run aegis team list --json and ask the coordinator to check unreadable leases."
+        raise LaneRefusal("capacity_full", next_action=action)
+    _require(len(occupied) <= profile["run_config"]["limits"]["writers_max"], "capacity_full")
     _verify_root(root, identity)
     owner.check()
     return claim, profile, leases, lanes, moment
@@ -649,10 +653,10 @@ def _writer_evidence(context, lane, request, active, now):
 def _admit_writer(context, lane, request, key, records, original, now):
     root, identity, base, owner, journal, runtime = context
     revision, number, path, digest, brief_digest, _, _ = request
-    active = [row for row in records.values() if row["result"] in ("pending", "red")]
-    for row in active:
+    active = {k: row for k, row in records.items() if row["result"] in ("pending", "red")}
+    for blocker, row in active.items():
         if row["lane"] == lane:
-            raise LaneRefusal("writer_" + row["result"])
+            raise LaneRefusal("writer_" + row["result"], next_action=None if blocker == key else _BLOCKED)
     _require(key not in records and not any(row["claim"] == revision and row["round"] >= number
                     and row["result"] == "done" for row in records.values()), "writer_round_consumed")
     before = _writer_evidence(context, lane, request, active, now)
@@ -663,9 +667,9 @@ def _admit_writer(context, lane, request, key, records, original, now):
     _require(sha256(fields["brief"].encode()).hexdigest() == brief_digest, "brief_mismatch")
     _require(team_lane_journal.read_control(journal)["rounds"].get(lane) == key, "round_mismatch")
     writes = fields["writes"]
-    for row in active:
+    for blocker, row in active.items():
         if team_lane_journal.conflict(row, lane, claim["id"], [name.casefold() + "/" for name in writes]):
-            raise LaneRefusal("writer_" + row["result"])
+            raise LaneRefusal("writer_" + row["result"], next_action=None if blocker == key else _BLOCKED)
     _require(not any(lease.lane != lane and (lease.branch is not None or not lease.expired(moment)) and
                             any(team_paths.first_match(lease.path_set, name) is not None for name in writes)
                             for lease in leases.leases), "writer_held")
@@ -686,12 +690,13 @@ def _admit_writer(context, lane, request, key, records, original, now):
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
         team_lane_journal.restore(owner, journal, original)
         raise LaneRefusal("evidence_changed") from None
-    return {"launch": True}
+    return {"launch": True, "attempt_key": key}
 
 
-def _writer_result(root, base, owner, journal, records, key, transition):
+def _writer_result(root, base, owner, journal, records, key, transition, expected):
     row = records.get(key)
     _require(row is not None, "attempt_mismatch")
+    _require((row["lane"], row["claim"], row["round"]) == expected, "runtime_unavailable")
     result = row["result"]
     if transition == "reconcile":
         if result != "resolved":
@@ -711,20 +716,7 @@ def _writer_result(root, base, owner, journal, records, key, transition):
     except (FileNotFoundError, storage.ConfinedFileError) as error:
         _require(isinstance(error, FileNotFoundError) or
                  (error.directory_stage == "open" and error.reason == "missing"), "runtime_unavailable")
-    with team_lane_journal.runtime_base(base, fence, "handoff_unavailable") as runtime:
-        _require(row["site"][:2] == list(runtime.identity), "handoff_unavailable")
-        if transition == "red":
-            _require(result in ("pending", "red"), "writer_round_consumed")
-            if result == "pending":
-                team_lane_journal.publish(owner, journal, {**records, key: {**row, "result": "red"}})
-            return {"outcome": "red"}
-        _require(transition != "success" or result != "red", "writer_red")
-        site, digest = team_lane_journal.handoff(base, root, fence, runtime, row["handoff"])
-        _require(site == row["site"][:4] and (result != "done" or digest == row["digest"]), "handoff_unavailable")
-    if transition == "success" and result == "pending":
-        team_lane_journal.publish(owner, journal, {**records, key: {**row, "result": "done", "digest": digest}})
-        result = "done"
-    return {"outcome": result, "handoff": row["handoff"], "handoff_sha256": digest}
+    return team_lane_journal.finish(root, base, owner, journal, records, key, transition, fence)
 
 
 def _writer_grant(root, lane, base, owner, journal, request, key, records, original, now):
@@ -777,7 +769,7 @@ def _writer(root, lane, base, request, transition, now):
         key = sha256(json.dumps((str(base), lane, *request), separators=(",", ":")).encode("ascii")).hexdigest()
         if transition == "admit":
             return _writer_grant(root, lane, base, owner, journal, request, key, records, original, now)
-        return _writer_result(root, base, owner, journal, records, key, transition)
+        return _writer_result(root, base, owner, journal, records, key, transition, (lane, request[0], request[1]))
 
 
 def writer(root, lane, *, claim_revision, writer_round, artifact_root, round_path, round_sha256,
@@ -786,6 +778,8 @@ def writer(root, lane, *, claim_revision, writer_round, artifact_root, round_pat
 
     The user plane's lane-writers directory is keyed by the physical workspace path digest.
     Attempt keys hash the artifact root, lane and seven request fields as compact ASCII JSON.
+    Use the returned attempt_key with team_lane_journal.encode_handoff at the assigned
+    location. Success verifies the receipt and stores the qualification brief for replay.
     """
     moment = 0
     try:
@@ -801,7 +795,12 @@ def writer(root, lane, *, claim_revision, writer_round, artifact_root, round_pat
                         transition in ("admit", "recover", "success", "red", "reconcile"), "invalid_arguments")
         request = claim_revision, writer_round, round_path, round_sha256, brief_sha256, attempt, host
         fields = _writer(path, lane, base, request, transition, now)
-    except (LaneRefusal, team_lane_brief.BriefRefusal, team_lane_journal.JournalRefusal) as error:
+    except (LaneRefusal, team_lane_journal.JournalRefusal) as error:
+        action = error.next_action
+        if error.reason == "handoff_unavailable" and transition == "admit":
+            action = "Use an unused handoff location for admission."
+        return _refused("writer", moment, error.reason, next_action=action)
+    except team_lane_brief.BriefRefusal as error:
         return _refused("writer", moment, error.reason)
     except (OSError, ValueError, RuntimeError, gitsafe.GitError):
         return _refused("writer", moment, "runtime_unavailable")
