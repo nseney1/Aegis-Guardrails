@@ -101,7 +101,7 @@ Layers are applied in this order:
 5. Explicit flags passed to the resolver by a caller.
 
 Objects merge recursively; arrays and scalar values replace. Empty objects do
-not clear prior settings. Policy blocks (`policy.review`, `policy.gates`,
+not clear prior settings. Policy blocks (`policy.review`, `policy.owner_waiver`, `policy.gates`,
 `policy.landing`, `policy.write_boundary`, `run_config.autopilot` and `run_config.limits`) are settable
 only in the repository layer. User and flag layers refuse these blocks even
 when they repeat the existing value. `policy.review.require_cross_family` is one
@@ -174,6 +174,7 @@ generic object merge: the repository layer may only narrow them. See
 | --- | --- | --- |
 | `policy` | `review` | `require_cross_family` boolean, default false, repository profile only; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
 | `policy` | `write_boundary` | `unproven_writers` array of distinct registered host kinds, default `["codex-cli", "claude-code"]`, repository profile only |
+| `policy` | `owner_waiver` | Optional object requiring `person` and `signers_sha256`, repository profile only |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
@@ -276,6 +277,19 @@ A team run started with `tools/hierarchy_team.py` takes its host from the run
 configuration and does not read this setting. Queue claims reserve an item
 for a lane and choose no host. The supervisor's capacity observation reports
 usage only and does not show this setting.
+
+### Owner waiver
+
+Only the named person can sign a decision excusing one specific review
+obligation. The coordinator may prepare the text. The vote stays unchanged.
+Without this entry a person must decide. Changes take effect only after they
+land on the target branch.
+
+Set `person` to one person's ID matching `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`.
+Copy `signers_sha256` from `trusted_signers_digest` in the pinned manager
+configuration. It is the lowercase SHA-256 of the allowed signers file.
+That file may hold one key only, the key of `owner`. A second line for
+anyone else is refused too. Never enter a key that several people use.
 
 ### Landing policy
 
