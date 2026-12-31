@@ -14,8 +14,8 @@ import stat
 import time
 
 from aegis_core import (
-    gitsafe, pathlookup_fence, primitives, storage, team, team_hosts, team_lane_brief, team_lane_journal,
-    team_paths, team_profile, team_queue,
+    gitsafe, pathlookup_fence, primitives, storage, team, team_hosts, team_label_ingress,
+    team_lane_brief, team_lane_journal, team_paths, team_profile, team_queue,
 )
 from aegis_core.storage_confined import ConfinedFile, open_directory
 from aegis_core.team_lane_label import MAX_FIELD, MAX_TEXT, display_field, has_line_break, stable_lane
@@ -363,7 +363,9 @@ def _policy(path):
         return (), "absent" if error.reason == "missing" else "unreadable"
     except (team.TeamFileError, ValueError):
         return (), "unreadable"
-    return ((), "absent") if lanes is None else (lanes, "present")
+    if lanes is None:
+        return (), "absent"
+    return lanes, team_label_ingress.OPAQUE_LABEL if any(map(team_label_ingress.is_opaque_label, lanes)) else "present"
 
 
 def _groups(items):
