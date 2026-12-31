@@ -21,6 +21,7 @@ except ImportError:
 
 from aegis_core.workspace.layout import UserLayout
 from aegis_core.storage_confined import ConfinedFileError, open_directory
+from aegis_core.team_mailbox_refusals import rebuild_mailbox_refusal
 from aegis_core.team_mailbox_primitives import (
     BusyError, LockAdvice, LockReleaseWarning, MAX_BYTES, MAX_RECORDS, MAX_RELEASE_WARNINGS, MAX_STATUS_EVIDENCE_BYTES,
     MailboxRefusal, SHA256, SLUG, lock_path, matching, render_mailbox_refusal, require, safe_path, strict_json,
@@ -560,7 +561,7 @@ class Store:
         except MailboxRefusal as error:
             if render_mailbox_refusal(error)["reason"] == "missing":
                 return False
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
     def entries(self, path, *, missing=False, parent=None):
         path, opened = safe_path(path), False
         require(parent is None or type(parent) is int and parent in getattr(self._local, "directories", ()))
@@ -572,7 +573,7 @@ class Store:
         except MailboxRefusal as error:
             if missing and render_mailbox_refusal(error)["reason"] == "missing" and not opened:
                 return []
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
     def append_inventory(self, parent, *, raw_limit, record_pattern):
         """Count validated entries and identify staging names under the caller's writer lock."""
         require(type(parent) is int and parent in getattr(self._local, "directories", ()), reason="unsafe_path")
@@ -689,7 +690,9 @@ class Store:
                 if completed:
                     self._record_release_warning(slot)
                 if isinstance(error, MailboxRefusal):
-                    render_mailbox_refusal(error, reraise=not completed or not transaction["committed"])
+                    if not completed or not transaction["committed"]:
+                        raise rebuild_mailbox_refusal(error) from None
+                    render_mailbox_refusal(error)
                 elif not completed or not transaction["committed"]:
                     raise
     def publish_status_evidence(self, directory, raw, sha256, *, warnings=None):
@@ -751,7 +754,9 @@ class Store:
                     except (MailboxRefusal, OSError) as error:
                         self._record_release_warning(slot)
                         if isinstance(error, MailboxRefusal):
-                            render_mailbox_refusal(error, reraise=not completed)
+                            if not completed:
+                                raise rebuild_mailbox_refusal(error) from None
+                            render_mailbox_refusal(error)
                         elif not completed:
                             raise
 

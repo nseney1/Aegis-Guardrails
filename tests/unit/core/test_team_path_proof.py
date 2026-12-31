@@ -399,8 +399,12 @@ def test_stable_close_fails_on_returned_descriptor(walk):
         raise OSError(errno.EIO, "close")
 
     stable = proof._stable_link
+    local = SimpleNamespace(**{**vars(os), "close": close})
+    release = proof.close_owned
+    copied = FunctionType(release.__code__, {**release.__globals__, "os": local})
+    copied.__kwdefaults__ = release.__kwdefaults__
     failing = FunctionType(stable.__code__, {**stable.__globals__, "_proof_parent": parent,
-                                             "os": SimpleNamespace(**{**vars(os), "close": close})})
+                                             "os": local, "close_owned": copied})
     with pytest.raises(OSError) as caught:
         failing(Guard(), (link, proof.reference_mark(info), chain))
     assert caught.value.errno == errno.EIO and closed == returned and len(closed) == 1
@@ -588,6 +592,7 @@ ATTRIBUTES = {
     "EBADF", "ELOOP", "ENOENT", "ancestors", "current", "directory", "errno", "error", "filename", "fsdecode",
     "fspath", "guard", "identities", "kind", "leaf", "leaf_outcome", "leaf_refusal", "link_proof", "links",
     "observations", "original", "pop", "proof", "proved", "stage", "strerror", "through", "valid", "value",
+    "close_fault",
 }
 # The syntax that the module uses. Another form can read a name without the nodes that unlisted_names looks at.
 SYNTAX = {
@@ -674,6 +679,7 @@ def test_layer_and_exception_boundaries():
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     allowed = [
+        ("close_owned", "OSError"),
         ("_symlink_reader", "(ImportError, AttributeError)"), ("disposition", "PrivatePathError"),
         ("_proof_operation", "Exception"), ("_proof_operation", "Exception"),
         ("_final_leaf_lookup", "Exception"), ("_final_leaf_lookup", "OSError"),
