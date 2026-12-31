@@ -32,11 +32,12 @@ class PinnedMailbox(Mailbox):
 class Gate:
     """Resolve the launch endpoint to its registry role and hold the mailbox of its binding."""
 
-    def __init__(self, root, endpoint, host, session, generation, *, clock, hosts):
+    def __init__(self, root, endpoint, host, session, generation, *, clock, hosts, delivery_dir=None):
         self.sender = {"from": endpoint, "host": host, "session": session, "binding_generation": generation}
         self.clock, self.hosts = clock, hosts
         self.tables = replace(team_roles.role_tables(), writes={})
-        self.mailbox = PinnedMailbox(root, clock=clock, roles=self.tables, hosts=hosts, caller_role="none", host=host)
+        self.mailbox = PinnedMailbox(root, clock=clock, roles=self.tables, hosts=hosts, caller_role="none", host=host,
+                                     delivery_roots=() if delivery_dir is None else (delivery_dir,))
         try:
             self.kind = self.mailbox.endpoint(endpoint).get("kind")
             self.role, self.entry = team_roles.role_name(endpoint, self.kind), team_roles.role(endpoint, self.kind)

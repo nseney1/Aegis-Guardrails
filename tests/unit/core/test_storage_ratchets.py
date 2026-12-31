@@ -186,6 +186,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_review_copy.py", "_purge_tree"): "TA-5g descriptor-relative directory chmod and unlink/rmdir in a checked review copy or private stage",
     ("aegis_core/team_review_copy.py", "_remove_impl"): "TA-5g unlock and remove the checked review-copy root using held directory descriptors",
     ("aegis_core/team_review_copy.py", "_rename_at"): "TA-5g publish the locked review stage within the bound output parent",
+    ("aegis_core/team_run_child.py", "start_child"): "Open subprocess DEVNULL for closed input only",
     ("aegis_core/team_session_census.py", "SessionCensus.directory_descriptor"): "TA-2d optional private-directory creation beneath held no-follow ancestors; verify every retained edge",
     ("aegis_core/team_session_custody.py", "CustodyRuntime.clear_running_wake"): "TA-2d expected-record and namespace checks before descriptor-relative unlink/fsync",
     ("aegis_core/team_session_custody.py", "CustodyRuntime.descriptor_stream"): "TA-2d record writers borrow a non-owning stream; own/close the descriptor even when fdopen raises",
