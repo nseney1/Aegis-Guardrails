@@ -126,6 +126,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_workspace_events": 0,
     "aegis_core.team_workspace_store": 0,
     "aegis_core.team_write_lock": 0,
+    "aegis_core.team_writer_attempt": 1,
     "aegis_core.team_writer_binding": 1,
     "aegis_core.telemetry_engine": 1,
     "aegis_core.fitness": 1,
