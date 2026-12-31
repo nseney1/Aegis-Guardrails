@@ -151,8 +151,12 @@ def _posix_marker(path, _checkout, walk, *, metadata_only=False):
                     walk.verification_failed = True
                     raise
             if leaf:
-                if not stat.S_ISREG(seen.st_mode):
+                # A directory keeps the missing-file answer. Any other kind,
+                # including a FIFO, socket or device, is unavailable.
+                if stat.S_ISDIR(seen.st_mode):
                     walk.directory()
+                if not stat.S_ISREG(seen.st_mode):
+                    raise OSError
                 walk.file_seen = True
                 return (parent, name, seen), None
             if not stat.S_ISDIR(seen.st_mode):
@@ -199,10 +203,10 @@ def _posix_marker(path, _checkout, walk, *, metadata_only=False):
                     raise OSError
             yield fd, expected, verify
         except OSError:
-            # A read failure can trigger discovery fallback only while the alias
-            # and its ancestors still describe the location originally walked.
-            if aliases and not walk.verification_failed:
-                verify_ancestors()
+            # A read failure can trigger discovery fallback only while the marker, its
+            # aliases and its ancestors still describe the location originally walked.
+            if not walk.verification_failed:
+                verify()
             raise
 
 
@@ -248,7 +252,6 @@ def _windows_alias_target(kernel, attributes, handle, walk, leaf):
     if not directory:
         if not leaf:
             raise OSError
-        walk.require_file = True
     symlink = tag_info[1] == 0xA000000C  # IO_REPARSE_TAG_SYMLINK
     if not symlink and tag_info[1] != 0xA0000003:  # IO_REPARSE_TAG_MOUNT_POINT
         raise OSError
@@ -274,13 +277,19 @@ def _windows_alias_target(kernel, attributes, handle, walk, leaf):
     value = data[start:start + length].decode("utf-16-le")
     if "\x00" in value:
         raise OSError
+    # File-typed reparse text that ends in a separator, or a separator and a
+    # dot, still requires a directory. A later link never lifts the requirement
+    # that an earlier one set.
+    needs_directory = directory or value.endswith(("\\", "/", "\\.", "/."))
+    if not needs_directory:
+        walk.require_file = True
     if flags == 1 and not Path(value).anchor:
-        return Path(value), directory
+        return Path(value), needs_directory
     if flags == 0 and value.startswith("\\??\\"):
         spelling = value[4:]
         target = Path("\\\\" + spelling[4:] if spelling.startswith("UNC\\") else spelling)
         if target.is_absolute():
-            return target, directory
+            return target, needs_directory
     raise OSError
 
 
@@ -412,8 +421,13 @@ def _agreed_parent(path, checkout, opened, walk, measured):
         raise
 
 
-def read_marker(path: Path, *, checkout: Path, missing_ok: bool = False) -> tuple[bytes | None, Path]:
-    """Return capped marker bytes and their agreed parent, with None for optional absence."""
+def read_marker(path: Path, *, checkout: Path, missing_ok: bool = False,
+                first_look: os.stat_result | None = None) -> tuple[bytes | None, Path]:
+    """Return capped marker bytes and their agreed parent, with None for optional absence.
+
+    With ``first_look`` the bytes come from that file only. A path that leads to another file
+    for the moment of the read is refused, also when it leads back afterwards.
+    """
     walk = _MarkerWalk()
     try:
         if not descriptor_supported() or not path.is_absolute() or path.name in ("", ".."):
@@ -421,6 +435,9 @@ def read_marker(path: Path, *, checkout: Path, missing_ok: bool = False) -> tupl
         opened = _windows_marker if os.name == "nt" else _posix_marker
         try:
             with opened(path, checkout, walk) as (fd, measured, verify):
+                if first_look is not None and not os.path.samestat(os.fstat(fd), first_look):
+                    walk.verification_failed = True
+                    raise OSError
                 raw = bytearray()
                 while len(raw) <= MAX_PATH_BYTES:
                     chunk = os.read(fd, MAX_PATH_BYTES + 1 - len(raw))
