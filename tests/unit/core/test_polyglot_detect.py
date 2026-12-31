@@ -4,10 +4,22 @@ from pathlib import Path
 
 from aegis_core.ast.detect import (
     detect_project_languages,
+    iter_project_files,
     resolve_recommended_drivers,
     provision_ast_driver_slots,
 )
 from aegis_core.skills.slots import SlotRegistry
+from aegis_core.workspace.layout import RETIRED_WORKSPACE_DIRNAME
+
+
+def test_iter_project_files_skips_retired_workspace(tmp_path: Path):
+    ordinary = tmp_path / "app.py"
+    ordinary.touch()
+    retired = tmp_path / RETIRED_WORKSPACE_DIRNAME
+    retired.mkdir()
+    (retired / "old.py").touch()
+
+    assert list(iter_project_files(tmp_path)) == [ordinary.resolve()]
 
 
 def test_native_js_has_no_external_recipe_and_needs_no_provisioning(tmp_path: Path):

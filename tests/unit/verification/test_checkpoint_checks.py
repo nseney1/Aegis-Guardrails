@@ -12,7 +12,18 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core.verification import quality_gate
-from aegis_core.verification.checkpoint_checks import check_assertion_density
+from aegis_core.verification.checkpoint_checks import check_assertion_density, find_python_files
+from aegis_core.workspace.layout import RETIRED_WORKSPACE_DIRNAME
+
+
+def test_find_python_files_skips_retired_workspace(tmp_path: Path):
+    ordinary = tmp_path / "app.py"
+    ordinary.touch()
+    retired = tmp_path / RETIRED_WORKSPACE_DIRNAME
+    retired.mkdir()
+    (retired / "old.py").touch()
+
+    assert find_python_files(tmp_path, ".") == [ordinary]
 
 
 def _test_file(root: Path, name: str, body: str) -> Path:

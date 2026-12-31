@@ -13,7 +13,7 @@ One policy, applied everywhere:
 - A markdown file that is never served (one outside a type directory, a ``README.md``,
   a hidden file, a ``.MD`` extension) is an error record if it looks like a rule (a
   ``type``, ``target_paths`` or ``forbid_ast`` key, or frontmatter that cannot be read),
-  so a rule left in a v3 directory such as ``walls/`` cannot silently stop applying.
+  so a rule left in a v3 directory such as ``obsolete/`` cannot silently stop applying.
   Otherwise a README is documentation and is skipped; anything else is reported as
   ignored.
 - A file that cannot be decoded or parsed, whose frontmatter ``id`` or ``type``
