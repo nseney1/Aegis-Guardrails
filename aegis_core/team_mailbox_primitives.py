@@ -27,7 +27,7 @@ from types import MappingProxyType
 from aegis_core.primitives import json_preflight
 from aegis_core.team_mailbox_refusals import (
     BusyError, LockAdvice, MailboxReasonError, MailboxRefusal, MAX_BYTES, OWNER_EVIDENCE_LOCK,
-    lock_display, manifest_field as _manifest_field, render_mailbox_refusal, require, safe_path,
+    lock_display, manifest_field as _manifest_field, rebuild_mailbox_refusal, render_mailbox_refusal, require, safe_path,
 )
 
 __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "BusyError", "RoleTables", "MAX_BYTES", "MAX_RECORDS",
@@ -308,7 +308,7 @@ def strict_json(raw, *, limit=MAX_BYTES, max_atom=64, source_bytes=False, policy
         bounded_tree(result, limit=limit, policy=selected)
         return result
     except MailboxRefusal as error:
-        render_mailbox_refusal(error, reraise=True)
+        raise rebuild_mailbox_refusal(error) from None
     except (ValueError, UnicodeError, RecursionError, OverflowError):
         raise MailboxRefusal("invalid_record") from None
 
@@ -320,7 +320,7 @@ def validation(function):
         try:
             return function(*args, **kwargs)
         except MailboxRefusal as error:
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
         except (ValueError, KeyError, UnicodeError, RecursionError, OverflowError):
             raise MailboxRefusal("invalid_record") from None
     return call

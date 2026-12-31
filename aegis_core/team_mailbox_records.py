@@ -30,7 +30,7 @@ from aegis_core.team_mailbox_primitives import (
     BusyError, MailboxRefusal, SLUG, fields, text, integer, require,
 )
 from aegis_core.team_mailbox_guidance import MAX_CHARS, NEXT_ACTIONS
-from aegis_core.team_mailbox_refusals import RecordRefusal
+from aegis_core.team_mailbox_refusals import RecordRefusal, rebuild_mailbox_refusal
 
 __all__ = ["Records", "RecordRefusal", "RecordResult", "tool_specs", "wait_for_lock"]
 tool_specs = guidance.tool_specs
@@ -113,7 +113,7 @@ class Records:
             pinned = guidance.pinned_record_error(codec, payload["reason"])
             if pinned is not None:
                 raise RecordRefusal(pinned, name) from None
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
         except codec.CodecError as error:
             raise RecordRefusal(error, name) from None
         except RecursionError:
