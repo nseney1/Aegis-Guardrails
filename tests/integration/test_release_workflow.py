@@ -125,7 +125,7 @@ def _mirror(checkout, dist):
         return script
 
 
-_NEW_REFUSALS = tuple(f"verify_dist: {rule}:" for rule in ("P1", "P2", "P3", "P4", "P5", "version"))
+_NEW_REFUSALS = tuple(f"verify_dist: {rule}:" for rule in ("P1", "P2", "P3", "P4", "P5", "P6", "version"))
 
 
 def _verify(command, directory, *, new_rule=None):
@@ -177,6 +177,7 @@ def _dist(tmp_path, extra=(), metadata="", *, typed=(), sdist=None, licences=Non
     d = tmp_path / "dist"
     d.mkdir()
     with zipfile.ZipFile(d / "aegis_governance-0.0.0-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("aegis_core/_version.py", _VERSION)
         for name in ("__init__.py", "go_ast.go", "go.mod"):
             wheel.writestr("aegis_core/ast/drivers/templates/" + name, "")
         wheel.writestr("aegis_guardrails-0.0.0.dist-info/METADATA",
@@ -1756,6 +1757,7 @@ def test_special_team_template_members_are_refused(tmp_path, command, name, mode
 def test_sdist_hardlink_team_template_member_is_refused(tmp_path, command):
     name = "aegis_core/team_templates/link.json"
     d = _dist(tmp_path, sdist=_hardlink_sdist())
+    _complete_fixture_wheel(d)
     if command == "verify":
         _write_sums(d)
     proc = _verify(command, str(d))
@@ -1894,6 +1896,7 @@ def _archive_bytes(kind, entries, *, files=None, pkg_info=_LICENSE_VALUE, includ
     buf = io.BytesIO()
     if kind == "wheel":
         with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("aegis_core/_version.py", _VERSION)
             for name in ("__init__.py", "go_ast.go", "go.mod"):
                 archive.writestr("aegis_core/ast/drivers/templates/" + name, "")
             archive.writestr("aegis_guardrails-0.0.0.dist-info/METADATA",
@@ -1967,6 +1970,22 @@ def test_mirror_keeps_the_first_spelling(tmp_path):
     assert os.listdir(checkout / "aegis_core") == ["_version.py"]
 
 
+def _complete_fixture_wheel(dist):
+    """Build the wheel side of an sdist admission probe from its mirrored checkout."""
+    checkout = dist.with_name(dist.name + "-checkout")
+    verifier = _load_verifier(_mirror(checkout, dist))
+    with zipfile.ZipFile(next(dist.glob("*.whl")), "a") as wheel:
+        present = set(wheel.namelist())
+        for name, path in verifier._required_wheel_files():
+            if name not in present:
+                wheel.writestr(name, (checkout / path).read_bytes())
+
+
+def _copy_archive_pair(good, bad):
+    for pattern in ("*.whl", "*.tar.gz"):
+        next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+
+
 def _admission_dist(tmp_path, kind, entries):
     d = tmp_path / "dist"
     d.mkdir()
@@ -1974,6 +1993,8 @@ def _admission_dist(tmp_path, kind, entries):
         _archive_bytes("wheel", entries if kind == "wheel" else []))
     (d / "aegis_governance-0.0.0.tar.gz").write_bytes(
         _archive_bytes("sdist", entries if kind == "sdist" else []))
+    if kind == "sdist":
+        _complete_fixture_wheel(d)
     return d
 
 
@@ -2097,7 +2118,6 @@ def test_archive_orphan_advice_preserves_checksums_and_allows_retry(tmp_path):
             (malformed, "forbidden " + kind + " member: " + _namespace_shown(kind, malformed, "directory")),
             (directory, f"unexpected {kind} member: {_ORPHAN_DIRECTORY_ADVICE}"),
         )
-        pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
         recorded = _verify("record", str(good))
         assert recorded.returncode == 0, recorded.stderr
         for index, (member, message) in enumerate(refusals):
@@ -2116,7 +2136,7 @@ def test_archive_orphan_advice_preserves_checksums_and_allows_retry(tmp_path):
                     assert refused.returncode == 1, refused.stderr
                     assert refused.stderr == "verify_dist: " + message + "\n"
                     assert sums.read_bytes() == preserved
-            next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+            _copy_archive_pair(good, bad)
             recorded = _verify("record", str(bad))
             verified = _verify("verify", str(bad))
             assert recorded.returncode == 0, recorded.stderr
@@ -2213,6 +2233,8 @@ def test_archive_admission_refusal_preserves_existing_sums_then_retries(tmp_path
     assert sums.read_bytes() == b"previous digests\n"
     path = next(d.glob("*.whl" if kind == "wheel" else "*.tar.gz"))
     path.write_bytes(_archive_bytes(kind, [(prefix + "aegis_core/team_templates/roles/builder.md", mode, b"role")]))
+    if kind == "sdist":
+        _complete_fixture_wheel(d)
     recorded = _verify("record", str(d))
     assert recorded.returncode == 0, recorded.stderr
     verified = _verify("verify", str(d))
@@ -2438,13 +2460,16 @@ def test_zip_name_decoding_checks_the_installed_spelling(tmp_path, encoding):
     _assert_both_admission_commands(d, True)
 
 
-@pytest.fixture
-def distribution_verifier(tmp_path):
-    script = _checkout_script(tmp_path / "checkout")
+def _load_verifier(script):
     spec = importlib.util.spec_from_file_location("release_distribution_verifier", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def distribution_verifier(tmp_path):
+    return _load_verifier(_checkout_script(tmp_path / "checkout"))
 
 
 @pytest.mark.parametrize("kind", ["wheel", "sdist"])
@@ -2613,6 +2638,7 @@ def _tar_name_archive(style, forbidden):
 def test_tar_name_normalizations_use_the_installed_name(tmp_path, style, forbidden, distribution_verifier):
     d = _admission_dist(tmp_path, "sdist", [])
     next(d.glob("*.tar.gz")).write_bytes(_tar_name_archive(style, forbidden))
+    _complete_fixture_wheel(d)
     # binary-pax and surrogateescape install a lone surrogate in one component.
     # The portable grammar refuses that component. The other styles keep the
     # previous outcome: the installed name is admitted only for a regular member.
@@ -2830,8 +2856,7 @@ def test_casefolded_destination_collision_is_refused(tmp_path, kind):
             assert "duplicate " + kind + " member" in refused.stderr
             assert second in refused.stderr and "Traceback" not in refused.stderr
             assert (bad / "SHA256SUMS").read_bytes() == preserved
-    next(bad.glob("*.whl" if kind == "wheel" else "*.tar.gz")).write_bytes(
-        next(good.glob("*.whl" if kind == "wheel" else "*.tar.gz")).read_bytes())
+    _copy_archive_pair(good, bad)
     for command in ("record", "verify"):
         retried = _verify(command, str(bad))
         assert retried.returncode == 0, retried.stderr
@@ -2844,7 +2869,6 @@ def test_neighbour_and_git_refusals_preserve_checksums_and_allow_retry(tmp_path)
     neighbour = template + ".license"
     for kind in ("wheel", "sdist"):
         prefix = f"{_ROOT}/" if kind == "sdist" else ""
-        pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
         root = tmp_path / kind
         root.mkdir()
         pair = _namespace_entries(kind, [(neighbour, "file"), (template, "file")])
@@ -2859,6 +2883,7 @@ def test_neighbour_and_git_refusals_preserve_checksums_and_allow_retry(tmp_path)
                 (neighbour, stat.S_IFREG | 0o755, b"payload"), pair[1]])
         else:
             executable = _dist(root / "executable", sdist=_tar_bytes([(*pair[0], 0o755), (*pair[1], 0o644)]))
+            _complete_fixture_wheel(executable)
         for bad, message in (
             (forbidden, f"forbidden {kind} member: " + prefix + git),
             (orphan, "unexpected licence member: " + neighbour),
@@ -2877,7 +2902,7 @@ def test_neighbour_and_git_refusals_preserve_checksums_and_allow_retry(tmp_path)
                     assert accepted.returncode == 0, accepted.stderr
                     assert refused.returncode == 1 and refused.stderr == "verify_dist: " + message + "\n"
                     assert sums.read_bytes() == preserved
-            next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+            _copy_archive_pair(good, bad)
             for command in ("record", "verify"):
                 result = _verify(command, str(bad))
                 assert result.returncode == 0, result.stderr
@@ -3624,8 +3649,7 @@ def test_per_parent_namespace_retries_and_stays_isolated(tmp_path, kind):
             assert refused.returncode == 1 and refused.stderr == expected, refused.stderr
             assert "Traceback" not in refused.stderr
             assert (bad / "SHA256SUMS").read_bytes() == preserved
-    pattern = "*.whl" if kind == "wheel" else "*.tar.gz"
-    next(bad.glob(pattern)).write_bytes(next(good.glob(pattern)).read_bytes())
+    _copy_archive_pair(good, bad)
     for command in ("record", "verify"):
         retried = _verify(command, str(bad))
         assert retried.returncode == 0, retried.stderr
@@ -3975,6 +3999,7 @@ def _lists(package, ending=b"\n", include_setup=False):
 def package(tmp_path, distribution_verifier):
     root = Path(distribution_verifier.__file__).parents[2]
     common = {
+        "aegis_core/_version.py": _VERSION,
         "aegis_core/__init__.py": b"# Module\n", "aegis_core/team_templates/probe.md": b"Role\n",
         **{"aegis_core/ast/drivers/templates/" + leaf: b"" for leaf in ("__init__.py", "go.mod", "go_ast.go")},
     }
@@ -3982,7 +4007,7 @@ def package(tmp_path, distribution_verifier):
         **common, **_licence_payloads(), "pyproject.toml": _PYPROJECT, "README.md": _README,
         "MANIFEST.in": b"include README.md\n", "REUSE.toml": b'version = 1\n[annotations]\n'
         b'SPDX-License-' + b'Identifier = "Apache-2.0"\n', "rules/META.md": b"Rules\n",
-        "skills/__init__.py": b"# Skills\n", "aegis_core/_version.py": _VERSION,
+        "skills/__init__.py": b"# Skills\n",
         "aegis_cli/PKG-INFO": _LICENSE_VALUE.encode(),
     }
     for name, data in checkout.items():
@@ -4044,6 +4069,261 @@ def _check_pair(package, capsys, rule=None):
         assert results[0].startswith("verify_dist: " + rule), results
         assert results[0].count("\n") == 1 and "Traceback" not in results[0]
         assert sums.read_bytes() == original
+    return results[0]
+
+
+def _missing_message(names):
+    sample = ", ".join(sorted(names)[:5])
+    return ("verify_dist: P6: the checkout folder has files that the wheel lacks: "
+            f"missing={len(names)}, sample=[{sample}], omitted={max(0, len(names) - 5)}. "
+            "Build again from this folder, or remove files that do not belong to it.\n")
+
+
+@pytest.mark.parametrize("path,member", [
+    ("rules/META.md", "aegis_core/_data/rules/META.md"),
+    ("rules/.oracles/testing.md", "aegis_core/_data/rules/.oracles/testing.md"),
+    ("skills/genesis/SKILL.md", "aegis_core/_data/skills/genesis/SKILL.md"),
+    ("aegis_core/team_templates/role-registry.json", "aegis_core/team_templates/role-registry.json"),
+    ("aegis_core/manager_starter.json", "aegis_core/manager_starter.json"),
+    ("aegis_cli/old/sub/x.py", "aegis_cli/old/sub/x.py"),
+    ("aegis_sdk/py.typed", "aegis_sdk/py.typed"),
+    ("rules/META.md.license", "aegis_core/_data/rules/META.md.license"),
+], ids=["rule", "oracle", "skill", "template", "data", "module", "typed", "neighbour"])
+def test_wheel_requires_checkout_file(package, capsys, path, member):
+    target = package.root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"payload\n")
+    package.source[path] = package.wheel[member] = target.read_bytes()
+    _lists(package)
+    _check_pair(package, capsys)
+
+    sums = package.dist / "SHA256SUMS"
+    sums.unlink()
+    data = package.wheel.pop(member)
+    _lists(package)  # The build omitted the file from RECORD as well.
+    _pack(package)
+    with pytest.raises(SystemExit) as refusal:
+        package.verifier.record(str(package.dist))
+    assert refusal.value.code == 1
+    assert capsys.readouterr() == ("", _missing_message([path]))
+    assert not sums.exists()
+    assert _check_pair(package, capsys, "P6") == _missing_message([path])
+
+    package.wheel[member] = data
+    _lists(package)
+    _check_pair(package, capsys)
+
+
+@pytest.mark.parametrize("count", [5, 6, 12])
+def test_missing_wheel_sample_is_sorted_and_bounded(package, capsys, count):
+    paths = [f"aegis_core/missing{i:02}.py" for i in reversed(range(count))]
+    for path in paths:
+        (package.root / path).touch()
+    _lists(package)
+    assert _check_pair(package, capsys, "P6") == _missing_message(paths)
+
+
+@pytest.mark.parametrize("portable_walk", [False, True])
+def test_only_admissible_checkout_files_are_required(package, capsys, portable_walk):
+    if portable_walk:
+        package.verifier.DESCRIPTOR_WALK = False
+    for name in ("x.py.swp", "x.py~", "x.py.orig", ".DS_Store", "notes.md", "x.pyc",
+                 "has space.py", "setup.py", "x.py.license", "VeNdOr/x.py", "__pycache__/x.py",
+                 "bad.dll/x.py", "DRIVERS/x.py", "ast/drivers/templates/unlisted.py",
+                 "team_templates/note.txt", "team_templates/_data/x.py"):
+        path = package.root / "aegis_core" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for name in ("rules/other.md", "skills/other.py", "outside/module.py"):
+        path = package.root / name
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    _lists(package)
+    _check_pair(package, capsys)
+    stray = "aegis_cli/._x.py"
+    (package.root / stray).touch()
+    assert _check_pair(package, capsys, "P6") == _missing_message([stray])
+    (package.root / stray).unlink()
+    _check_pair(package, capsys)
+
+
+def test_required_wheel_files_count_links_without_following_them(package, capsys):
+    from conftest import symlink_or_skip
+
+    outside = package.root.parent / "outside"
+    outside.mkdir()
+    (outside / "external.py").touch()
+    symlink_or_skip(outside, package.root / "aegis_core/linked", target_is_directory=True)
+    _lists(package)
+    _check_pair(package, capsys)
+    name = "aegis_core/link.py"
+    symlink_or_skip(outside / "external.py", package.root / name)
+    assert _check_pair(package, capsys, "P6") == _missing_message([name])
+    package.wheel[name] = b""
+    _lists(package)
+    assert _check_pair(package, capsys, "P4") == f"verify_dist: P4: unavailable checkout member {name}\n"
+
+
+def test_checkout_folder_replaced_before_descent(package, capsys):
+    from conftest import symlink_or_skip
+
+    if not package.verifier.DESCRIPTOR_WALK:
+        pytest.skip("requires descriptor-relative directory opens")
+    folder = package.root / "aegis_core/switch"
+    folder.mkdir()
+    outside = package.root.parent / "outside"
+    outside.mkdir()
+    (outside / "external.py").touch()
+    moved = package.root.parent / "moved"
+
+    def swap_on_open(path, flags, **kwargs):
+        if path == "switch" and not moved.exists():
+            folder.rename(moved)
+            symlink_or_skip(outside, folder, target_is_directory=True)
+        return os.open(path, flags, **kwargs)
+
+    # This verifier instance belongs to the fixture. Leave the process's os alone.
+    package.verifier.os = SimpleNamespace(
+        open=swap_on_open, close=os.close, scandir=os.scandir, fstat=os.fstat, read=os.read, path=os.path,
+        O_RDONLY=os.O_RDONLY, O_DIRECTORY=os.O_DIRECTORY, O_NOFOLLOW=os.O_NOFOLLOW, O_NONBLOCK=os.O_NONBLOCK)
+    _lists(package)
+    _pack(package)
+    with pytest.raises(SystemExit) as refusal:
+        package.verifier.record(str(package.dist))
+    assert refusal.value.code == 1
+    assert capsys.readouterr() == ("", "verify_dist: P6: unreadable checkout folder aegis_core/switch\n")
+    assert not (package.dist / "SHA256SUMS").exists()
+    _check_pair(package, capsys)
+
+
+def _assert_unreadable_listing(package, capsys, name):
+    _lists(package)
+    _pack(package)
+    with pytest.raises(SystemExit) as refusal:
+        package.verifier.record(str(package.dist))
+    assert refusal.value.code == 1
+    assert capsys.readouterr() == ("", f"verify_dist: P6: unreadable checkout folder {name}\n")
+    assert not (package.dist / "SHA256SUMS").exists()
+
+
+@pytest.mark.parametrize("replacement", ["link", "folder"])
+@pytest.mark.parametrize("exchanged,listed", [
+    ("aegis_core/outer/inner", "aegis_core/outer/inner"),
+    ("aegis_core/outer", "aegis_core/outer/inner"),
+    ("", "aegis_core"),
+], ids=["listed", "parent", "root"])
+def test_exchanged_checkout_folder_is_refused(package, capsys, exchanged, listed, replacement):
+    import shutil
+    from conftest import symlink_or_skip
+
+    package.verifier.DESCRIPTOR_WALK = False
+    name = "aegis_core/outer/inner/module.py"
+    module = package.root / name
+    module.parent.mkdir(parents=True)
+    module.write_bytes(b"# Required module\n")
+    folder = package.root / exchanged
+    copy = package.root.parent / "copy"
+    moved = package.root.parent / "original"
+    if replacement == "link":  # A skip inside the walk would end as an unreadable folder. Ask before it.
+        probe = package.root.parent / "probe"
+        symlink_or_skip(package.root, probe, target_is_directory=True)
+        probe.unlink()
+    shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("module.py"))
+
+    def exchange():
+        folder.rename(moved)
+        if replacement == "link":
+            symlink_or_skip(copy, folder, target_is_directory=True)
+        else:
+            copy.rename(folder)
+
+    def look(path):
+        if exchanged != listed and Path(path) == package.root / listed and not moved.exists():
+            exchange()
+        return os.lstat(path)
+
+    def listing(path):
+        if exchanged == listed and Path(path) == folder and not moved.exists():
+            exchange()
+        return os.scandir(path)
+
+    package.verifier.os = SimpleNamespace(**{**vars(os), "lstat": look, "scandir": listing})
+    _assert_unreadable_listing(package, capsys, listed)
+    package.verifier.os = os
+    if replacement == "link":
+        folder.unlink()
+    else:
+        folder.rename(copy)
+    moved.rename(folder)
+    assert _check_pair(package, capsys, "P6") == _missing_message([name])
+    package.wheel[name] = module.read_bytes()
+    _lists(package)
+    _check_pair(package, capsys)
+
+
+@pytest.mark.parametrize("case", ["in-place", "no-identity"])
+def test_checkout_folder_identity_must_hold(package, capsys, case):
+    package.verifier.DESCRIPTOR_WALK = False
+    name = "aegis_core/inner"
+    folder = package.root / name
+    folder.mkdir()
+    listed = threading.Event()
+
+    def look(path):
+        info = os.lstat(path)
+        if Path(path) != folder or (case == "in-place" and not listed.is_set()):
+            return info
+        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev,
+                               st_ino=0 if case == "no-identity" else info.st_ino,
+                               st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if case == "in-place" else 0)
+
+    @contextlib.contextmanager
+    def listing(path):
+        with os.scandir(path) as entries:
+            yield entries
+        if Path(path) == folder:
+            listed.set()
+
+    package.verifier.os = SimpleNamespace(**{**vars(os), "lstat": look, "scandir": listing})
+    _assert_unreadable_listing(package, capsys, name)
+    package.verifier.os = os
+    _check_pair(package, capsys)
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX directory permissions")
+def test_unreadable_checkout_folder_refuses_then_retries(package, capsys):
+    folder = package.root / "aegis_core/unreadable"
+    folder.mkdir()
+    _lists(package)
+    folder.chmod(0)
+    try:
+        assert _check_pair(package, capsys, "P6") == (
+            "verify_dist: P6: unreadable checkout folder aegis_core/unreadable\n")
+    finally:
+        folder.chmod(0o700)
+    _check_pair(package, capsys)
+
+
+def test_missing_rule_preserves_wheel_error_priority(package, capsys):
+    del package.wheel["aegis_core/_data/rules/META.md"]
+    package.wheel["aegis_core/__init__.py"] += b"changed"
+    _lists(package)
+    assert _check_pair(package, capsys, "P4") == (
+        "verify_dist: P4: differs from checkout member aegis_core/__init__.py\n")
+    package.wheel["aegis_core/__init__.py"] = package.source["aegis_core/__init__.py"]
+    package.source["MANIFEST.in"] += b"changed"
+    _lists(package)
+    _pack(package)
+    with pytest.raises(SystemExit) as refusal:
+        package.verifier.record(str(package.dist))
+    assert refusal.value.code == 1
+    assert capsys.readouterr() == ("", _missing_message(["rules/META.md"]))
+
+
+def test_checkout_contains_all_declared_wheel_assets():
+    verifier = _load_verifier(VERIFY_DIST)
+    required = dict(verifier._required_wheel_files())
+    assert verifier.ASSETS | verifier.TEMPLATES <= required.keys()
 
 
 @pytest.mark.parametrize("backend", ["bdist_wheel (0.42.0)", "setuptools (79.0.1)",
@@ -4478,8 +4758,8 @@ def _checkout_cases():
     for wheel, path in (
         (True, "aegis_sdk/probe.py"), (True, "aegis_core/team_templates/probe.md"),
         (True, "aegis_core/team_templates/probe.md.license"),
-        (False, "rules/META.md.license"),
-        (True, "aegis_core/_data/rules/META.md"), (False, "aegis_cli/probe.py"),
+        (False, "README.md.license"),
+        (True, "aegis_core/_data/rules/META.md"), (False, "tests/probe.py"),
         (False, "MANIFEST.in"), (False, "pyproject.toml"), (False, "aegis_cli/PKG-INFO"),
     ):
         for case in ("missing", "byte", "added", "link", "parent-link", "folder", "case", "large", "crlf"):
@@ -4487,7 +4767,8 @@ def _checkout_cases():
                 continue
             yield pytest.param(case, wheel, path, id=case + "-" + path)
     for wheel in (True, False):
-        yield pytest.param("oversized-member", wheel, "aegis_sdk/probe.py", id="large-" + str(wheel))
+        path = "aegis_sdk/probe.py" if wheel else "tests/probe.py"
+        yield pytest.param("oversized-member", wheel, path, id="large-" + str(wheel))
 
 
 @pytest.mark.parametrize("case,wheel,path", _checkout_cases())
@@ -4498,8 +4779,6 @@ def test_record_refuses_member_that_differs_from_checkout(package, capsys, case,
     # Only the archive under test may disagree with this checkout path.
     if wheel:
         package.source.pop(checkout_path, None)
-    else:
-        package.wheel.pop(path, None)
     spdx = b"# SPDX-License-" + b"Identifier: GPL-3.0-only\n"
     if case == "M01-extra-pkg-info":
         files[path] = _LICENSE_VALUE.encode() + b"Project-URL: License, https://opensource.org/license/mit\n"
