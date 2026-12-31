@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import os
+import stat
 import time
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -1147,3 +1148,43 @@ def test_shared_unknown_codes_are_one_object_under_concurrent_reads():
         seen = [future.result(timeout=5) for future in futures]
     assert seen == [(shared, shared)] * 4
     assert all(item is custody._UNKNOWN for pair in seen for item in pair)
+
+
+@pytest.mark.parametrize("backend", ["descriptor", "pathname"])
+@pytest.mark.parametrize("mode", [0o755, 0o775, 0o777], ids=oct)
+def test_lease_scratch_requires_exact_private_mode(rig, monkeypatch, backend, mode):
+    if os.name != "posix":
+        pytest.skip("requires POSIX directory modes")
+    if backend == "descriptor" and not team_lease_custody.descriptor_supported():
+        pytest.skip("requires parent-addressable lease descriptors")
+    if backend == "pathname":
+        monkeypatch.setattr(team_lease_custody, "descriptor_supported", lambda: False)
+    calls = []
+
+    def reader():
+        calls.append("modules")
+        raise OSError("unexpected account lookup")
+
+    monkeypatch.setattr(team_lease_custody, "_account_modules", reader)
+    scratch = rig.repo / ".git" / "aegis-lease-scratch"
+    scratch.mkdir(exist_ok=True)
+    scratch.chmod(mode)
+    before = state(rig)
+    with pytest.raises(gitsafe.GitError) as caught:
+        with team.lease_custody(rig.repo):
+            pytest.fail("lease entered with non-private scratch")
+    error = caught.value
+    assert type(error) is gitsafe.GitError
+    assert error.args == ("liveness_unknown",)
+    assert str(error) == "liveness_unknown"
+    assert error.code == "git_failed"
+    assert error.next_action == "Restore private Git metadata, then retry."
+    assert error.__cause__ is None and error.__suppress_context__ is True
+    assert stat.S_IMODE(scratch.stat().st_mode) == mode
+    assert state(rig) == before
+    scratch.chmod(0o700)
+    with team.lease_custody(rig.repo):
+        assert team.verify_lease_repository(rig.repo) is None
+    assert stat.S_IMODE(scratch.stat().st_mode) == 0o700
+    assert state(rig) == before
+    assert calls == []
