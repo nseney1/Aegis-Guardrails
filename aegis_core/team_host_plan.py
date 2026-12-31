@@ -22,8 +22,9 @@ from aegis_core.team_mailbox_primitives import (
     MAX_BYTES, MailboxRefusal, RoleTables, bounded_tree, integer, strict_json, text,
 )
 from aegis_core.team_host_registry import (
-    CLAUDE, HOST_KINDS, TEAM_HOSTS, HostRefusal, entry, guarded, qualify, require,
+    HOST_KINDS, TEAM_HOSTS, HostRefusal, entry, guarded, qualify, require,
 )
+from aegis_core.team_wake_adapters import supports_background
 
 __all__ = [
     "HostRefusal", "MAX_BYTES", "descriptor_supported", "PLAN_SCHEMA", "PLAN_FILE", "PLAN_KEYS",
@@ -151,14 +152,14 @@ def require_binding(plan, endpoint, host, writer):
 
 
 @guarded
-def team_start_mode(host_kind, stand_in, background=False):
-    team_start = entry(host_kind)["team_start"]
+def team_start_mode(host_kind, stand_in, background=False, wake_adapters=None):
+    host = entry(host_kind)
     if stand_in:
         return None
     if background:
-        require(host_kind == CLAUDE)
+        require(supports_background(host["kind"], wake_adapters))
         return "background"
-    return team_start
+    return host["team_start"]
 
 
 @guarded
