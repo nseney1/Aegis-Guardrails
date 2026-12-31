@@ -2925,3 +2925,52 @@ def test_generated_delegation_paths_bound_before_comparison_and_retry(core, tmp_
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(lambda _: apply(core, delegated_path_case(base, base)), range(3)))
     assert results == [expected] * 3
+
+
+def test_own_store_reaches_a_team_run_and_the_default_stays(tmp_path, owner_plane):
+    """A journal outside the mailbox store needs the caller's store; the default is unchanged."""
+    if not store_module.descriptor_supported():
+        pytest.skip("descriptor-relative no-follow storage required")
+    from aegis_core import team_mailbox as mail
+    from tests.unit.core.test_team_mailbox import MANIFEST, ROLES
+
+    tmp_path.chmod(0o700)
+    run = tmp_path / "run"
+    for path in (run, run / "initiatives", run / "initiatives" / "alpha"):
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+    box_root = run / "initiatives" / "alpha" / "mailbox"
+    mail.initialize(box_root, MANIFEST, roles=ROLES, caller_role="owner")
+    journal = run / "lifecycle"
+    with mailbox(box_root) as box:
+        with pytest.raises(core_module.LifecycleRefusal) as caught:
+            writers_module.initialize(journal, policy(), mailbox=box)
+        assert caught.value.code == "unsafe_path"
+        reader = writers_module.Lifecycle(journal, mailbox=box, clock=lambda: NOW)
+        with pytest.raises(core_module.LifecycleRefusal) as caught:
+            reader.load()
+        assert caught.value.code == "unsafe_path"
+        for bad in (object(), "run"):
+            with pytest.raises(core_module.LifecycleRefusal) as caught:
+                writers_module.Lifecycle(journal, mailbox=box, store=bad)
+            assert caught.value.code == "invalid_record"
+            with pytest.raises(core_module.LifecycleRefusal) as caught:
+                writers_module.initialize(tmp_path / "unused", policy(), mailbox=box, store=bad)
+            assert caught.value.code == "invalid_record"
+        held = store_module.Store(run)
+        try:
+            writers_module.initialize(journal, policy(), mailbox=box, store=held)
+            reader = writers_module.Lifecycle(journal, mailbox=box, store=held, clock=lambda: NOW)
+            envelope = event("publish", request=raw(request()))
+            receipt = reader.record(envelope)
+            assert reader.record(envelope) == receipt
+            assert reader.load()[1]["sequence"] == 1
+            assert reader.load()[1]["receipts"]["publish"] == receipt
+            assert held.fd is not None
+        finally:
+            held.close()
+    near = make_store(tmp_path, "near-mail")
+    with mailbox(near) as box:
+        path = near.parent / "near-journal"
+        writers_module.initialize(path, policy(), mailbox=box)
+        assert writers_module.Lifecycle(path, mailbox=box, clock=lambda: NOW).load()[1]["sequence"] == 0
