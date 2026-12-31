@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aegis_core import team_mailbox_primitives as primitives
 from aegis_core import team_roles as roles
 from aegis_core.team_mailbox_primitives import MailboxRefusal, RoleTables, render_mailbox_refusal
 from tools import hierarchy_roles as legacy
@@ -37,12 +38,12 @@ def refused(reason, call, *args):
     assert "private-marker" not in str(error) + repr(error.as_dict())
 
 
-def test_git_capabilities_match_the_adr_for_each_principal():
+def _expected_git_grants():
     status = {"team:status"}
     read = status | {"git:read"}
     own_lane = status | {"git:read-own-lane", "lane:commit-own", "lane:sync-own"}
     review = status | {"git:read-exact-head", "review:record-exact-head"}
-    expected = {
+    return {
         "root": read,
         "router": status | {"queue:add"},
         "orchestrator": read | {"queue:list", "queue:claim-team", "queue:release-team", "queue:done-team",
@@ -78,11 +79,78 @@ def test_git_capabilities_match_the_adr_for_each_principal():
                              "forge:cancel-superseded-run", "forge:delete-merged-lane-branch",
                              "forge:record-intent-result"},
     }
+
+
+def test_git_capabilities_match_the_adr_for_each_principal():
+    expected = _expected_git_grants()
     assert set(BASE["git_capabilities"]) == expected.keys()
     legacy_policy = legacy.registry()["git_capabilities"]
     for name, grants in expected.items():
         assert set(roles.git_capabilities(name)) == grants
         assert roles.git_capabilities(name) == tuple(legacy_policy[name])
+
+
+def _invalid_policy(module, value):
+    if module is roles:
+        error = refusal(roles.validate, value)
+        assert (error.reason, error.next_action) == ("invalid_registry", REGISTRY_FALLBACK)
+    else:
+        with pytest.raises(ValueError, match="^role registry refused: invalid_registry$") as caught:
+            legacy.validate(value)
+        assert type(caught.value) is ValueError
+
+
+def test_each_git_principal_can_only_narrow_its_grants():
+    expected = _expected_git_grants()
+    vocabulary = set().union(*expected.values())
+    for module in (roles, legacy):
+        for name, grants in expected.items():
+            value = deepcopy(BASE)
+            full = sorted(grants)
+            for allowed in (full, full[::-1], full[1:], []):
+                value["git_capabilities"][name] = allowed
+                before = deepcopy(value)
+                assert module.validate(value) == before
+                assert value == before
+            for denied in [[full[0]] * 2] + [[grant] for grant in sorted(vocabulary - grants)]:
+                value["git_capabilities"][name] = denied
+                before = deepcopy(value)
+                _invalid_policy(module, value)
+                assert value == before
+            assert module.validate(deepcopy(BASE)) == BASE
+
+
+def _renamed_role(old, new):
+    value = deepcopy(BASE)
+    entries = value["roles"]
+    entries[new] = entries.pop(old)
+    for entry in entries.values():
+        for key in ("hat_of", "reports_to"):
+            if entry[key] == old:
+                entry[key] = new
+    return value
+
+
+@pytest.mark.parametrize("module", [roles, legacy], ids=["core", "legacy"])
+@pytest.mark.parametrize("name", ["git-custodian", "publisher", "session-helper"])
+def test_reserved_git_names_cannot_be_endpoints_with_policy(module, name):
+    value = _renamed_role("root", name)
+    policy = value.pop("git_capabilities")
+    assert module.validate_role(name, value["roles"][name]) is None
+    assert module.validate(value) == value
+    value["git_capabilities"] = policy
+    for grants in (policy[name], []):
+        policy[name] = grants
+        before = deepcopy(value)
+        _invalid_policy(module, value)
+        if module is roles:
+            for call, arg in ((roles.load_registry, json.dumps(value)), (roles.role_tables, value)):
+                error = refusal(call, arg)
+                assert (error.reason, error.next_action) == ("invalid_registry", REGISTRY_FALLBACK)
+        assert value == before
+    plain = _renamed_role("test-author", name)
+    assert module.validate(plain) == plain
+    assert module.validate(deepcopy(BASE)) == BASE
 
 
 @pytest.mark.parametrize("change", [
@@ -166,6 +234,49 @@ def test_git_capabilities_legacy_data_grants_nothing_and_a_tightened_policy_stay
     assert roles.git_capabilities("root") == ()
     monkeypatch.setattr(roles, "resources", original)
     assert roles.git_capabilities("root") == ("team:status", "git:read")
+
+
+def test_git_policy_refusal_advice_and_recovery(monkeypatch):
+    reads = []
+    package = deepcopy(MAILBOX_BASE)
+
+    def files(name):
+        reads.append(name)
+        if package is None:
+            raise FileNotFoundError
+        if package is False:
+            raise OSError
+        return SimpleNamespace(joinpath=lambda filename: SimpleNamespace(
+            open=lambda mode: BytesIO(json.dumps(package).encode())))
+
+    def check(name, reason, action):
+        error = refusal(roles.git_capabilities, name)
+        assert (error.reason, error.next_action) == (reason, action)
+
+    monkeypatch.setattr(roles, "resources", SimpleNamespace(files=files))
+    generic = CLOSED_ACTIONS["not_permitted"]
+    install = "Install a reviewed release policy before retrying Git work."
+    check("unknown", "not_permitted", generic)
+    assert not reads
+    check("root", "not_permitted", install)
+    assert len(reads) == 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        missing = pool.submit(check, "root", "not_permitted", install)
+        unknown = pool.submit(check, "unknown", "not_permitted", generic)
+        for future in (missing, unknown):
+            future.result(timeout=10)
+    assert len(reads) == 2
+    assert roles.RoleRefusal("not_permitted").next_action == generic
+    for package, reason in ((None, "missing_registry"), (False, "registry_io"),
+                            ({**MAILBOX_BASE, "git_capabilities": {}}, "invalid_registry")):
+        check("root", reason, CLOSED_ACTIONS[reason])
+    package = deepcopy(BASE)
+    package["git_capabilities"]["root"] = []
+    assert roles.git_capabilities("root") == ()
+    package["git_capabilities"]["root"] = ["git:read", "team:status"]
+    assert roles.git_capabilities("root") == ("git:read", "team:status")
+    package = BASE
+    assert roles.git_capabilities("root") == tuple(BASE["git_capabilities"]["root"])
 
 
 def legacy_cases():
@@ -1501,3 +1612,185 @@ def test_stock_registry_node_visits_show_the_cache_pays(uncached_roles):
             assert len(baseline) == expected_baseline[index], entry
     assert roles.validate(deepcopy(BASE)) == BASE
     assert roles.role_tables(deepcopy(BASE)).endpoint_roles == RoleTables().endpoint_roles
+
+
+def _check_writer_bounds(entry, reason=None):
+    if reason is None:
+        assert primitives.bounded_tree((entry,)) is None
+        assert roles.writer(entry) is False
+        return
+    with pytest.raises(MailboxRefusal) as caught:
+        primitives.bounded_tree((entry,))
+    assert render_mailbox_refusal(caught.value)["reason"] == reason
+    error = expect_refusal(lambda: roles.writer(entry))
+    expected = "too_large" if reason == "too_large" else "invalid_registry"
+    assert (error.reason, error.next_action) == (expected, CLOSED_ACTIONS[expected])
+    assert roles.writer({"writes": []}) is False
+
+
+def test_writer_budget_boundaries():
+    def check(value, reason=None):
+        _check_writer_bounds({"writes": [], "pad": value}, reason)
+
+    size = primitives.MAX_BYTES - len('[{"writes":[],"pad":""}]')
+    items = primitives.MAX_JSON_ITEMS
+    # Tuple, dict, two keys, writes and pad lists, then one node per chunk.
+    chunks = (primitives.MAX_JSON_NODES - 6 + items - 1) // items
+    leaves = primitives.MAX_JSON_NODES - 6 - chunks
+    nodes = [[0] * min(items, leaves - start) for start in range(0, leaves, items)]
+    check(nodes)
+    nodes[-1].append(0)
+    check(nodes, "too_large")
+    check("x" * size)
+    check("x" * (size + 1), "too_large")
+    check([0] * items)
+    check([0] * (items + 1), "too_large")
+    depth = primitives.MAX_JSON_DEPTH - 2
+    check(_boxed(0, depth, "list"))
+    check(_boxed(0, depth + 1, "list"), "invalid_record")
+    check(_boxed([], depth, "list"), "invalid_record")
+    check(2**64 - 1)
+    check(1.25)
+    for invalid in (2**64, float("inf"), float("-inf"), float("nan"), "\ud800", b"", {1: 0}):
+        check(invalid, "invalid_record")
+
+
+def test_alias_costs_match_distinct_copies():
+    for alias in (True, False):
+        shared = ["x" * (primitives.MAX_BYTES // 4)]
+        entry = {"writes": [], "a": shared, "b": shared if alias else deepcopy(shared), "pad": ""}
+        entry["pad"] = "x" * (primitives.MAX_BYTES - len(json.dumps((entry,), separators=(",", ":"))))
+        _check_writer_bounds(entry)
+        entry["pad"] += "x"
+        _check_writer_bounds(entry, "too_large")
+        # Six envelope nodes, two groups of three lists, and four equal leaf runs.
+        width, extra = divmod(primitives.MAX_JSON_NODES - 12, 4)
+        shared = [[0] * width, [0] * width]
+        pad = [shared, shared if alias else deepcopy(shared)] + [0] * extra
+        entry = {"writes": [], "pad": pad}
+        _check_writer_bounds(entry)
+        pad.append(0)
+        _check_writer_bounds(entry, "too_large")
+
+
+def test_first_fault_preserves_visit_order(uncached_roles):
+    huge = "x" * (primitives.MAX_BYTES + 1)
+    for first, second, reason in ((huge, "\ud800", "too_large"), ("\ud800", huge, "invalid_registry")):
+        entry = {"writes": [], "first": first, "second": second, 1: None}
+        prefix = list(map(id, (entry, "writes", entry["writes"], "first", first)))
+        actual, expanded, ordered = _trace_visits(lambda: expect_refusal(lambda: roles.writer(entry)))
+        expected, fresh, baseline = _trace_visits(lambda: expect_refusal(
+            lambda: uncached_roles["writer"](entry), uncached_roles["RoleRefusal"]))
+        assert actual.reason == expected.reason == reason
+        assert not ordered and not fresh
+        assert expanded[1:] == baseline[1:] == prefix
+        _check_writer_bounds(entry, "too_large" if reason == "too_large" else "invalid_record")
+
+
+def test_call_local_budgets_retry_and_interleave(uncached_roles):
+    def attempt():
+        entry = {"writes": [], "items": [(), ()]}
+        for operations, error in ((roles, roles.RoleRefusal),
+                                  (SimpleNamespace(**uncached_roles), uncached_roles["RoleRefusal"])):
+            assert operations.writer(entry) is False
+            entry["items"].append("\ud800")
+            assert expect_refusal(lambda: operations.writer(entry), error).reason == "invalid_registry"
+            entry["items"].pop()
+            assert operations.writer(entry) is False
+            mixed = {"reads": [], "pad": "x" * (primitives.MAX_BYTES - len('[{"reads":[],"pad":""}]'))}
+            assert operations.actions(mixed, name="root", group="reads") == set()
+            assert expect_refusal(lambda: operations.actions(mixed, "root", "reads"), error).reason == "too_large"
+            assert expect_refusal(lambda: operations.validate_role("root", role=_effort_role(261077)),
+                                  error).reason == "too_large"
+            assert operations.validate_role("root", role=_effort_role(261076)) is None
+        _assert_cached_matches_baseline(uncached_roles, "writer", "bytes-dict", "positional")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(attempt) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+
+
+def test_json_charge_modes():
+    for value in ('"', "\x01", "é", "😀", '"\x01é😀'):
+        for escaped in (False, True):
+            size = len(json.dumps(value, ensure_ascii=True)) if escaped else len(value.encode()) + 2
+            with pytest.raises(MailboxRefusal, match="^mailbox refused: too_large$"):
+                primitives.bounded_tree(value, limit=size - 1, ascii_strings=escaped)
+            assert primitives.bounded_tree(value, limit=size, ascii_strings=escaped) is None
+    for value, limit in (("\ud800", 5), (float("inf"), 0), (123, 0), (1.5, 0)):
+        assert primitives.bounded_tree(value, limit=limit, policy=primitives.SOURCE_TEXT_JSON_POLICY) is None
+        assert primitives.bounded_tree(value, limit=limit, source_bytes=True) is None
+    with pytest.raises(MailboxRefusal, match="^mailbox refused: invalid_record$"):
+        primitives.bounded_tree(0, source_bytes=True, policy=primitives.MAILBOX_JSON_POLICY)
+
+
+def _traced_arguments(call, filename, function, argument):
+    seen = []
+
+    def trace(frame, event, _arg):
+        code = frame.f_code
+        if event == "call" and code.co_filename == filename and code.co_name == function:
+            seen.append(frame.f_locals[argument])
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        return call(), seen
+    finally:
+        sys.settrace(previous)
+
+
+def test_both_walks_charge_fresh_nodes_once():
+    shared = ["same"]
+    entry = {"writes": [], "a": shared, "b": shared}
+    result, cached = _traced_arguments(lambda: roles.writer(entry), primitives.__file__, "charge_json_node", "item")
+    assert result is False
+    result, ordered = _traced_arguments(lambda: primitives.bounded_tree((entry,)), primitives.__file__,
+                                       "charge_json_node", "item")
+    assert result is None
+    assert sum(item is shared for item in cached) == 1
+    assert sum(item is shared for item in ordered) == 2
+    assert ordered == [(entry,), entry, "writes", [], "a", shared, "same", "b", shared, "same"]
+    assert cached == ordered[:-2] + [{}]
+
+
+def test_only_selected_role_is_thawed_and_reads_stay_detached():
+    def subtree_size(value):
+        if isinstance(value, dict):
+            return 1 + sum(map(subtree_size, value.values()))
+        if isinstance(value, list):
+            return 1 + sum(map(subtree_size, value))
+        return 1
+
+    original = BASE["roles"]["root"]
+    entry, thawed = _traced_arguments(lambda: roles.role("a/root"), roles.__file__, "_thaw", "value")
+    assert entry == original
+    assert len(thawed) == subtree_size(original)
+    registry = roles.registry()
+    tables = roles.role_tables(registry)
+    entry["writes"].append("source")
+    entry["provision"]["decision_tools"].clear()
+    entry["independence"]["rule"] = "changed"
+    assert registry == BASE
+    registry["roles"]["root"]["writes"].append("source")
+    registry["roles"]["root"]["provision"].clear()
+    registry["routes"][0].clear()
+    registry["git_capabilities"]["root"].reverse()
+    assert tables.writes["root"] == frozenset(original["writes"])
+    assert tables.vertical_routes == tuple(map(tuple, BASE["routes"]))
+    with pytest.raises(TypeError):
+        tables.writes["root"] = frozenset()
+
+    def verify():
+        assert roles.role("a/root") == original
+        assert roles.registry() == BASE
+        assert roles.role_tables() == tables
+        assert roles.git_capabilities("root") == tuple(BASE["git_capabilities"]["root"])
+        refused("not_permitted", roles.require_file_tools, "a/root", None, ["Edit"])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(verify) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+    verify()
