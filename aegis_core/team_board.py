@@ -21,12 +21,11 @@ from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import SECRET_REPLACEMENTS, guidance_value
 from aegis_core import team_mailbox_store as mailbox_storage
 from aegis_core.team_mailbox_primitives import (
-    render_mailbox_refusal,
     BusyError, MailboxRefusal, RoleTables, MAX_BYTES, MAX_RECORDS, MAX_HISTORY_BYTES,
     SHA256, GIT_ID, SLUG, bounded_tree, encoded, fields, integer, matching,
     parse_time, require, safe_path, strict_json, text, validation,
 )
-from aegis_core.team_mailbox_refusals import cursor_repair_refusal
+from aegis_core.team_mailbox_refusals import cursor_repair_refusal, refusal_boundary
 from aegis_core.team_mailbox_store import Store
 
 __all__ = ["Board", "initialize", "MailboxRefusal", "BusyError", "digest_text"]
@@ -262,7 +261,7 @@ def board_operation(write=False):
     def decorate(function):
         @wraps(function)
         def call(self, *args, **kwargs):
-            try:
+            with refusal_boundary():
                 require(self.store.fd is not None, reason="closed")
                 self._cursor_arguments(function.__name__, args, kwargs)
                 if write:
@@ -285,12 +284,6 @@ def board_operation(write=False):
                 if warnings:
                     result = {**({} if result is None else result), "warnings": warnings}
                 return result
-            except MailboxRefusal as error:
-                render_mailbox_refusal(error, reraise=True)
-            except OSError:
-                raise MailboxRefusal("io") from None
-            except (ValueError, KeyError, UnicodeError, RecursionError, OverflowError):
-                raise MailboxRefusal("invalid_record") from None
         return call
     return decorate
 
