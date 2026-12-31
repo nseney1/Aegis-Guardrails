@@ -247,8 +247,8 @@ CLI_UX_GOLDENS = {
     "team config show/json/missing": "69e5249d7f2bc5be1cf8762ac9fbfdaac1c26e5ac7e2518a43ac0cb92690f2fc",
     "team config presets/text/missing": "8b223f4d1039a4623ea22cb7b3ff1e46b7f09e60f9bfb64d1f75e1940d7debca",
     "team config presets/json/missing": "8b223f4d1039a4623ea22cb7b3ff1e46b7f09e60f9bfb64d1f75e1940d7debca",
-    "team doctor/text/missing": "1e74df8656e7c70b429a00080ec0a21d299f1b1a0c3eb91cabf71c8bae5c58ef",
-    "team doctor/json/missing": "1e74df8656e7c70b429a00080ec0a21d299f1b1a0c3eb91cabf71c8bae5c58ef",
+    "team doctor/text/missing": "9f1eaca774aec4d31e084053c0e801629500fec1c6c0cac55e0df97505602a6d",
+    "team doctor/json/missing": "9f1eaca774aec4d31e084053c0e801629500fec1c6c0cac55e0df97505602a6d",
     **{"team queue " + verb + "/" + mode + "/" + case: digest
        for verb, digest in {
            "add": "0593d64168bd09e4f1e7d3a22cb1eeff3a2eebc64abfcb5abf6dcd29ef4d2b5c",
@@ -306,7 +306,7 @@ def _check_cli_path_byte_goldens(tmp_path, capsys):
                     # before ROOT substitution can rewrite part of that prefix.
                     filename = str(Path.cwd() / suffix[-1])
                     stderr = stderr.replace(filename, "CWD/" + suffix[-1])
-                streams = [re.sub(r'"checked_at": "[^"]+"', '"checked_at": "CLOCK"',
+                streams = [re.sub(r'"(checked_at|unknown_since|since)": "[^"]+"', r'"\1": "CLOCK"',
                                   stream.replace(str(tmp_path), "ROOT").replace("optional arguments:\n", "options:\n"))
                            for stream in (captured.out, stderr)]
                 observations[path + "/" + mode + "/" + case] = [code, *streams]
@@ -2302,28 +2302,28 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'profile/config init/exists/json': '88bc158b2ded2a06a142d4543bd7ec30f8df8209a783462cc99734b840226da3',
  'profile/config init/invalid_preset/text': '0a81ed15e94b1fac347b32f7aa5bbeb1431871e56cc3015d9ac6cd6803352f0f',
  'profile/config init/invalid_preset/json': 'f49bffa1cbfd61c5eaed3492327b845ba675dc5c994b274122ca20b1bf373854',
- 'profile/doctor/valid/text': '80ea0f79ef16e65da826f21d05b94795464708732677987803d11e4c6789285c',
- 'profile/doctor/valid/json': '80ea0f79ef16e65da826f21d05b94795464708732677987803d11e4c6789285c',
+ 'profile/doctor/valid/text': '97e9e6f7f308d864613076b961574ef2b7beee6513abfb68ed9b88b4328c5a89',
+ 'profile/doctor/valid/json': '97e9e6f7f308d864613076b961574ef2b7beee6513abfb68ed9b88b4328c5a89',
  'profile/doctor/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/doctor/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/doctor/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
  'profile/doctor/invalid_profile/json': '1cac099d0a2537980f3585919c9e4221094125e641c3d6b27caca620825027e5',
  'profile/doctor/missing_cli/text': 'e96173f1ebc174bded29f78c818aa8ff414b18635b5b137083c70004ea72eec7',
- 'profile/doctor/missing_cli/json': 'ca9bc24594383aa8f518417ed19c94c1ab8b94f120258711c703b3edb3158502',
- 'profile/hosts status/valid/text': '7c00d77a5a2ac13f7a4ddfd7a92b01f3fa1c533ee517763b28dcfc9ce79990d3',
- 'profile/hosts status/valid/json': '7c00d77a5a2ac13f7a4ddfd7a92b01f3fa1c533ee517763b28dcfc9ce79990d3',
+ 'profile/doctor/missing_cli/json': '213ce1926617ea0757954f27d8ca17d559f7a631d15b71a2bdc1fca9fd8d3997',
+ 'profile/hosts status/valid/text': 'a370280fe9773a897c31aa53def75dac676d928d265b14c286b640babf94582b',
+ 'profile/hosts status/valid/json': 'a370280fe9773a897c31aa53def75dac676d928d265b14c286b640babf94582b',
  'profile/hosts status/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts status/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts status/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
  'profile/hosts status/invalid_profile/json': '359fea36a059e13ccacd2dd43926d7b5f02a0addee98d08a72504bc6649172e5',
- 'profile/hosts usage/valid/text': '984cc8e55d0dbbd432c6ebb8843cb0b07b9068411b41a1f94c10047108a869ef',
- 'profile/hosts usage/valid/json': '984cc8e55d0dbbd432c6ebb8843cb0b07b9068411b41a1f94c10047108a869ef',
+ 'profile/hosts usage/valid/text': 'd814a98819f70f4e412b12b573b73a19d17cfdd8bb6abc1280b2a07144f941f1',
+ 'profile/hosts usage/valid/json': 'd814a98819f70f4e412b12b573b73a19d17cfdd8bb6abc1280b2a07144f941f1',
  'profile/hosts usage/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts usage/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts usage/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
  'profile/hosts usage/invalid_profile/json': '194dadd4871ab1871ef3872582d23764401403657f418f294fef91e27908fb44',
- 'profile/hosts check/valid/text': 'e7a2fb09b8f82903521a4aeab3f2e7160edecd836654e506e43a19ce19a83515',
- 'profile/hosts check/valid/json': 'e7a2fb09b8f82903521a4aeab3f2e7160edecd836654e506e43a19ce19a83515',
+ 'profile/hosts check/valid/text': 'f6c72cd0858429406d90fc1d31cbdaf4e73bdf25c7f4e50f32084e62df2ec398',
+ 'profile/hosts check/valid/json': 'f6c72cd0858429406d90fc1d31cbdaf4e73bdf25c7f4e50f32084e62df2ec398',
  'profile/hosts check/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts check/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/hosts check/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',
@@ -2802,7 +2802,7 @@ def _compat_observation(key, observation, root):
     stderr = _canonical_cli_os_error(stderr)
     oversized = str(Path.cwd() / ("x" * 32769))
     stderr = stderr.replace(oversized, "CWD/" + "x" * 32769)
-    streams = [re.sub(r'"checked_at": "[^"]+"', '"checked_at": "CLOCK"',
+    streams = [re.sub(r'"(checked_at|unknown_since)": "[^"]+"', r'"\1": "CLOCK"',
                       stream.replace(str(root.parent / "plain"), "PLAIN").replace(str(root), "ROOT")
                       .replace("optional arguments:\n", "options:\n"))
                for stream in (stdout, stderr)]

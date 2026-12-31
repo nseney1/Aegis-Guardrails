@@ -208,7 +208,7 @@ def test_supervisor_reports_duration_evidence_for_partial_hold_and_retry(tmp_pat
         "24h": {"used_pct": 100, "resets_at": "1970-01-01T00:01:40Z"},
     }}
     reader = team_hosts.FakeUsageAdapter({"primary": snapshot})
-    for now, state, expired in ((100, "at_limit", ["24h"]), (101, "unknown", ["24h", "60m"])):
+    for now, state, expired in ((100, "at_limit", ["24h"]), (101, "available", ["24h", "60m"])):
         rows = observations(run(tmp_path, resolved, reader, now=now))
         measured = rows["usage"]["hosts"][0]
         assert measured["usage"] == snapshot and measured["state"] == "unknown"
@@ -230,7 +230,7 @@ def test_supervisor_reports_duration_evidence_for_partial_hold_and_retry(tmp_pat
         "missing_windows": [], "expired_windows": [],
     }
     disabled = observations(run(tmp_path, profile("none"), reader))
-    assert disabled["capacity"]["state"] == "unknown"
+    assert disabled["capacity"]["state"] == "available"
     assert disabled["usage"]["hosts"][0]["capacity_evidence"] == {
         "snapshot_form": "disabled", "effective_thresholds": {}, "missing_windows": [], "expired_windows": [],
     }
@@ -287,7 +287,7 @@ def test_plural_window_observation_preserves_partial_evidence_and_known_blockers
         incomplete = workers.submit(observe_window, 94)
         held, clear = limited.result(timeout=5), incomplete.result(timeout=5)
 
-    for rows, capacity in ((held, "at_limit"), (clear, "unknown")):
+    for rows, capacity in ((held, "at_limit"), (clear, "available")):
         assert rows["usage"]["state"] == rows["usage"]["hosts"][0]["state"] == "unknown"
         assert rows["usage"]["hosts"][0]["source"] == "subscription-window"
         assert rows["capacity"]["state"] == rows["capacity"]["hosts"][0]["state"] == capacity
@@ -304,8 +304,8 @@ def test_plural_window_observation_preserves_partial_evidence_and_known_blockers
 
 @pytest.mark.parametrize("policy,baseline", [
     ("default", ("available", "available", "available")),
-    ("override", ("at_limit", "unknown", "unknown")),
-    ("legacy", ("at_limit", "at_limit", "at_limit")),
+    ("override", ("at_limit", "available", "available")),
+    ("legacy", ("at_limit", "available", "available")),
     ("multiple", ("at_limit", "at_limit", "at_limit")),
 ])
 def test_supervisor_keeps_direct_capacity_parity_across_reset(tmp_path, services, policy, baseline):
@@ -331,7 +331,8 @@ def test_supervisor_keeps_direct_capacity_parity_across_reset(tmp_path, services
         direct_row, direct_state = service.writer_capacity()[0]
         rows = observations(run(tmp_path, body, reader, now=now))
         assert rows["capacity"]["state"] == direct_state == expected
-        usage_status = "unknown" if policy in ("override", "multiple") and now >= 100 else "known"
+        usage_status = "unknown" if policy in ("override", "multiple", "legacy") and now >= 100 else "known"
+        assert rows["usage"]["hosts"][0].get("unknown_since") == (reset if usage_status == "unknown" else None)
         assert rows["usage"]["state"] == direct_row["usage_status"] == usage_status
         assert rows["usage"]["hosts"][0]["usage"] == direct_row["usage"] == snapshot
         assert decision["decision"] == ("hold" if expected == "at_limit" else "go")
@@ -352,7 +353,8 @@ def test_missing_disabled_or_bad_usage_never_healthy(tmp_path, services, source)
              "raises": RuntimeError("TOKEN=secret")}.get(source, {})
     reader = team_hosts.FakeUsageAdapter({"primary": value})
     rows = observations(run(tmp_path, body, reader))
-    assert rows["capacity"]["state"] == rows["usage"]["state"] == "unknown"
+    assert rows["usage"]["state"] == "unknown"
+    assert rows["capacity"]["state"] == "available"
     assert "secret" not in repr(rows)
     if source == "none":
         assert not reader.calls
@@ -362,7 +364,8 @@ def test_host_failure_retains_other_host_and_other_observations(tmp_path, servic
     reader = adapter(pair=True)
     reader.snapshots["primary"] = RuntimeError("TOKEN=secret")
     rows = observations(run(tmp_path, profile(pair=True), reader))
-    assert rows["usage"]["state"] == rows["capacity"]["state"] == "unknown"
+    assert rows["usage"]["state"] == "unknown"
+    assert rows["capacity"]["state"] == "available"
     assert rows["usage"]["hosts"][0]["state"] == "unknown"
     assert rows["usage"]["hosts"][1]["state"] == "known"
 

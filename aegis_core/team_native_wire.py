@@ -494,6 +494,81 @@ class FrameTransport:
             self._io_failure(exc)
 
 
+class ControlTransport(FrameTransport):
+    """Exchange frames on the socket lent by one binding.
+
+    The caller must leave the owner's gate free. Only the owner closes the
+    socket. A failed exchange marks it refused without waiting for cleanup.
+    """
+
+    def __init__(self, owner):
+        self._owner, self._gate = owner, owner.io_gate
+        self._maximum, self._buffer = MAX_FRAME_BYTES, bytearray()
+        self._read_fd = self._write_fd = None
+        self._turn = threading.Lock()
+
+    def _connect(self):
+        """Capture the socket number under the owner's gate."""
+        descriptor = self._owner.control_socket.fileno()
+        os.set_blocking(descriptor, False)
+        self._read_fd = self._write_fd = descriptor
+
+    def exchange(self, value, deadline):
+        """Send one request and return the next frame under one deadline."""
+        self._owner.require_owner_process()
+        if type(deadline) not in (int, float) or not 0 < deadline < math.inf:
+            raise HostAuthorityError("ROLE_OPERATION_FORBIDDEN", "invalid original operation deadline")
+        try:
+            if self._turn.acquire(blocking=False):
+                try:
+                    if not self._owner.fenced:
+                        deadline = min(deadline, time.monotonic() + MAX_WAIT_SECONDS)
+                        self._write(value, deadline)
+                        return self._read(deadline)
+                except BaseException:
+                    self._owner.fenced = True  # before another caller can take the turn
+                    raise
+                finally:
+                    self._turn.release()
+        except BaseException:
+            # Cover interrupts while taking or releasing the turn.
+            self._owner.fenced = True
+            raise
+        if self._owner.fenced:
+            raise HostAuthorityError("STALE_INVOCATION", "runtime binding is closed")
+        raise HostAuthorityError("HOST_CALL_CONFLICT", "control exchange is already active")
+
+    def _revoked(self):
+        return self._owner.fenced
+
+    def _fail(self, code="HOST_PROTOCOL_ERROR", reason="invalid host protocol frame"):
+        raise HostAuthorityError(code, reason)
+
+    def _prepare_frame(self, deadline):
+        self._deadline_left(deadline)
+
+    def _guarded(self, operation, deadline, *args):
+        try:
+            if not self._gate.acquire(timeout=self._deadline_left(deadline)):
+                self._fail("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired")
+            self._deadline_left(deadline)
+            if self._read_fd is not None and self._read_fd != self._owner.control_socket.fileno():
+                self._fail()  # A closed socket's old number may already be in use.
+            return operation(*args)
+        finally:
+            # An interrupt can land just after the grant. The binding's RLock
+            # refuses this release if the caller never acquired the gate.
+            try:
+                self._gate.release()
+            except RuntimeError:
+                pass
+
+    def _deliver(self, raw, end, deadline):
+        value = self._decode_frame(raw)
+        self._guarded(self._buffer.__delitem__, deadline, slice(end + 1))
+        return value
+
+
 class ProtocolClient(FrameTransport):
     """Single-owner POSIX pipe client; no callbacks, process launch, or grants.
 
