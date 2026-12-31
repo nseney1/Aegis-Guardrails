@@ -11,6 +11,10 @@
     "count": 1,
     "reason": "Explicit user model command; execution uses an empty directory."
   },
+  "lookup:aegis_core/team_write_lock.py:_view:aegis_core.pathlookup.which": {
+    "count": 1,
+    "reason": "Find bubblewrap only in /usr/bin and /bin."
+  },
   "lookup:aegis_core/testexec.py:run_tests:shutil.which": {
     "count": 1,
     "reason": "Existence probe against the hermetic fixed test PATH."
@@ -106,6 +110,10 @@
   "process:aegis_core/team_supervisor_start.py:_spawn:subprocess.Popen": {
     "count": 1,
     "reason": "SUPERVISOR-START-1: explicit owner argv starts only from a lock-held eligible supervisor plan; no shell or repository cwd; close_fds; kernel identity registration and atomic failure/success checkpoints."
+  },
+  "process:aegis_core/team_write_lock.py:_start:subprocess.Popen": {
+    "count": 1,
+    "reason": "Launch bubblewrap with explicit environment, shared bounded output and a blocked pidfd handshake."
   },
   "process:aegis_core/testexec.py:kill_group:subprocess.run": {
     "count": 1,

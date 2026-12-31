@@ -22,7 +22,7 @@ Ledger and event records retain paths and labels; do not assume those fields are
 
 In the repository, under `.aegis/state/` (git-ignored by `aegis init`):
 
-- `activity.jsonl`: MCP scan and edit events and `aegis scan` runs from the command line (file paths, host, session id, client name and version), read by `aegis status --compliance`.
+- `activity.jsonl`: MCP scan and edit events and `aegis scan` runs from the command line (file paths, host, session id, client name and version, and the digest of the rule set a scan was served), read by `aegis status --compliance`.
 - `gate_events.jsonl`: decisions of `aegis hook safety-gate`, with the command text cut to 200 characters and known secret patterns redacted.
 - `arbiter_predictions.jsonl`: Layer 2 predictions from `aegis check --full`: id, verdict id, time, tree, backend (the program's base name), scope (path and symbol), category, observable (kind and selector), window in days, probability, severity, disposition and outcome. It holds no risk, mechanism or other model text.
 - `lifecycle.jsonl`: the rule id and time of each rule moved to the archive.

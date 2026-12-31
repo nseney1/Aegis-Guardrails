@@ -5,11 +5,14 @@ activity log; the outcome ledger and fitness never read it)::
 
     {"v": 1, "ts": "2026-10-15T12:00:00Z", "event": "scan" | "edit", "host": "claude-code",
      "session": "<server instance id>", "files": ["src/a.py"], "client": {"name", "version"},
-     "binding": "pin", "basis": "files" | "git_diff" | "report"}
+     "binding": "pin", "basis": "files" | "git_diff" | "report",
+     "rules_revision": "<sha256 of the served rule set>"}
 
 ``scan``: an aegis_scan, once per (session, files) and again when that row is older than
-half of ``jit.scan_window_s``; also every ``aegis scan FILE...`` CLI run, with host
-``cli`` (CLI_HOST) and a session per run. ``edit``: the ``files`` an aegis_report_outcome
+half of ``jit.scan_window_s`` or its ``rules_revision`` differs; also every
+``aegis scan FILE...`` CLI run, with host ``cli`` (CLI_HOST) and a session per run.
+``rules_revision`` is the digest of the rule set that scan was served, and a row omits
+the key when the scan carried none. ``edit``: the ``files`` an aegis_report_outcome
 named.
 
 ``scan_covers()`` is what the scan-before-edit hook (``aegis hook run pre-tool``) asks:
@@ -109,6 +112,22 @@ def activity_path(workspace: Any) -> Path:
 
 # ── recording (the MCP server) ───────────────────────────────────────────────
 
+_RULES_REVISION_HEX = frozenset("0123456789abcdef")
+
+
+def _rules_revision_or_refuse(value: Optional[str]) -> Optional[str]:
+    """None omits the key. A served revision is exactly 64 lower-case hex digits.
+
+    Anything else is refused before a row is built or written. The message is fixed
+    and never repeats the value.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and len(value) == 64 and all(ch in _RULES_REVISION_HEX for ch in value):
+        return value
+    raise ValueError("rules_revision must be 64 lower-case hex digits")
+
+
 def record(
     workspace: Any,
     event: str,
@@ -120,13 +139,16 @@ def record(
     binding: Optional[str] = None,
     basis: Optional[str] = None,
     key: Optional[str] = None,
+    rules_revision: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Append one activity row under the workspace lock; return it.
 
     ``files`` are workspace-relative; they are stored as sorted, unique POSIX paths.
-    Raises what the append raises (a symlinked state dir, a lock timeout): callers
-    that must not fail on telemetry catch it.
+    ``rules_revision`` is written only when a value was given. A refusal leaves the
+    log untouched. Raises what the append raises (a symlinked state dir, a lock
+    timeout): callers that must not fail on telemetry catch it.
     """
+    revision = _rules_revision_or_refuse(rules_revision)
     if event not in EVENTS:
         raise ValueError(f"event must be one of {list(EVENTS)}, got {event!r}")
     if not isinstance(session, str) or not session or not isinstance(host, str) or not host:
@@ -141,7 +163,7 @@ def record(
     }
     if client is not None:
         row["client"] = {"name": str(client.get("name") or ""), "version": str(client.get("version") or "")}
-    for name, value in (("binding", binding), ("basis", basis), ("key", key)):
+    for name, value in (("binding", binding), ("basis", basis), ("key", key), ("rules_revision", revision)):
         if value is not None:
             row[name] = value
     with locked(workspace):

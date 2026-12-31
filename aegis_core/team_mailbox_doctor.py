@@ -4,11 +4,11 @@ The adapter injects role/host tables, time and a process-status observation.
 One descriptor store is retained for the entire inspection; no tool imports,
 function cloning, global hooks, process execution or persistent index writes.
 """
+from contextlib import ExitStack, contextmanager
 import errno
 import os
 from pathlib import Path
 import stat
-from threading import local
 import unicodedata
 
 from aegis_core.diagnostic_messages import guidance_value
@@ -97,26 +97,58 @@ class DiagnosticStore(storage.Store):
             self.name_bytes += size
         return path
 
-    def verify_admission(self, path, *, observed=None):
-        """Require every admitted record on the anchored chain to stay identical."""
-        for candidate in (*reversed(path.parents), path):
-            if candidate not in self.metadata:
-                continue
+    def _compare(self, path, info):
+        if path in self.metadata and mark(info) != mark(self.metadata[path]):
+            raise Refusal("MD_IO")
+
+    @contextmanager
+    def _admitted_parent(self, path):
+        """Compare each admitted name before descent and again after a successful observation.
+
+        A change after the second check is visible only on the next observation.
+        Unadmitted folders on the way to an external brief have no identity to compare.
+        """
+        anchor = self.root.parent
+        if anchor not in path.parents:
+            # Let Store.directory enforce the boundary for an out-of-tree reference.
+            anchor = path.parent
+        with ExitStack() as held:
+            admitted = []
+            folder = anchor
+            parent = held.enter_context(self.directory(anchor))
+            for name in path.relative_to(anchor).parts[:-1]:
+                folder = folder / name
+                if folder in self.metadata:
+                    self._compare(folder, os.stat(name, dir_fd=parent, follow_symlinks=False))
+                    admitted.append((folder, name, parent))
+                # Continue on the held mailbox root, as Store.read does.
+                parent = held.enter_context(self.directory(folder, parent=None if folder == self.root else parent))
+                if folder in self.metadata:
+                    # Detect a different directory opened between the name check and descent.
+                    self._compare(folder, os.fstat(parent))
+            yield parent
+            # The held descriptors survive a rename. Check their names again before releasing them.
             try:
-                if candidate == path and observed is not None:
-                    info = observed
-                else:
-                    with self.directory(candidate.parent) as parent:
-                        info = os.stat(candidate.name, dir_fd=parent, follow_symlinks=False)
-            except (MailboxRefusal, OSError, ValueError, NotImplementedError):
+                for folder, name, parent in admitted:
+                    self._compare(folder, os.stat(name, dir_fd=parent, follow_symlinks=False))
+            except OSError:
                 raise Refusal("MD_IO") from None
-            if mark(info) != mark(self.metadata[candidate]):
-                raise Refusal("MD_IO")
+
+    def verify_admission(self, path):
+        """Require every admitted record on the anchored chain to stay identical."""
+        admitted = next((name for name in (path, *path.parents) if name in self.metadata), None)
+        if admitted is None:
+            return
+        try:
+            with self._admitted_parent(admitted) as parent:
+                self._compare(admitted, os.stat(admitted.name, dir_fd=parent, follow_symlinks=False))
+        except (MailboxRefusal, OSError, ValueError, NotImplementedError):
+            raise Refusal("MD_IO") from None
 
     def probe(self, path):
         path = self.admit_path(path)
         try:
-            with self.directory(path.parent) as parent:
+            with self._admitted_parent(path) as parent:
                 info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except (MailboxRefusal, OSError) as error:
             self.verify_admission(path)
@@ -124,12 +156,14 @@ class DiagnosticStore(storage.Store):
                     and render_mailbox_refusal(error)["reason"] == "missing"):
                 return None
             raise
-        self.verify_admission(path, observed=info)
+        self._compare(path, info)
         if path not in self.metadata:
             if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                self.verify_admission(path)
                 raise Refusal("MD_PATH")
             if stat.S_ISREG(info.st_mode):
                 if info.st_size > MAX_BYTES or info.st_size > MAX_TOTAL_BYTES - self.declared_bytes:
+                    self.verify_admission(path)
                     raise Refusal("MD_LIMIT")
                 self.declared_bytes += info.st_size
             self.metadata[path] = info
@@ -203,21 +237,14 @@ class DiagnosticStore(storage.Store):
 
 
 class DiagnosticMailbox(Mailbox):
+    _owns_store = False
+
     def __init__(self, store, *, roles, hosts, clock):
-        self.store, self.root = store, store.root
-        self.roles, self.hosts, self.clock = roles, dict(hosts), clock
-        self.host = next(iter(hosts)) if len(hosts) == 1 else None
-        self.caller_role, self.calls, self.delivery_roots = "diagnostic", local(), ()
-        self.refresh()
+        self._use_store(store, clock=clock, roles=roles, hosts=hosts, caller_role="diagnostic")
 
     def refresh(self):
-        # A decorated read may re-enter here. Re-stat cached bytes on every
-        # use, but validate this inspection's one admitted manifest only once.
-        path = self.root / "manifest.json"
-        if hasattr(self, "manifest"):
-            self.store.read(path)
-        else:
-            self.manifest = self.roles.validate_manifest(self.store.read_json(path))
+        # Recheck cached identity on every use of the manifest validated at construction.
+        self.store.read(self.root / "manifest.json")
 
 
 def issue(issues, code, path, store):

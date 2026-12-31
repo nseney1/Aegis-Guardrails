@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import gitsafe, team, team_queue, team_status
-from aegis_core import team_lane
+from aegis_core import team_lane, team_lane_journal, team_lane_label
 from conftest import symlink_or_skip
 
 
@@ -1078,7 +1078,7 @@ def test_display_field_bounds_length_before_canonicalizing(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("canonicalize")
 
-    monkeypatch.setattr(team_lane, "_sanitize", boom)
+    monkeypatch.setattr(team_lane_label, "_sanitize", boom)
     assert team_lane.display_field("x" * 5000) is None
     assert team_lane.display_field("a\nb") is None
     refused = team_lane.status("side-repo", "a\nb", now=100)
@@ -1308,6 +1308,106 @@ def test_single_expired_claim_stays_visible(make_repo):
     assert north["lease_state"] == "absent"
     assert _queue_bytes(root) == before
     assert team_lane.status(root, "north", now=120)["lane"] == north
+
+
+@pytest.mark.parametrize("policy,expected", [
+    pytest.param({"lanes": {"docs": ["docs/**"], "core": []}}, "present", id="ordinary"),
+    pytest.param({"lanes": {"ab12" * 5: []}}, "opaque_label", id="hex"),
+    pytest.param({"lanes": {"docs": [], "ab12" * 5: [], "core": []}}, "opaque_label", id="mixed"),
+    pytest.param({"lanes": {".".join(["abcd"] * 5): []}}, "opaque_label", id="dotted-hex"),
+    pytest.param({"lanes": {"_".join(["abcd"] * 5): []}}, "opaque_label", id="underscored-hex"),
+    pytest.param({"lanes": {"fix-" + "-".join(["abcd"] * 6): []}}, "opaque_label", id="dashed-hex"),
+    pytest.param({"lanes": {"g1" * 9 + "g": []}}, "present", id="flat-19"),
+    pytest.param({"lanes": {"g1" * 10: []}}, "opaque_label", id="flat-20"),
+    pytest.param({"lanes": {"a" * 40: []}}, "opaque_label", id="repeated-hex"),
+    pytest.param({"lanes": {"g" * 40: []}}, "present", id="repeated-nonhex"),
+    pytest.param({"lanes": {"prefixghp_" + "short": []}}, "present", id="withheld"),
+    pytest.param({}, "absent", id="no-lanes"),
+    pytest.param({"lanes": {}}, "present", id="empty-lanes"),
+    pytest.param({"lanes": {"bad/name": []}}, "unreadable", id="bad-name"),
+    pytest.param({"extra": 1}, "unreadable", id="unknown-key"),
+    pytest.param({"lanes": {"a" * 20: []}, "extra": 1}, "unreadable", id="opaque-unknown-key"),
+    pytest.param({"lanes": {"a" * 20: [], "docs": [""]}}, "unreadable", id="opaque-then-bad-glob"),
+    pytest.param({"lanes": {"a" * 20: [], "bad/name": []}}, "unreadable", id="opaque-then-bad-name"),
+    pytest.param(b"{", "unreadable", id="invalid-json"),
+    pytest.param("oversize", "unreadable", id="oversize"),
+    pytest.param("linked", "unreadable", id="linked"),
+    pytest.param("missing", "absent", id="missing"),
+])
+def test_policy_state_matches_strict_reader(tmp_path, policy, expected):
+    if not team_queue.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    path = tmp_path / team.TEAM_FILE
+    path.parent.mkdir()
+    lanes = ()
+    if policy == "missing":
+        assert team.load_team(tmp_path).lanes is None
+    elif policy in ("linked", "oversize"):
+        raw = b'{"v":1,"lanes":{}}'
+        if policy == "linked":
+            target = tmp_path / "target.json"
+            target.write_bytes(raw)
+            symlink_or_skip(target, path)
+            reason = "is a symlink"
+        else:
+            path.write_bytes(raw.ljust(team.MAX_CONFIG_BYTES + 1))
+            reason = f"larger than {team.MAX_CONFIG_BYTES // 1024} KiB"
+        with pytest.raises(team.TeamFileError) as caught:
+            team.load_team(tmp_path)
+        assert caught.value.reason == reason
+    else:
+        raw = policy if isinstance(policy, bytes) else json.dumps({"v": 1, **policy}).encode()
+        path.write_bytes(raw)
+        if expected == "unreadable":
+            with pytest.raises(team.TeamFileError) as historical:
+                team.parse_team(raw, historical=True)
+            with pytest.raises(team.TeamFileError) as strict:
+                team.parse_team(raw)
+            # The strict reader can stop before a later malformed entry.
+            if historical.value.reason.startswith("lanes entry 2 "):
+                assert strict.value.reason == "opaque_label"
+            else:
+                assert strict.value.reason == historical.value.reason
+        elif expected == "opaque_label":
+            lanes = team.parse_team(raw, historical=True).lanes
+            with pytest.raises(team.TeamFileError) as strict:
+                team.parse_team(raw)
+            assert strict.value.reason == "opaque_label"
+        else:
+            parsed = team.parse_team(raw)
+            assert (parsed.lanes is None) == (expected == "absent")
+            if parsed.lanes is not None:
+                lanes = parsed.lanes
+    assert team_lane._policy(tmp_path) == (lanes, expected)
+
+
+def test_opaque_policy_state_follows_rename_without_changing_lane_rows(make_repo):
+    root = make_repo(lanes=False)
+    opaque = ".".join(["abcd"] * 5)
+    for name, state in ((opaque, "opaque_label"), ("core", "present"), (opaque, "opaque_label")):
+        policy = {"v": 1, "lanes": {"docs": ["docs/**"], name: ["src/**"]}}
+        (root / team.TEAM_FILE).write_text(json.dumps(policy), encoding="utf-8")
+        before = _aegis_bytes(root), _refs(root)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(team_lane.list_lanes, root, now=100)
+            ordinary = team_lane.status(root, "docs", now=100)
+            listed = pending.result(timeout=30)
+        other = team_lane.status(root, name, now=100)
+        assert (_aegis_bytes(root), _refs(root)) == before
+        for report in (listed, ordinary, other):
+            assert report["refused"] is False
+            assert report["status"] == "done"
+            assert report["exit_code"] == 0
+            assert report["withheld_lane_count"] == 0
+        rows = [
+            {"lane": lane, "configured": True, "item_id": None, "title": None, "item_state": "absent",
+             "lease_state": "absent", "lease_oid": None, "lease_expired": None, "lease_owner": None,
+             "lease_branch": None, "correspondence": "unknown"}
+            for lane in (name, "docs")
+        ]
+        assert listed["lanes"] == rows
+        assert [other["lane"], ordinary["lane"]] == rows
+        assert listed["policy_state"] == ordinary["policy_state"] == other["policy_state"] == state
 
 
 def test_corrupt_policy_still_joins_and_symlink_is_not_followed(make_repo):
@@ -1761,6 +1861,7 @@ def test_admitted_ordinary_labels_stay_visible_with_historical_lanes(make_repo, 
     before = _aegis_bytes(root), _refs(root)
     listed = team_lane.list_lanes(root, now=105)
     row = team_lane.status(root, name, now=105)["lane"]
+    assert listed["policy_state"] == "opaque_label"
     assert row == _index(listed)[name]
     assert (row["configured"], row["lease_owner"], row["lease_branch"]) == (True, owner, branch)
     assert team_lane.status(root, opaque, now=105)["lane"] == _index(listed)[opaque]
@@ -2011,7 +2112,7 @@ def test_credential_context_requires_right_boundary(word):
 def test_relaxed_lane_scan_checks_only_fixed_markers():
     # The relaxed search can restart anywhere in an approved label. It only
     # needs the fixed marker: the shared tail alternatives permit empty tails.
-    markers = team_lane._PARTIAL_CREDENTIAL.pattern.split("|")
+    markers = team_lane_label._PARTIAL_CREDENTIAL.pattern.split("|")
     assert 0 < len(markers) <= 49
     assert all(0 < len(marker) <= 12 and all(c.isalnum() or c in "_-" for c in marker)
                for marker in markers)
@@ -2726,7 +2827,7 @@ def test_writer_recheck_attempt_route(writer_recheck, decision):
 
 def test_writer_recheck_rollback_on_lease_drift(writer_recheck, monkeypatch):
     root, _, args, _ = writer_recheck
-    publish = team_lane._publish_writer
+    publish = team_lane_journal.publish
     covering = []
 
     def change_lease(*parameters, **options):
@@ -2735,11 +2836,50 @@ def test_writer_recheck_rollback_on_lease_drift(writer_recheck, monkeypatch):
             covering.append(team.claim(root, "east", ["notes/**"], owner="keeper", now=101))
         return result
 
-    monkeypatch.setattr(team_lane, "_publish_writer", change_lease)
+    monkeypatch.setattr(team_lane_journal, "publish", change_lease)
     assert team_lane.writer(root, "south", **args).get("reason") == "evidence_changed"
     assert not (_writer_store(root) / ".lane-writers.json").exists()
     team.release(root, "east", covering[0].oid)
     assert team_lane.writer(root, "south", **args)["launch"]
+
+
+def test_writer_recheck_rollback_keeps_the_earlier_attempt(writer_recheck, monkeypatch):
+    root, base, args, authorize = writer_recheck
+    journal = _writer_store(root) / ".lane-writers.json"
+    assert team_lane.writer(root, "south", **args)["launch"]
+    raw = journal.read_bytes()
+    rows = json.loads(raw)
+    assert raw == json.dumps(rows, separators=(",", ":")).encode("ascii")
+    assert list(rows[_writer_key("south", args)]) == [
+        "lane", "item", "claim", "round", "writes", "handoff", "site", "result", "digest", "proof",
+    ]
+    (base / "handoffs" / "second.md").write_bytes(b"First result.\n")
+    finished = team_lane.writer(root, "south", **args, transition="success")
+    assert finished["outcome"] == "done"
+    original = json.dumps(json.loads(journal.read_bytes()), indent=1).encode("ascii")
+    journal.write_bytes(original)
+
+    digest = authorize(number=3, handoff="handoffs/next.md")
+    next_args = _writer_input(root, base, args["claim_revision"], digest, number=3, attempt="next-trial")
+    _writer_control(root, "south", next_args)
+    publish = team_lane_journal.publish
+    published = []
+    covering = []
+
+    def change_lease(*parameters, **options):
+        result = publish(*parameters, **options)
+        if not covering:
+            published.append(journal.read_bytes())
+            covering.append(team.claim(root, "east", ["notes/**"], owner="keeper", now=101))
+        return result
+
+    monkeypatch.setattr(team_lane_journal, "publish", change_lease)
+    assert team_lane.writer(root, "south", **next_args).get("reason") == "evidence_changed"
+    assert len(json.loads(published[0])) == 2
+    assert journal.read_bytes() == original
+    assert team_lane.writer(root, "south", **args, transition="recover") == finished
+    team.release(root, "east", covering[0].oid)
+    assert team_lane.writer(root, "south", **next_args)["launch"]
 
 
 @pytest.mark.parametrize("same_item", [True, False])
@@ -2929,8 +3069,8 @@ def test_writer_runtime_stopped_receipt_without_artifacts(writer_brief_case, mon
         return None
 
     kernel = SimpleNamespace(scope=lambda: scope, process_identity=original_absent,
-                             IdentityError=team_lane.kernel_identity.IdentityError)
-    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+                             IdentityError=team_lane_journal.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane_journal, "kernel_identity", kernel)
     shutil.rmtree(base)
     proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
     _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
@@ -3068,8 +3208,8 @@ def test_resolved_writer_rejects_red_handoff(writer_recheck, monkeypatch):
     assert team_lane.writer(root, "south", **args, transition="red")["reason"] == "writer_red"
     scope = {"boot_id": "a" * 32, "pid_namespace": "pid:[42]"}
     kernel = SimpleNamespace(scope=lambda: scope, process_identity=lambda pid: None,
-                             IdentityError=team_lane.kernel_identity.IdentityError)
-    monkeypatch.setattr(team_lane, "kernel_identity", kernel)
+                             IdentityError=team_lane_journal.kernel_identity.IdentityError)
+    monkeypatch.setattr(team_lane_journal, "kernel_identity", kernel)
     proof = {"status": "stopped", "pid": 42, "start_ticks": 100, "scope": scope}
     _writer_control(root, "south", args, stops={_writer_key("south", args): proof})
     _assert_reconciled(root, args)

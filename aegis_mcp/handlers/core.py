@@ -16,15 +16,18 @@ from aegis_core.skills.slots import scan_registry
 from aegis_mcp.handlers.common import STATUS_FAIL, DEFAULT_CLIENT_PLATFORM, NOT_GOVERNED_MESSAGE, get_workspace
 from aegis_mcp.handlers.common import remember_bounded
 
-# (workspace root, session, files) -> the stamp of its last scan row. A rescan writes
-# again once that row is older than half of jit.scan_window_s: the scan-before-edit hook
-# only counts rows inside the window, and aegis-mcp outlives a Claude /clear, so a
-# once-per-process row would leave a long session blocked for good. The age is read on
-# the rows' own wall clock (scan_compliance.utc_now), never a monotonic one: that stops
-# during a suspend, and after a night asleep the row would have left the hook's window
-# while a monotonic age still said it was fresh, so the scan the hook asks for would
-# write nothing. Bounded: a forgotten key costs one extra row, never the scan result.
-_RECORDED: Dict[Tuple[str, str, Tuple[str, ...]], datetime] = {}
+# (workspace root, session, files) -> (stamp, rules_revision) of its last scan row.
+# A rescan writes again once that row is older than half of jit.scan_window_s, or when
+# the served rule set's revision differs. The revision stays out of the key: a rule set
+# that changes and changes back inside the window still writes the third row, and the
+# last row names the set served last. The scan-before-edit hook only counts rows inside
+# the window, and aegis-mcp outlives a Claude /clear, so a once-per-process row would
+# leave a long session blocked for good. The age is read on the rows' own wall clock
+# (scan_compliance.utc_now), never a monotonic one: that stops during a suspend, and
+# after a night asleep the row would have left the hook's window while a monotonic age
+# still said it was fresh, so the scan the hook asks for would write nothing. Bounded:
+# a forgotten key costs one extra row, never the scan result.
+_RECORDED: Dict[Tuple[str, str, Tuple[str, ...]], Tuple[datetime, Optional[str]]] = {}
 _MAX_RECORDED = 1024
 
 
@@ -46,13 +49,14 @@ def _slot_profile(host: Any) -> str:
         return str(host)
 
 
-def _record_scan(workspace: Any, args: dict, files: Optional[List[str]]) -> None:
+def _record_scan(workspace: Any, args: dict, files: Optional[List[str]], result: Any) -> None:
     """A ``scan`` activity row per (session, files), written again when the last one is
-    older than half the scan window: aegis status --compliance and the scan-before-edit
-    hook read them.
+    older than half the scan window or its rules_revision differs: aegis status
+    --compliance and the scan-before-edit hook read them.
 
-    Telemetry never costs the agent its guidance: a failed append is logged and the
-    scan result stands (and the next scan tries again).
+    The revision comes from the served result and is never computed here. Telemetry
+    never costs the agent its guidance: a failed append is logged and the scan result
+    stands (and the next scan tries again).
     """
     from aegis_core import gitsafe, scan_compliance
     from aegis_core.config import scan_window_s
@@ -68,24 +72,26 @@ def _record_scan(workspace: Any, args: dict, files: Optional[List[str]]) -> None
     key = (str(workspace.root), str(session), paths)
     if not paths:
         return
-    last = _RECORDED.get(key)
-    if last is not None:
-        age = scan_compliance.utc_now() - last
-        # A negative age (the clock was set back) puts the row in the hook's future.
-        if timedelta(0) <= age < timedelta(seconds=scan_window_s(workspace.root) / 2):
-            return
     try:
+        revision = result.ruleset_revision() if isinstance(result, GuidanceResult) else None
+        last = _RECORDED.get(key)
+        if last is not None:
+            age = scan_compliance.utc_now() - last[0]
+            # A negative age (the clock was set back) puts the row in the hook's future.
+            fresh = timedelta(0) <= age < timedelta(seconds=scan_window_s(workspace.root) / 2)
+            if fresh and last[1] == revision:
+                return
         row = scan_compliance.record(
             workspace, "scan", host=str(args.get("_host") or DEFAULT_CLIENT_PLATFORM), session=str(session),
             files=paths, client={"name": args.get("_client_name") or "", "version": args.get("_client_version") or ""},
-            binding=args.get("_binding"), basis=basis,
+            binding=args.get("_binding"), basis=basis, rules_revision=revision,
         )
     except Exception as exc:  # telemetry only: never fail the scan
         print("aegis-mcp: scan event not recorded: " + project_diagnostic(str(exc), refuse_controls=True), file=sys.stderr)
         return
     stamp = parse_utc(row["ts"])
     if stamp is not None:
-        remember_bounded(_RECORDED, key, stamp, _MAX_RECORDED)
+        remember_bounded(_RECORDED, key, (stamp, revision), _MAX_RECORDED)
 
 
 def _record_exposure(workspace: Any, args: dict, res: dict, files: Optional[List[str]] = None) -> None:
@@ -173,7 +179,7 @@ def _handle_scan(args: dict) -> Tuple[dict, Optional[Callable[[bool], None]]]:
     res = scan(workspace, changed_files=files, registry=registry, **options)
     if res.get("status") == STATUS_FAIL:
         return res, None
-    _record_scan(workspace, args, files)
+    _record_scan(workspace, args, files, res)
 
     def delivered(with_receipt):
         record = partial(_record_exposure, workspace, args, res, files)
