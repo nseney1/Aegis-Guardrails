@@ -8,6 +8,13 @@ from aegis_cli import team
 from aegis_core import team_hosts as hosts, team_profile as profile
 
 
+def fixed_clock(monkeypatch):
+    from types import SimpleNamespace
+    from tests.unit.core.test_team_route_policy import NOW
+
+    monkeypatch.setattr(team, "time", SimpleNamespace(time=lambda: NOW))
+
+
 def invoke(root, capsys, *argv, machine=True):
     parser = argparse.ArgumentParser()
     team.TeamCommand().configure_parser(parser)
@@ -31,6 +38,7 @@ def configured(tmp_path, monkeypatch):
     ("go", [], 10, 0), ("hold", [], 100, 3),
     ("fallback:other", ["other"], 100, 4), ("skip", ["skip"], 100, 5)])
 def test_check_exit_codes_and_standalone_context(configured, monkeypatch, capsys, decision, chain, used, expected):
+    fixed_clock(monkeypatch)
     root, doc = configured
     doc["profile"]["model_settings"]["capacity"]["primary"]["fallback"]["doc"] = chain
     monkeypatch.setattr(hosts, "usage_adapter", lambda kind: hosts.FakeUsageAdapter({
@@ -116,6 +124,7 @@ def test_public_entrypoint(configured, monkeypatch, capsys):
 
 
 def bind_graph(monkeypatch, *, roles=None, lenses=None, fallbacks=None, used=100):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     document = {"preset": "ci-only", "model_settings": {
         "hosts": {"primary": {"kind": "codex-cli"}, "other": {"kind": "claude-code"}},
@@ -309,7 +318,7 @@ def test_writer_capacity_ignores_write_boundary(monkeypatch):
     doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}}, used=10)
     doc["policy"]["write_boundary"] = {"unproven_writers": []}
     service = hosts.HostCapacity(profile.resolve(repo=doc))
-    assert [state for row, state in service.writer_capacity()] == ["available", "unknown"]
+    assert [state for row, state in service.writer_capacity()] == ["available", "available"]
 
 
 def test_proven_writer_needs_no_listing(tmp_path, monkeypatch, capsys):
@@ -367,6 +376,7 @@ def test_nested_terminal_excludes_later_branches(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("route", profile.CAPACITY_KINDS)
 def test_argon_every_fallback_identifier_is_preserved(tmp_path, monkeypatch, capsys, route):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     name = "ghp_" + "A" * 20
     roles = {} if route == "doc" else {({"review": "reviewer.correctness", "extra-review": "lens.extra"}.get(route, route)): {"hosts": ["primary"]}}
@@ -615,6 +625,7 @@ def test_unrecognized_action_literal_is_free_text():
 
 @pytest.mark.parametrize("command", ("check", "status", "doctor"))
 def test_arg0841_exact_solo_subscription_writer_action(tmp_path, monkeypatch, capsys, command):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     host = "ghp_" + "A" * 20
     document = {"preset": "solo", "model_settings": {
@@ -813,3 +824,20 @@ def test_timed_override_operator_views(tmp_path, monkeypatch, capsys, machine, f
             assert check["headroom"] is None
     else:
         assert "override" not in check
+
+
+def test_paid_reader_failure_advice(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    doc = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"usage_source": "credits"}}}})
+    reader = hosts.FakeUsageAdapter({"primary": OSError("private")})
+    monkeypatch.setattr(team, "time", SimpleNamespace(time=lambda: 100))
+    monkeypatch.setattr(profile, "load", lambda root: doc)
+    monkeypatch.setattr(profile, "pathlookup", SimpleNamespace(which=lambda *a, **kw: "/installed/cli"))
+    monkeypatch.setattr(hosts, "usage_adapter", lambda kind: reader)
+    for args in (("doctor",), ("hosts", "status"), ("hosts", "usage"), ("hosts", "check", "primary", "writer")):
+        code, view = invoke(tmp_path, capsys, *args)
+        assert code == (3 if "check" in args else 0)
+        row = view["usage"] if "check" in args else view["hosts"][0]
+        assert row["next_action"] == "Configure or repair this host kind's usage adapter, then recheck."
+        assert "private" not in str(view) and "does not block" not in str(view)
