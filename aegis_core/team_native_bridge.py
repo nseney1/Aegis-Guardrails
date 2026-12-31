@@ -893,7 +893,11 @@ class _ProviderCall:
         reason = _validate_provider_observation(result, self.frame)
         if reason:
             return None, reason
-        return _provider_answer("received", "", result=result, process=details, evidence_dir=folder), None
+        candidate = _provider_answer("received", "", result=result, process=details, evidence_dir=folder)
+        handle = result.get("provider_handle")
+        if handle is not None and candidate["result"].get("provider_handle") != handle:
+            return None, "process provider handle changed by display screening"
+        return candidate, None
 
     @staticmethod
     def failure(spawned, reason, details, folder, *, cause=None):

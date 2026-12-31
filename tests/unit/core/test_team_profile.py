@@ -2039,7 +2039,7 @@ def test_numeric_schema_bounds_round_trip_through_provenance(path, bound, user_o
         dest = dest.setdefault(part, {})
     if path[-2:-1] == ("restart",):
         dest.update(initial_s=1, max_s=86400)
-    if path[:2] == ("model_settings", "capacity"):
+    if path[-1] in profile.CAPACITY_DEFAULTS:
         dest.update(hold_pct=bound, route_pct=bound, flex_route_pct=bound)
     dest[path[-1]] = bound
     result = profile.resolve(**{"user" if user_only else "repo": patch})
@@ -3734,3 +3734,26 @@ def test_owner_profile_controls_cross_family_requirement(tmp_path):
         assert restored["profile"]["policy"]["review"]["require_cross_family"] is False
         assert restored["values"]["policy.review.require_cross_family"]["layer"] == "repo"
         assert target.read_bytes() == good_raw
+
+
+def test_repository_usage_policy():
+    def settings(host="primary", **values):
+        return {"model_settings": {"capacity": {host: values}}}
+
+    for bound in (1, 1000000):
+        resolved = profile.resolve(repo=settings(fresh_s=bound, hold_unknown=True))
+        profile.validate_resolved(json.loads(json.dumps(resolved)))
+        assert resolved["profile"]["model_settings"]["capacity"]["primary"] == {
+            "fresh_s": bound, "hold_unknown": True}
+    for value, reason in ((0, "value out of range"), (1000001, "value out of range"), (True, "wrong type")):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(repo=settings(fresh_s=value))
+        assert str(error.value) == reason + ": model_settings.capacity.primary.fresh_s"
+    kind = next(iter(profile.PRESET_DATA["hosts"]))
+    for key, value in (("fresh_s", 5), ("hold_unknown", False)):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(flags=settings(**{key: value}))
+        assert str(error.value) == "governance policy is repository-only; use the approval-before-merge path"
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(user=settings(kind, **{key: value}))
+        assert str(error.value) == "unknown key: model_settings.capacity." + kind + "." + key

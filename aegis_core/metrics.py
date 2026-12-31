@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Optional, Union
 
 from aegis_core import gitsafe
-from aegis_core.workspace.layout import AEGIS_DIRNAME, LEGACY_SOMA_DIRNAME as _RETIRED_DIRNAME
+from aegis_core.workspace.layout import AEGIS_DIRNAME, RETIRED_WORKSPACE_DIRNAME as _RETIRED_DIRNAME
 
 
 def _list_workspace_files(workspace: str) -> list[str]:

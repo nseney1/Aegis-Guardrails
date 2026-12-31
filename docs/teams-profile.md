@@ -328,10 +328,16 @@ exclude `.git` components.
 | `speculative_wait_s` | Integer 0–3,600 seconds | `0` |
 | `speculative_enabled` | Boolean | `false` |
 | `reliable_slot` | Identifier | Absent, leaving the slot unchanged |
-| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent, leaving leg selection to the caller |
+| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent; the merge queue does not open until a test is named |
 
 Omitted `reliable_slot` and `required_legs` stay absent from the resolved
-profile. An explicit `required_legs: []` resolves as an empty list.
+profile. An explicit `required_legs: []` resolves as an empty list, and the
+merge queue refuses it like an absent one. The queue takes 1 to 32 different
+names of letters, digits, `_`, `.` and `-`. A name starts with a letter or
+digit, has no `..` and does not end in `.` or `.lock`. The first name is the
+test that a lane needs to enter; all of them are needed to land. A saved queue
+keeps its list and refuses with `required_tests_changed` when the setting or
+its order changes.
 
 The shipped resolver accepts these settings in `.aegis/team/profile.json`.
 User settings and flags that supply `policy.landing` are refused. Changes to

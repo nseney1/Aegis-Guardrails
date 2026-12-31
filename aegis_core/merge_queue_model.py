@@ -19,16 +19,15 @@ from aegis_core.redaction import redact_command_secrets
 
 __all__ = [
     "Completion", "HostedResult", "IssuedRecord", "Landing", "QueueEntry", "QueueState",
-    "QueueStorage", "Review", "QueueRefused", "REFUSALS", "REQUIRED_LEGS", "MAX_ENTRIES",
+    "QueueStorage", "Review", "QueueRefused", "REFUSALS", "MAX_ENTRIES",
     "MAX_RESULTS", "MAX_STATE_BYTES", "MAX_REPLAY_RESULTS", "MAX_REVIEWS", "MAX_PARENTS",
     "CLEANUP_RESOLUTIONS", "cleanup_handler",
-    "valid_oid", "valid_lane", "ready_landing", "validate_configuration", "validate_entry",
+    "valid_oid", "valid_lane", "ready_landing", "required_tests", "validate_configuration", "validate_entry",
     "validate_proof_attempts",
     "check_acyclic", "valid_result", "merge_result", "retained_result", "check_result_capacity",
     "validate_completion", "pin_ref", "validate_state", "apply_result", "apply_observed_health",
 ]
 
-REQUIRED_LEGS = ("linux-3.12", "linux-3.9")
 MAX_ENTRIES = 1024
 MAX_RESULTS = 32
 MAX_STATE_BYTES = 32 * 1024 * 1024
@@ -54,6 +53,8 @@ REFUSALS = {
     "policy_refused": "effective target policy refuses ordinary publication",
     "deadline_passed": "issued lane deadline passed; reconcile without publication",
     "invalid_request": "merge queue request is malformed or oversized",
+    "required_tests_invalid": "policy.landing.required_legs must list 1 to 32 different test names of letters, digits, _, . and -; set it in the repository profile",
+    "required_tests_changed": "policy.landing.required_legs differs from the list this queue recorded; restore the recorded names and their order",
     "unsupported_platform": "merge queue requires descriptor-relative custody support",
     "store_mismatch": "merge queue belongs to a different trusted repository",
     "not_reviewed": "lane requires two independent helpers-off ACCEPTs on its exact commit and tree",
@@ -183,33 +184,50 @@ def ready_landing(value):
             and type(value.missing_legs) is tuple and len(value.missing_legs) == 0)
 
 
-def _legs(values):
+def _accepted_names(values):
+    """True for a tuple of 1..MAX_LEGS distinct test names. Length is checked first."""
     if type(values) is not tuple or not 1 <= len(values) <= team_qualify.MAX_LEGS:
-        raise QueueRefused("invalid_request")
+        return False
     for leg in values:
-        team_qualify.qualification_ref("0" * 40, leg)
-    if len(set(values)) != len(values):
+        if type(leg) is not str or not 1 <= len(leg) <= 128:
+            return False
+        try:
+            team_qualify.qualification_ref("0" * 40, leg)
+        except team_qualify.QualificationError:
+            return False
+    return len(set(values)) == len(values)
+
+
+def required_tests(landing):
+    """Return (required, entry) from resolved policy.landing.
+
+    entry is the first name only. The landing policy is the only source.
+    """
+    if type(landing) is not dict or len(landing) > 32:
         raise QueueRefused("invalid_request")
-    return values
+    if "required_legs" not in landing:
+        raise QueueRefused("required_tests_invalid")
+    values = landing["required_legs"]
+    if type(values) not in (list, tuple) or not 1 <= len(values) <= team_qualify.MAX_LEGS:
+        raise QueueRefused("required_tests_invalid")
+    required = tuple(values)
+    if not _accepted_names(required):
+        raise QueueRefused("required_tests_invalid")
+    return required, required[:1]
 
 
-def validate_configuration(target, required_legs, entry_legs, capacity, max_entries, storage):
+def validate_configuration(target, landing, capacity, max_entries, storage):
     if (type(target) is not str or not 1 <= len(target) <= 255
             or not human_gate.is_branch_name(target)
             or redact_command_secrets(sanitize_display(target, max_len=None)) != target
             or type(capacity) is not int or not 1 <= capacity <= max_entries):
         raise QueueRefused("invalid_request")
-    try:
-        required_legs, entry_legs = _legs(required_legs), _legs(entry_legs)
-    except ValueError:
-        raise QueueRefused("invalid_request") from None
-    if not set(REQUIRED_LEGS) <= set(required_legs) or not set(entry_legs) <= set(required_legs):
-        raise QueueRefused("invalid_request")
+    required, entry = required_tests(landing)
     if storage is not None and (type(storage) is not QueueStorage or
             any(not callable(f) for f in (storage.load, storage.save, storage.lane,
                                          storage.commit, storage.begin, storage.health))):
         raise QueueRefused("state_unavailable")
-    return required_legs, entry_legs
+    return required, entry
 
 
 def validate_entry(item):
@@ -342,14 +360,17 @@ def _record(value, target):
     return row
 
 
-def validate_state(state, target, required, entry_legs, capacity):
+def validate_state(state, target, required, capacity):
     if (type(state) is not QueueState or type(state.target) is not str or state.target != target
-            or type(state.required_legs) is not tuple or state.required_legs != required
-            or type(state.entry_legs) is not tuple or state.entry_legs != entry_legs
             or type(state.entries) is not tuple or len(state.entries) > min(capacity, MAX_ENTRIES)
             or type(state.results) is not tuple
             or type(state.red) is not bool or type(state.reconciliation_required) is not bool):
         raise QueueRefused("state_unavailable")
+    recorded = state.required_legs if _accepted_names(state.required_legs) else None
+    if recorded is None or state.entry_legs != recorded[:1]:
+        raise QueueRefused("state_unavailable")
+    if recorded != required:
+        raise QueueRefused("required_tests_changed")
     # Hard recovery bounds precede validation sets/dicts; nominal admission
     # capacity must never make authenticated recovery checkpoints unloadable.
     if len(state.results) > MAX_REPLAY_RESULTS:
