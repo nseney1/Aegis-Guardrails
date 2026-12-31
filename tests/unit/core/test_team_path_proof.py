@@ -527,9 +527,17 @@ def test_fixed_refusals():
         "link_reader_unavailable": "Give the real path instead of the link.",
         "link_changed": "Try again when no other program changes this link.",
         "link_ancestry_changed": "Try again when no other program changes the folders of this link.",
+        "chain_unproved": "Start the request again.",
+        "chain_limit": "Give a path with fewer links and folders.",
+        "chain_changed": "Try again when no other program changes this path or its target.",
+        "link_proof_failed": "Give the real path instead of the link.",
+        "parent_not_directory": "Give a path whose parent is a folder.",
+        "lock_unavailable": "Check the folder of the lock file and try again.",
     }
+    assert actions == proof._NEXT
     path = Path("sensitive-name")
     errors = {"private_path": proof.PrivatePathError(path),
+              "link_proof_failed": proof.ProofPathError("link_proof_failed"),
               "unsupported_anchor": proof.PrivatePathError(path, "unsupported_anchor"),
               "symlink_path": proof.SymlinkPathError(path),
               "failure_chain_limit": proof.CapturedPolicyError("failure_chain_limit")}
@@ -567,6 +575,7 @@ IMPORTS = {
 BUILTINS = {
     "AttributeError", "BaseException", "ImportError", "NotADirectoryError", "ValueError", "all", "bool", "getattr",
     "hasattr", "id", "int", "isinstance", "len", "range", "set", "str", "super", "type", "zip",
+    "Exception", "FileNotFoundError", "KeyError", "OSError", "TypeError", "any", "list", "sum", "tuple",
 }
 ATTRIBUTES = {
     "CDLL", "ENOTDIR", "FILE_ATTRIBUTE_REPARSE_POINT", "O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_PATH", "S_IFMT",
@@ -576,6 +585,9 @@ ATTRIBUTES = {
     "latch_global", "name", "next_action", "open", "parent", "parts", "path", "path_failure", "path_guard", "raw",
     "readlinkat", "reason", "refuse", "replace", "restype", "root", "st_ctime_ns", "st_dev", "st_file_attributes",
     "st_ino", "st_mode", "st_mtime_ns", "st_size", "stat", "supports_dir_fd",
+    "EBADF", "ELOOP", "ENOENT", "ancestors", "current", "directory", "errno", "error", "filename", "fsdecode",
+    "fspath", "guard", "identities", "kind", "leaf", "leaf_outcome", "leaf_refusal", "link_proof", "links",
+    "observations", "original", "pop", "proof", "proved", "stage", "strerror", "through", "valid", "value",
 }
 # The syntax that the module uses. Another form can read a name without the nodes that unlisted_names looks at.
 SYNTAX = {
@@ -584,6 +596,7 @@ SYNTAX = {
     "Import", "ImportFrom", "In", "Is", "IsNot", "List", "Load", "Lt", "LtE", "Module", "Mult", "Name", "Not",
     "NotEq", "NotIn", "Or", "Raise", "Return", "Set", "SetComp", "Slice", "Starred", "Store", "Subscript", "Try",
     "Tuple", "UnaryOp", "alias", "arg", "arguments", "comprehension", "keyword",
+    "AugAssign", "Continue", "Gt", "Sub", "USub", "While",
 }
 C_LIBRARY = "ctypes.CDLL(None, use_errno=True).readlinkat"
 PYTHON_NAMES = frozenset(vars(proof)["__builtins__"])
@@ -659,10 +672,21 @@ def test_layer_and_exception_boundaries():
     source = Path(proof.__file__).read_bytes()
     assert unlisted_names(source) == []
     tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    allowed = [
+        ("_symlink_reader", "(ImportError, AttributeError)"), ("disposition", "PrivatePathError"),
+        ("_proof_operation", "Exception"), ("_proof_operation", "Exception"),
+        ("_final_leaf_lookup", "Exception"), ("_final_leaf_lookup", "OSError"),
+    ]
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler):
             assert node.type is not None
-            if ast.unparse(node.type) == "(ImportError, AttributeError)":
+            kind = ast.unparse(node.type)
+            if kind != "BaseException":
+                owner = parents[node]
+                while not isinstance(owner, ast.FunctionDef):
+                    owner = parents[owner]
+                allowed.remove((owner.name, kind))
                 continue
-            assert ast.unparse(node.type) == "BaseException"
             assert isinstance(node.body[-1], ast.Raise) and node.body[-1].exc is None
+    assert not allowed

@@ -12,11 +12,16 @@ __all__ = [
     "MAX_INPUT_DEPTH", "MAX_INPUT_NODES", "MAX_SYMLINK_BYTES", "MAX_EVIDENCE_BYTES",
     "path_guard_context", "raise_global", "lexical_path", "reparse", "reference_mark",
     "directory_mark", "same_mark", "same_ancestors", "descriptor_capabilities", "reference_directory",
+    "MAX_SYMLINK_HOPS", "GLOBAL", "ROW_UNKNOWN", "ABSENT", "QUARANTINE", "PUBLIC_LINK_HOLD",
+    "disposition", "walk_error",
 ]
 
 MAX_INPUT_DEPTH = 64
 MAX_INPUT_NODES = 1048576
 MAX_SYMLINK_BYTES = 4096
+MAX_SYMLINK_HOPS = 40
+GLOBAL, ROW_UNKNOWN, ABSENT, QUARANTINE = "global", "row_unknown", "absent", "quarantine"
+PUBLIC_LINK_HOLD = "public symlink in stored path"
 MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
 path_guard_context = ContextVar("hierarchy_path_guard", default=None)
 
@@ -33,6 +38,12 @@ _NEXT = {
     "link_reader_unavailable": "Give the real path instead of the link.",
     "link_changed": "Try again when no other program changes this link.",
     "link_ancestry_changed": "Try again when no other program changes the folders of this link.",
+    "chain_unproved": "Start the request again.",
+    "chain_limit": "Give a path with fewer links and folders.",
+    "chain_changed": "Try again when no other program changes this path or its target.",
+    "link_proof_failed": "Give the real path instead of the link.",
+    "parent_not_directory": "Give a path whose parent is a folder.",
+    "lock_unavailable": "Check the folder of the lock file and try again.",
 }
 
 
@@ -307,3 +318,407 @@ def _link_snapshot(guard, path):
                 os.close(directory)
             finally:
                 raise_global(pending, guard=guard)
+
+
+class _ProofValue:
+    def __init__(self, value):
+        self.value = value
+
+
+class _ProofFailure:
+    def __init__(self, stage, error):
+        self.stage, self.error = stage, error
+
+
+class _ProvedChain:
+    def __init__(self, guard, original, observations, links, directory=None, leaf=None, ancestors=()):
+        self.guard, self.original = guard, original
+        self.observations, self.links = tuple(observations), tuple(links)
+        self.directory, self.leaf, self.valid = directory, leaf, True
+        self.ancestors = ancestors
+        self.leaf_outcome = None
+
+    def proved(self, guard):
+        if not self.valid or guard is not self.guard:
+            return False
+        result = _proof_operation(guard, "recheck", _proof_recheck, self)
+        self.valid = isinstance(result, _ProofValue)
+        return self.valid
+
+
+class _LinkLookupFailure:
+    """Only a final-leaf failure can carry an ordinary target error."""
+    def __init__(self, error, proof, *, through=True):
+        if not isinstance(proof, _ProvedChain):
+            raise PathRefusal("chain_unproved")
+        self.error, self.proof = error, proof
+        self.through = through
+
+    def proved(self, guard):
+        return self.proof.proved(guard)
+
+
+class _LeafLookup:
+    leaf_refusal = False
+
+    def __init__(self, kind, value, proof):
+        self.kind, self.value, self.proof = kind, value, proof
+        # Retain the raw lookup result, independently of consumer diagnostics.
+        proof.leaf_outcome = (("present", value.st_dev, value.st_ino, value.st_mode,
+                               stat.S_ISLNK(value.st_mode), reparse(value),
+                               (value.st_dev, value.st_ino) in proof.guard.identities())
+                              if kind == "present" else ("errno", value.errno))
+
+
+class _HopBoundary:
+    def __init__(self, stage):
+        self.stage = stage
+
+
+def disposition(error, *, guard, seam, path=None, inert=False, planned=None):
+    """Sort a failure at its caller's seam. Even inert scope needs a public proof."""
+    fatal = _fatal_path_error(error, guard)
+    if fatal is not None:
+        fatal.path_failure = error.path_failure = True
+        return GLOBAL
+    if isinstance(error, SymlinkPathError):
+        error.path_failure = True
+    if isinstance(error, (PrivatePathError, ProofPathError)):
+        return QUARANTINE
+    classified = getattr(error, "link_proof", None)
+    if isinstance(error, SymlinkPathError) or classified is not None:
+        guard.current()
+        candidate = lexical_path(path if path is not None else
+                                  classified[1] if classified is not None else error.path)
+        if classified is None or classified[0] is not guard or classified[1] != candidate:
+            if not isinstance(error, SymlinkPathError):
+                return QUARANTINE
+            classified = guard, candidate, _link_target(guard, error.path, candidate)
+            error.link_proof = classified
+        proof = classified[2]
+        if not isinstance(proof, (_ProvedChain, _LinkLookupFailure)) or not proof.proved(guard):
+            return QUARANTINE
+        if isinstance(proof, _LinkLookupFailure) and proof.through and not (seam == "scope" and inert):
+            # The caller owns this target errno, including on a second sorting.
+            proof.error.link_proof = classified
+            if error is proof.error:
+                return GLOBAL
+            raise proof.error from error
+    if path is not None and seam in {"scope", "readiness", "trial", "consume"}:
+        try:
+            guard.refuse(path)
+        except PrivatePathError:
+            return QUARANTINE
+    if seam in {"check", "scope-check"} and isinstance(error, OSError) and error.errno in {errno.ENOENT, errno.ENOTDIR}:
+        return ABSENT
+    if seam == "exists" and isinstance(error, FileNotFoundError):
+        return ABSENT
+    if seam == "scope" and inert:
+        return ABSENT
+    if planned is not None and isinstance(error, SymlinkPathError) and planned():
+        return PUBLIC_LINK_HOLD
+    if seam == "trial" and isinstance(error, (ValueError, TypeError, KeyError)):
+        return ROW_UNKNOWN
+    return GLOBAL
+
+
+def walk_error(error, path, *, guard, seam, anchored=True):
+    """Raise the diagnostic for this seam, preserving the original failure as its cause."""
+    raise_global(error, guard=guard)
+    error.path_failure = True
+    classified = getattr(error, "link_proof", None)
+    if classified is not None and isinstance(classified[2], _ProofFailure):
+        failure = classified[2].error
+        if (classified[2].stage in {"prefix ancestor", "hop target", "traversal prefix",
+                                    "post-traversal", "suffix ancestor"}
+                and not (isinstance(error, SymlinkPathError) and error.path == classified[1])
+                and isinstance(failure, OSError) and failure.errno is not None
+                and failure.errno not in {errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP}):
+            refused = ProofPathError("link_proof_failed")
+            refused.path_failure = True
+            raise refused from error
+    mapped = _seam_error(error, path, seam=seam, anchored=anchored)
+    if mapped is error:
+        raise error
+    raise mapped from error
+
+
+def _seam_error(error, path, *, seam, anchored):
+    """A changed diagnostic must not carry the previous object's cached proof."""
+    if seam == "ancestors" and isinstance(error, SymlinkPathError):
+        return PathRefusal("parent_not_directory")
+    if (not isinstance(error, OSError) or seam != "lock" and error.errno is None
+            or seam not in {"lock", "link"} and error.filename is None):
+        return error
+    if seam == "parent-check" and error.errno == errno.ELOOP:
+        return SymlinkPathError(path)
+    if seam == "lock" and error.errno is None:
+        return PathRefusal("lock_unavailable")
+    filename = error.filename
+    if seam in {"check", "exists", "lock", "link"}:
+        filename = str(path)
+    elif seam in {"parent", "parent-check"}:
+        component = Path(filename) if filename is not None else Path(path)
+        filename = component.name or component.anchor
+    elif seam in {"read", "members", "ancestors"} and not anchored and error.errno == errno.ENOTDIR:
+        return PathRefusal("parent_not_directory")
+    message = (os.strerror(error.errno) if error.errno is not None and (seam == "lock" or error.strerror is None)
+               else error.strerror)
+    if filename == error.filename and message == error.strerror and seam != "lock":
+        return error
+    mapped = type(error)(error.errno, message, filename)
+    mapped.path_failure = True
+    return mapped
+
+
+def _proof_operation(guard, stage, action, /, *args, **kwargs):
+    """The sole proof exception boundary: no errno can turn a proof into absence."""
+    value = None
+    try:
+        if action is os.close:
+            # A latched policy refusal cannot prevent release of an owned handle.
+            value = action(*args, **kwargs)
+            guard.current()
+            return _ProofValue(value)
+        guard.current()
+        value = action(*args, **kwargs)
+        return _ProofValue(value)
+    except Exception as exc:
+        if isinstance(value, _ProvedChain) and value.directory is not None:
+            descriptor, value.directory = value.directory, None
+            try:
+                os.close(descriptor)
+            except Exception as closing:
+                raise_global(exc, guard=guard)
+                exc = closing
+        raise_global(exc, guard=guard)
+        return _ProofFailure(stage, exc)
+
+
+def _final_leaf_lookup(proof):
+    """The sole target boundary, accessible only with a complete parent-chain proof."""
+    if not isinstance(proof, _ProvedChain) or not proof.valid or proof.directory is None:
+        raise PathRefusal("chain_unproved")
+    proof.guard.current()
+    try:
+        proof.guard.refuse(proof.leaf)
+        info = os.stat(proof.leaf.name, dir_fd=proof.directory, follow_symlinks=False)
+        return _LeafLookup("present", info, proof)
+    except Exception as exc:
+        raise_global(exc, guard=proof.guard)
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            return _LeafLookup("absent", exc, proof)
+        if not isinstance(exc, OSError):
+            return _ProofFailure("final leaf", exc)
+        try:
+            walk_error(exc, proof.original, guard=proof.guard, seam="link")
+        except OSError as mapped:
+            result = _LeafLookup("error", mapped, proof)
+            result.leaf_refusal = True
+            return result
+
+
+def _proof_link(guard, path, observed):
+    raw, snapshot = _link_snapshot(guard, path)
+    if snapshot[1] != reference_mark(observed):
+        raise PathRefusal("link_changed")
+    return raw, snapshot
+
+
+def _proof_token(guard, original, leaf, observations, links):
+    directory, pending = None, None
+    try:
+        directory, ancestors = _proof_parent(leaf.parent, guard=guard)
+        proof = _ProvedChain(guard, original, observations, links, directory, leaf, ancestors)
+        _proof_recheck(proof)
+        directory = None
+        return proof
+    except BaseException as exc:
+        pending = exc
+        raise
+    finally:
+        if directory is not None:
+            try:
+                os.close(directory)
+            finally:
+                raise_global(pending, guard=guard)
+
+
+def _charge(remaining, path):
+    remaining -= len(path.parent.parts) + 1
+    if remaining < 0:
+        raise PathRefusal("chain_limit")
+    return remaining
+
+
+def _proof_recheck(proof):
+    remaining = MAX_INPUT_NODES - len(proof.ancestors)
+    if remaining < 0:
+        raise PathRefusal("chain_limit")
+    opened, cursor = {}, None
+    for component, mark in proof.ancestors:
+        cursor = Path(component) if cursor is None else cursor / component
+        opened[cursor] = mark
+    for path, mark, ancestors, directory in proof.observations:
+        remaining = _charge(remaining, path)
+        # Compare with the opened chain too. A swapped parent may already have
+        # been put back by the time the next walk sees it.
+        ancestor_path = None
+        for component, ancestor_mark in ancestors:
+            ancestor_path = Path(component) if ancestor_path is None else ancestor_path / component
+            if ancestor_path in opened and opened[ancestor_path] != ancestor_mark:
+                raise PathRefusal("chain_changed")
+        if directory and path in opened and opened[path] != mark:
+            raise PathRefusal("chain_changed")
+        info, current = _proof_check(path, guard=proof.guard)
+        if mark != (directory_mark(info) if directory else reference_mark(info)) or ancestors != current:
+            raise PathRefusal("chain_changed")
+    for snapshot in proof.links:
+        remaining = _charge(remaining, snapshot[0])
+        if not _stable_link(proof.guard, snapshot):
+            raise PathRefusal("link_changed")
+    if proof.leaf is not None:
+        _recheck_final_witness(proof)
+    return True
+
+
+def _recheck_final_witness(proof):
+    """Re-open the captured parent chain and repeat its no-follow leaf lookup."""
+    directory, pending = None, None
+    try:
+        directory, current = _proof_parent(proof.leaf.parent, guard=proof.guard)
+        if current != proof.ancestors:
+            raise PathRefusal("chain_changed")
+        if proof.directory is not None:
+            info = os.fstat(proof.directory)
+            proof.guard.check_identity(proof.leaf.parent, info)
+            if directory_mark(info) != current[-1][1]:
+                raise PathRefusal("chain_changed")
+        if proof.leaf_outcome is not None:
+            fresh = _ProvedChain(proof.guard, proof.original, (), (), directory, proof.leaf, current)
+            result = _final_leaf_lookup(fresh)
+            if not isinstance(result, _LeafLookup) or fresh.leaf_outcome != proof.leaf_outcome:
+                raise PathRefusal("chain_changed")
+    except BaseException as exc:
+        pending = exc
+        raise
+    finally:
+        if directory is not None:
+            try:
+                os.close(directory)
+            finally:
+                raise_global(pending, guard=proof.guard)
+
+
+def _lookup_chain_leaf(guard, candidate, value, observations, links, stage):
+    """Capture, use and release the complete parent proof for one final lookup."""
+    token = _proof_operation(guard, stage, _proof_token, guard, candidate, value, observations, links)
+    if isinstance(token, _ProofFailure):
+        return token
+    proof = token.value
+    try:
+        result = _final_leaf_lookup(proof)
+    finally:
+        cleanup = _proof_operation(guard, "cleanup", os.close, proof.directory)
+        proof.directory = None
+    return cleanup if isinstance(cleanup, _ProofFailure) else result
+
+
+def _resolve_public_chain(guard, path, candidate):
+    if not descriptor_capabilities():
+        raise PathRefusal("descriptors_unsupported")
+    path, candidate = lexical_path(path), lexical_path(candidate)
+    through = path != candidate
+    pending, cursor = list(candidate.parts[1:]), Path(candidate.anchor)
+    observations, links = [], []
+    remaining, hops, seen_link = MAX_INPUT_NODES, 0, False
+
+    def checked(stage, action, *args, **kwargs):
+        return _proof_operation(guard, stage, action, *args, **kwargs)
+
+    def observe(value, info, ancestors):
+        is_directory = stat.S_ISDIR(info.st_mode)
+        mark = directory_mark(info) if is_directory else reference_mark(info)
+        observations.append((value, mark, ancestors, is_directory))
+
+    while pending:
+        component = pending.pop(0)
+        if isinstance(component, _HopBoundary):
+            remaining = _charge(remaining, cursor)
+            result = checked(component.stage, _proof_check, cursor, guard=guard)
+            if isinstance(result, _ProofFailure):
+                return result
+            info, ancestors = result.value
+            if any(isinstance(item, str) for item in pending):
+                reference_directory(info, cursor)
+            observe(cursor, info, ancestors)
+            continue
+        if component == "..":
+            for stage, value in (("traversal prefix", cursor), ("post-traversal", cursor.parent)):
+                remaining = _charge(remaining, value)
+                result = checked(stage, _proof_check, value, guard=guard)
+                if isinstance(result, _ProofFailure):
+                    return result
+                info, ancestors = result.value
+                reference_directory(info, value)
+                observe(value, info, ancestors)
+            cursor = cursor.parent
+            continue
+        value = cursor / component
+        boundary = pending[0] if pending and isinstance(pending[0], _HopBoundary) else None
+        # Boundaries recheck proof components; only remaining pathname parts
+        # determine whether this is the leaf under the last proved parent.
+        final = not any(isinstance(item, str) for item in pending)
+        stage = (boundary.stage if boundary else
+                 "traversal prefix" if pending and pending[0] == ".." else
+                 "suffix ancestor" if seen_link else "prefix ancestor")
+        remaining = _charge(remaining, value)
+        if final:
+            result = _lookup_chain_leaf(guard, candidate, value, observations, links, stage)
+            if isinstance(result, _ProofFailure):
+                return result
+            proof = result.proof
+            if result.kind != "present":
+                return _LinkLookupFailure(result.value, proof, through=through) if result.leaf_refusal else proof
+            info = result.value
+            identity = checked("final identity", guard.check_identity, value, info)
+            if isinstance(identity, _ProofFailure):
+                return identity
+            # The parent is closed. Keep its proved ancestry instead of looking it up again.
+            ancestors = proof.ancestors
+        else:
+            result = checked(stage, _proof_check, value, guard=guard)
+            if isinstance(result, _ProofFailure):
+                return result
+            info, ancestors = result.value
+        observe(value, info, ancestors)
+        if stat.S_ISLNK(info.st_mode) or reparse(info):
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                raise PathRefusal("chain_limit")
+            captured = checked("link", _proof_link, guard, value, info)
+            if isinstance(captured, _ProofFailure):
+                return captured
+            raw, snapshot = captured.value
+            suffix = sum(len(item) + 1 for item in pending if isinstance(item, str))
+            if len(os.fspath(value.parent)) + len(raw) + suffix + 2 > MAX_INPUT_NODES:
+                raise PathRefusal("chain_limit")
+            links.append(snapshot)
+            target = lexical_path(value.parent / os.fsdecode(raw))
+            destination = "direct-leaf destination" if not through and value == path else "hop target"
+            pending = list(target.parts[1:]) + [_HopBoundary(destination)] + pending
+            cursor, seen_link = Path(target.anchor), True
+            continue
+        if not final:
+            reference_directory(info, value)
+        cursor = value
+        if final:
+            return proof
+    return _ProvedChain(guard, candidate, observations, links)
+
+
+def _link_target(guard, path, candidate):
+    result = _proof_operation(guard, "chain", _resolve_public_chain, guard, path, candidate)
+    if isinstance(result, _ProofFailure):
+        return result
+    return result.value
