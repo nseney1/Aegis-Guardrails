@@ -3,11 +3,12 @@ import copy
 import json
 import os
 import pickle
+import socket
 import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,9 +18,13 @@ from aegis_core import team_native_authority as authority
 from aegis_core import team_lifecycle as lifecycle
 from aegis_core import team_lifecycle_writers as writers
 from aegis_core import team_native_keys as keys
+from aegis_core import team_native_session as session
+from aegis_core import team_native_wire as wire
 from aegis_core.team_native_wire import HostAuthorityError, MAX_DEPTH, MAX_FRAME_BYTES
 from tests.unit.core import test_team_lifecycle as journal_cases
 from tests.unit.core.test_team_mailbox import make_store, mailbox, owner_plane
+from tests.unit.core.test_team_native_session import OwnerPort, runtime as appserver_runtime
+from tests.unit.core.test_team_native_wire import ControlGate, check_gate_free, held_gate
 from tools import hierarchy_host_authority as legacy
 
 
@@ -1722,3 +1727,205 @@ def test_process_identity_refuses_unproven_dead_stat(listed_proc, invalid):
         (pid_dir / "stat").write_bytes(b"0" * 4097)
     with refusal("UNPROTECTED_DEPLOYMENT", "unprotected host deployment"):
         authority.process_identity(pid)
+
+
+class LendingBinding(Binding):
+    def __init__(self, sock):
+        super().__init__()
+        self.control_socket = sock
+        self.control_io = None
+        self.io_gate = ControlGate()
+        self.fenced = False
+
+
+@pytest.fixture
+def lender(monkeypatch):
+    if os.name != "posix":
+        pytest.skip("bounded control transport requires POSIX")
+    registry = keys.NativeIdentities()
+    registry.bind_type("binding", LendingBinding)
+    clock = SimpleNamespace(now=10, monotonic=lambda: clock.now)
+    monkeypatch.setattr(authority, "time", clock)
+    monkeypatch.setattr(wire, "time", clock)
+    monkeypatch.setattr(authority, "descriptor_supported", lambda: True)
+    monkeypatch.setattr(authority, "native_identities", registry)
+    sock, peer = socket.socketpair()
+    with sock, peer:
+        peer.settimeout(1)
+        yield LendingBinding(sock), peer, registry, clock
+
+
+def _check_exchange(owner, peer):
+    peer.sendall(b'{"ok":true}\n')
+    assert owner.control_io.exchange({}, 12) == {"ok": True}
+    assert peer.recv(64) == b"{}\n"
+    assert not owner.fenced
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_control_lifetime_borrow(lender, registered):
+    owner, peer, registry, clock = lender
+    if registered:
+        registry.register_binding(keys.LIVE_KEY, owner)
+    handle = authority.ControlIO(owner)
+    assert not os.get_blocking(owner.control_socket.fileno())
+    assert owner.control_io is handle
+    assert not any(hasattr(handle, method) for method in (
+        "read", "write", "close", "initialize", "receive_call", "reply"))
+    _check_exchange(owner, peer)
+    with refusal("HOST_CALL_CONFLICT", "control socket is already borrowed"):
+        authority.ControlIO(owner)
+    assert owner.control_io is handle
+    assert registry.owns_binding(owner) is registered
+    _check_exchange(owner, peer)
+
+
+def test_control_contending_borrows(lender):
+    owner, peer, registry, clock = lender
+    ready = threading.Barrier(3, timeout=2)
+    results = []
+
+    def borrow():
+        ready.wait()
+        try:
+            results.append(authority.ControlIO(owner))
+        except HostAuthorityError as exc:
+            results.append((exc.code, exc.reason))
+
+    workers = [threading.Thread(target=borrow) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    try:
+        ready.wait()
+    finally:
+        for worker in workers:
+            worker.join(2)
+            assert not worker.is_alive()
+    assert owner.control_io is not None
+    assert set(results) == {owner.control_io, ("HOST_CALL_CONFLICT", "control socket is already borrowed")}
+    _check_exchange(owner, peer)
+
+
+def test_control_borrow_busy_gate_is_retryable(lender):
+    owner, peer, registry, clock = lender
+    with held_gate(owner.io_gate):
+        with refusal("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired"):
+            authority.ControlIO(owner)
+        assert owner.io_gate.waits == [wire.MAX_WAIT_SECONDS]
+        assert owner.control_io is None and not owner.fenced
+        assert os.get_blocking(owner.control_socket.fileno())
+    authority.ControlIO(owner)
+    _check_exchange(owner, peer)
+
+
+@pytest.mark.parametrize("event", ["late", "refused", "interrupt", "closed"])
+def test_control_borrow_at_grant(lender, event):
+    owner, peer, registry, clock = lender
+
+    def grant():
+        if event == "late":
+            clock.now += wire.MAX_WAIT_SECONDS
+        elif event == "refused":
+            owner.fenced = True
+        elif event == "closed":
+            owner.control_socket.close()
+        else:
+            raise KeyboardInterrupt
+
+    owner.io_gate.on_grant = grant
+    if event == "interrupt":
+        expected = pytest.raises(KeyboardInterrupt)
+    elif event == "late":
+        expected = refusal("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired")
+    elif event == "closed":
+        expected = refusal("UNPROTECTED_DEPLOYMENT", "unprotected host deployment")
+    else:
+        owner.control_socket = SimpleNamespace(fileno=_unexpected_control_resource)
+        expected = refusal("HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+    with expected:
+        authority.ControlIO(owner)
+    assert owner.control_io is None and owner.fenced == (event == "refused")
+    check_gate_free(owner.io_gate)
+    if event in ("late", "interrupt"):
+        assert os.get_blocking(owner.control_socket.fileno())
+        owner.io_gate.on_grant = lambda: None
+        authority.ControlIO(owner)
+        peer.sendall(b"{}\n")
+        assert owner.control_io.exchange({}, clock.now + 2) == {}
+        assert peer.recv(64) == b"{}\n"
+
+
+def test_control_foreign_process_precedes_both_locks(lender):
+    owner, peer, registry, clock = lender
+    with held_gate(owner.io_gate):
+        owner.pid = -1
+        with refusal("STALE_INVOCATION", "runtime binding belongs to another host process"):
+            authority.ControlIO(owner)
+        assert owner.control_io is None and not owner.io_gate.waits
+    owner.pid = os.getpid()
+    handle = authority.ControlIO(owner)
+    with held_gate(owner.io_gate):
+        owner.pid = -1
+        turn = handle._turn
+        handle._turn = SimpleNamespace(acquire=_unexpected_control_resource)
+        with refusal("STALE_INVOCATION", "runtime binding belongs to another host process"):
+            handle.exchange({}, 12)
+        handle._turn = turn
+        assert owner.io_gate.waits == [wire.MAX_WAIT_SECONDS]
+    owner.pid = os.getpid()
+    _check_exchange(owner, peer)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="bounded control transport requires POSIX")
+@pytest.mark.parametrize("fails", ["control", "appserver"])
+def test_control_and_appserver_share_only_their_owners_fence(appserver_runtime, monkeypatch, fails):
+    owner, _ = appserver_runtime
+    monkeypatch.setattr(authority, "descriptor_supported", lambda: True)
+    fresh = OwnerPort(owner.registry)
+    owner.registry.register_binding(keys.LIVE_KEY, fresh)
+    with ExitStack() as stack:
+        stack.callback(owner.close)
+        stack.callback(fresh.close)
+
+        def connect(binding):
+            binding.control_socket, peer = socket.socketpair()
+            stack.enter_context(binding.control_socket)
+            stack.enter_context(peer)
+            peer.settimeout(1)
+            binding.control_io = None
+            return authority.ControlIO(binding), peer
+
+        handle, peer = connect(owner)
+        other, other_peer = connect(fresh)
+        owner.reader, outgoing = socket.socketpair()
+        stack.enter_context(owner.reader)
+        stack.enter_context(outgoing)
+        owner.writer, incoming = socket.socketpair()
+        stack.enter_context(owner.writer)
+        stack.enter_context(incoming)
+        app = session.AppserverIO(owner)
+        if fails == "control":
+            peer.sendall(b"bad\n")
+            with refusal("HOST_PROTOCOL_ERROR", "invalid host protocol frame"):
+                handle.exchange({}, time.monotonic() + 1)
+            assert peer.recv(64) == b"{}\n"
+            with refusal("STALE_INVOCATION", "runtime binding is closed"):
+                app.initialize()
+            incoming.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                incoming.recv(1)
+        else:
+            outgoing.sendall(b"bad\n")
+            with refusal("HOST_PROTOCOL_ERROR", "invalid host protocol frame"):
+                with app.operation(time.monotonic_ns() + 10**9):
+                    app.initialize()
+        assert owner.fenced
+        other_peer.sendall(b"{}\n")
+        assert other.exchange({}, time.monotonic() + 1) == {}
+        assert other_peer.recv(64) == b"{}\n"
+        assert not fresh.fenced
+        with refusal("STALE_INVOCATION", "runtime binding is closed"):
+            handle.exchange({}, time.monotonic() + 1)
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
