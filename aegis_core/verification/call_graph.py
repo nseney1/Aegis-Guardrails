@@ -19,7 +19,7 @@ from typing import Any, Optional
 from aegis_core.ast.drivers.python import read_python_source
 from aegis_core.ast.schema import NormalizedAST
 from aegis_core.match import is_test_path
-from aegis_core.workspace.layout import LEGACY_SOMA_DIRNAME as _RETIRED_DIRNAME
+from aegis_core.workspace.layout import RETIRED_WORKSPACE_DIRNAME as _RETIRED_DIRNAME
 from . import ToolEvidence
 
 __all__ = ["check"]

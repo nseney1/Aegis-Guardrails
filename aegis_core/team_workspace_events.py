@@ -198,13 +198,18 @@ def apply_register(ledger, data, event):
         "touched_paths": [], "blocked_by": [], "checkouts": [], "lanes": [], **data, "state": "active",
         "base_moved": None, "registered_at": event["at"]}
 
+def _retained(mapping, lookup, identifier):
+    """An event referring to an absent row is invalid history."""
+    require(key(identifier) in mapping)
+    return lookup(identifier)
+
 @refusals
 def apply_update(ledger, data, _event):
     require_ledger(ledger)
     bounded_tree(data)
     data = _owned(data)
     fields(data, {"initiative", "source"}, {"priority", "state", "blocked_by", "touched_paths", "checkouts", "lanes"})
-    initiative = ledger.initiative(data["initiative"])
+    initiative = _retained(ledger.initiatives, ledger.initiative, data["initiative"])
     text(data["source"], "source")
     validate_lists(data)
     require_unclaimed_lanes(ledger, initiative["repository"], data.get("lanes", []), initiative["id"])
@@ -224,7 +229,7 @@ def apply_request(ledger, data, event):
     bounded_tree(data)
     data = _owned(data)
     fields(data, {"request_id", "initiative", "kind", "holder"}, {"reference", "supersedes"})
-    initiative = ledger.initiative(data["initiative"])
+    initiative = _retained(ledger.initiatives, ledger.initiative, data["initiative"])
     require(initiative["state"] == "active")
     require(isinstance(data["kind"], str) and data["kind"] in KINDS)
     text(data["holder"], "holder", 256)
@@ -257,7 +262,7 @@ def apply_withdraw(ledger, data, event):
     record(event)
     fields(data, {"request_id", "source"})
     text(data["source"], "source")
-    request = ledger.request(data["request_id"])
+    request = _retained(ledger.requests, ledger.request, data["request_id"])
     require(request["state"] == "queued")
     request.update(state="withdrawn", closed_at=event["at"])
     ledger.open_holders.remove((request["kind"], request["holder"]))
@@ -268,7 +273,7 @@ def apply_grant(ledger, data, event):
     record(event)
     measured = ledger.capacity_policy_sha256 is not None
     fields(data, {"request_id", "charge"} if measured else {"request_id"})
-    request = ledger.request(data["request_id"])
+    request = _retained(ledger.requests, ledger.request, data["request_id"])
     require(request["state"] == "queued")
     require(ledger.granted_counts[request["kind"]] < ledger.limits[request["kind"]], reason="capacity_full")
     if measured:
@@ -285,7 +290,7 @@ def apply_release(ledger, data, event):
     data = _owned(data)
     fields(data, {"request_id", "evidence"})
     evidence_reference(data["evidence"])
-    request = ledger.request(data["request_id"])
+    request = _retained(ledger.requests, ledger.request, data["request_id"])
     require(request["state"] == "granted")
     request.update(state="released", closed_at=event["at"], evidence=data["evidence"])
     ledger.open_holders.remove((request["kind"], request["holder"]))
@@ -301,7 +306,7 @@ def apply_merge(ledger, data, event):
     matching(data["commit"], GIT_ID, "commit")
     text(data["source"], "source")
     if "initiative" in data:
-        ledger.initiative(data["initiative"])
+        _retained(ledger.initiatives, ledger.initiative, data["initiative"])
     for initiative in rows(ledger.initiatives):
         if (initiative["repository"] == data["repository"] and initiative["target_branch"] == data["branch"]
                 and initiative["state"] != "done" and initiative["id"] != data.get("initiative")):
@@ -313,7 +318,7 @@ def apply_clear(ledger, data, _event):
     fields(data, {"initiative", "base_commit", "evidence", "source"})
     text(data["source"], "source")
     evidence_reference(data["evidence"])
-    initiative = ledger.initiative(data["initiative"])
+    initiative = _retained(ledger.initiatives, ledger.initiative, data["initiative"])
     require(initiative["base_moved"] is not None)
     require(initiative["base_moved"]["commit"] == data["base_commit"])
     initiative["base_moved"] = None
