@@ -8,6 +8,7 @@
 are tested are byte-for-byte the files that are published. It prints the
 verified file paths, one per line, for the caller to use.
 Both commands compare the package with the checkout that holds this script.
+The wheel must include every file in the checkout folder that wheel admission allows.
 Run them from the commit that built dist/.
 """
 import base64
@@ -393,6 +394,13 @@ def _admission_state():
             "templates": set(), "info_roots": set()}
 
 
+def _component_allowed(part, folded):
+    return (part.lower() not in FORBIDDEN_DIRS and
+            PurePosixPath(part).suffix.lower() not in FORBIDDEN_SUFFIXES and
+            unicodedata.normalize("NFC", part) == part and
+            _portable_component(part, folded) and _canonical_component(part, folded))
+
+
 def _preflight_member_name(archive_kind, name, effective_name, extra):
     """Validate the archive spelling and return its key and normalized components."""
     forbidden = "forbidden " + archive_kind + " member: "
@@ -421,16 +429,24 @@ def _preflight_member_name(archive_kind, name, effective_name, extra):
     # Keep one component spelling on Windows and POSIX.
     if ("\\" in name or any(part in ("", ".", "..") for part in parts) or
             any(re.match(r"^[A-Za-z]:", part) for part in parts) or
-            unicodedata.normalize("NFC", name) != name or
-            any(part.lower() in FORBIDDEN_DIRS for part in parts) or
-            any(PurePosixPath(part).suffix.lower() in FORBIDDEN_SUFFIXES for part in parts) or
             parts != raw_parts):
         fail(forbidden + public_text(name))
     folded_parts = [_fold_part(part) for part in parts]
-    if (any(not _portable_component(part, folded) for part, folded in zip(parts, folded_parts)) or
-            any(not _canonical_component(part, folded) for part, folded in zip(parts, folded_parts))):
+    if any(not _component_allowed(part, folded) for part, folded in zip(parts, folded_parts)):
         fail(forbidden + public_text(name))
     return key, parts, folded_parts
+
+
+def _wheel_file_allowed(subject, parts, location):
+    """The single allowlist outside dist-info, shared with the checkout scan."""
+    if "_data" in parts:
+        return subject in ASSETS
+    if location == _TEMPLATE_LOCATION:
+        return subject in TEMPLATES
+    suffix = PurePosixPath(subject).suffix
+    if location == _TEAM_TEMPLATES_LOCATION:
+        return suffix in TEAM_TEMPLATE_SUFFIXES
+    return subject in ASSETS or (location is None and parts[0] in PACKAGES and suffix == ".py")
 
 
 def admit_member(archive_kind, name, effective_name, member_type, size, state,
@@ -508,15 +524,10 @@ def admit_member(archive_kind, name, effective_name, member_type, size, state,
         _refuse_orphan_directory(archive_kind)
     if directory or archive_kind == "sdist":
         allowed = True
-    elif location == _TEMPLATE_LOCATION:
-        allowed = subject in TEMPLATES
     elif info:
         allowed = "/".join(parts[1:]) in DIST_INFO
     else:
-        allowed = (subject in ASSETS or
-                   (location is None and parts[0] in PACKAGES and
-                    PurePosixPath(subject).suffix == ".py") or
-                   location == _TEAM_TEMPLATES_LOCATION)
+        allowed = _wheel_file_allowed(subject, parts, location)
     if not allowed:
         fail(unexpected + public_text(name))
     # (e) All checks completed. Record the member and its components together.
@@ -658,12 +669,15 @@ def _is_license_location(name):
             re.match(r"(licen[cs]e|copying|notice|copyright)(?:[._-]|$)", path.name) is not None)
 
 
-def _refuse_other_license_location(name, files):
+def _license_location_allowed(name, files):
     if name.endswith(".license"):
         subject = name.removesuffix(".license")
-        if subject in files and not _is_license_location(subject):
-            return
-    if _is_license_location(name):
+        return subject in files and not _is_license_location(subject)
+    return not _is_license_location(name)
+
+
+def _refuse_other_license_location(name, files):
+    if not _license_location_allowed(name, files):
         fail("unexpected licence member: " + public_text(name))
 
 
@@ -826,6 +840,102 @@ def _check_listing(name, data, expected):
         _generated_error(name)
 
 
+_DATA_ROOTS = {"rules", "skills"}
+_DATA_PREFIXES = tuple(f"{_DATA_LOCATION}/{part}/" for part in _DATA_ROOTS)
+
+
+def _folder_identity(path):
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino or
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError
+    return info.st_dev, info.st_ino
+
+
+def _checkout_folder(folder, stack):
+    """Walk from the checkout root and reject links at every component.
+
+    Without descriptors, an exchange reversed before the second check goes
+    unnoticed. Programs that can write to the checkout during verification
+    are trusted, since they can also remove a required file before the scan.
+    """
+    parent = CHECKOUT
+    if DESCRIPTOR_WALK:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(parent, flags)
+        stack.callback(os.close, parent)
+    else:
+        folders = [(parent, _folder_identity(parent))]
+    for part in folder.split("/") if folder else ():
+        if DESCRIPTOR_WALK:
+            parent = os.open(part, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        else:
+            parent = os.path.join(parent, part)
+            folders.append((parent, _folder_identity(parent)))
+    if not DESCRIPTOR_WALK:
+        def recheck():
+            for path, identity in folders:
+                if _folder_identity(path) != identity:
+                    raise OSError
+
+        stack.callback(recheck)
+    return parent
+
+
+def _required_wheel_files():
+    """Yield wheel and checkout names. Resolve licence pairs within each folder."""
+    pending = [("", "")]
+    while pending:
+        folder, prefix = pending.pop()
+        files = {}
+        try:
+            with ExitStack() as stack:
+                parent = _checkout_folder(folder, stack)
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        part = entry.name
+                        if not folder and part not in PACKAGES and part not in _DATA_ROOTS:
+                            continue
+                        if (len(prefix) + len(part) > NAME_LIMIT or
+                                not _component_allowed(part, _fold_part(part))):
+                            continue
+                        path = folder + "/" + part if folder else part
+                        name = prefix + part
+                        if entry.is_dir(follow_symlinks=False):
+                            if not folder and part in _DATA_ROOTS:
+                                name = _DATA_LOCATION + "/" + part
+                            pending.append((path, name + "/"))
+                        elif folder:
+                            location = _matched_location(_fold_part(name))
+                            if _wheel_file_allowed(name.removesuffix(".license"), name.split("/"), location):
+                                files[name] = path
+        except (OSError, ValueError, OverflowError):
+            fail("P6: unreadable checkout folder " + public_text(folder or "."))
+        for name, path in files.items():
+            if _license_location_allowed(name, files):
+                yield name, path
+
+
+def _check_required_wheel_files(files):
+    missing = 0
+    sample = []
+    for name, path in _required_wheel_files():
+        if name in files:
+            continue
+        missing += 1
+        if len(sample) == DIST_SAMPLE_LIMIT:
+            if path >= sample[-1]:
+                continue
+            sample.pop()
+        insort(sample, path)
+    if missing:
+        shown = ", ".join(public_text(path) for path in sample)
+        fail("P6: the checkout folder has files that the wheel lacks: "
+             f"missing={missing}, sample=[{shown}], omitted={missing - len(sample)}. "
+             "Build again from this folder, or remove files that do not belong to it.")
+
+
 def _check_wheel_contents(wheel, root, metadata):
     version = _checkout_version()
     _check_descriptions({"METADATA": metadata}, version)
@@ -866,9 +976,10 @@ def _check_wheel_contents(wheel, root, metadata):
         if name.startswith(prefix):
             continue
         path = name
-        if name.startswith(("aegis_core/_data/rules/", "aegis_core/_data/skills/")):
-            path = name.removeprefix("aegis_core/_data/")
+        if name.startswith(_DATA_PREFIXES):
+            path = name.removeprefix(_DATA_LOCATION + "/")
         _compare_checkout(path, read(name))
+    _check_required_wheel_files(files)
 
 
 def _check_source_contents(archive, root):
