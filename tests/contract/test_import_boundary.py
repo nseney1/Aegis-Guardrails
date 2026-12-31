@@ -72,6 +72,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.gitsafe_bound": 0,
     "aegis_core.gitsafe_policy": 0,
     "aegis_core.gitsafe_run": 0,
+    "aegis_core.team_availability": 1,
     "aegis_core.team_board": 1,
     "aegis_core.team_capacity_policy": 0,
     "aegis_core.team_citations": 0,

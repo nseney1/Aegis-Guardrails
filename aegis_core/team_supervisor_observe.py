@@ -213,10 +213,13 @@ def _host_snapshot(measurement, host):
     unknown = {"host": label, **_unknown("usage_unavailable")}
     measured = {"host": label, "state": "known"} if row["usage_status"] == "known" else dict(unknown)
     measured["capacity_evidence"] = row["capacity_evidence"]
+    if row["unknown_since"] is not None:
+        measured["unknown_since"] = row["unknown_since"]
     if row["usage"]:
         measured.update(source=row["usage_source"], usage=row["usage"])
-    limit = unknown if capacity_state == "unknown" else {"host": label, "state": capacity_state}
-    return measured, limit
+    if capacity_state not in ("available", "at_limit"):
+        raise ValueError("capacity_unavailable")
+    return measured, {"host": label, "state": capacity_state}
 
 
 def _hosts(resolved, adapter, now):
@@ -238,7 +241,8 @@ def _hosts(resolved, adapter, now):
             usage.append(measured)
             capacity.append(limit)
         complete = bool(rows) and all(row["state"] == "known" for row in usage)
-        capacity_state = "available" if complete else "unknown"
+        available = bool(capacity) and all(row["state"] == "available" for row in capacity)
+        capacity_state = "available" if available else "unknown"
         if any(row["state"] == "at_limit" for row in capacity):
             capacity_state = "at_limit"
         return ({"state": "known" if complete else "unknown", "hosts": usage},

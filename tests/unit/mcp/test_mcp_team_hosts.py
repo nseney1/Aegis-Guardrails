@@ -101,7 +101,7 @@ def assert_matches_cli(project, root, capsys, reader, mode, seconds):
     assert code == 0
     displayed = role_at(result)
     cli_check = role_at(status)
-    for key in ("host", "kind", "decision", "selected_host", "exit_code", "headroom"):
+    for key in ("host", "kind", "decision", "selected_host", "exit_code", "headroom", "reason", "availability"):
         assert displayed[key] == cli_check[key]
     code, usage = invoke(root, capsys, "hosts", "usage")
     assert code == 0
@@ -399,14 +399,13 @@ def test_projection_window_expiry(repository, monkeypatch):
                 assert row["usage"] == reading and "stale_usage" not in row
             elif mixed:
                 assert row["usage_status"] == "known" and check["decision"] == "go"
-                assert row["usage"] == {"windows": {"5h": fresh}}
-                assert row["stale_usage"] == {"windows": {"7d": ended}}
+                assert row["usage"] == reading and "stale_usage" not in row
                 assert set(check["headroom"]["windows"]) == {"5h"}
             else:
-                assert row["usage_status"] == "stale"
-                assert row["usage"] == {} and row["stale_usage"] == reading
-                assert check["decision"] == "hold" and check["headroom"] is None
-                assert check["exit_code"] == 3 and "next_action_parts" not in check
+                assert row["usage_status"] == "unknown" and row["unknown_since"] == ended["resets_at"]
+                assert row["usage"] == reading and "stale_usage" not in row
+                assert check["decision"] == "go" and check["headroom"] is None
+                assert check["exit_code"] == 0 and "next_action_parts" not in check
                 assert tier_at(result)["binding"]["host"] == "maple"
 
     write_profile(repository, orchard("available"))
@@ -417,8 +416,8 @@ def test_projection_window_expiry(repository, monkeypatch):
     result = project_hosts(repository, {}, now=instant(NOW))
     check = role_at(result)
     assert result["effective_overrides"][0]["tier"] == "spare"
-    assert check["decision"] == "hold" and check["override"]["applied"] is False
-    assert check["headroom"] is None and "next_action_parts" not in check
+    assert check["decision"] == "fallback:maple" and check["override"]["applied"] is True
+    assert set(check["headroom"]["windows"]) == {"5h"} and "next_action_parts" in check
     assert tier_at(result)["binding"]["tier"] == "swift"
 
 
@@ -515,3 +514,28 @@ def test_public_hosts_refuses_unsupported_platform(public_connection, tmp_path, 
         True, {"status": "refused", "reason": "profile_unavailable", "exit_code": 1},
     )
     assert reader.calls == []
+
+
+def test_host_check_and_cli_share_evidence(repository, monkeypatch, capsys):
+    repo = orchard("available")
+    repo["model_settings"]["route_policy"]["overrides"] = []
+    write_profile(repository, repo)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(time=lambda: NOW))
+    ended = {"used_pct": 100, "resets_at": instant(NOW).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    low = {"used_pct": 10, "resets_at": RESET}
+    for reading, expected in (
+        ({"window": ended}, "go"), (RuntimeError("private"), "go"),
+        ({"windows": {"5h": low, "7d": {**low, "used_pct": 100}}}, "fallback:maple"),
+        ({"windows": {"5h": {"used_pct": 100}, "7d": low}}, "fallback:maple"),
+    ):
+        reader = capacity.FakeUsageAdapter({**snapshots("available"), "birch": reading})
+        monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+        result = project_hosts(repository, {}, now=instant(NOW))
+        check = role_at(result)
+        code, direct = invoke(repository, capsys, "hosts", "check", "birch", ROLE)
+        assert check["decision"] == expected and check["exit_code"] == code
+        for key in ("decision", "reason", "availability", "headroom"):
+            assert check[key] == direct[key]
+        if isinstance(reading, dict) and reading.get("windows", {}).get("7d") == low:
+            assert "reset unknown" in check["reason"]
+            assert tier_at(result)["binding"]["host"] == "maple"
