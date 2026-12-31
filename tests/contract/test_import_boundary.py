@@ -154,6 +154,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_lane_brief": 2,
     "aegis_core.team_lane_journal": 2,
     "aegis_core.team_lane_label": 2,
+    "aegis_core.team_lane_tip": 0,
     "aegis_core.team_lease_branch_read": 0,
     "aegis_core.team_lease_cas": 0,
     "aegis_core.team_lease_custody": 0,
