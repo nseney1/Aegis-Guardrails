@@ -99,6 +99,10 @@
     "count": 1,
     "reason": "TA-3h: explicit owner-configured evidence-only provider argv; bounded correlated I/O, deadline, held cwd and WNOWAIT group cancellation; no native execution qualification."
   },
+  "process:aegis_core/team_run_child.py:start_child:subprocess.Popen": {
+    "count": 1,
+    "reason": "Single non-Git team start with explicit streams and caller-owned policy."
+  },
   "process:aegis_core/team_session_wake.py:_capture:subprocess.run": {
     "count": 1,
     "reason": "TA-2b: owner host control or fixed process census; fixed timeout, bounded output parsing and no shell."
