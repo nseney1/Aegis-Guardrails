@@ -576,6 +576,30 @@ views by role. Grants, releases, claims and other changes are never offered.
 
 A tool list limits a session only if it has no shell or write tools.
 
+## The packaged mail connection
+
+A session of a team gets `mailbox_self`, `mailbox_publish` and `mailbox_ack_handoff` from the packaged MCP server. One process serves one endpoint. The start line below takes the place of the old registration proposal. Nothing reads a template file at run time:
+
+```sh
+python -I -c 'from aegis_mcp.mail_connection import main; raise SystemExit(main())' --root MAILBOX --workspace REPOSITORY --endpoint E --host H --session S --generation N
+```
+
+`--root` is the absolute path of the mailbox. `--workspace` is the absolute path of the repository that holds the team profile. A missing path, or a path that is a file, is a usage error: the process exits before it opens a connection. `--endpoint` names an endpoint in that mailbox manifest. `--session` is the session of its current binding. `--generation` is the generation of that same binding.
+
+`--host` is a host name listed under `model_settings.hosts` of the team profile of `--workspace`. It is a setting, not a credential. A label the profile does not name, and a profile that names no host, are refused at start. A `--host` that differs from the label stored on the binding is refused at start as well.
+
+The role is not an argument and not a launch option. It comes from the manifest kind of `--endpoint` and from the packaged role registry. The tools offered at start are that registry entry's own mail tools. No tool accepts an endpoint, role, host, session, generation, actor or store, and an argument outside the closed schema is refused before anything is read. The caller is never asked who it is.
+
+`mailbox_self` reports the configured endpoint, role, host, session and generation, whether that binding is current and has acknowledged its checkpoint, and the tools this connection offers. It reports `"identity": "configured"` and `"authenticated": false`. That is configuration, not proof: a process of the same user that may start programs can start a connection for another endpoint, so the sandbox of a role must exclude that.
+
+The manifest is pinned when the connection opens. A later call whose manifest differs is refused, and nothing is written, until the process is started again. `initialize`, `ping` and `tools/list` stay available without that check. A session that was replaced is refused on every mail tool and must connect again from the current binding. The successor may call `mailbox_self` before it acknowledges the handoff, and it may not publish until that acknowledgment is stored.
+
+Publish and acknowledge retry only the taking of the mailbox lock, for up to five seconds. A lock that stays busy is one typed busy refusal. A refused call leaves the mailbox unchanged.
+
+Until observation ports are wired, two calls are refused and nothing is written. A writer's acceptance of a dispatch is refused because it carries readiness. The acknowledgment of a handoff whose checkpoint covers an open dispatch that a writer has accepted is refused as well. A reviewer's acceptance, and every other handoff, still work. A writer accepts its dispatch through the previous program until the ports land. This connection starts no program of its own.
+
+ROOT has no mail connection. An endpoint the manifest does not have, an endpoint with no binding, and an endpoint whose registry adapter is not mailbox are refused at start, and no tool is offered. Closing the output ends the process with status 0.
+
 ## Replace a host/session
 
 Stop the outgoing session first. Then generate the replacement request, or use the

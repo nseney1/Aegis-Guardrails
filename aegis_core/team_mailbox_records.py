@@ -32,7 +32,7 @@ from aegis_core.team_mailbox_primitives import (
 from aegis_core.team_mailbox_guidance import MAX_CHARS, NEXT_ACTIONS
 from aegis_core.team_mailbox_refusals import RecordRefusal
 
-__all__ = ["Records", "RecordRefusal", "RecordResult", "tool_specs"]
+__all__ = ["Records", "RecordRefusal", "RecordResult", "tool_specs", "wait_for_lock"]
 tool_specs = guidance.tool_specs
 STUB = re.compile(r"aegis-record/1 sha256=([0-9a-f]{64}) kind=([a-z][a-z0-9.]*)")
 ROOT_MARKER = b"aegis.record-root/1\n"
@@ -88,7 +88,7 @@ class Records:
         require(inbox is None or callable(inbox))
         require(callable(monotonic) and callable(sleep))
         self.mailbox, self.sender, self.inbox = mailbox, dict(sender), inbox
-        self._wait = partial(_wait_for_lock, monotonic=monotonic, sleep=sleep)
+        self._wait = partial(wait_for_lock, monotonic=monotonic, sleep=sleep)
 
     def call_with_result(self, name, arguments):
         """Return the payload and IDs together for transport delivery accounting."""
@@ -150,7 +150,7 @@ class Records:
 
 
 @contextmanager
-def _wait_for_lock(lock, *, monotonic=time.monotonic, sleep=time.sleep):
+def wait_for_lock(lock, *, monotonic=time.monotonic, sleep=time.sleep):
     """Retry acquisition only, with a fresh deadline for each reservation."""
     deadline = monotonic() + LOCK_WAIT_SECONDS
     with ExitStack() as stack:
@@ -173,7 +173,7 @@ def supported():
 
 
 @contextmanager
-def record_store(codec, root, *, write=False, state=None, wait=_wait_for_lock):
+def record_store(codec, root, *, write=False, state=None, wait=wait_for_lock):
     """Bind safe descriptors; serialize store lifetime and undo our refused initialization."""
     codec.require(supported(), "E_AUTH")
     path = _store_path(codec, root)
@@ -832,7 +832,7 @@ def _accepted_publish(codec, mailbox, request, value, wait):
     return warning, result.get("warnings", []), state["stage"], state["uncertain"]
 
 
-def publish(codec, mailbox, sender, arguments, *, wait=_wait_for_lock):
+def publish(codec, mailbox, sender, arguments, *, wait=wait_for_lock):
     required = {"message_id", "to", "type", "kind", "content"}
     optional = {"brief", "in_reply_to", "acknowledgment", "readiness", "result", "receipt"}
     _arguments(codec, arguments, required, optional)
