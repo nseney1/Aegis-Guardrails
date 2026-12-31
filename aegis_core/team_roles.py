@@ -17,6 +17,7 @@ from aegis_core.team_mailbox_primitives import (
     MAX_BYTES as _TREE_LIMIT, MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_NODES,
     MailboxRefusal, RoleTables, bounded_tree, render_mailbox_refusal,
 )
+from aegis_core.team_mailbox_refusals import refusal_boundary
 
 __all__ = [
     "RoleRefusal", "SCHEMA", "VOCABULARY", "ENDPOINT_ROLES", "LANE_KINDS", "VERTICAL_ROUTES",
@@ -153,6 +154,13 @@ class RoleRefusal(ValueError):
 
 
 def _operation(reason="invalid_registry", *, budget=False):
+    def translate(clause, mailbox_reason):
+        if clause == "refusal" and mailbox_reason == "too_large":
+            return RoleRefusal("too_large")
+        if clause == "io":
+            return RoleRefusal("policy_io")
+        return RoleRefusal(reason)
+
     def decorate(function):
         parameters = signature(function).parameters
         names = frozenset(parameters)
@@ -161,7 +169,7 @@ def _operation(reason="invalid_registry", *, budget=False):
                              if parameter.default is parameter.empty)
         @wraps(function)
         def call(*args, **kwargs):
-            try:
+            with refusal_boundary(passthrough=RoleRefusal, translate=translate):
                 require(len(args) <= len(positional) and len(kwargs) <= len(names), reason=reason)
                 require(kwargs.keys() <= names, reason=reason)
                 provided = frozenset(positional[:len(args)])
@@ -170,16 +178,6 @@ def _operation(reason="invalid_registry", *, budget=False):
                 if budget:
                     return _bounded_call(function, args, kwargs)
                 return function(*args, **kwargs)
-            except MailboxRefusal as error:
-                code = "too_large" if render_mailbox_refusal(error)["reason"] == "too_large" else reason
-                raise RoleRefusal(code) from None
-            except RoleRefusal:
-                raise
-            except OSError:
-                raise RoleRefusal("policy_io") from None
-            except (ValueError, KeyError, IndexError, AttributeError,
-                    RecursionError, OverflowError):
-                raise RoleRefusal(reason) from None
         return call
     return decorate
 

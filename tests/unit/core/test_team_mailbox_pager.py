@@ -74,6 +74,19 @@ def test_bad_request_is_typed_and_leaves_state(arguments):
     assert page(p)["messages"]
 
 
+def test_inbox_propagates_missing_messages_and_allows_retry():
+    p = pager()
+    box = SimpleNamespace(ready=lambda snapshot: True, brief=lambda ref: b"brief")
+    options = dict(checked_binding=lambda: (box, SNAPSHOT), slim_metadata=lambda: False,
+                   brief_status=lambda mailbox, brief: brief)
+    before = state(p)
+    with pytest.raises(AttributeError, match="has no attribute 'messages'"):
+        p.inbox({}, **options)
+    assert state(p) == before
+    box.messages = lambda: {}
+    assert p.inbox({}, **options)["messages"] == []
+
+
 def test_cap_precedes_iteration_and_sort():
     class TooMany(list):
         def __iter__(self):
