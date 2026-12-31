@@ -91,6 +91,19 @@ def test_bad_request_refuses_without_writes_then_retry(mailbox, capsys, raw, rea
     assert invoke(mailbox, capsys, "send", "--request", str(path))[0] == 0
 
 
+def test_malformed_send_has_exact_refusal_and_retries(mailbox, capsys):
+    path = mailbox.parent / "request.json"
+    path.write_bytes(b"{")
+    before = snapshot(mailbox)
+    assert invoke(mailbox, capsys, "send", "--request", str(path)) == (1, {
+        "status": "refused", "code": 1, "reason": "invalid_record",
+        "next_action": "Reconcile the input and stored history against the mailbox schema.",
+    })
+    assert snapshot(mailbox) == before and path.read_bytes() == b"{"
+    path.write_text(json.dumps(request()), encoding="utf-8")
+    assert invoke(mailbox, capsys, "send", "--request", str(path))[0] == 0
+
+
 def test_missing_and_symlink_requests_are_fixed_refusals(mailbox, tmp_path, capsys):
     path = tmp_path / "request.json"
     code, result = invoke(mailbox, capsys, "send", "--request", str(path))
