@@ -14,6 +14,7 @@ from aegis_core import team_lifecycle as domain
 from aegis_core.team_mailbox import Mailbox
 from aegis_core.team_mailbox_index import Index
 from aegis_core.team_mailbox_primitives import MailboxRefusal, render_mailbox_refusal, safe_path
+from aegis_core.team_mailbox_store import Store
 
 
 __all__ = [
@@ -111,12 +112,17 @@ class InitialBootstrapMissing(domain.LifecycleRefusal):
         super().__init__("initial_genesis_required")
 
 
+def _journal_store(mailbox, store):
+    """The mailbox's store, or the caller's own for a journal that the mailbox's store does not reach."""
+    domain.require(isinstance(mailbox, (Mailbox, Index)) and (store is None or isinstance(store, Store)))
+    return mailbox.store if store is None else store
+
+
 class Lifecycle:
-    """Borrow the mailbox's store; the mailbox context retains ownership."""
+    """Borrow a store, by default the mailbox's; its owner closes it."""
     @domain.boundary(checks={"self": _reader})
-    def __init__(self, root, *, mailbox, clock=None):
-        domain.require(isinstance(mailbox, (Mailbox, Index)))
-        self.root, self.store = domain.safe_path(root), mailbox.store
+    def __init__(self, root, *, mailbox, clock=None, store=None):
+        self.root, self.store = domain.safe_path(root), _journal_store(mailbox, store)
         domain.require(clock is None or callable(clock))
         self.clock = clock or mailbox.timestamp
         self._local = local()
@@ -340,9 +346,8 @@ class Lifecycle:
         return result
 
 @domain.boundary
-def initialize(root, policy, *, mailbox):
-    domain.require(isinstance(mailbox, (Mailbox, Index)))
-    store, root = mailbox.store, safe_path(domain.safe_path(root))
+def initialize(root, policy, *, mailbox, store=None):
+    store, root = _journal_store(mailbox, store), safe_path(domain.safe_path(root))
     domain.validate_policy(policy)
     raw = domain.encoded(policy, limit=domain.MAX_BYTES - 1) + b"\n"
     domain.require(len(raw) <= domain.MAX_BYTES)
