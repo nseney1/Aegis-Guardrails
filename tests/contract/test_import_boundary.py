@@ -41,6 +41,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_launch": 2,
     "aegis_core.team_install_files": 0,
+    "aegis_core.team_jobs_tree": 0,
     "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
@@ -154,6 +155,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_landing_runs": 2,
     "aegis_core.team_lane": 3,
     "aegis_core.team_lane_brief": 2,
+    "aegis_core.team_lane_brief_file": 3,
     "aegis_core.team_lane_journal": 2,
     "aegis_core.team_lane_label": 2,
     "aegis_core.team_lane_tip": 0,
