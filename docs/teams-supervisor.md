@@ -314,16 +314,13 @@ does not enforce a shared total-operation deadline.
   `free_bytes` and the resolved `floor_mib`; equality meets the floor.
   Unsupported platforms yield `unknown`/`unsupported_platform`. A failed or
   invalid measurement yields `unknown`/`disk_unavailable`.
-- `usage` and `capacity` share one `HostCapacity.usage()` pass per invocation.
-  Each declared host's adapter is read at most once. Usage exposes only the
-  service's validated numeric counters and canonical reset timestamp, together
-  with the source and host. Capacity compares that same snapshot against the
-  host's writer `hold_pct` threshold, or zero remaining credits, yielding
-  `available` or `at_limit`. It is per-host advice and grants no execution
-  authority or fallback selection. An absent, disabled, failed or malformed
-  source makes that host unknown. Aggregate states are known only when every
-  declared host is known; empty host sets remain unknown. Other host rows stay
-  visible when one host fails. There are at most the profile's 16 hosts.
+- `usage` and `capacity` share one reading per host, with `unknown_since` shown
+  when usage is unknown and overall usage known only when every host is known.
+  Unknown plan usage leaves a host available unless a known limit holds it,
+  while an unknown paid balance or `hold_unknown` with unknown usage gives
+  `at_limit`. Overall writer capacity is `at_limit` if any host is at its limit,
+  `available` if at least one host exists and all are available, and `unknown`
+  otherwise.
 - `audit` consumes `team_queue.audit` as-is and reports `clean` or `findings`
   with a finding count. Finding text is never returned or executed. Refused,
   unreadable, malformed or oversized reports yield `unknown`/`audit_unavailable`.
