@@ -27,7 +27,7 @@ from aegis_core.team_native_keys import (
     BOUND_INITIAL_KEY, GUARD_KEY, NATIVE_IDENTITIES as native_identities, RESERVATION_KEY,
 )
 from aegis_core.team_native_wire import (
-    HostAuthorityError, MAX_DEPTH, MAX_FRAME_BYTES, MAX_WAIT_SECONDS,
+    ControlTransport, HostAuthorityError, MAX_DEPTH, MAX_FRAME_BYTES, MAX_WAIT_SECONDS,
 )
 
 __all__ = [
@@ -379,8 +379,8 @@ def process_identity(pid):
         raise HostAuthorityError("UNPROTECTED_DEPLOYMENT", _UNPROTECTED) from None
 
 
-class ControlIO:
-    """Check package control admission before refusing the borrow."""
+class ControlIO(ControlTransport):
+    """The sole borrower of a binding's control socket for its lifetime."""
 
     def __init__(self, owner):
         _require_descriptors()
@@ -388,7 +388,20 @@ class ControlIO:
                 "ROLE_OPERATION_FORBIDDEN", "control requires an owned binding")
         owner.require_owner_process()
         require(not owner.fenced, "STALE_INVOCATION", "runtime binding is closed")
-        raise HostAuthorityError("UNPROTECTED_DEPLOYMENT", _UNPROTECTED)
+        require(hasattr(owner, "control_io"))
+        super().__init__(owner)
+        try:
+            self._guarded(self._borrow, time.monotonic() + MAX_WAIT_SECONDS)
+        except HostAuthorityError:
+            raise
+        except (OSError, ValueError):
+            raise HostAuthorityError("UNPROTECTED_DEPLOYMENT", _UNPROTECTED) from None
+
+    def _borrow(self):
+        owner = self._owner
+        require(owner.control_io is None, "HOST_CALL_CONFLICT", "control socket is already borrowed")
+        self._connect()
+        owner.control_io = self
 
 
 def _mapping(record, name):
