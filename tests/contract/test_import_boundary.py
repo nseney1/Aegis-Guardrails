@@ -299,6 +299,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_verify": 0,
     "aegis_core.team_roles": 0,
     "aegis_core.team_route_policy": 0,
+    "aegis_core.team_run_child": 0,
     "aegis_core.team_run_config": 0,
     "aegis_core.team_run_homes": 0,
     "aegis_core.team_run_recipes": 0,
