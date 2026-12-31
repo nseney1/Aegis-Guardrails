@@ -13,7 +13,7 @@ __all__ = [
     "path_guard_context", "raise_global", "lexical_path", "reparse", "reference_mark",
     "directory_mark", "same_mark", "same_ancestors", "descriptor_capabilities", "reference_directory",
     "MAX_SYMLINK_HOPS", "GLOBAL", "ROW_UNKNOWN", "ABSENT", "QUARANTINE", "PUBLIC_LINK_HOLD",
-    "disposition", "walk_error",
+    "disposition", "walk_error", "close_owned",
 ]
 
 MAX_INPUT_DEPTH = 64
@@ -114,6 +114,20 @@ def raise_global(error, *, operation=None, guard=None):
         raise fatal
 
 
+def close_owned(descriptor, *, guard, pending=None):
+    """Attempt release once, preserving fatal policy errors and the first close fault."""
+    try:
+        os.close(descriptor)
+    except OSError as closing:
+        raise_global(pending, guard=guard)
+        raise_global(closing, guard=guard)
+        closing.close_fault = True
+        if isinstance(pending, OSError) and getattr(pending, "close_fault", False):
+            raise pending
+        raise
+    raise_global(pending, guard=guard)
+
+
 def lexical_path(value):
     path = value if isinstance(value, PurePath) else Path(value)
     if isinstance(path, PureWindowsPath) and path.anchor:
@@ -210,7 +224,7 @@ def _proof_parent(path, *, guard):
             previous = directory
             directory = _open_directory(previous, component)
             if previous is not None:
-                os.close(previous)
+                close_owned(previous, guard=guard)
             info = os.fstat(directory)
             guard.check_identity(current, info)
             mark = directory_mark(info)
@@ -225,10 +239,7 @@ def _proof_parent(path, *, guard):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=guard)
+            close_owned(directory, guard=guard, pending=pending)
 
 
 def _admitted(path, guard):
@@ -257,10 +268,7 @@ def _proof_check(path, *, guard):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=guard)
+            close_owned(directory, guard=guard, pending=pending)
 
 
 def _stable_link(guard, snapshot):
@@ -278,10 +286,7 @@ def _stable_link(guard, snapshot):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=guard)
+            close_owned(directory, guard=guard, pending=pending)
 
 
 def _link_snapshot(guard, path):
@@ -314,10 +319,7 @@ def _link_snapshot(guard, path):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=guard)
+            close_owned(directory, guard=guard, pending=pending)
 
 
 class _ProofValue:
@@ -475,7 +477,7 @@ def _proof_operation(guard, stage, action, /, *args, **kwargs):
     """The sole proof exception boundary: no errno can turn a proof into absence."""
     value = None
     try:
-        if action is os.close:
+        if action is close_owned:
             # A latched policy refusal cannot prevent release of an owned handle.
             value = action(*args, **kwargs)
             guard.current()
@@ -487,7 +489,7 @@ def _proof_operation(guard, stage, action, /, *args, **kwargs):
         if isinstance(value, _ProvedChain) and value.directory is not None:
             descriptor, value.directory = value.directory, None
             try:
-                os.close(descriptor)
+                close_owned(descriptor, guard=guard, pending=exc)
             except Exception as closing:
                 raise_global(exc, guard=guard)
                 exc = closing
@@ -538,10 +540,7 @@ def _proof_token(guard, original, leaf, observations, links):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=guard)
+            close_owned(directory, guard=guard, pending=pending)
 
 
 def _charge(remaining, path):
@@ -604,10 +603,7 @@ def _recheck_final_witness(proof):
         raise
     finally:
         if directory is not None:
-            try:
-                os.close(directory)
-            finally:
-                raise_global(pending, guard=proof.guard)
+            close_owned(directory, guard=proof.guard, pending=pending)
 
 
 def _lookup_chain_leaf(guard, candidate, value, observations, links, stage):
@@ -619,7 +615,7 @@ def _lookup_chain_leaf(guard, candidate, value, observations, links, stage):
     try:
         result = _final_leaf_lookup(proof)
     finally:
-        cleanup = _proof_operation(guard, "cleanup", os.close, proof.directory)
+        cleanup = _proof_operation(guard, "cleanup", close_owned, proof.directory, guard=guard)
         proof.directory = None
     return cleanup if isinstance(cleanup, _ProofFailure) else result
 
