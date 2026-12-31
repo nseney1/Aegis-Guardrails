@@ -364,6 +364,7 @@ BOUNDARY_HANDLERS += (
     ("aegis_cli/team_mail.py", "run_mail"),
     ("aegis_core/team_lifecycle_writers.py", "_refusals"),
     ("aegis_core/team_mailbox_doctor.py", "inspect_mailbox"),
+    ("aegis_mcp/mail_server.py", "_call"),
 )
 
 # These catches translate to their own domain, recover locally, or propagate to

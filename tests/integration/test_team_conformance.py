@@ -43,7 +43,7 @@ CONFIG_ACTION = ("Correct the indicated file or command-line layer, then retry. 
                  "--json for preset and host choices; repository policy changes need aegis approve before merge.")
 UNSUPPORTED_PROFILE = "unsupported platform: anchored profile operations unavailable"
 UNKNOWN_USAGE = "unknown: usage adapter unavailable or invalid snapshot"
-REPAIR_USAGE = "Configure or repair this host kind's usage adapter; capacity advice alone does not block work."
+REPAIR_USAGE = "Refresh the host's usage snapshot, then recheck."
 FAKE_FAILURE = "token=fixture-private-usage\n\x1b[31m"
 NATIVE_BINDING_MODULES = ("ctypes", "_ctypes", "cffi", "_cffi_backend")
 AEGIS_POLICY = {
@@ -962,7 +962,8 @@ def test_profile_and_capacity_conformance(repository, isolated, sealed_hosts, mo
         if isinstance(snapshot, OSError):
             assert (code, checked["decision"], checked["usage"]["usage_status"],
                     checked["reason"], checked["next_action"]) == (
-                0, "go", "unknown", UNKNOWN_USAGE, REPAIR_USAGE
+                3, "hold", "unknown", UNKNOWN_USAGE + "; current evidence is required; fallback chain exhausted or held",
+                REPAIR_USAGE
             )
             assert "fixture-private-usage" not in json.dumps(checked)
         elif snapshot["credits_left"]:

@@ -40,7 +40,7 @@ def _seed(root):
     }
     resolved = team_profile.resolve(repo={"policy": {"landing": {
         "target_branch": "staging", "jobs": jobs, "reliable_slot": "reserve",
-        "speculative_wait_s": 5,
+        "speculative_wait_s": 5, "required_legs": ["unit"],
     }}})["profile"]["policy"]["landing"]
     target = "refs/heads/" + resolved["target_branch"]
     tree = git(root, "mktree", data=b"", env=env).decode().strip()
@@ -302,13 +302,14 @@ def _issued_withdraw_requires_all_evidence_and_exact_nonapplication(fixture):
     root, state, policy, *_ = fixture
     run, marker, operands = _setup(fixture, "issued-attempt")
     branch = policy["target_branch"]
+    required = tuple(policy["required_legs"])
     published = merge_queue.Landing("ready", "candidate", run.target_oid, run.head, run.tree, issuance=1)
     reviews = tuple(merge_queue.Review(name, run.head, run.tree, "ACCEPT", True)
                     for name in ("reviewer-one", "reviewer-two"))
     entry = merge_queue.QueueEntry(published.lane, "writer", run.head, reviews)
     record = merge_queue.IssuedRecord(entry, published, ref=merge_queue_model.pin_ref(branch, published),
                                      expected=published.commit)
-    checkpoints = [merge_queue.QueueState(branch, merge_queue.REQUIRED_LEGS, ("linux-3.12",),
+    checkpoints = [merge_queue.QueueState(branch, required, required[:1],
                                           entries=(entry,), issued=record, serial=1)]
 
     def save(target, generation, candidate, completion):
@@ -319,7 +320,7 @@ def _issued_withdraw_requires_all_evidence_and_exact_nonapplication(fixture):
     def read_empty(*args):
         return None
 
-    queue = merge_queue.MergeQueue(branch, storage=merge_queue.QueueStorage(
+    queue = merge_queue.MergeQueue(branch, landing=policy, storage=merge_queue.QueueStorage(
         lambda _: checkpoints[-1], save, read_empty, read_empty, lambda *_: True, read_empty))
 
     def observe(row, _):
@@ -374,14 +375,16 @@ def _unknown_release(row, wait_s):
 
 
 def _issued_queue(fixture, run, *, save_checkpoint=None):
-    branch = fixture[2]["target_branch"]
+    policy = fixture[2]
+    branch = policy["target_branch"]
+    required = tuple(policy["required_legs"])
     landing = merge_queue.Landing("ready", "candidate", run.target_oid, run.head, run.tree, issuance=1)
     reviews = tuple(merge_queue.Review(reviewer, run.head, run.tree, "ACCEPT", True)
                     for reviewer in ("reviewer-west", "reviewer-east"))
     entry = merge_queue.QueueEntry(landing.lane, "writer", run.head, reviews)
     record = merge_queue.IssuedRecord(entry, landing, ref=merge_queue_model.pin_ref(branch, landing),
                                      expected=landing.commit)
-    states = [merge_queue.QueueState(branch, merge_queue.REQUIRED_LEGS, ("linux-3.12",),
+    states = [merge_queue.QueueState(branch, required, required[:1],
                                     entries=(entry,), issued=record, serial=1)]
 
     def save(target, generation, candidate, completion):
@@ -397,7 +400,7 @@ def _issued_queue(fixture, run, *, save_checkpoint=None):
     storage = merge_queue.QueueStorage(lambda _: states[-1], save, absent, absent, lambda *_: True, absent)
 
     def reopen():
-        return merge_queue.MergeQueue(branch, storage=storage)
+        return merge_queue.MergeQueue(branch, landing=policy, storage=storage)
 
     return landing, states, reopen
 
