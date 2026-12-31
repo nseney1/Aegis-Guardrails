@@ -80,6 +80,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_decision_envelope": 0,
     "aegis_core.team_escape_proof": 0,
     "aegis_core.team_gate": 0,
+    "aegis_core.team_gate_junit": 0,
     "aegis_core.team_gate_runner": 1,
     "aegis_core.team_git": 0,
     "aegis_core.atomicio": 0,
