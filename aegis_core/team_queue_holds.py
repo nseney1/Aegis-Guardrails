@@ -9,7 +9,7 @@ from aegis_core import gitsafe, team, team_paths
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = ["block", "blockers", "capacity", "claim_constraints", "claim_index", "claimable", "valid_commit",
-           "foreign_lease", "live", "ReleaseTarget", "release_condition", "validate_holds"]
+           "compare_migration", "foreign_lease", "live", "ReleaseTarget", "release_condition", "validate_holds"]
 
 _PATH = re.compile(r"[A-Za-z0-9_./-]+")
 _SELECTOR = re.compile(r"[A-Za-z0-9_./-]+(?:::[A-Za-z0-9_.-]+)*(?:\[[A-Za-z0-9_., -]+\])?")
@@ -116,6 +116,7 @@ class ReleaseTarget:
 
     def __init__(self, root, branch):
         self.root, self.branch = root, branch
+        self.observed_tip = None
 
     def current_tip(self):
         try:
@@ -126,6 +127,7 @@ class ReleaseTarget:
     @cached_property
     def snapshot(self):
         tip = self.current_tip()
+        self.observed_tip = tip
         try:
             return tip, _tree_entries(self.root, tip) if tip is not None else None
         except gitsafe.GitError:
@@ -293,6 +295,102 @@ def claim_index(state, found, now):
     covering = tuple(lease for lease in found.leases if lease.branch is not None or not lease.expired(now))
     return {"live": live_claims, "leases": covering, "busy": busy,
             "occupied": busy | {lease.lane for lease in leases}}
+
+
+def _legacy_delta(text, refusal):
+    if text in ("owner", "coordinator"):
+        return "hold_until", [{"kind": text}]
+    kind, separator, operand = text.partition(":")
+    if not separator or kind not in ("after", "milestone", "lease_free", "installed"):
+        raise refusal("unknown_hold", next_action="Ask the holding actor to classify the legacy hold.")
+    if kind == "after":
+        first, comma, second = operand.partition(",")
+        if comma and first == second:
+            raise refusal("invalid_item")
+        return "after", [first, second] if comma else [first]
+    if kind == "milestone":
+        condition = {"kind": kind, "name": operand}
+    elif kind == "lease_free":
+        if "," in operand:
+            raise refusal("invalid_item")
+        condition = {"kind": kind, "paths": [operand]}
+    else:
+        key, _, revision = operand.partition("@")
+        condition = {"kind": kind, "item_id": key, "installed_revision": revision}
+    return "hold_until", [condition]
+
+
+def _project_hold(item, validate, limit, refusal):
+    candidate = item.copy()
+    if not item.get("hold"):
+        return candidate, None
+    try:
+        field, proposed = _legacy_delta(candidate.pop("hold"), refusal)
+        existing = item.get(field, [])
+        added = [entry for entry in proposed if entry not in existing]
+        if len(existing) + len(added) > limit:
+            raise refusal("invalid_item")
+        candidate[field] = existing + added
+        validate(candidate)
+    except refusal as error:
+        if error.reason == "unknown_hold":
+            raise
+        raise refusal("malformed_hold", next_action="Ask the holding actor for corrected typed evidence.") from None
+    return candidate, {"field": field, "added": added}
+
+
+class _PreviewTarget:
+    """Both passes have identical release inputs, including the brief and selectors."""
+
+    def __init__(self, target):
+        self.target = target
+        self.verdict = None
+
+    def blockers(self, item, condition):
+        if self.verdict is None:
+            self.verdict = tuple(self.target.blockers(item, condition))
+        return list(self.verdict)
+
+
+def compare_migration(payload, root, state, row, lanes, found, moment, queue_paths, comparisons, installs,
+                      *, lane, capabilities, branch, validate, limit, check, observation, refusal):
+    """Compare candidate admission only. A later publication needs its own fresh evidence."""
+    item = row["item"]
+    release = release_condition(item)
+    index = claim_index(state, found, moment)
+    observed = None
+
+    def observe():
+        nonlocal observed
+        if observed is None:
+            tip, error, policy, target = observation(root, branch, release is not None)
+            observed = tip, error, policy, _PreviewTarget(target)
+        return observed
+
+    def evaluate(candidate):
+        try:
+            check(root, state, candidate, lanes, found, moment, queue_paths, comparisons, installs,
+                  lane=lane, capabilities=capabilities, branch=branch, observe=observe, index=index)
+        except refusal as error:
+            return dict(claimable=False, reason=error.reason, blockers=error.blockers or [], wait_until=error.wait_until)
+        return dict(claimable=True, reason=None, blockers=[], wait_until=None)
+
+    before = evaluate(row)
+    comparison = dict(item_id=item["id"], revision=row["revision"], before=before, after=None, changed=None,
+                      target_tip=observed[3].target.observed_tip if observed else None,
+                      proposed_change=None, release_retained=False)
+    try:
+        candidate, delta = _project_hold(item, validate, limit, refusal)
+    except refusal:
+        payload.update(comparison)
+        raise
+    after = evaluate(dict(row, item=candidate))
+    changed = before["claimable"] != after["claimable"]
+    payload.update(comparison, after=after, changed=changed, proposed_change=delta,
+                   release_retained=release is not None and release_condition(candidate) == release)
+    if changed and after["claimable"]:
+        raise refusal("premature_eligibility",
+                      next_action="Retain the original hold and ask its owner for fresh matching release qualification.")
 
 
 def foreign_lease(covering, lane, found, now):
