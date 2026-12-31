@@ -237,9 +237,9 @@ def _discover_project_packages(project_root: str) -> set[str]:
                 if has_python or has_subpkg:
                     local_packages.add(entry)
                     # Also register individual .py basenames inside
-                    # non-package directories (e.g. enzymes/jit_engine.py
+                    # non-package directories (e.g. plugins/jit_engine.py
                     # → 'jit_engine') so bare `from jit_engine import X`
-                    # is recognised as local when enzymes/ is on sys.path.
+                    # is recognised as local when plugins/ is on sys.path.
                     if not os.path.exists(init_path):
                         for fname in contents:
                             if fname.endswith('.py') and not fname.startswith('_'):
