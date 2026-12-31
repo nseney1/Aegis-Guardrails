@@ -33,6 +33,7 @@ class FakeGit:
         self.policies = {OLD: {"*": "none", "develop": "review", "main": "signature"}, NEW: {"*": "none"}}
         self.calls = []
         self.non_ff = False
+        self.ancestors = {(OLD, NEW), (OLD, OTHER)}
         self.lost_reply = False
         self.unsafe_config = False
         self.reject_push = False
@@ -73,16 +74,16 @@ class FakeGit:
                 self.before_push()
             with self.mutation_guard:
                 old = self.tips.get(ref)
-                lease = next((arg for arg in args if arg.startswith("--force-with-lease=")), None)
-                stale = lease is not None and lease.split("=", 1)[1] != ref + ":" + (old or "")
-                if stale or self.non_ff or self.reject_push:
+                if self.non_ff or self.reject_push or (old not in (None, oid) and (old, oid) not in self.ancestors):
                     rc = 1
-                    summary = "[rejected] (stale info)" if stale else "[rejected] (non-fast-forward)"
-                    output = ("!\t" + oid + ":" + ref + "\t" + summary + "\n").encode()
+                    flag, summary = "!", "[rejected] (non-fast-forward)"
+                elif old == oid:
+                    flag, summary = "=", "[up to date]"
                 else:
                     self.tips[ref] = oid
                     self.writes.append((ref, old, oid))
-                    output = (("*" if old is None else " ") + "\t" + oid + ":" + ref + "\tupdated\n").encode()
+                    flag, summary = ("*", "[new branch]") if old is None else (" ", old[:7] + ".." + oid[:7])
+                output = f"{flag}\t{oid}:{ref}\t{summary}\n".encode()
             if self.output_override is not None:
                 output = self.output_override
             if self.lost_reply:
@@ -361,6 +362,67 @@ def test_unsupported_journal_platform_has_fixed_refusal(tmp_path, monkeypatch):
     monkeypatch.setattr(team_gitops, "descriptor_supported", lambda: False)
     service = publish.Publisher(tmp_path, team_gitops.GitOpsJournal(tmp_path), remote=REMOTE, qualified=lambda item: True, gh=FakeGh())
     refuses("unsupported_platform", lambda: service.gate(request()))
+
+
+def literal_prefix(node):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return literal_prefix(node.left)
+    if isinstance(node, ast.JoinedStr) and node.values:
+        return literal_prefix(node.values[0])
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def force_sites(filename, source):
+    if not any(word in source for word in ("--force", "push", "fetch")):
+        return set()
+    readers = {"aegis_core/command_safety/analyzer.py", "aegis_core/command_safety/guard.py", "aegis_core/gitops_fds.py"}
+    prefixes = ("--force",) if filename.startswith("aegis_core/") else ("--force-with-lease", "--force-if-includes")
+    # We inspect one expression. Later extensions rely on the core literal check and the publisher's actual argv tests.
+    tree = ast.parse(source)
+    joined = {side for node in ast.walk(tree) if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+              for side in (node.left, node.right) if isinstance(side, (ast.List, ast.Tuple))}
+    sites = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            words = [literal_prefix(arg) for arg in node.elts]
+            transfer = "push" in words or "fetch" in words
+            if transfer and node in joined:
+                sites.add((filename, node.lineno))
+            for arg, word in zip(node.elts, words):
+                if (isinstance(node, ast.List) and word.startswith("--force")
+                        or transfer and (isinstance(arg, ast.Starred) or word == "-f" or word.startswith(("--force", "+")))):
+                    sites.add((filename, arg.lineno))
+        elif isinstance(node, ast.Constant) and filename not in readers:
+            if literal_prefix(node).startswith(prefixes):
+                sites.add((filename, node.lineno))
+    return sites
+
+
+def test_package_push_and_fetch_arguments_never_force():
+    root = Path(publish.__file__).resolve().parents[1]
+    sites = set()
+    for package in ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk"):
+        for path in (root / package).rglob("*.py"):
+            sites.update(force_sites(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8")))
+    assert not sites
+
+
+@pytest.mark.parametrize("source", [
+    "['--force' + x]", "('push', '--force', r)", "['fetch', '-f']", "('fetch', '+' + r)",
+    "['push', f'+{r}']", "opt = '--force-with-lease=' + r", "opt = '--force-if-includes'",
+    pytest.param("['push', *('--force',), '--', remote, refspec]", id="starred-force"),
+    "['push', *options]", "('fetch', *x)", "['push'] + options", "options + ('fetch', r)",
+])
+def test_force_guard_detects_each_form(source):
+    assert force_sites("sample.py", source) == {("sample.py", 1)}
+    assert not force_sites("sample.py", "['push', '--porcelain', '--', remote, oid + ':' + ref]")
+    assert force_sites("aegis_core/gitops_fds.py", "('push', '--force-with-lease', r)")
+
+
+def test_force_guard_distinguishes_core_options_from_cli_flags():
+    source = "p.add_argument('--force')"
+    assert force_sites("aegis_core/sample.py", source) == {("aegis_core/sample.py", 1)}
+    assert not force_sites("aegis_cli/sample.py", source)
 
 
 def test_every_publishing_callable_requires_a_permit(rig):
@@ -687,7 +749,7 @@ def test_noncallable_injected_dependency_has_fixed_refusal(tmp_path, reader):
 
 
 def test_push_race_after_final_check_is_cas_refusal_without_update(rig):
-    # OTHER is still an ancestor of NEW in this model, so ordinary push accepts it.
+    # OTHER and NEW diverged from OLD, so a plain push must leave OTHER in place.
     rig.git.before_push = lambda: rig.git.tips.update({REF: OTHER})
     refuses("ref_moved", lambda: execute(rig, request()))
     assert rig.git.tips[REF] == OTHER
@@ -743,7 +805,7 @@ def test_create_only_first_push_has_independent_policy_base_and_retry(rig):
     assert len(rig.git.writes) == 1
     assert all(call[1] == OLD for call in rig.git.policy_calls)
     args, _ = next((args, kwargs) for args, kwargs in rig.git.calls if args[0] == "push")
-    assert "--force-with-lease=" + ref + ":" in args
+    assert not any(arg.startswith(("--force", "+")) for arg in args)
 
 
 @pytest.mark.parametrize("other", (NEW, OTHER))
@@ -764,6 +826,83 @@ def test_absence_probe_failure_is_not_authoritative_absence(rig):
     assert rig.git.writes == []
     rig.git.probe_failure = False
     assert execute(rig, item)["status"] == "done"
+
+
+@pytest.mark.parametrize("flag,rc,old,detail,expected", [
+    ("!", 0, OLD, "[rejected]", "push_output_invalid"),
+    ("!", 1, OLD, "[rejected] (stale info)", "push_refused"),
+    ("!", 1, None, "[rejected] (already exists)", "push_refused"),
+    ("=", 0, OLD, "[up to date]", "ref_moved"),
+    ("*", 1, None, "[new branch]", "push_output_invalid"),
+    (" ", 1, OLD, "aaaaaaa..bbbbbbb", "push_output_invalid"),
+    ("*", 0, None, "[new branch]", None),
+    ("*", 0, OLD, "[new branch]", "ref_moved"),
+    (" ", 0, OLD, "", "push_output_invalid"),
+    (" ", 0, OLD, "updated", "push_output_invalid"),
+    (" ", 0, OLD, "aaaaaaa...bbbbbbb", "push_output_invalid"),
+    (" ", 0, OLD, "ggggggg..bbbbbbb", "push_output_invalid"),
+    (" ", 0, None, "aaaaaaa..bbbbbbc", "push_output_invalid"),
+    (" ", 0, None, "aaaaaaa..bbbbbbb", "ref_moved"),
+    (" ", 0, OLD, "aaaac..bbbbb", "ref_moved"),
+    (" ", 0, OLD, "aaaaa..bbbbb", None),
+    (" ", 0, OLD, "aaaaaaa..bbbbbbb (note)", None),
+])
+def test_push_receipt_checks_both_commit_prefixes(flag, rc, old, detail, expected):
+    raw = f"{flag}\t{NEW}:{REF}\t{detail}\n".encode()
+    result = SimpleNamespace(returncode=rc, stdout=raw)
+    item = request(expected_old=old)
+    if expected == "push_output_invalid":
+        refuses(expected, lambda: publish._push_status(result, item))
+    else:
+        assert publish._push_status(result, item) == expected
+
+
+@pytest.mark.parametrize("summary", ("updated", "aaaaaaa..ccccccc"))
+def test_bad_push_range_stays_unknown_even_when_branch_reaches_candidate(rig, summary):
+    rig.git.output_override = f" \t{NEW}:{REF}\t{summary}\n".encode()
+    refuses("push_output_invalid", lambda: execute(rig, request()))
+    assert rig.git.tips[REF] == NEW
+    assert rig.journal.read().rows[-1]["status"] == "unknown"
+    assert execute(rig, request())["status"] == "unknown"
+    assert effect_count(rig) == 1
+
+
+@pytest.mark.parametrize("create", (True, False))
+def test_last_read_sees_ancestor_and_stops_before_push(rig, create):
+    item = request(ref="refs/heads/lane/writer", expected_old=None, policy_base=OLD) if create else request()
+    rig.git.ancestors.add((OTHER, NEW))
+    def forge(args, **kwargs):
+        result = rig.gh(args, **kwargs)
+        if len(rig.gh.calls) == 3:
+            rig.git.tips[item.ref] = OTHER
+        return result
+    rig.service = publisher(rig, gh=forge)
+    refuses("ref_moved", lambda: execute(rig, item))
+    assert rig.git.tips[item.ref] == OTHER
+    assert rig.journal.read().rows[-1]["status"] == "unknown"
+    assert execute(rig, item)["status"] == "unknown"
+    assert effect_count(rig) == 0
+
+
+@pytest.mark.parametrize("lost", ("reply", "result"))
+@pytest.mark.parametrize("ancestor", (True, False))
+def test_lost_gap_evidence_reconciles_from_branch_once(rig, lost, ancestor):
+    if ancestor:
+        rig.git.ancestors.add((OTHER, NEW))
+    rig.git.before_push = lambda: rig.git.tips.update({REF: OTHER})
+    rig.git.lost_reply = lost == "reply"
+    rig.journal.fail_results = lost == "result"
+    item = request()
+    if rig.journal.fail_results:
+        refuses("journal_io", lambda: execute(rig, item))
+        rig.journal.fail_results = False
+    elif ancestor:
+        assert execute(rig, item)["status"] == "done"
+    else:
+        refuses("git_unavailable", lambda: execute(rig, item))
+    assert rig.git.tips[REF] == (NEW if ancestor else OTHER)
+    assert execute(rig, item)["status"] == ("done" if ancestor else "unknown")
+    assert effect_count(rig) == 1
 
 
 @pytest.mark.parametrize("output", [b"", b"garbage\n", (" \t" + NEW + ":" + REF + "\tupdated\n*\t" + NEW + ":refs/tags/extra\tcreated\n").encode()], ids=("empty", "malformed", "extra-ref"))
@@ -853,7 +992,7 @@ def test_real_git_follow_tags_cannot_widen_branch_permit(local_git):
 
 
 @pytest.mark.parametrize("advance", ("ancestor", "same-commit"))
-def test_real_git_lease_rejects_ancestor_advance_after_final_check(local_git, advance):
+def test_real_git_receipt_reports_advance_after_final_check(local_git, advance):
     control = local_git
     def move():
         target = control.middle if advance == "ancestor" else control.new
@@ -865,6 +1004,85 @@ def test_real_git_lease_rejects_ancestor_advance_after_final_check(local_git, ad
     finally:
         assert control.transport.failure is None, (str(control.transport.failure), getattr(control.transport.failure, "stderr", None))
     assert control.journal.read().rows[-1]["status"] != "done"
+
+
+def assert_gap_result(control, item, other, expected):
+    refuses("ref_moved", lambda: execute(control, item))
+    assert control.transport.failure is None
+    remote = "--git-dir=" + str(control.remote)
+    assert control.repo.git(remote, "rev-parse", item.ref) == expected
+    if other is not None:
+        control.repo.git(remote, "merge-base", "--is-ancestor", other, item.ref)
+    row = control.journal.read().rows[-1]
+    assert row["status"] == "unknown"
+    assert row["observed"].get("oid", row["observed"].get("head")) == expected
+    assert execute(control, item)["status"] == "unknown"
+    assert sum(args[0] == "push" for args in control.transport.calls) == 1
+
+
+def side_commit(control):
+    return control.repo.git("commit-tree", control.old + "^{tree}", "-p", control.old, "-m", "side")
+
+
+@pytest.mark.parametrize("start", ("create", "update"))
+@pytest.mark.parametrize("move", ("ancestor", "same", "diverged", "unrelated", "graft"))
+def test_real_git_gap_preserves_competing_commit(local_git, start, move):
+    control = local_git
+    remote = "--git-dir=" + str(control.remote)
+    item = request(commit=control.new, expected_old=control.old)
+    if start == "create":
+        item = replace(item, ref="refs/heads/lane/writer", expected_old=None, policy_base=control.old)
+    if move in ("diverged", "graft"):
+        other = side_commit(control)
+        control.repo.git("push", "-q", str(control.remote), other + ":refs/heads/side")
+        if move == "graft":
+            control.repo.write(".git/info/grafts", f"{control.new} {control.middle} {other}\n")
+    elif move == "unrelated":
+        other = control.repo.git(remote, "commit-tree", control.old + "^{tree}", "-m", "unrelated")
+    else:
+        other = control.middle if move == "ancestor" else control.new
+    control.transport.before_push = lambda: control.repo.git(remote, "update-ref", item.ref, other)
+    assert_gap_result(control, item, other, control.new if move == "ancestor" else other)
+
+
+def test_real_git_gap_deletion_is_reported_after_recreation(local_git):
+    control = local_git
+    item = request(commit=control.new, expected_old=control.old)
+    control.transport.before_push = lambda: control.repo.git("--git-dir=" + str(control.remote), "update-ref", "-d", REF, control.old)
+    assert_gap_result(control, item, None, control.new)
+
+
+def test_real_git_graft_cannot_authorize_diverged_update(local_git):
+    control = local_git
+    side = side_commit(control)
+    control.repo.git("push", "-q", str(control.remote), side + ":" + REF)
+    control.repo.write(".git/info/grafts", f"{control.new} {control.middle} {side}\n")
+    item = request(commit=control.new, expected_old=side)
+    refuses("not_fast_forward", lambda: execute(control, item))
+    assert not any(args[0] == "push" for args in control.transport.calls)
+    assert control.repo.git("--git-dir=" + str(control.remote), "rev-parse", REF) == side
+
+
+@pytest.mark.parametrize("move", ("ancestor", "same", "diverged"))
+def test_real_git_two_publishers_create_after_both_saw_absence(local_git, tmp_path, move):
+    control = local_git
+    root = tmp_path / "first-journal"
+    root.mkdir()
+    transport = LocalGitTransport(control.remote)
+    first = publish.Publisher(control.repo.root, team_gitops.GitOpsJournal(root), remote=REMOTE,
+                              qualified=lambda item: True, gh=FakeGh(), git_runner=transport,
+                              credential_reader=lambda: "fake-local-token")
+    item = request(ref="refs/heads/lane/writer", commit=control.new, expected_old=None, policy_base=control.old)
+    other = side_commit(control) if move == "diverged" else control.middle if move == "ancestor" else control.new
+    competing = replace(item, request_id="first", commit=other)
+    results = []
+    def create():
+        results.append(first.push(first.gate(competing))["status"])
+    control.transport.before_push = create
+    assert_gap_result(control, item, other, other if move == "diverged" else control.new)
+    assert results == ["done"]
+    assert first.push(first.gate(competing))["status"] == "done"
+    assert sum(args[0] == "push" for args in transport.calls) == 1
 
 
 @pytest.mark.parametrize("kind", ("lane", "immutable"))
@@ -920,7 +1138,7 @@ def test_real_git_create_only_first_push_and_matching_creation_race(local_git, n
     refuses("ref_moved", lambda: control.service.push(control.service.gate(replace(item, request_id="another-creator"))))
 
 
-def test_real_git_expected_absent_lease_does_not_accept_up_to_date_receipt(local_git):
+def test_real_git_expected_absent_rejects_up_to_date_receipt(local_git):
     control = local_git
     ref = "refs/heads/lane/writer"
     def create():
