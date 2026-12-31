@@ -326,6 +326,7 @@ def _configure_basetemp(config):
 
 _PATCH_GUARD_DEFAULT = "off"
 _PATCH_PATH_CASE_INSENSITIVE = os.name == "nt"
+_PATCH_REPO_PREFIX = os.path.normcase(REPO_ROOT) + os.sep
 
 
 def _patch_guard_enabled(config):
@@ -1636,31 +1637,41 @@ class _PatchGuard:
         delegated = []
         try:
             while frame is not None:
-                identity = id(frame.f_code)
+                code = frame.f_code
+                identity = id(code)
                 if identity in getattr(self, "untrusted_hook_codes", ()):
                     return False
-                if frame.f_code in self._pytest_main_codes:
+                if code in self._pytest_main_codes:
                     return True
-                if ((frame.f_code is self.hook_entry_code or frame.f_code is self._hook_generator.__func__.__code__)
+                if ((code is self.hook_entry_code or code is self._hook_generator.__func__.__code__)
                         and frame.f_locals.get("self") is self):
                     return True
                 if (identity in self.hook_delegated or identity in self.hook_callback_parents
-                        or self.hook_codes.get(identity) is frame.f_code):
+                        or self.hook_codes.get(identity) is code):
                     # Reading f_locals materializes a dictionary that can keep
                     # deleted objects alive until their creator returns. First
                     # seek an entry frame without observing framework locals;
                     # only a shortened delegated unwind needs the saved token.
                     delegated.append(frame)
-                filename = frame.f_code.co_filename
-                if (type(filename) is str
-                        and os.path.normcase(os.path.abspath(filename)) in self.hook_files
-                        and os.path.normcase(os.path.abspath(filename)) not in self.pytest_files):
-                    return False
-                if (type(filename) is str and frame.f_code not in self.guard_codes
-                        and identity not in self.readonly_hook_codes and frame.f_code.co_name != "<module>"
-                        and os.path.normcase(os.path.abspath(filename)).startswith(os.path.normcase(REPO_ROOT) + os.sep)
-                        and self.hook_codes.get(identity) is not frame.f_code):
-                    return False
+                filename = code.co_filename
+                if type(filename) is str:
+                    path = filename
+                    if (_PATCH_PATH_CASE_INSENSITIVE or not filename.startswith("/")
+                            or "//" in filename or "/./" in filename or "/../" in filename
+                            or filename.endswith(("/", "/.", "/.."))):
+                        # Only an absolute, normal POSIX spelling is its own answer.
+                        # A test can replace a path helper: refuse changing answers
+                        # and answers that bring their own idea of equality.
+                        answers = [os.path.normcase(os.path.abspath(filename)) for _ in range(3)]
+                        path = answers[0]
+                        if any(type(answer) is not str or answer != path for answer in answers):
+                            return False
+                    if path in self.hook_files and path not in self.pytest_files:
+                        return False
+                    if (path.startswith(_PATCH_REPO_PREFIX) and code.co_name != "<module>"
+                            and identity not in self.readonly_hook_codes
+                            and self.hook_codes.get(identity) is not code and code not in self.guard_codes):
+                        return False
                 frame = frame.f_back
             for candidate in delegated:
                 witness = candidate.f_locals.get(self.hook_private_names.get(id(candidate.f_code)))

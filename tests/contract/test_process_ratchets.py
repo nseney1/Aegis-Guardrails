@@ -25,6 +25,7 @@ SPAWN_MODULES = frozenset(api.partition(".")[0] for api in RAW)
 POPEN_POSITIONAL_APIS = {"subprocess." + name for name in ("Popen", "run", "call", "check_call", "check_output")}
 # Coordinator ruling 2026-11-15T04:52:12Z: reviewed sites gate admission independently of resolver precision.
 SELECTOR_SITE_TABLE = (
+    ('aegis_core/team_host_dialects.py', 'command_matches', 'lexer-or-message', 'Recognize planned shell command wrappers in offline evidence analysis; no process is launched.'),
     ('aegis_core/team_write_lock.py', 'case_argv', 'reviewed-dynamic', 'Run fixed isolated Python probe code with cases passed separately as JSON.'),
     ('aegis_core/team_write_lock.py', '_start', 'reviewed-dynamic', 'Only bubblewrap starts the supplied argv or the absolute true probe, with no shell.'),
     ('aegis_cli/manager_registration.py', '_Binding.entry', 'resolved-python-program', 'Emit the reviewed isolated manager MCP launcher targeting aegis_mcp'),
@@ -228,8 +229,6 @@ SELECTOR_SITE_TABLE = (
      "TA-2b: run owner control or fixed process-census argv with a fixed timeout; bound output before parsing; no shell."),
     ("aegis_core/team_session_wake.py", "start_turn", "reviewed-dynamic",
      "TA-2b: launch bound owner-profile host argv with the fixed prompt, descriptor cwd, private logs and a new group."),
-    ("aegis_core/team_host_qualify_evidence.py", "_command_matches", "lexer-or-message",
-     "Recognize planned shell command wrappers in offline evidence analysis; no process is launched."),
     ("aegis_core/team_git.py", "object_read_argv", "git-config",
      "Construct the legacy object-only Git argv with fixed fsmonitor/protocol settings; execution and bounds remain in public gitsafe."),
     ("aegis_core/team_source.py", "SourceViews.argv", "git-config",
