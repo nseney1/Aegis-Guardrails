@@ -653,7 +653,7 @@ def test_arg1138_fallback_only_start_uses_only_its_explicit_routes(backward):
     (96, ["hold", "other"], 10, "hold"),
 ])
 def test_decision_paths_per_kind(kind, used, chain, other, expected):
-    service = hosts.HostCapacity(resolved(kind, chain), adapter=adapter(used, other))
+    service = hosts.HostCapacity(resolved(kind, chain), now=BEFORE_RESET, adapter=adapter(used, other))
     result = service.check("primary", kind)
     assert result["decision"] == expected
     assert result["reason"] and result["next_action"]
@@ -663,7 +663,7 @@ def test_decision_paths_per_kind(kind, used, chain, other, expected):
 
 @pytest.mark.parametrize("kind", ("doc", "research", "extra-review"))
 def test_nonvoting_skip(kind):
-    result = hosts.HostCapacity(resolved(kind, ["skip"]), adapter=adapter()).check("primary", kind)
+    result = hosts.HostCapacity(resolved(kind, ["skip"]), now=BEFORE_RESET, adapter=adapter()).check("primary", kind)
     assert result["decision"] == "skip" and result["exit_code"] == 5
 
 
@@ -674,7 +674,7 @@ def test_voting_or_writer_skip_is_policy_refusal(kind):
 
 
 def test_flexible_jobs_route_before_lane_votes():
-    service = hosts.HostCapacity(resolved(), adapter=adapter(75))
+    service = hosts.HostCapacity(resolved(), now=BEFORE_RESET, adapter=adapter(75))
     assert service.check("primary", "review")["decision"] == "go"
     assert service.check("primary", "doc")["decision"] == "hold"
 
@@ -732,7 +732,7 @@ def test_equivalent_windows_use_one_policy_and_keep_each_measurement_reset():
     assert service.usage()[0]["capacity_evidence"]["effective_thresholds"]["60m"]["hold_pct"] == 60
     later = hosts.HostCapacity(config, adapter=reader, now=datetime.fromisoformat(RESET[:-1] + "+00:00"))
     assert later.check("primary", "writer")["decision"] == "go"
-    assert later.writer_capacity()[0][1] == "unknown"
+    assert later.writer_capacity()[0][1] == "available"
     assert later.usage()[0]["capacity_evidence"]["expired_windows"] == ["168h", "3600s", "60m"]
 
 
@@ -788,7 +788,7 @@ def test_nested_capacity_views_cannot_change_later_decisions():
     }}}})
     cases = (
         ({"window": {"used_pct": 100, "resets_at": RESET}}, "at_limit", "known", RESET),
-        ({"windows": {"5h": measured_windows(10)["windows"]["5h"]}}, "unknown", "unknown", None),
+        ({"windows": {"5h": measured_windows(10)["windows"]["5h"]}}, "available", "unknown", None),
         ({"windows": {"5h": measured_windows(100)["windows"]["5h"]}}, "at_limit", "unknown", RESET),
         (measured_windows(100, 90), "at_limit", "known", WEEK_RESET),
     )
@@ -909,7 +909,7 @@ def test_window_expiry_and_concurrent_rechecks_use_independent_snapshots():
     assert check(AT_RESET, renewed)["exit_code"] == 3
 
 
-def test_all_expired_windows_are_unknown_but_legacy_decisions_are_unchanged():
+def test_all_expired_windows_are_unknown_in_both_forms():
     now = datetime(2026, 11, 20, tzinfo=timezone.utc)
     multi_reader = hosts.FakeUsageAdapter({"primary": measured_windows(100, 100)})
     multi = hosts.HostCapacity(resolved(), adapter=multi_reader, now=now).check("primary", "doc")
@@ -917,8 +917,8 @@ def test_all_expired_windows_are_unknown_but_legacy_decisions_are_unchanged():
     assert multi["usage"]["usage_status"] == "unknown"
     assert multi["reason"] == "unknown: no current usage windows"
     legacy = hosts.HostCapacity(resolved(), adapter=adapter(100), now=now).check("primary", "doc")
-    assert legacy["exit_code"] == 3
-    assert legacy["usage"]["usage_status"] == "known"
+    assert legacy["exit_code"] == 0
+    assert legacy["usage"]["usage_status"] == "unknown"
     assert legacy["usage"]["usage"] == {"window": {"used_pct": 100, "resets_at": RESET}}
 
 
@@ -972,9 +972,13 @@ def test_invalid_windows_have_fixed_refusals_and_allow_a_fresh_retry(snapshot, r
     config = resolved()
     reader = hosts.FakeUsageAdapter({"primary": snapshot})
     malformed = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "doc")
-    assert malformed["exit_code"] == 0
-    assert malformed["usage"]["usage"] == {}
-    assert malformed["reason"] == "unknown: usage adapter unavailable or invalid snapshot"
+    if refusal in ("invalid usage window", "invalid usage reset"):
+        assert malformed["exit_code"] == 3 and malformed["availability"]["reason"] == "uncertain"
+        assert malformed["usage"]["usage"] == {"windows": {"5h": {"used_pct": 100, "resets_at": None}}}
+    else:
+        assert malformed["exit_code"] == 0
+        assert malformed["usage"]["usage"] == {}
+        assert malformed["reason"] == "unknown: usage adapter unavailable or invalid snapshot"
     reader.snapshots["primary"] = {**measured_windows(85, 10), "tokens": 10, "runs": 2}
     retry = hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "doc")
     assert retry["exit_code"] == 3
@@ -997,7 +1001,7 @@ def test_pinned_lens_holds_without_trying_fallback(kind):
            "policy": {"review": {"lenses": [{"name": "security-audit", "host_pref": ["primary"],
                                                "pinned_family": True, "voting": False}]}}}
     fake = adapter()
-    result = hosts.HostCapacity(profile.resolve(repo=doc), adapter=fake).check("primary", kind)
+    result = hosts.HostCapacity(profile.resolve(repo=doc), now=BEFORE_RESET, adapter=fake).check("primary", kind)
     assert result["decision"] == "hold" and "pinned" in result["reason"]
     assert [name for name, _ in fake.calls] == ["primary"]
 
@@ -1006,7 +1010,7 @@ def test_role_chain_and_fallback_chain_are_both_followed_in_order():
     doc = resolved("research", ["other"])
     doc["profile"]["model_settings"]["roles"]["research"]["hosts"] = ["primary", "other"]
     fake = adapter()
-    service = hosts.HostCapacity(doc, adapter=fake)
+    service = hosts.HostCapacity(doc, now=BEFORE_RESET, adapter=fake)
     assert service.check("primary", "research")["decision"] == "fallback:other"
     assert [name for name, _ in fake.calls] == ["primary", "other"]
 
@@ -1014,7 +1018,7 @@ def test_role_chain_and_fallback_chain_are_both_followed_in_order():
 def test_adapter_failure_is_unknown_for_that_host_only():
     fake = hosts.FakeUsageAdapter({"primary": RuntimeError("token=private\ntraceback"),
                                    "other": {"window": {"used_pct": 100, "resets_at": RESET}}})
-    service = hosts.HostCapacity(resolved(), adapter=fake)
+    service = hosts.HostCapacity(resolved(), now=BEFORE_RESET, adapter=fake)
     first = service.check("primary", "doc")
     assert first["decision"] == "go" and "unknown" in first["reason"]
     assert "private" not in str(first)
@@ -1029,8 +1033,10 @@ def test_adapter_failure_is_unknown_for_that_host_only():
     {"window": {"used_pct": 90, "resets_at": RESET + "\nforged"}},
 ])
 def test_malformed_adapter_snapshot_is_unknown(value):
-    result = hosts.HostCapacity(resolved(), adapter=hosts.FakeUsageAdapter({"primary": value})).check("primary", "doc")
-    assert result["decision"] == "go" and "unknown" in result["reason"]
+    reader = hosts.FakeUsageAdapter({"primary": value})
+    result = hosts.HostCapacity(resolved(), now=BEFORE_RESET, adapter=reader).check("primary", "doc")
+    assert result["decision"] == ("hold" if value and value["window"].get("used_pct") == 90 else "go")
+    assert "unknown" in result["reason"]
 
 
 @pytest.mark.parametrize("credits,decision", [(5, "go"), (0, "hold")])
@@ -1046,11 +1052,11 @@ def test_credits_are_per_host(credits, decision):
 
 def test_none_source_never_calls_adapter_and_solo_never_invents_host():
     fake = hosts.FakeUsageAdapter({})
-    service = hosts.HostCapacity(profile.resolve(), adapter=fake)
+    service = hosts.HostCapacity(profile.resolve(), now=BEFORE_RESET, adapter=fake)
     assert service.check("primary", "doc")["decision"] == "go"
     assert fake.calls == []
     doc = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"usage_source": "subscription-window"}}}})
-    assert hosts.HostCapacity(doc, adapter=adapter()).check("primary", "doc")["decision"] == "hold"
+    assert hosts.HostCapacity(doc, now=BEFORE_RESET, adapter=adapter()).check("primary", "doc")["decision"] == "hold"
 
 
 def test_unconfigured_readers_are_explicit_extension_points():
@@ -1064,7 +1070,7 @@ def test_unconfigured_readers_are_explicit_extension_points():
 def test_cycles_exhaust_without_recursion(kind):
     doc = resolved(kind, ["other"])
     doc["profile"]["model_settings"]["capacity"]["other"]["fallback"] = {kind: ["primary"]}
-    assert hosts.HostCapacity(doc, adapter=adapter(100, 100)).check("primary", kind)["decision"] == "hold"
+    assert hosts.HostCapacity(doc, now=BEFORE_RESET, adapter=adapter(100, 100)).check("primary", kind)["decision"] == "hold"
 
 
 @pytest.mark.parametrize("thresholds", [{"hold_pct": 50, "route_pct": 80},
@@ -1120,7 +1126,7 @@ def test_all_review_route_aliases_preserve_family_policy(kind):
 
 @pytest.mark.parametrize("alias,route", [("review", "reviewer.correctness"), ("extra-review", "lens.extra")])
 def test_job_alias_uses_the_declared_role_fallback(alias, route):
-    service = hosts.HostCapacity(resolved(route, ["other"]), adapter=adapter())
+    service = hosts.HostCapacity(resolved(route, ["other"]), now=BEFORE_RESET, adapter=adapter())
     assert service.check("primary", alias)["decision"] == "fallback:other"
 
 
@@ -1135,8 +1141,10 @@ def test_usage_boundary_failures_remain_unknown(failure):
     ("subscription-window", {"window": {"used_pct": 10, "resets_at": RESET}, "tokens": -1}),
     ("subscription-window", {"window": {"used_pct": 10, "resets_at": RESET}, "runs": True})])
 def test_bad_credits_and_counters_never_become_advice(source, snapshot):
-    result = hosts.HostCapacity(resolved(source=source), adapter=hosts.FakeUsageAdapter({"primary": snapshot})).check("primary", "doc")
-    assert result["decision"] == "go" and "unknown" in result["reason"]
+    reader = hosts.FakeUsageAdapter({"primary": snapshot})
+    result = hosts.HostCapacity(resolved(source=source), now=BEFORE_RESET, adapter=reader).check("primary", "doc")
+    assert result["decision"] == ("hold" if source == "credits" else "go")
+    assert "unknown" in result["reason"]
 
 
 @pytest.mark.parametrize("layer", ("flags",))
@@ -1405,3 +1413,91 @@ def test_queued_route_refuses_bad_evidence_without_echo(fields):
     result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, now=now,
                                 **{"session": "active-17", **fields})
     assert result == {"refused": True, "reason": "invalid_route_evidence"}
+
+
+def test_shared_host_assessment():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    now = int(BEFORE_RESET.timestamp())
+    old = {"observed_at": now - 1801}
+    full = {"window": {"used_pct": 99, "resets_at": RESET}}
+    low = {"window": {"used_pct": 1, "resets_at": RESET}}
+    ended = {"used_pct": 100, "resets_at": BEFORE_RESET.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    uncertain = {"window": {"used_pct": 99, "resets_at": "private"}}
+    cases = [
+        (low, "available", True), (full, "limit", True),
+        ({"window": ended}, "unknown", False), ({"windows": {"5h": ended}}, "unknown", False),
+        (RuntimeError("private"), "unknown", False), (None, "unknown", False),
+        ({"windows": {"5h": None, "7d": full["window"]}}, "limit", False),
+        (uncertain, "uncertain", False), ({"window": {"used_pct": 1}}, "unknown", False),
+        ({"windows": {"5h": {"used_pct": 99, "resets_at": WEEK_RESET}}}, "uncertain", False),
+        ({**old, **low}, "unknown", False), ({**old, **full}, "limit", False),
+        ({"credits_left": 5}, "available", True), ({"credits_left": 0}, "credits", True),
+        ({"credits_left": 5, "runs": -1}, "unknown", False), ({"credits_left": -1}, "policy", False),
+        ({**old, "credits_left": 1}, "policy", False),
+    ]
+    for reading, reason, known in cases:
+        source = "credits" if isinstance(reading, dict) and "credits_left" in reading else "subscription-window"
+        body = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"usage_source": source}}}})
+        reader = hosts.FakeUsageAdapter({"primary": reading})
+        service = hosts.HostCapacity(body, adapter=reader, now=BEFORE_RESET)
+        start = Barrier(2, timeout=5)
+
+        def view(fn):
+            start.wait()
+            return fn()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            status = pool.submit(view, service.status)
+            usage = pool.submit(view, service.usage)
+            row, = usage.result(timeout=5)
+            observed, = status.result(timeout=5)
+        direct = service.check("primary", "writer")
+        assert direct == next(d for d in observed.pop("decisions") if d["kind"] == "writer")
+        held = reason not in ("available", "unknown")
+        assert service.writer_capacity() == [(row, "at_limit" if held else "available")]
+        assert row == direct["usage"] == observed and "private" not in repr(direct)
+        assert row["usage_status"] == ("known" if known else "unknown")
+        assert direct["availability"] == {"reason": reason, "held": held, "since": row["unknown_since"],
+                                           "until": RESET if reason == "limit" else None}
+        assert direct["exit_code"] == (3 if held else 0)
+        assert direct["decision"] == ("hold" if held else "go")
+        if reason == "unknown":
+            assert (direct["reason"], direct["next_action"]) == (row["reason"], row["next_action"])
+        if reason == "uncertain":
+            assert direct["next_action"] == "Reset unknown. Refresh this host's usage before retrying."
+        if isinstance(reading, dict) and "observed_at" in reading:
+            assert row["age_s"] == 1801 and row["unknown_since"] == ended["resets_at"]
+        answer = service.assessment("primary", "hold_pct")
+        answer["last"].clear()
+        assert service.assessment("primary", "hold_pct")["last"] == row["usage"]
+        assert reader.calls == [("primary", source)]
+
+
+def test_required_usage_holds_on_failure_then_recovers():
+    for source in ("credits", "subscription-window", "none"):
+        entry = {"usage_source": source, "hold_unknown": source != "credits"}
+        config = profile.resolve(repo={"model_settings": {"capacity": {"primary": entry}}})
+        result = hosts.HostCapacity(config, now=BEFORE_RESET).check("primary", "writer")
+        assert result["exit_code"] == 3 and result["availability"]["reason"] == "policy"
+        assert "current evidence is required" in result["reason"]
+        assert "does not block" not in str(result)
+        if source != "none":
+            reading = {"credits_left": 1} if source == "credits" else measured_windows()
+            reader = hosts.FakeUsageAdapter({"primary": reading})
+            assert hosts.HostCapacity(config, adapter=reader, now=BEFORE_RESET).check("primary", "writer")["exit_code"] == 0
+
+
+def test_override_cannot_bypass_another_window():
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, document
+
+    doc = document()
+    doc["model_settings"]["route_policy"]["overrides"] = [
+        {"role": ROLE, "tier": "swift", "starts_at": NOW, "expires_at": NOW + 10}]
+    reader = hosts.FakeUsageAdapter({"birch": measured_windows(1, 100), "maple": measured_windows()})
+    service = hosts.HostCapacity(profile.resolve(repo=doc), adapter=reader, now=BEFORE_RESET)
+    decision = service.check("birch", ROLE)
+    assert not decision["override"]["applied"] and decision["decision"] == "fallback:maple"
+    assert decision["availability"]["reason"] == "available"
+    assert service.assessment("birch", "route_pct")["reason"] == "limit"
