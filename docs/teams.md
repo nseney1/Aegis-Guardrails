@@ -748,8 +748,12 @@ in `next_action`. See [Absorption](teams-absorption.md) for the remaining templa
 ### Session wakes
 
 `aegis_core.team_session_wake.wake` validates the profile binding before
-attempting a turn for unread mail. A mismatch yields `binding_mismatch`. With
-a valid profile, an empty inbox returns `nothing_unread` and a dry run with
+attempting a turn for unread mail. A mismatch yields `binding_mismatch`.
+The caller supplies the adapter table and a passing wake test for the bound
+host and mode. A missing adapter yields `wake_adapter_missing`. Without a
+passing test for that exact adapter and mode, every wake returns
+`wake_test_missing`, even with an empty inbox or in a dry run.
+After these checks, an empty inbox returns `nothing_unread` and a dry run with
 unread mail returns `dry_run`. An actual wake with unread mail on a supported
 platform refuses with `busy` if the endpoint is already claimed. See
 [Security](../SECURITY.md#repository-trust).

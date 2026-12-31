@@ -9,14 +9,14 @@ from functools import wraps
 from importlib import resources
 from inspect import signature
 import json
-import math
 from types import MappingProxyType
 
 from aegis_core.primitives import json_preflight
 from aegis_core.team_mailbox_primitives import (
-    MAX_BYTES as _TREE_LIMIT, MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_NODES,
-    MailboxRefusal, RoleTables, bounded_tree, render_mailbox_refusal,
+    MAX_BYTES as _TREE_LIMIT, MAX_JSON_DEPTH, MAX_JSON_NODES,
+    MailboxRefusal, RoleTables, bounded_tree, charge_json_node, render_mailbox_refusal,
 )
+from aegis_core.team_mailbox_refusals import refusal_boundary
 
 __all__ = [
     "RoleRefusal", "SCHEMA", "VOCABULARY", "ENDPOINT_ROLES", "LANE_KINDS", "VERTICAL_ROUTES",
@@ -153,6 +153,13 @@ class RoleRefusal(ValueError):
 
 
 def _operation(reason="invalid_registry", *, budget=False):
+    def translate(clause, mailbox_reason):
+        if clause == "refusal" and mailbox_reason == "too_large":
+            return RoleRefusal("too_large")
+        if clause == "io":
+            return RoleRefusal("policy_io")
+        return RoleRefusal(reason)
+
     def decorate(function):
         parameters = signature(function).parameters
         names = frozenset(parameters)
@@ -161,7 +168,7 @@ def _operation(reason="invalid_registry", *, budget=False):
                              if parameter.default is parameter.empty)
         @wraps(function)
         def call(*args, **kwargs):
-            try:
+            with refusal_boundary(passthrough=RoleRefusal, translate=translate):
                 require(len(args) <= len(positional) and len(kwargs) <= len(names), reason=reason)
                 require(kwargs.keys() <= names, reason=reason)
                 provided = frozenset(positional[:len(args)])
@@ -170,16 +177,6 @@ def _operation(reason="invalid_registry", *, budget=False):
                 if budget:
                     return _bounded_call(function, args, kwargs)
                 return function(*args, **kwargs)
-            except MailboxRefusal as error:
-                code = "too_large" if render_mailbox_refusal(error)["reason"] == "too_large" else reason
-                raise RoleRefusal(code) from None
-            except RoleRefusal:
-                raise
-            except OSError:
-                raise RoleRefusal("policy_io") from None
-            except (ValueError, KeyError, IndexError, AttributeError,
-                    RecursionError, OverflowError):
-                raise RoleRefusal(reason) from None
         return call
     return decorate
 
@@ -248,27 +245,9 @@ def _account(item, completed, budget, depth):
 def _account_new(item, completed, budget, depth):
     """Mirror bounded_tree's one-budget walk. Completed containers contribute stored costs."""
     start_bytes, start_nodes = budget[0], budget[1]
-    _tree_limit(depth <= MAX_JSON_DEPTH)
-    budget[1] += 1
-    _tree_limit(budget[1] <= MAX_JSON_NODES, "too_large")
+    charge_json_node(item, depth, budget)
     max_container, max_node = -1, 0
-    if type(item) is str:
-        _tree_limit(len(item) <= budget[0], "too_large")
-        if item.isascii():
-            budget[0] -= len(item)
-        else:
-            for char in item:
-                code = ord(char)
-                _tree_limit(not 0xD800 <= code <= 0xDFFF)
-                step = 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
-                budget[0] -= step
-                _tree_limit(budget[0] >= 0, "too_large")
-        budget[0] -= 2
-    elif type(item) in (dict, list, tuple):
-        _tree_limit(depth < MAX_JSON_DEPTH)
-        _tree_limit(len(item) <= MAX_JSON_ITEMS, "too_large")
-        budget[0] -= 2 + max(0, len(item) - 1) + (len(item) if type(item) is dict else 0)
-        _tree_limit(budget[0] >= 0, "too_large")
+    if type(item) in (dict, list, tuple):
         max_container, max_node = 0, 0
         if type(item) is dict:
             for key, child in item.items():
@@ -286,13 +265,6 @@ def _account_new(item, completed, budget, depth):
                 max_node = max(max_node, 1 + child_summary[3])
                 if child_summary[2] >= 0:
                     max_container = max(max_container, 1 + child_summary[2])
-    elif item is None or type(item) in (bool, int, float):
-        _tree_limit(type(item) is not int or item.bit_length() <= 64)
-        _tree_limit(type(item) is not float or math.isfinite(item))
-        budget[0] -= len(repr(item))
-    else:
-        _tree_limit(False)
-    _tree_limit(budget[0] >= 0, "too_large")
     return (start_bytes - budget[0], budget[1] - start_nodes, max_container, max_node)
 
 
@@ -431,10 +403,15 @@ def git_capabilities(name):
 
     Lane grants describe scoped broker requests. The broker still checks the
     caller's binding and the service still checks the lease and target policy.
+    An empty tuple () intentionally denies all grants for this principal.
+    If grants are needed, review that principal's grants in the release policy.
     """
     require(_git_principal(name), reason="not_permitted")
     data = registry()
-    require("git_capabilities" in data, reason="not_permitted")
+    if "git_capabilities" not in data:
+        error = RoleRefusal("not_permitted")
+        error.next_action = "Install a reviewed release policy before retrying Git work."
+        raise error
     return tuple(data["git_capabilities"][name])
 
 
@@ -702,6 +679,8 @@ def _validate_body(registry):
         text(name, 'role name', 64)
         _validate_role(name, role)
         if role['endpoint'] is not None:
+            if 'git_capabilities' in registry:
+                require(name not in {'git-custodian', 'publisher', 'session-helper'})
             key = role['endpoint'].get('lane_kind', role['endpoint']['role'])
             require(key not in endpoints, reason='duplicate_role')
             endpoints[key] = name

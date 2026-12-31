@@ -241,6 +241,9 @@ def validate(registry):
         text(name, "role name", 64)
         validate_role(name, role)
         if role["endpoint"] is not None:
+            if "git_capabilities" in registry:
+                require(name not in {"git-custodian", "publisher", "session-helper"},
+                        "role registry refused: invalid_registry")
             key = role["endpoint"].get("lane_kind", role["endpoint"]["role"])
             require(key not in endpoints, "two roles claim endpoint " + key)
             endpoints[key] = name
