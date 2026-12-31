@@ -163,6 +163,30 @@ def test_invalid_publish_has_no_effect_and_retry_works(tmp_path, changes, reason
         assert board.publish("a/lane/one", post())["replayed"] is False
 
 
+@pytest.mark.parametrize("kind,expected", [(OSError, MailboxRefusal), (AttributeError, AttributeError)])
+def test_publish_clears_event_undo_on_failure_and_retry(tmp_path, monkeypatch, kind, expected):
+    root = make_store(tmp_path)
+    original = core.checked_endpoint
+    failures = [kind("private-marker")]
+
+    def check(endpoint, roles):
+        if failures:
+            raise failures.pop()
+        return original(endpoint, roles)
+
+    monkeypatch.setattr(core, "checked_endpoint", check)
+    with core.Board(root, **OPTIONS) as board:
+        before = snapshot(root)
+        with pytest.raises(expected) as caught:
+            board.publish("a/lane/one", post())
+        if expected is MailboxRefusal:
+            assert caught.value.reason == "io"
+        assert board.calls.event_undo is None
+        assert snapshot(root) == before
+        assert board.publish("a/lane/one", post())["replayed"] is False
+        assert board.calls.event_undo is None
+
+
 def test_busy_is_typed_then_retry_succeeds(tmp_path):
     root = make_store(tmp_path)
     with core.Board(root, **OPTIONS) as board, storage.Store(root) as peer:
