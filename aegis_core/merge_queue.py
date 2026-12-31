@@ -33,12 +33,12 @@ from aegis_core.merge_queue_model import (
     MAX_RESULTS,
     MAX_REVIEWS as MAX_REVIEWS,
     MAX_STATE_BYTES as MAX_STATE_BYTES,
-    REFUSALS, REQUIRED_LEGS, Completion, HostedResult, IssuedRecord, Landing, QueueEntry,
+    REFUSALS, Completion, HostedResult, IssuedRecord, Landing, QueueEntry,
     QueueRefused, QueueState, QueueStorage, Review,
 )
 
 __all__ = ["MergeQueue", "QueueEntry", "Review", "Landing", "QueueRefused", "REFUSALS",
-           "REQUIRED_LEGS", "descriptor_supported", "QueueStorage", "QueueState",
+           "descriptor_supported", "QueueStorage", "QueueState",
            "HostedResult", "IssuedRecord", "Completion"]
 
 MAX_COMMIT_BYTES = 128 * 1024
@@ -79,11 +79,12 @@ def _check_reviews(store, item, entry_legs):
 def _validate_proof(proof, landing, target, required_legs, recorded_attempts):
     if type(landing) is not dict or len(landing) > 32:
         raise QueueRefused("invalid_request")
-    branch, legs = landing.get("target_branch"), landing.get("required_legs", ())
-    if (type(branch) is not str or branch != target
-            or type(legs) not in (list, tuple) or len(legs) > len(required_legs)
-            or any(type(leg) is not str or leg not in required_legs for leg in legs)):
+    branch = landing.get("target_branch")
+    if type(branch) is not str or branch != target:
         raise QueueRefused("invalid_request")
+    required, _entry = model.required_tests(landing)
+    if required != required_legs:
+        raise QueueRefused("required_tests_changed")
     if (type(proof) is not team_landing_registry.LandingProof
             or type(proof.operation) is not str or proof.operation not in ("build_candidate", "authenticate_delivery")
             or type(proof.target_ref) is not str or proof.target_ref != "refs/heads/" + target
@@ -152,21 +153,20 @@ def _operation(function):
 class MergeQueue:
     """Serial planning and durable issuance; publication remains a separate service."""
 
-    def __init__(self, target, *, required_legs=REQUIRED_LEGS,
-                 entry_legs=("linux-3.12",), capacity=MAX_ENTRIES, storage=None):
+    def __init__(self, target, *, landing, capacity=MAX_ENTRIES, storage=None):
         self.required_legs, self.entry_legs = model.validate_configuration(
-            target, required_legs, entry_legs, capacity, MAX_ENTRIES, storage)
+            target, landing, capacity, MAX_ENTRIES, storage)
         self.target, self.capacity, self._storage = target, capacity, storage
         self._lock = RLock()
         self._repo = self._candidate = self._uncertain = None
         self._faulted = False
         self._guarded = False
         self._target_checked = False
-        self._state = QueueState(target, required_legs, entry_legs)
+        self._state = QueueState(target, self.required_legs, self.entry_legs)
         if storage is not None:
             saved = _storage_call(storage.load, target)
             if saved is not None:
-                self._state = model.validate_state(saved, target, required_legs, entry_legs, capacity)
+                self._state = model.validate_state(saved, target, self.required_legs, capacity)
                 for item in self._state.entries:
                     if self._lane_done(item.lane) is not None:
                         raise QueueRefused("state_unavailable")
@@ -471,7 +471,7 @@ class MergeQueue:
         state = self._state
         checkpoint = model.validate_state(
             _storage_call(self._storage.load, self.target), self.target,
-            self.required_legs, self.entry_legs, self.capacity)
+            self.required_legs, self.capacity)
         if (checkpoint != state or state.issued is not None or state.cleanup is not None
                 or state.results or state.reconciliation_required):
             raise QueueRefused("issued_unresolved")
@@ -567,7 +567,7 @@ class MergeQueue:
         intent = replace(self._state, cleanup=record, serial=issued.issuance)
         final = replace(intent, cleanup=None, issued=replace(record, resolution=None))
         for checkpoint in (intent, final):
-            model.validate_state(checkpoint, self.target, self.required_legs, self.entry_legs, self.capacity)
+            model.validate_state(checkpoint, self.target, self.required_legs, self.capacity)
         if verify_target is not None:
             verify_target()
         self._save(intent)
@@ -590,7 +590,7 @@ class MergeQueue:
         try:
             checkpoint = model.validate_state(
                 _storage_call(self._storage.load, self.target), self.target,
-                self.required_legs, self.entry_legs, self.capacity)
+                self.required_legs, self.capacity)
         except QueueRefused as refusal:
             # A freshly authenticated cycle already blocks every issued check.
             # Leave that checkpoint and its journal intact for reconciliation.
