@@ -41,6 +41,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_launch": 2,
     "aegis_core.team_install_files": 0,
+    "aegis_core.team_jobs_tree": 0,
     "aegis_core.team_jobs_witness_config": 0,
     "aegis_core._version": 0,
     "aegis_core.diagnostic_messages": 0,
