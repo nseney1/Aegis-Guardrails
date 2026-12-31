@@ -11,6 +11,7 @@ from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import clip_rendered_text, guidance_value
 
 __all__ = [
+    "BOUNDARY_ERRORS", "refusal_boundary",
     "BusyError", "MailboxReasonError", "MailboxRefusal", "RecordRefusal",
     "render_mailbox_refusal", "manifest_field", "cursor_repair_refusal", "error_result",
     "MAX_BYTES", "MAX_CHARS", "NEXT_ACTIONS", "OWNER_EVIDENCE_LOCK",
@@ -20,6 +21,7 @@ __all__ = [
 MAX_BYTES = 262144
 MAX_CHARS = 60000
 OWNER_EVIDENCE_LOCK = "team-mailbox-evidence.lock"
+BOUNDARY_ERRORS = (ValueError, KeyError, UnicodeError, RecursionError, OverflowError)
 
 
 _NEXT = {
@@ -72,6 +74,27 @@ def cursor_repair_refusal(reason):
         _refusal_error(reason, consumption=True)
     refusal.next_action = action
     return refusal
+
+
+@contextmanager
+def refusal_boundary(*, passthrough=(), translate=None):
+    """Render mailbox failures first, preserving domain errors and programming errors."""
+    try:
+        yield
+    except MailboxRefusal as error:
+        if translate is None:
+            render_mailbox_refusal(error, reraise=True)
+        raise translate("refusal", render_mailbox_refusal(error)["reason"]) from None
+    except passthrough:
+        raise
+    except OSError:
+        if translate is None:
+            raise MailboxRefusal("io") from None
+        raise translate("io", "io") from None
+    except BOUNDARY_ERRORS:
+        if translate is None:
+            raise MailboxRefusal("invalid_record") from None
+        raise translate("invalid", "invalid_record") from None
 
 
 @contextmanager
