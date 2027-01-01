@@ -865,6 +865,61 @@ def test_background_unconfirmed_group_retains_marker(tmp_path, monkeypatch):
         marker.unlink()
 
 
+def test_stop_group_uses_the_process_sender(monkeypatch):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    killed = []
+    clock = {"now": 0}
+
+    def monotonic():
+        return clock["now"]
+
+    def sleep(seconds):
+        clock["now"] += 1
+
+    def killpg(pid, number):
+        killed.append((pid, number))
+
+    monkeypatch.setattr(core, "os", SimpleNamespace(**{**vars(os), "killpg": killpg}))
+    monkeypatch.setattr(core, "time", SimpleNamespace(**{**vars(time), "monotonic": monotonic, "sleep": sleep}))
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 1)
+
+    class Leader:
+        pid = 4242
+
+        def __init__(self):
+            self.notes = []
+            self.waited = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return None
+
+    gone = Leader()
+
+    def gone_signal(number):
+        gone.notes.append(number)
+        if number == 0:
+            raise ProcessLookupError
+
+    gone.signal_group = gone_signal
+    assert core.stop_group(gone) is None and gone.waited
+    assert gone.notes == [signal.SIGTERM, 0] and killed == []
+    clock["now"] = 0
+    stays = Leader()
+
+    def stay_signal(number):
+        stays.notes.append(number)
+
+    stays.signal_group = stay_signal
+    with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$"):
+        core.stop_group(stays)
+    assert stays.notes == [signal.SIGTERM, 0, signal.SIGKILL, 0] and killed == []
+
+
 @pytest.mark.parametrize("signal_failure", [False, True])
 def test_stop_group_reaps_or_returns_fixed_refusal(tmp_path, monkeypatch, signal_failure):
     if os.name != "posix":
