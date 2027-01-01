@@ -12,7 +12,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
-from threading import Event, Lock
+from threading import Barrier, Event, Lock, local
 from types import SimpleNamespace
 from unittest import mock
 
@@ -5261,6 +5261,39 @@ def boundary_refusal(shape, *, advised=False):
     return NewRefusal(payload)
 
 
+SERVICE_ROUTES = ("operation", "pager", "board", "roles")
+
+
+def prepare_service_boundary(route, fail, monkeypatch):
+    """Install each failure once, before any concurrent calls."""
+    if route == "pager":
+        return lambda root: pager_module.bounded_inbox({"messages": [], "remaining": 0}, fail)
+    if route == "roles":
+        monkeypatch.setattr(roles_module, "json_preflight", fail)
+        return lambda root: roles_module.load_registry("{}")
+    if route == "operation":
+        monkeypatch.setattr(mail, "integer", fail)
+
+        def inbox(root):
+            with mailbox(root) as box:
+                return box.inbox("alpha/front-door")
+        return inbox
+    assert route == "board"
+
+    def status(root):
+        with board_module.Board(root, clock=fail, roles=ROLES, hosts=HOSTS, caller_role="owner") as board:
+            return board.status()
+    return status
+
+
+def service_root(route, folder):
+    return make_store(folder) if route in {"operation", "board"} else None
+
+
+def fail_store_unlink(monkeypatch, fail):
+    monkeypatch.setattr(store_module, "os", SimpleNamespace(**{**vars(os), "unlink": fail}))
+
+
 def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise error
@@ -5275,15 +5308,13 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
     if route == "manifest":
         monkeypatch.setattr(primitives, "bounded_tree", fail)
         return ROLES.validate_manifest(MANIFEST)
-    if route == "pager":
-        return pager_module.bounded_inbox({"messages": [], "remaining": 0}, fail)
+    if route in SERVICE_ROUTES:
+        root = service_root(route, tmp_path)
+        return prepare_service_boundary(route, fail, monkeypatch)(root)
     if route == "lifecycle":
         def fail_lifecycle():
             raise error
         return lifecycle_module.boundary(fail_lifecycle)()
-    if route == "roles":
-        monkeypatch.setattr(roles_module, "json_preflight", fail)
-        return roles_module.load_registry("{}")
     if route == "role_endpoint":
         monkeypatch.setattr(roles_module, "_GRAMMAR", SimpleNamespace(endpoint_parts=fail))
         return roles_module.role("alpha/front-door")
@@ -5302,9 +5333,6 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
 
     root = make_store(tmp_path)
     with mailbox(root, hosts={"test-host": SimpleNamespace(probe=fail)}) as box:
-        if route == "operation":
-            monkeypatch.setattr(mail.Mailbox, "refresh", fail)
-            return box.endpoint("alpha/front-door")
         if route == "host_call":
             return box.host_call("probe")
         if route == "records":
@@ -5349,7 +5377,7 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
                     pass
             return box.store.drain_warnings()
         if route == "lock_cleanup":
-            monkeypatch.setattr(store_module, "os", SimpleNamespace(**{**vars(os), "unlink": fail}))
+            fail_store_unlink(monkeypatch, fail)
             try:
                 with box.store.lock(root):
                     raise OSError("body did not finish")
@@ -5375,12 +5403,224 @@ def invoke_refusal_boundary(route, error, tmp_path, monkeypatch):
             history = box.messages()
             monkeypatch.setattr(mail.Mailbox, "_delivery_receipt", fail)
             return box.delivery_receipts(directory, "reads", sender["from"], history)
-        if route == "board":
-            # A real Board and Store; the callback fails before any event read/write.
-            with board_module.Board(root, clock=lambda: NOW, roles=ROLES, hosts=HOSTS, caller_role="owner") as value:
-                monkeypatch.setattr(board_module.Board, "_cursor_arguments", fail)
-                return value.status()
     raise AssertionError("unknown public refusal boundary")
+
+
+def check_service_error(route, error, reason, invoke):
+    if reason is None:
+        with pytest.raises(type(error)) as caught:
+            invoke()
+        assert caught.value is error
+        return
+    if route == "roles":
+        family = roles_module.RoleRefusal
+        reason = "policy_io" if reason == "io" else "invalid_registry"
+        expected, = [digest for domain, code, _, digest in PURE_DOMAIN_BASELINES
+                     if domain == "roles" and code == reason]
+    else:
+        family = BusyError if reason == "busy" else MailboxRefusal
+        expected = REFUSAL_WIRE_SHA256[reason]
+    with pytest.raises(family) as caught:
+        invoke()
+    assert type(caught.value) is family and caught.value.reason == reason
+    assert hashlib.sha256(primitives.encoded(caught.value.as_dict())).hexdigest() == expected
+    assert caught.value.__suppress_context__ is True
+    rendered = traceback.format_exception(family, caught.value, caught.value.__traceback__)
+    assert "private-marker" not in "".join(rendered)
+
+
+class Unmapped(Exception):
+    """An exception outside the built-in families exercised by the probe."""
+
+
+UNMAPPED_ERRORS = (
+    AttributeError, TypeError, IndexError, LookupError, RuntimeError, ArithmeticError, AssertionError, Unmapped,
+)
+
+
+def check_boundary_probe(route, decorate, *args):
+    """The decorated call must run the probe once and deliver its outcome immediately."""
+    calls = []
+    result = {"published": object()}
+
+    @decorate
+    def publish(service=None):
+        calls.append(error)
+        if error is not None:
+            raise error
+        return result
+
+    def invoke():
+        try:
+            value = publish(*args)
+        except MailboxRefusal as refusal:
+            assert refusal is not error, "original refusal escaped"
+            raise
+        assert calls, "probe did not run before return"
+        return value
+
+    for error, reason in [
+        (MailboxRefusal("missing"), "missing"),
+        (OSError("private-marker"), "io"),
+        (ValueError("private-marker"), "invalid_record"),
+        *((kind("private-marker"), None) for kind in UNMAPPED_ERRORS),
+    ]:
+        calls.clear()
+        check_service_error(route, error, reason, invoke)
+        assert calls == [error]
+
+    error = None
+    calls.clear()
+    returned = invoke()
+    assert calls == [None]
+    assert returned is result
+
+
+@pytest.mark.parametrize("route,enabled", [
+    pytest.param("operation", False, id="operation-read"),
+    pytest.param("operation", True, id="operation-write"),
+    pytest.param("board", False, id="board-read"),
+    pytest.param("board", True, id="board-write"),
+    pytest.param("pager", None, id="pager"),
+    pytest.param("roles", False, id="roles-plain"),
+    pytest.param("roles", True, id="roles-budget"),
+])
+def test_service_decorators_run_the_call_inside_the_boundary(route, enabled, tmp_path):
+    root = service_root(route, tmp_path)
+    if route == "operation":
+        with mailbox(root) as box:
+            check_boundary_probe(route, service_module.operation(write=enabled), box)
+    elif route == "board":
+        options = dict(clock=lambda: NOW, roles=ROLES, hosts=HOSTS, caller_role="owner")
+        board_module.initialize(root / "board", **options)
+        with board_module.Board(root / "board", **options) as board:
+            check_boundary_probe(route, board_module.board_operation(write=enabled), board)
+    elif route == "pager":
+        check_boundary_probe(route, pager_module._boundary)
+    else:
+        assert route == "roles"
+        check_boundary_probe(route, roles_module._operation(budget=enabled))
+
+
+@pytest.mark.parametrize("shape", ["before", "after", "nested", "lambda", "local-bounded"])
+def test_boundary_probe_rejects_unprotected_wrappers(shape):
+    def decorate(function):
+        def call(*args, **kwargs):
+            if shape == "before":
+                result = function(*args, **kwargs)
+            with refusals_module.refusal_boundary():
+                if shape == "before":
+                    return result
+                if shape == "nested":
+                    def later():
+                        return function(*args, **kwargs)
+                    return later
+                if shape == "lambda":
+                    return lambda: function(*args, **kwargs)
+                if shape == "local-bounded":
+                    def _bounded_call(fn, args, kwargs):
+                        return lambda: fn(*args, **kwargs)
+                    return _bounded_call(function, args, kwargs)
+            return function(*args, **kwargs)
+        return call
+
+    expected = "original refusal escaped" if shape in {"before", "after"} else "probe did not run before return"
+    with pytest.raises(AssertionError, match=expected):
+        check_boundary_probe("pager", decorate)
+
+
+@pytest.mark.parametrize("position", ["behind", "front", "inside"])
+def test_boundary_probe_rejects_a_second_mapping_manager(position):
+    @contextmanager
+    def map_type_error():
+        try:
+            yield
+        except TypeError:
+            raise MailboxRefusal("invalid_record") from None
+
+    def decorate(function):
+        def call(*args, **kwargs):
+            if position == "behind":
+                with refusals_module.refusal_boundary(), map_type_error():
+                    return function(*args, **kwargs)
+            if position == "front":
+                with map_type_error(), refusals_module.refusal_boundary():
+                    return function(*args, **kwargs)
+            with refusals_module.refusal_boundary():
+                with map_type_error():
+                    return function(*args, **kwargs)
+        return call
+
+    with pytest.raises(MailboxRefusal, match="^mailbox refused: invalid_record$") as caught:
+        check_boundary_probe("pager", decorate)
+    assert caught.value.reason == "invalid_record"
+
+
+def exercise_service_errors(route, cases, tmp_path, monkeypatch):
+    for index, (factory, reason) in enumerate(cases):
+        for attempt in range(2):
+            folder = tmp_path / f"trial-{index}-{attempt}"
+            folder.mkdir()
+            error = factory()
+            check_service_error(route, error, reason,
+                                lambda: invoke_refusal_boundary(route, error, folder, monkeypatch))
+
+    roots = []
+    for name in ("left", "right"):
+        folder = tmp_path / name
+        folder.mkdir()
+        roots.append(service_root(route, folder))
+    current = local()
+    together = Barrier(len(roots), timeout=10)
+
+    def fail(*args, **kwargs):
+        together.wait()
+        raise current.error
+
+    invoke = prepare_service_boundary(route, fail, monkeypatch)
+
+    def run(root):
+        for factory, reason in cases:
+            current.error = factory()
+            check_service_error(route, current.error, reason, lambda: invoke(root))
+
+    with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+        pending = [pool.submit(run, root) for root in roots]
+        for future in pending:
+            future.result(timeout=30)
+
+
+@pytest.mark.parametrize("route", SERVICE_ROUTES)
+def test_shared_boundary_preserves_mapped_payloads(route, tmp_path, monkeypatch):
+    cases = [(lambda: MailboxRefusal("missing"), "missing"), (BusyError, "busy"),
+             (lambda: OSError("private-marker"), "io")]
+    cases.extend((lambda kind=kind: kind("private-marker"), "invalid_record")
+                 for kind in (ValueError, KeyError, UnicodeError, RecursionError, OverflowError))
+    exercise_service_errors(route, cases, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("route,kind", [
+    (route, kind) for route in SERVICE_ROUTES for kind in (AttributeError, IndexError, RuntimeError)
+] + [("roles", roles_module.RoleRefusal)])
+def test_shared_boundary_preserves_exception_identity(route, kind, tmp_path, monkeypatch):
+    exercise_service_errors(route, [(lambda: kind("private-marker"), None)], tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("depth", [0, 2])
+@pytest.mark.parametrize("error,expected", [(ValueError, MailboxRefusal), (IndexError, IndexError)])
+def test_operation_restores_depth_after_failure(tmp_path, depth, error, expected):
+    @service_module.operation()
+    def reject(box):
+        assert box.calls.depth == depth + 1
+        raise error("private-marker")
+
+    with mailbox(make_store(tmp_path)) as box:
+        box.calls.depth = depth
+        with pytest.raises(expected):
+            reject(box)
+        assert box.calls.depth == depth
+        assert box.endpoint("alpha/front-door") == {}
+        assert box.calls.depth == depth
 
 
 @pytest.mark.parametrize("route", PUBLIC_REFUSAL_BOUNDARIES)
@@ -5413,13 +5653,135 @@ def test_public_refusal_boundary_rebuilds_advised_state_without_instance_methods
         assert caught.value.as_dict()["next_action"]
 
 
+def test_refusal_recovery_and_record_fallthrough(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    with store_module.Store(root) as store:
+        assert store.exists(root / "absent") is False
+        assert store.entries(root / "absent", missing=True) == []
+        with pytest.raises(MailboxRefusal, match="^mailbox refused: missing$"):
+            store.entries(root / "absent")
+
+    if not records_module.supported():
+        pytest.skip("record store publication support required")
+    for reason, family, result in (("reference", records_module.RecordRefusal, "E_REF"),
+                                   ("missing", MailboxRefusal, "missing")):
+        folder = tmp_path / reason
+        folder.mkdir()
+        original = MailboxRefusal(reason)
+        with pytest.raises(family) as caught:
+            invoke_refusal_boundary("records", original, folder, monkeypatch)
+        assert type(caught.value) is family and caught.value is not original
+        assert caught.value.reason == result and caught.value.__suppress_context__ is True
+
+
+def test_checked_release_failures_and_retry(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    warning = primitives.LockReleaseWarning(root / ".write.lock").as_dict()
+
+    class Child(MailboxRefusal):
+        pass
+
+    def check(store, publication, completed, committed, kind):
+        error = OSError("release") if kind == "os" else Child("missing")
+        if kind == "damaged":
+            error.next_action = "invalid"
+        original = store_module.Store.lock
+
+        @contextmanager
+        def release(*args, **kwargs):
+            try:
+                with original(*args, **kwargs):
+                    yield
+            finally:
+                raise error
+
+        pending = [error]
+
+        def unlink(name, **kwargs):
+            os.unlink(name, **kwargs)
+            if name == ".write.lock" and pending:
+                raise pending.pop()
+
+        def attempt():
+            if publication:
+                with mock.patch.object(store_module.Store, "lock", release):
+                    with store.publication_lock(root, {"committed": committed}):
+                        if not completed:
+                            raise RuntimeError("unfinished")
+            else:
+                fail_store_unlink(monkeypatch, unlink)
+                with store.lock(root):
+                    if not completed:
+                        raise RuntimeError("unfinished")
+
+        if kind == "damaged":
+            with pytest.raises(primitives.MailboxReasonError,
+                               match="^mailbox refusal advice does not match reason: missing$"):
+                attempt()
+        elif completed and (not publication or committed):
+            attempt()
+        elif kind == "os" and publication:
+            with pytest.raises(OSError) as caught:
+                attempt()
+            assert caught.value is error
+        else:
+            # The surrounding storage context translates the bare unlink OSError.
+            with pytest.raises(MailboxRefusal) as caught:
+                attempt()
+            assert type(caught.value) is MailboxRefusal and caught.value is not error
+            assert caught.value.reason == ("io" if kind == "os" else "missing")
+            assert caught.value.__context__ is error
+        assert publication or not pending
+        assert store.drain_warnings() == ([warning] if completed or not publication else [])
+        assert store.drain_warnings() == []
+        with store.publication_lock(root, {"committed": True}):
+            assert (root / ".write.lock").exists()
+        assert store.drain_warnings() == []
+
+    with store_module.Store(root) as store, store.evidence_transaction():
+        for kind in ("valid", "damaged", "os"):
+            for completed, committed in ((False, True), (True, False), (True, True)):
+                check(store, True, completed, committed, kind)
+            for completed in (False, True):
+                check(store, False, completed, False, kind)
+
+
+def test_rebuilt_refusal_trace_ends_at_the_handler():
+    class Child(MailboxRefusal):
+        pass
+
+    error = Child("missing")
+
+    @primitives.validation
+    def validated():
+        raise error
+
+    def mapped():
+        with refusals_module.refusal_boundary():
+            raise error
+
+    for invoke, module, name in ((validated, primitives, "call"), (mapped, refusals_module, "refusal_boundary")):
+        with pytest.raises(MailboxRefusal, match="^mailbox refused: missing$") as caught:
+            invoke()
+        assert type(caught.value) is MailboxRefusal and caught.value is not error
+        assert caught.value.__suppress_context__ is True
+        last = traceback.extract_tb(caught.value.__traceback__)[-1]
+        assert (Path(last.filename), last.name) == (Path(module.__file__), name)
+        assert last.line == "raise rebuild_mailbox_refusal(error) from None"
+
+    rebuilt = refusals_module.rebuild_mailbox_refusal(error)
+    assert type(rebuilt) is MailboxRefusal and rebuilt is not error
+    assert rebuilt.__traceback__ is None and rebuilt.args == error.args
+    assert rebuilt.as_dict() == error.as_dict()
+
+
 @pytest.mark.parametrize("reraise", [False, True])
 @pytest.mark.parametrize("reason,expected_hash", REFUSAL_WIRE_SHA256.items())
 def test_public_refusal_renderer_preserves_every_mailbox_payload(reason, expected_hash, reraise):
     error = MailboxRefusal(reason)
     if reraise:
         with pytest.raises(MailboxRefusal) as caught:
-            primitives.render_mailbox_refusal(error, reraise=True)
+            raise refusals_module.rebuild_mailbox_refusal(error) from None
         assert type(caught.value) is MailboxRefusal
         assert caught.value.__suppress_context__ is True
         payload = caught.value.as_dict()
@@ -5434,7 +5796,7 @@ def test_public_refusal_renderer_preserves_every_record_envelope(tool, code, ope
     error = records_module.RecordRefusal(record_codec.CodecError(code), tool)
     if reraise:
         with pytest.raises(records_module.RecordRefusal) as caught:
-            primitives.render_mailbox_refusal(error, reraise=True)
+            raise refusals_module.rebuild_mailbox_refusal(error) from None
         assert type(caught.value) is records_module.RecordRefusal
         assert caught.value.__suppress_context__ is True
         error = caught.value
@@ -5448,9 +5810,11 @@ def test_public_refusal_renderer_is_independent_of_records_import():
 import hashlib
 import importlib
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
+from pathlib import Path
 
 from aegis_core.message_codec import CodecError
 from aegis_core import team_mailbox_primitives as primitives
@@ -5461,15 +5825,24 @@ owner = importlib.import_module(primitives.MailboxRefusal.__module__)
 RecordRefusal = owner.RecordRefusal
 mailbox_hashes, record_baselines = json.loads(sys.argv[1])
 render = primitives.render_mailbox_refusal
+rebuild = owner.rebuild_mailbox_refusal
 
 def observe(family, subclass, args, payload_hash, record_hash, record, reraise):
     expected = record_hash if record else payload_hash
     error = type('Child', (family,), {})(*args) if subclass else family(*args)
     try:
-        result = render(error, record=record, reraise=reraise)
+        if reraise:
+            if family is RecordRefusal:
+                original = error.record_error
+                error.record_error = original
+            raise rebuild(error) from None
+        result = render(error, record=record)
     except primitives.MailboxRefusal as recovered:
         assert reraise and type(recovered) is family and recovered.__suppress_context__
         assert recovered.args == error.args and str(recovered) == str(error)
+        assert recovered is not error
+        if family is RecordRefusal:
+            original["error"]["code"] = "changed"
         result = render(recovered, record=record)
     else:
         assert not reraise
@@ -5479,15 +5852,25 @@ def exercise():
     choices = (False, True)
     for record, reraise in product(choices, repeat=2):
         try:
-            render(ValueError('untrusted diagnostic'), record=record, reraise=reraise)
+            foreign = ValueError('untrusted diagnostic')
+            if reraise:
+                raise rebuild(foreign) from None
+            render(foreign, record=record)
         except primitives.MailboxReasonError as error:
             assert str(error) == 'mailbox refusal advice does not match reason: <non-string>'
         else:
             raise AssertionError('unknown exception was rendered')
-    cases = [(primitives.MailboxRefusal, ('missing',), mailbox_hashes['missing'], mailbox_hashes['missing']),
-             (primitives.BusyError, (), mailbox_hashes['busy'], mailbox_hashes['busy'])]
+    cases = [(primitives.MailboxRefusal, (reason,), digest, digest) for reason, digest in mailbox_hashes.items()]
+    cases.append((primitives.BusyError, (), mailbox_hashes['busy'], mailbox_hashes['busy']))
+    if os.name == 'posix':
+        path = Path.cwd() / '.write.lock'
+        busy = hashlib.sha256(primitives.encoded(primitives.BusyError(path).as_dict())).hexdigest()
+        cases.append((primitives.BusyError, (path,), busy, busy))
     cases.extend((RecordRefusal, (CodecError(code), tool), payload, record)
                  for tool, code, payload, record in record_baselines)
+    for family, args, payload_hash, record_hash in cases:
+        for subclass, record, reraise in product(choices, repeat=3):
+            observe(family, subclass, args, payload_hash, record_hash, record, reraise)
     with ThreadPoolExecutor(max_workers=3) as pool:
         pending = [pool.submit(observe, family, subclass, args, payload_hash, record_hash, record, reraise)
                    for family, args, payload_hash, record_hash in cases
@@ -5530,12 +5913,17 @@ def test_public_refusal_renderer_rejects_mismatched_advice_and_retries_concurren
             with pytest.raises(primitives.MailboxReasonError,
                                match="^mailbox refusal advice does not match reason: missing$"):
                 primitives.render_mailbox_refusal(error)
+            with pytest.raises(primitives.MailboxReasonError,
+                               match="^mailbox refusal advice does not match reason: missing$"):
+                refusals_module.rebuild_mailbox_refusal(error)
         else:
             assert primitives.render_mailbox_refusal(error) == MailboxRefusal("missing").as_dict()
         with pytest.raises(primitives.MailboxReasonError,
                            match="^mailbox refusal advice does not match reason: "):
             primitives.validation(lambda: (_ for _ in ()).throw(boundary_refusal("skipped_hook")))()
-        return primitives.render_mailbox_refusal(MailboxRefusal("missing"))
+        clean = MailboxRefusal("missing")
+        assert refusals_module.rebuild_mailbox_refusal(clean).as_dict() == clean.as_dict()
+        return primitives.render_mailbox_refusal(clean)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         pending = [pool.submit(attempt, index) for index in range(18)]
@@ -5564,7 +5952,7 @@ def test_public_refusal_renderer_preserves_busy_advice_and_rejects_family_spoofi
     expected = primitives.encoded(error.as_dict())
     assert primitives.encoded(primitives.render_mailbox_refusal(error)) == expected
     with pytest.raises(BusyError) as caught:
-        primitives.render_mailbox_refusal(error, reraise=True)
+        raise refusals_module.rebuild_mailbox_refusal(error) from None
     assert type(caught.value) is BusyError
     assert primitives.encoded(caught.value.as_dict()) == expected
 
@@ -5579,6 +5967,9 @@ def test_public_refusal_renderer_preserves_busy_advice_and_rejects_family_spoofi
     with pytest.raises(primitives.MailboxReasonError,
                        match="^mailbox refusal advice does not match reason: missing$"):
         primitives.render_mailbox_refusal(WrongFamily())
+    with pytest.raises(primitives.MailboxReasonError,
+                       match="^mailbox refusal advice does not match reason: missing$"):
+        refusals_module.rebuild_mailbox_refusal(WrongFamily())
 
 
 PURE_DOMAIN_BASELINES = [('host_registry',

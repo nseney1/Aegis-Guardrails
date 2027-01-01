@@ -1,20 +1,24 @@
 """Wake port: measured legacy parity, fixed refusals and descriptor confinement."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
-from threading import Event
+from threading import Barrier, Event
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_core import team_wake_adapters as adapters
+from aegis_core import team_mailbox_delivery as delivery
 from aegis_core import team_session_wake as core
 from aegis_core import team_mailbox as mail
 from aegis_core import team_mailbox_store as storage
@@ -72,24 +76,38 @@ def publish(root):
                      "session": "a/front-door", "binding_generation": 1, "type": "info", "body": "untrusted"})
 
 
+PRINT = adapters.WakeAdapter("host-one", ("print",), lambda entry, process, validate, table: process)
+
+
+def passed(row, mode="print"):
+    return adapters.WakePass(row, mode, "a" * 64, True)
+
+
+def bound(entry):
+    return adapters.select(registry.CLAUDE).bind(entry, core.process_names_session,
+                                                lambda value: value["home"]["owner_folder"], core.claude_table_lists_session)
+
+
 def invoke(root, path, **ports):
-    return core.wake(root, root.parent / "delivery", TARGET, path, mailbox_options=OPTIONS, **ports)
+    return core.wake(root, root.parent / "delivery", TARGET, path, mailbox_options=OPTIONS, **ports,
+                     wake_adapters={PRINT.host: PRINT}, wake_pass=passed(PRINT))
 
 
-def claude_context(tmp_path, background=True):
+def claude_context(tmp_path, background=True, host=registry.CLAUDE, unread=True):
     if not storage.descriptor_supported():
         pytest.skip("descriptor-relative no-follow storage required")
-    entry = registry.entry(registry.CLAUDE)
-    options = {**OPTIONS, "hosts": {registry.CLAUDE: entry}}
+    entry = registry.entry(host) if host == registry.CLAUDE else {}
+    options = {**OPTIONS, "hosts": {host: entry}}
     root = tmp_path / "mailbox"
     mail.initialize(root, MANIFEST, roles=ROLES, caller_role="owner")
     with mail.Mailbox(root, **options) as box:
         for endpoint in MANIFEST["endpoints"]:
-            box.bind({"endpoint": endpoint, "host": registry.CLAUDE, "session": endpoint,
+            box.bind({"endpoint": endpoint, "host": host, "session": endpoint,
                       "expected_generation": 0})
-        box.publish({"message_id": "note", "from": "a/front-door", "to": TARGET, "host": registry.CLAUDE,
-                     "session": "a/front-door", "binding_generation": 1, "type": "info", "body": "untrusted"})
-    changes = {"host": registry.CLAUDE}
+        if unread:
+            box.publish({"message_id": "note", "from": "a/front-door", "to": TARGET, "host": host,
+                         "session": "a/front-door", "binding_generation": 1, "type": "info", "body": "untrusted"})
+    changes = {"host": host}
     if background:
         changes.update(mode="background", control=["host"])
     path, request = profile(tmp_path, **changes)
@@ -134,12 +152,12 @@ def test_measured_profile_refusals_are_atomic_and_retryable(tmp_path, changes):
         legacy.load_profile(path, TARGET, binding)
     before = snapshot(tmp_path)
     with pytest.raises(core.WakeRefusal) as caught:
-        core.load_profile(path, TARGET, binding)
+        core.load_profile(path, TARGET, binding, wake_adapters={PRINT.host: PRINT})
     assert caught.value.code == 2
     assert caught.value.next_action
     assert snapshot(tmp_path) == before
     path.write_text(json.dumps(good), encoding="utf-8")
-    assert core.load_profile(path, TARGET, binding) == legacy.load_profile(path, TARGET, binding)
+    assert core.load_profile(path, TARGET, binding, wake_adapters={PRINT.host: PRINT}) == legacy.load_profile(path, TARGET, binding)
 
 
 @pytest.mark.parametrize("raw", ["{", "[]", '{"schema":NaN}'])
@@ -240,7 +258,8 @@ def test_missing_transcript_port_refuses_before_claim(tmp_path):
                      "session": "a/front-door", "binding_generation": 1, "type": "info", "body": "untrusted"})
     path, _ = profile(tmp_path, host="claude-code", mode="background", control=["host"])
     before = snapshot(tmp_path)
-    code, result = core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options)
+    code, result = core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options,
+                             wake_pass=passed(adapters.select(registry.CLAUDE), "background"))
     assert code == 2 and result["reason"] == "transcript_unavailable"
     assert snapshot(tmp_path) == before
     with mail.Mailbox(root, **options) as box:
@@ -482,9 +501,9 @@ def test_failed_launch_settlement_receives_injected_session_folder(tmp_path, mon
     monkeypatch.setattr(core, "control_command", lambda *args: subprocess.CompletedProcess([], 0, "[]"))
     request = {"host": registry.CLAUDE, "session": "session-one"}
     before = snapshot(tmp_path)
-    assert core.settle_failed_launch(request, False, host_entry=entry) == (None, False)
+    assert core.settle_failed_launch(request, False, live=bound(entry)) == (None, False)
     live[0] = False
-    assert core.settle_failed_launch(request, False, host_entry=entry) == (None, True)
+    assert core.settle_failed_launch(request, False, live=bound(entry)) == (None, True)
     assert snapshot(tmp_path) == before
 
 
@@ -525,7 +544,8 @@ def test_wake_uses_injected_session_folder_before_launch_and_on_retry(tmp_path, 
     monkeypatch.setattr(core, "stop_group", lambda process: None)
     before = snapshot(tmp_path)
     def wake_once():
-        return core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options)
+        return core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options,
+                         wake_pass=passed(adapters.select(registry.CLAUDE)))
     entry["home"]["owner_folder"] = "../escape"
     code, result = wake_once()
     assert code == 2 and result["reason"] == "unsafe_path"
@@ -544,7 +564,7 @@ def test_generation_and_argv_validation_preserve_legacy_profile_successes(tmp_pa
     if not storage.descriptor_supported():
         pytest.skip("descriptor-relative no-follow storage required")
     path, good = profile(tmp_path, generation=True, argv=["host\x00", TARGET])
-    assert core.load_profile(path, TARGET, good) == legacy.load_profile(path, TARGET, good)
+    assert core.load_profile(path, TARGET, good, wake_adapters={PRINT.host: PRINT}) == legacy.load_profile(path, TARGET, good)
 
 
 class StubProcess:
@@ -638,7 +658,7 @@ def test_log_output_canonicalizes_redacts_then_truncates(tmp_path, monkeypatch):
     path.write_text("", encoding="utf-8")
     shown = "\x1b[31mtoken=top-secret\x1b[0m Do you want to proceed?"
     monkeypatch.setattr(core, "control_command", lambda *args: subprocess.CompletedProcess([], 0, shown))
-    assert core.save_terminal_output({}, {"id": "agent-one"}, {"stdout": str(path)}) is True
+    assert core.save_terminal_output({}, {"id": "agent-one"}, {"stdout": str(path)}, label="claude") is True
     output = path.read_text(encoding="utf-8")
     assert "top-secret" not in output and "\x1b" not in output
     old_path = tmp_path / "legacy-stdout"
@@ -653,15 +673,15 @@ def test_background_launch_timeout_settles_possible_late_session(tmp_path, monke
     child, stopped, settled = StubProcess(timeout=True), [], []
     monkeypatch.setattr(core, "start_turn", lambda *args: (child, {}))
     monkeypatch.setattr(core, "stop_group", lambda process: stopped.append(process))
-    def settle(profile, may_exist, *, host_entry=None):
-        assert host_entry is OPTIONS["hosts"]["host-one"]
+    def settle(profile, may_exist, *, live):
+        assert live is core.process_names_session
         settled.append(may_exist)
         return None, True
     monkeypatch.setattr(core, "settle_failed_launch", settle)
     with mail.Mailbox(root, **OPTIONS) as box:
         marker = core.claim_wake(box, TARGET)
         failure, _ = core.launch_background(box, tmp_path / "delivery", {"host": "host-one"}, {}, "wake-one", marker,
-            tmp_path / "logs", {"message_ids": []}, lambda reason, record=True: (3, {"error": reason}), "prompt")
+            tmp_path / "logs", {"message_ids": []}, lambda reason, record=True: (3, {"error": reason}), "prompt", live=core.process_names_session)
     assert failure[0] == 3 and settled == [True] and stopped == [child]
 
 
@@ -701,6 +721,7 @@ def test_declared_background_launch_requires_its_own_ack(tmp_path, monkeypatch, 
     def invoke_wake(reader=None):
         ports = {} if reader is None else {"read_launch_ack": reader}
         return core.wake(root, directory, endpoint, path, mailbox_options=options,
+                         wake_pass=passed(adapters.select(registry.CLAUDE), "background"),
                          find_transcript=lambda host, session: None, **ports)
 
     def receipts():
@@ -838,10 +859,65 @@ def test_background_unconfirmed_group_retains_marker(tmp_path, monkeypatch):
     with mail.Mailbox(root, **OPTIONS) as box:
         marker = core.claim_wake(box, TARGET)
         failure, _ = core.launch_background(box, tmp_path / "delivery", {"session": TARGET}, {}, "wake-one", marker,
-            tmp_path / "logs", {"message_ids": []}, lambda reason, record=True: (3, {"error": reason}), "prompt")
+            tmp_path / "logs", {"message_ids": []}, lambda reason, record=True: (3, {"error": reason}), "prompt", live=core.process_names_session)
         assert failure[0] == 3 and failure[1]["reason"] == "stop_unconfirmed"
         assert box.store.exists(box.wake_marker(TARGET))
         marker.unlink()
+
+
+def test_stop_group_uses_the_process_sender(monkeypatch):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    killed = []
+    clock = {"now": 0}
+
+    def monotonic():
+        return clock["now"]
+
+    def sleep(seconds):
+        clock["now"] += 1
+
+    def killpg(pid, number):
+        killed.append((pid, number))
+
+    monkeypatch.setattr(core, "os", SimpleNamespace(**{**vars(os), "killpg": killpg}))
+    monkeypatch.setattr(core, "time", SimpleNamespace(**{**vars(time), "monotonic": monotonic, "sleep": sleep}))
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 1)
+
+    class Leader:
+        pid = 4242
+
+        def __init__(self):
+            self.notes = []
+            self.waited = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return None
+
+    gone = Leader()
+
+    def gone_signal(number):
+        gone.notes.append(number)
+        if number == 0:
+            raise ProcessLookupError
+
+    gone.signal_group = gone_signal
+    assert core.stop_group(gone) is None and gone.waited
+    assert gone.notes == [signal.SIGTERM, 0] and killed == []
+    clock["now"] = 0
+    stays = Leader()
+
+    def stay_signal(number):
+        stays.notes.append(number)
+
+    stays.signal_group = stay_signal
+    with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$"):
+        core.stop_group(stays)
+    assert stays.notes == [signal.SIGTERM, 0, signal.SIGKILL, 0] and killed == []
 
 
 @pytest.mark.parametrize("signal_failure", [False, True])
@@ -860,6 +936,248 @@ def test_stop_group_reaps_or_returns_fixed_refusal(tmp_path, monkeypatch, signal
         assert not child.waited
     else:
         assert core.stop_group(child) is None and child.waited
+
+
+class StubGroup:
+    """Stands in for os.killpg. `ends` says when the group goes away; None is a group that stays."""
+    def __init__(self, ends, denied):
+        self.ends, self.denied, self.signals = ends, denied, []
+        self.gone = ends == "before"
+
+    def killpg(self, pid, number):
+        if self.ends == "between" and number == signal.SIGKILL:
+            self.gone = True
+        if self.gone:
+            raise ProcessLookupError(errno.ESRCH, "private-process")
+        if number == 0:
+            if self.signals[-1] in self.denied:
+                raise PermissionError(errno.EPERM, "private-process")
+            return
+        self.signals.append(signal.Signals(number).name)
+        if self.signals[-1] == self.ends:
+            self.gone = True
+
+
+class GroupLeader(StubProcess):
+    """`kind` is "reaped", "unreaped" (its wait runs into the limit while the group stays) or "stand-in"."""
+    def __init__(self, group, kind="reaped", *, code=0, turn="ended"):
+        super().__init__(timeout=turn == "timed_out")
+        self.group, self.kind, self.returncode, self.turn = group, kind, code, turn
+
+    def communicate(self, **options):
+        super().communicate(**options)
+        if self.turn == "interrupted":
+            raise KeyboardInterrupt
+
+    def poll(self):
+        return self.returncode if self.kind == "reaped" else None
+
+    def wait(self, timeout=None):
+        if self.kind == "unreaped" and not self.group.gone:
+            raise subprocess.TimeoutExpired("private-command", timeout)
+        return super().wait(timeout)
+
+
+def stub_group(monkeypatch, ends=None, denied=()):
+    if os.name != "posix":
+        pytest.skip("POSIX process groups required")
+    group = StubGroup(ends, denied)
+    monkeypatch.setattr(core, "os", SimpleNamespace(**{**vars(os), "killpg": group.killpg}))
+    monkeypatch.setattr(core, "STOP_GRACE_SECONDS", 0.1)
+    return group
+
+
+def wake_states(tmp_path):
+    return sorted(json.loads(path.read_text(encoding="utf-8"))["state"]
+                  for path in (tmp_path / "delivery").rglob("*.json"))
+
+
+def launch_case(tmp_path, monkeypatch, child, reader=None):
+    """launch_background with the real stop_group; the settlement only notes what it was told."""
+    root, settled = make_store(tmp_path), []
+    publish(root)
+    _, request = profile(tmp_path)
+    if reader is not None:
+        request["launch_ack"] = core.LAUNCH_ACK_PROTOCOL
+    def settle(profile, may_exist, *, live):
+        assert live is core.process_names_session
+        settled.append(may_exist)
+        return None, True
+    monkeypatch.setattr(core, "start_turn", lambda *args: (child, {}))
+    monkeypatch.setattr(core, "settle_failed_launch", settle)
+    def run():
+        with mail.Mailbox(root, **OPTIONS) as box:
+            marker = core.claim_wake(box, TARGET)
+            failure, _ = core.launch_background(
+                box, tmp_path / "delivery", request, {}, "wake-one", marker, tmp_path / "logs",
+                {"message_ids": ["note"]}, failed_receipt(box, tmp_path / "delivery", request, "wake-one"),
+                "prompt", live=core.process_names_session, read_launch_ack=reader)
+            return failure
+    return SimpleNamespace(run=run, settled=settled, locked=lambda: bool(list(root.glob(".wake-*"))))
+
+
+LEADERS = ["reaped", "unreaped", "stand-in"]
+
+
+@pytest.mark.parametrize("kind", LEADERS)
+def test_stop_group_refuses_while_the_group_still_answers(monkeypatch, kind):
+    group = stub_group(monkeypatch)
+    child = GroupLeader(group, kind)
+    with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$") as caught:
+        core.stop_group(child)
+    assert group.signals == ["SIGTERM", "SIGKILL"]
+    shown = str(caught.value) + json.dumps(caught.value.as_dict())
+    assert str(child.pid) not in shown and "private" not in shown
+
+
+@pytest.mark.parametrize("kind", LEADERS)
+@pytest.mark.parametrize("ends,signals", [
+    ("before", []), ("SIGTERM", ["SIGTERM"]), ("between", ["SIGTERM"]), ("SIGKILL", ["SIGTERM", "SIGKILL"])])
+def test_stop_group_returns_once_the_group_is_gone(monkeypatch, kind, ends, signals):
+    group = stub_group(monkeypatch, ends)
+    child = GroupLeader(group, kind)
+    assert core.stop_group(child) is None
+    assert child.waited and group.signals == signals
+
+
+def test_stop_group_may_be_tried_again_after_a_refusal(monkeypatch):
+    group = stub_group(monkeypatch)
+    child = GroupLeader(group, "unreaped")
+    for _ in range(2):
+        with pytest.raises(core.WakeRefusal, match="^wake refused: stop_unconfirmed$"):
+            core.stop_group(child)
+    group.gone = True
+    assert core.stop_group(child) is None and child.waited
+    assert group.signals == ["SIGTERM", "SIGKILL"] * 2
+
+
+@pytest.mark.parametrize("denied,reason", [
+    (("SIGTERM", "SIGKILL"), "io"), (("SIGKILL",), "io"), (("SIGTERM",), "stop_unconfirmed")])
+def test_last_answer_about_the_group_decides_the_refusal(monkeypatch, denied, reason):
+    group = stub_group(monkeypatch, denied=denied)
+    with pytest.raises(core.WakeRefusal, match="^wake refused: " + reason + "$"):
+        core.stop_group(GroupLeader(group))
+    assert group.signals == ["SIGTERM", "SIGKILL"]
+
+
+@pytest.mark.parametrize("ends", [None, "before", "SIGTERM", "SIGKILL"])
+def test_two_threads_that_stop_one_group_agree(monkeypatch, ends):
+    child, together = GroupLeader(stub_group(monkeypatch, ends), "unreaped"), Barrier(2)
+    def stop(_):
+        together.wait(timeout=2)
+        try:
+            return core.stop_group(child)
+        except core.WakeRefusal as error:
+            return error.reason
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(stop, range(2))) == ["stop_unconfirmed" if ends is None else None] * 2
+
+
+@pytest.mark.parametrize("turn", ["ended", "timed_out", "interrupted"])
+def test_finish_turn_reports_an_end_only_for_a_group_that_is_gone(monkeypatch, turn):
+    settings = {"prompt_via": "argv", "timeout_seconds": 1}
+    # An interruption that leaves a test ends the whole run, so it is caught here and then told apart.
+    with pytest.raises((core.WakeRefusal, KeyboardInterrupt)) as caught:
+        core.finish_turn(GroupLeader(stub_group(monkeypatch), turn=turn), settings, "prompt")
+    assert str(caught.value) == "wake refused: stop_unconfirmed"
+    child = GroupLeader(stub_group(monkeypatch, "SIGKILL"), turn=turn)
+    if turn == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            core.finish_turn(child, settings, "prompt")
+    else:
+        assert core.finish_turn(child, settings, "prompt") == (0, turn == "timed_out")
+    assert child.waited
+
+
+@pytest.mark.parametrize("ends,turn", [
+    (None, "ended"), (None, "timed_out"), (None, "interrupted"), ("SIGTERM", "ended"), ("SIGKILL", "timed_out")])
+def test_print_wake_keeps_its_lock_while_the_group_stays(tmp_path, monkeypatch, ends, turn):
+    root, launched = make_store(tmp_path), []
+    publish(root)
+    path, _ = profile(tmp_path)
+    group = stub_group(monkeypatch, ends)
+    def popen(*args, **kwargs):
+        launched.append(GroupLeader(group, turn=turn))
+        return launched[-1]
+    monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
+    monkeypatch.setattr(core, "process_names_session", lambda session: False)
+    try:
+        code, result = invoke(root, path)
+    except KeyboardInterrupt:
+        pytest.fail("the wake must name the group that stays")
+    if ends is not None:
+        assert (code, result["timed_out"]) == (3, turn == "timed_out")
+        assert wake_states(tmp_path) == sorted(["started", "timed_out" if turn == "timed_out" else "exited"])
+        assert not list(root.glob(".wake-*"))
+        return
+    assert (code, result.get("reason")) == (2, "stop_unconfirmed")
+    assert list(root.glob(".wake-*")) and wake_states(tmp_path) == ["started"]
+    code, result = invoke(root, path)
+    assert (code, result["reason"], len(launched)) == (2, "busy", 1)
+
+
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_unrecorded_start_keeps_its_lock_while_the_group_stays(tmp_path, monkeypatch, ends):
+    root = make_store(tmp_path)
+    publish(root)
+    path, _ = profile(tmp_path)
+    class FailingMailbox(mail.Mailbox):
+        def write_delivery_receipt(self, *args):
+            raise OSError(errno.ENOSPC, "private")
+    child = GroupLeader(stub_group(monkeypatch, ends))
+    monkeypatch.setattr(core, "Mailbox", FailingMailbox)
+    monkeypatch.setattr(core, "process_names_session", lambda session: False)
+    monkeypatch.setattr(core, "start_turn", lambda *args: (child, {}))
+    code, result = invoke(root, path)
+    assert (code, result["reason"]) == ((2, "stop_unconfirmed") if ends is None else (3, "launch_failed"))
+    assert bool(list(root.glob(".wake-*"))) is (ends is None)
+    assert wake_states(tmp_path) == []
+
+
+@pytest.mark.parametrize("ends,code,turn,may_exist", [
+    (None, 7, "ended", True), (None, 0, "timed_out", True),
+    ("SIGTERM", 7, "ended", False), ("SIGTERM", 0, "timed_out", True)])
+def test_failed_launcher_may_have_left_a_session_while_its_group_stays(tmp_path, monkeypatch, ends, code, turn, may_exist):
+    child = GroupLeader(stub_group(monkeypatch, ends), code=code, turn=turn)
+    launch = launch_case(tmp_path, monkeypatch, child)
+    status, answer = launch.run()
+    assert (status, answer["error"], launch.settled) == (3, "launch_failed", [may_exist])
+    assert wake_states(tmp_path) == ["failed_to_start"]
+
+
+def interrupted_launch(tmp_path, monkeypatch, group, place):
+    def reader(wake_id, log):
+        raise KeyboardInterrupt
+    child = GroupLeader(group, code=7 if place == "reader" else 0, turn="ended" if place == "reader" else "interrupted")
+    launch = launch_case(tmp_path, monkeypatch, child, reader=reader if place == "reader" else None)
+    with pytest.raises(KeyboardInterrupt):
+        launch.run()
+    assert launch.settled == [] and launch.locked() and wake_states(tmp_path) == []
+
+
+@pytest.mark.parametrize("place", ["launcher", "reader"])
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_interrupted_launch_goes_on_and_keeps_its_lock(tmp_path, monkeypatch, place, ends):
+    group = stub_group(monkeypatch, ends)
+    interrupted_launch(tmp_path, monkeypatch, group, place)
+    assert group.signals == (["SIGTERM", "SIGKILL"] if ends is None else ["SIGTERM"])
+
+
+@pytest.mark.parametrize("place", ["launcher", "reader"])
+def test_interrupted_launch_goes_on_when_the_question_is_denied(tmp_path, monkeypatch, place):
+    group = stub_group(monkeypatch, denied=("SIGTERM", "SIGKILL"))
+    interrupted_launch(tmp_path, monkeypatch, group, place)
+
+
+@pytest.mark.parametrize("ends", [None, "SIGTERM"])
+def test_launcher_reason_stands_beside_a_group_that_stays(tmp_path, monkeypatch, ends):
+    child = GroupLeader(stub_group(monkeypatch, ends), code=7)
+    launch = launch_case(tmp_path, monkeypatch, child, reader=lambda wake_id, log: (
+        wake_id, "refused", "The job folder is missing.", "Create the job folder."))
+    status, answer = launch.run()
+    assert (status, answer["error"], launch.settled) == (3, "launch_failed", [ends is None])
+    assert answer["launch_refusal"] == {
+        "exit_code": 7, "reason": "The job folder is missing.", "next_action": "Create the job folder."}
 
 
 def test_runtime_verification_port_precedes_host_effects(tmp_path):
@@ -921,7 +1239,8 @@ def test_unread_session_records_never_establish_absence(tmp_path, monkeypatch, l
     monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": forbidden_launch}))
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: core.wake(root, tmp_path / "delivery", TARGET, path,
-                                                  mailbox_options=options), range(2)))
+                                                  mailbox_options=options,
+                                                  wake_pass=passed(adapters.select(registry.CLAUDE))), range(2)))
     assert all(code == 2 and result["reason"] == reason for code, result in results)
     assert snapshot(tmp_path) == before
     monkeypatch.setattr(core, "start_turn", lambda *args: (StubProcess(timeout=True), {}))
@@ -933,7 +1252,7 @@ def test_unread_session_records_never_establish_absence(tmp_path, monkeypatch, l
         with pytest.raises(core.WakeRefusal, match="^wake refused: " + reason + "$"):
             core.launch_background(box, tmp_path / "delivery", request, {}, "wake-one", marker,
                 tmp_path / "logs", {"message_ids": ["note"]},
-                failed_receipt(box, tmp_path / "delivery", request, "wake-one"), "prompt")
+                failed_receipt(box, tmp_path / "delivery", request, "wake-one"), "prompt", live=bound(entry))
         assert box.store.exists(box.wake_marker(TARGET))
         receipts = list((tmp_path / "delivery").rglob("*.json"))
         assert len(receipts) == 1 and json.loads(receipts[0].read_text())["state"] == "failed_to_start"
@@ -989,7 +1308,8 @@ def test_background_mark_ignores_idle_cleanup_transcript_progress(tmp_path, monk
     monkeypatch.setattr(core, "control_command", control)
     monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": lambda *a, **k: Launcher()}))
     code, result = core.wake(root, tmp_path / "delivery", TARGET, path,
-                             mailbox_options=options, find_transcript=transcript_port)
+                             mailbox_options=options, find_transcript=transcript_port,
+                             wake_pass=passed(adapters.select(registry.CLAUDE), "background"))
     assert code == 3 and result["background"]["ended"] == "exited"
     assert stopped == ["old-agent"]
     assert events.index("old-stop") < events.index("mark") < events.index("new-start")
@@ -1018,7 +1338,7 @@ def test_unconfirmed_launcher_group_is_settled_and_recorded(tmp_path, monkeypatc
         marker = core.claim_wake(box, TARGET)
         failure, _ = core.launch_background(box, tmp_path / "delivery", request, {}, "wake-one", marker,
             tmp_path / "logs", {"message_ids": ["note"]},
-            failed_receipt(box, tmp_path / "delivery", request, "wake-one"), "prompt")
+            failed_receipt(box, tmp_path / "delivery", request, "wake-one"), "prompt", live=bound(entry))
         confirmed = host_stops and census_gone
         assert failure[0] == 3 and "stop" in commands
         assert failure[1]["state"] == ("failed_to_start" if confirmed else "stop_unconfirmed")
@@ -1093,7 +1413,8 @@ def test_wake_configuration_refusal_reason_and_action(tmp_path, case, reason, ac
         verify = bad_runtime
     before = snapshot(tmp_path)
     code, result = core.wake(root, tmp_path / "delivery", TARGET, path,
-                             mailbox_options=options, runtime_verify=verify)
+                             mailbox_options=options, runtime_verify=verify,
+                             wake_adapters={PRINT.host: PRINT}, wake_pass=passed(PRINT))
     assert code == 2 and result == {"status": "refused", "reason": reason, "next_action": action, "code": 2}
     assert snapshot(tmp_path) == before
 
@@ -1125,3 +1446,180 @@ def test_non_utf8_control_response_is_control_failure(monkeypatch):
         core.background_entry({"control": ["host"], "session": TARGET})
     assert caught.value.reason == "control_failed"
     assert caught.value.next_action == "Inspect host control availability and retry after reconciliation."
+
+
+def test_admitted_default_replay(tmp_path, monkeypatch, local_owner):
+    """Freeze ordered results, calls, log and receipt bytes and exclusion at the pre-admission baseline."""
+    cases = "empty dry stdin argv timeout running table recheck no_transcript blocked idle disappeared absent leftover".split()
+    traces = {}
+    for case in cases:
+        work = tmp_path / case
+        work.mkdir()
+        background = cases.index(case) >= cases.index("no_transcript")
+        host = registry.CLAUDE if background or case in ("table", "running", "argv") else registry.CODEX
+        root, options, entry, path, request = claude_context(work, background, host, case != "empty")
+        calls, child, ids = [], StubProcess(timeout=case == "timeout"), iter("123")
+        if case == "stdin":
+            request.update(prompt_via="stdin", mode="print")
+            path.write_text(json.dumps(request), encoding="utf-8")
+        child.returncode = 7 if case == "leftover" else 0
+        states = iter({"blocked": ["waiting"] * 3, "idle": ["busy"] + ["idle"] * 3,
+                       "disappeared": ["busy"], "leftover": ["busy"]}.get(case, []))
+
+        def control(profile, *words):
+            calls.append(words)
+            if words[0] == "logs":
+                return subprocess.CompletedProcess([], 0, "Do you want to proceed?")
+            status = next(states, None) if child.communications else None
+            rows = [{"id": "new", "sessionId": TARGET, "status": status}] if status else []
+            return subprocess.CompletedProcess([], 0, json.dumps(rows))
+
+        class Observed(mail.Mailbox):
+            def current_binding(self, endpoint):
+                value = super().current_binding(endpoint)
+                return {**value, "session": "changed"} if case == "recheck" else value
+
+        monkeypatch.setattr(core, "Mailbox", Observed)
+        popen = lambda argv, **kwargs: calls.append(argv) or child
+        monkeypatch.setattr(core, "time", SimpleNamespace(monotonic=iter(range(100)).__next__, sleep=lambda pause: None))
+        monkeypatch.setattr(core, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="a" * 32)))
+        monkeypatch.setattr(delivery, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids) * 32)))
+        monkeypatch.setattr(core, "process_names_session", lambda s: calls.append(("ps", s)) or case == "running")
+        monkeypatch.setattr(core, "claude_table_lists_session",
+                            lambda s, *, host_entry: calls.append(("table", s, host_entry["home"]["owner_folder"])) or case == "table")
+        monkeypatch.setattr(core, "control_command", control)
+        monkeypatch.setattr(core, "BACKGROUND_START_SECONDS", 0)
+        monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
+        monkeypatch.setattr(core, "stop_group", lambda p: calls.append("stop"))
+        mark = None if case == "no_transcript" else lambda h, s: calls.append(("mark", h, s))
+        result = core.wake(root, work / "delivery", TARGET, path, dry_run=case == "dry", mailbox_options=options,
+                           wake_pass=passed(adapters.select(host), request.get("mode", "print")),
+                           find_transcript=mark)
+        files = sorted(snapshot(work / "delivery").items())
+        traces[case] = (result, calls, child.communications, files, bool(list(root.glob(".wake-*"))))
+    wire = json.dumps(traces, default=bytes.hex).replace(str(tmp_path), "<tmp>")
+    assert hashlib.sha256(wire.encode()).hexdigest() == "9b2910141e1d6e5633cee292f9091a8db4a0b8d5462cfe169c9a6604e79632c8"
+
+
+@pytest.mark.parametrize("host", list(adapters.defaults()))
+@pytest.mark.parametrize("mode", ["print", "background"])
+@pytest.mark.parametrize("stage", ["empty", "dry", "real"])
+def test_attempt_requires_own_pass(tmp_path, monkeypatch, host, mode, stage, local_owner):
+    root, options, entry, path, _ = claude_context(tmp_path, mode == "background", host, stage != "empty")
+    row, before = adapters.select(host), snapshot(tmp_path)
+    def refuse(reason, **ports):
+        result = core.wake(root, tmp_path / "delivery", TARGET, path, dry_run=stage == "dry",
+                           mailbox_options=options, find_transcript=unexpected, **ports)
+        assert result == (2, {"status": "refused", "reason": reason, "code": 2, "next_action": adapters.ACTIONS[reason]})
+        assert snapshot(tmp_path) == before
+
+    def unexpected(*args, **kw):
+        pytest.fail("host effect before admission")
+    monkeypatch.setattr(core, "control_command", unexpected)
+    monkeypatch.setattr(core, "start_turn", unexpected)
+    monkeypatch.setattr(core, "process_names_session", unexpected)
+    monkeypatch.setattr(core, "claude_table_lists_session", unexpected)
+    if row.modes and mode not in row.modes:
+        return refuse("invalid_record")
+    refuse("wake_test_missing")
+    refuse("wake_test_missing", wake_pass=passed(replace(row), mode))
+    refuse("wake_test_missing", wake_pass=passed(row, "print" if mode == "background" else "background"))
+    def check(candidate, reason):
+        refuse(reason, wake_adapters={host: candidate}, wake_pass=passed(candidate, mode))
+    check(replace(row, bind=None), "wake_liveness_missing")
+    if not row.modes:
+        check(replace(row, bind=unexpected), "invalid_record")
+    elif stage == "real":
+        def broken(*args):
+            raise RuntimeError("private")
+        check(replace(row, bind=broken), "wake_liveness_failed")
+        check(replace(row, bind=lambda *args: None), "wake_liveness_missing")
+        if host == registry.CLAUDE:
+            for folder in ([], "x" * 256):
+                entry["home"]["owner_folder"] = folder
+                check(row, "invalid_record")
+    else:
+        assert core.wake(root, tmp_path / "delivery", TARGET, path, dry_run=True, mailbox_options=options,
+                         wake_pass=passed(row, mode))[0] == 0
+
+
+def test_alias_retry(tmp_path, monkeypatch, local_owner):
+    root, options, _, path, _ = claude_context(tmp_path, False, "primary")
+    company = adapters.select(registry.CLAUDE)
+    def live(session):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    row = adapters.WakeAdapter("primary", ("print",), lambda *args: live)
+    def run(candidate=row, evidence=passed(row)):
+        return core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options, wake_pass=evidence,
+                         wake_adapters={"primary": candidate} if candidate else None)
+    monkeypatch.setattr(core, "process_names_session", pytest.fail)
+    monkeypatch.setattr(core, "claude_table_lists_session", pytest.fail)
+    monkeypatch.setattr(core, "start_turn", lambda *args: (StubProcess(), {}))
+    monkeypatch.setattr(core, "stop_group", lambda process: None)
+    for bad in (None, company, replace(company, host="primary")):
+        assert run(bad)[1]["reason"] == "wake_adapter_missing"
+    assert run(row, passed(company))[1]["reason"] == "wake_test_missing"
+    for field in ("wake_pass", "label", "bind"):
+        profile(tmp_path, host="primary", **{field: "fake"})
+        assert run()[1]["reason"] == "invalid_record"
+    profile(tmp_path, host="primary")
+    for answer in (None, 0, RuntimeError("private"), True):
+        assert run()[1]["reason"] == ("session_running" if answer is True else "wake_liveness_failed")
+    answer = False
+    assert run()[1]["state"] == "woken_unread"
+
+
+@pytest.mark.parametrize("pathway", ["leftover", "failed", "exited", "never_listed", "rejected", "blocked"])
+@pytest.mark.parametrize("last", [True, False, None])
+def test_same_observer_until_release(tmp_path, monkeypatch, local_owner, pathway, last):
+    root, options, _, path, request = claude_context(tmp_path, True, "primary")
+    events, child = [], StubProcess()
+    child.returncode = 7 if pathway in ("leftover", "failed", "rejected") else 0
+    if pathway == "rejected":
+        path.write_text(json.dumps(dict(request, launch_ack=core.LAUNCH_ACK_PROTOCOL)), encoding="utf-8")
+    def live(session):
+        events.append(session)
+        table.clear()
+        if last is None and events.count(session) > 1:
+            raise RuntimeError("private")
+        return events.count(session) > 1 and last
+    row = adapters.WakeAdapter("primary", ("background",), lambda *args: events.append("bind") or live)
+    table = {row.host: row}
+    states = iter(["waiting"] * 3 if pathway == "blocked" else ["busy"] if pathway in ("leftover", "exited") else [])
+    def control(profile, *args):
+        if args[0] == "stop":
+            events.append("stop")
+        status = next(states, None) if child.communications else None
+        rows = [{"id": "new", "sessionId": TARGET, "status": status}] if status else []
+        return subprocess.CompletedProcess([], 0, json.dumps(rows))
+    monkeypatch.setattr(core, "control_command", control)
+    monkeypatch.setattr(core, "BACKGROUND_START_SECONDS", 0)
+    monkeypatch.setattr(core, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": lambda *a, **k: child}))
+    monkeypatch.setattr(core, "stop_group", lambda process: None)
+    def run():
+        return core.wake(root, tmp_path / "delivery", TARGET, path, mailbox_options=options, wake_adapters=table,
+                         wake_pass=passed(row, "background"), find_transcript=lambda *a: None,
+                         read_launch_ack=lambda key, log: (key, "refused", "Rejected", "Retry"))
+    table[row.host] = replace(row, modes=("print",))
+    assert run()[1]["reason"] == "invalid_record"
+    table[row.host] = row
+    code, result = run()
+    if pathway == "blocked":
+        assert result["state"] == "needs_owner" and events == ["bind", TARGET] and wake_states(tmp_path) == ["started"]
+        assert Path(result["log"]["stdout"]).read_bytes() == b"\n--- host logs new (exit 0) ---\n\\x5b\\x5d"
+    else:
+        assert events == ["bind", TARGET] + (["stop"] if pathway == "leftover" else []) + [TARGET]
+        if last is None and pathway != "rejected":
+            assert (code, result["reason"]) == (2, "wake_liveness_failed")
+        else:
+            expected = "failed_to_start" if child.returncode else "woken_unread"
+            assert (code, result["state"]) == (3, expected if last is False else "stop_unconfirmed")
+            assert ("reason" in result) == bool(child.returncode)
+            assert ("launch_refusal" in result) == (pathway == "rejected")
+    retained = last is not False or pathway == "blocked"
+    assert bool(list(root.glob(".wake-*"))) == retained
+    if retained:
+        table[row.host] = row
+        assert run()[1]["reason"] == "busy" and len(child.communications) == 1

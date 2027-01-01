@@ -159,7 +159,7 @@ check supplements that verification by refusing a verified live writer even when
 you pass `--writer-stopped`.
 [`test_unclaim_releases_intersecting_lease_and_records_once`](../tests/unit/core/test_team_claims.py#L617),
 [`test_operator_must_acknowledge_stopped_writer`](../tests/unit/core/test_team_claims.py#L854),
-[`test_cli_unclaim_live_binding_defeats_stop_acknowledgement`](../tests/unit/cli/test_cli_team_queue.py#L648).
+[`test_cli_unclaim_live_binding_defeats_stop_acknowledgement`](../tests/unit/cli/test_cli_team_queue.py#L795).
 
 `list --capability` names capabilities available to the team: list items whose
 requirements are all satisfied. Repeat it to supply multiple capabilities.
@@ -187,7 +187,7 @@ caller assertions, not authenticated identities or OS permissions.
 Read the top-level `reason` and `next_action` in the JSON response. When
 `blockers` includes a recovery command, resolve the reported cause and use
 the recorded caller, item, lane and revision. The command can include an
-explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L3003).
+explicit `--workspace` for retrying from another directory. [`test_cli_recovery_from_another_cwd_names_and_reaches_its_workspace`](../tests/unit/cli/test_cli_team_queue.py#L3010).
 
 | State at entry | Phase reached | Top-level `reason` | Cause in `blockers` | `next_action` | State after refusal | Regression |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -645,8 +645,20 @@ Optional `.aegis/team.json` declares shared paths and per-lane paths:
 }
 ```
 
-Unknown keys, invalid globs and invalid lane names fail with exit 2. A shared
-pattern applies to every lane. A bare `CHANGELOG.md` pattern also allows
+Unknown keys, invalid globs and invalid lane names fail with exit 2.
+Aegis also refuses a lane name with `team.json: opaque_label` if it contains
+20 or more consecutive hexadecimal digits, even when separated by `.`, `_`
+or `-`, or an unbroken run of 20 or more letters and digits. Repeating a
+single letter from `g` to `z` is allowed. Until you rename the lane, queue
+claims and lane checks cannot use the policy for any lane.
+
+Before committing the policy, run `aegis check --lane docs --paths 'docs/**'`.
+It reads the working tree's policy and exits with code 2 and
+`team.json: opaque_label` for such a name. The check resolves the base first,
+so run it in a Git checkout with a resolvable base branch or supply `--base REF`.
+Otherwise it stops before reading the policy.
+
+A shared pattern applies to every lane. A bare `CHANGELOG.md` pattern also allows
 `docs/CHANGELOG.md`, so choose shared patterns with the matcher's semantics in mind.
 
 By default, allowed paths come from the live lease or `--paths`, plus `shared`
@@ -736,8 +748,12 @@ in `next_action`. See [Absorption](teams-absorption.md) for the remaining templa
 ### Session wakes
 
 `aegis_core.team_session_wake.wake` validates the profile binding before
-attempting a turn for unread mail. A mismatch yields `binding_mismatch`. With
-a valid profile, an empty inbox returns `nothing_unread` and a dry run with
+attempting a turn for unread mail. A mismatch yields `binding_mismatch`.
+The caller supplies the adapter table and a passing wake test for the bound
+host and mode. A missing adapter yields `wake_adapter_missing`. Without a
+passing test for that exact adapter and mode, every wake returns
+`wake_test_missing`, even with an empty inbox or in a dry run.
+After these checks, an empty inbox returns `nothing_unread` and a dry run with
 unread mail returns `dry_run`. An actual wake with unread mail on a supported
 platform refuses with `busy` if the endpoint is already claimed. See
 [Security](../SECURITY.md#repository-trust).

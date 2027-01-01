@@ -27,12 +27,12 @@ from types import MappingProxyType
 from aegis_core.primitives import json_preflight
 from aegis_core.team_mailbox_refusals import (
     BusyError, LockAdvice, MailboxReasonError, MailboxRefusal, MAX_BYTES, OWNER_EVIDENCE_LOCK,
-    lock_display, manifest_field as _manifest_field, render_mailbox_refusal, require, safe_path,
+    lock_display, manifest_field as _manifest_field, rebuild_mailbox_refusal, render_mailbox_refusal, require, safe_path,
 )
 
 __all__ = ["MailboxRefusal", "MailboxReasonError", "render_mailbox_refusal", "BusyError", "RoleTables", "MAX_BYTES", "MAX_RECORDS",
            "JsonDecodingPolicy", "MAILBOX_JSON_POLICY", "SOURCE_TEXT_JSON_POLICY",
-           "bounded_tree", "strict_json", "encoded", "digest", "parse_time", "safe_path",
+           "charge_json_node", "bounded_tree", "strict_json", "encoded", "digest", "parse_time", "safe_path",
            "fields", "text", "integer", "matching", "strings", "validation",
            "status_entries", "bounded_inbox", "message_types", "record_types",
            "reply_reference", "validate_job_receipt", "witness_record", "lock_path", "LockAdvice", "LockReleaseWarning",
@@ -204,44 +204,58 @@ def _decoding_policy(source_bytes, policy):
     return policy
 
 
+def charge_json_node(item, depth, budget, selected=MAILBOX_JSON_POLICY, ascii_strings=False):
+    """Charge one node to [remaining bytes, nodes seen] before visiting its children."""
+    require(depth <= MAX_JSON_DEPTH)
+    budget[1] += 1
+    require(budget[1] <= MAX_JSON_NODES, reason="too_large")
+    if type(item) is str:
+        require(len(item) <= budget[0], reason="too_large")
+        if item.isascii():
+            budget[0] -= len(item)
+            if ascii_strings:
+                budget[0] -= item.count('"') + item.count("\\")
+                if not item.isprintable():
+                    budget[0] -= 5 * item.count("\x7f")
+                    budget[0] -= sum(item.count(chr(code)) * (1 if code in (8, 9, 10, 12, 13) else 5)
+                                     for code in range(32))
+        else:
+            for char in item:
+                code = ord(char)
+                require(selected.allow_surrogates or not 0xD800 <= code <= 0xDFFF)
+                if ascii_strings:
+                    cost = (2 if char in ('"', "\\", "\b", "\f", "\n", "\r", "\t")
+                            else 6 if code < 32 or 127 <= code <= 65535
+                            else 12 if code > 65535 else 1)
+                else:
+                    cost = 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+                budget[0] -= cost
+                require(budget[0] >= 0, reason="too_large")
+        budget[0] -= 2
+    elif type(item) in (dict, list, tuple):
+        require(depth < MAX_JSON_DEPTH)
+        require(len(item) <= MAX_JSON_ITEMS, reason="too_large")
+        # Brackets/braces, commas, and object colons all count on the wire.
+        budget[0] -= 2 + max(0, len(item) - 1) + (len(item) if type(item) is dict else 0)
+    elif item is None or type(item) in (bool, int, float):
+        require(type(item) is not int or item.bit_length() <= 64)
+        require(selected.allow_nonfinite or type(item) is not float or math.isfinite(item))
+        # Scalars are bounded above before this small representation allocation.
+        if selected.budget_numeric_atoms or type(item) not in (int, float):
+            budget[0] -= len(repr(item))
+    else:
+        require(False)
+    require(budget[0] >= 0, reason="too_large")
+
+
 def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=False, policy=None):
     """Budget JSON-shaped values before serialization; reject cycles and depth."""
     selected = _decoding_policy(source_bytes, policy)
     budget = [limit, 0]
 
     def visit(item, depth):
-        require(depth <= MAX_JSON_DEPTH)
-        budget[1] += 1
-        require(budget[1] <= MAX_JSON_NODES, reason="too_large")
-        if type(item) is str:
-            require(len(item) <= budget[0], reason="too_large")
-            if item.isascii():
-                budget[0] -= len(item)
-                if ascii_strings:
-                    budget[0] -= item.count('"') + item.count("\\")
-                    if not item.isprintable():
-                        budget[0] -= 5 * item.count("\x7f")
-                        budget[0] -= sum(item.count(chr(code)) * (1 if code in (8, 9, 10, 12, 13) else 5)
-                                         for code in range(32))
-            else:
-                for char in item:
-                    code = ord(char)
-                    require(selected.allow_surrogates or not 0xD800 <= code <= 0xDFFF)
-                    if ascii_strings:
-                        cost = (2 if char in ('"', "\\", "\b", "\f", "\n", "\r", "\t")
-                                else 6 if code < 32 or 127 <= code <= 65535
-                                else 12 if code > 65535 else 1)
-                    else:
-                        cost = 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
-                    budget[0] -= cost
-                    require(budget[0] >= 0, reason="too_large")
-            budget[0] -= 2
-        elif type(item) in (dict, list, tuple):
-            require(depth < MAX_JSON_DEPTH)
-            require(len(item) <= MAX_JSON_ITEMS, reason="too_large")
-            # Brackets/braces, commas, and object colons all count on the wire.
-            budget[0] -= 2 + max(0, len(item) - 1) + (len(item) if type(item) is dict else 0)
-            require(budget[0] >= 0, reason="too_large")
+        charge_json_node(item, depth, budget, selected, ascii_strings)
+        if type(item) in (dict, list, tuple):
             for key in item:
                 if type(item) is dict:
                     require(type(key) is str)
@@ -249,15 +263,6 @@ def bounded_tree(value, *, limit=MAX_BYTES, ascii_strings=False, source_bytes=Fa
                     visit(item[key], depth + 1)
                 else:
                     visit(key, depth + 1)
-        elif item is None or type(item) in (bool, int, float):
-            require(type(item) is not int or item.bit_length() <= 64)
-            require(selected.allow_nonfinite or type(item) is not float or math.isfinite(item))
-            # Scalars are bounded above before this small representation allocation.
-            if selected.budget_numeric_atoms or type(item) not in (int, float):
-                budget[0] -= len(repr(item))
-        else:
-            require(False)
-        require(budget[0] >= 0, reason="too_large")
 
     visit(value, 0)
 
@@ -303,7 +308,7 @@ def strict_json(raw, *, limit=MAX_BYTES, max_atom=64, source_bytes=False, policy
         bounded_tree(result, limit=limit, policy=selected)
         return result
     except MailboxRefusal as error:
-        render_mailbox_refusal(error, reraise=True)
+        raise rebuild_mailbox_refusal(error) from None
     except (ValueError, UnicodeError, RecursionError, OverflowError):
         raise MailboxRefusal("invalid_record") from None
 
@@ -315,7 +320,7 @@ def validation(function):
         try:
             return function(*args, **kwargs)
         except MailboxRefusal as error:
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
         except (ValueError, KeyError, UnicodeError, RecursionError, OverflowError):
             raise MailboxRefusal("invalid_record") from None
     return call

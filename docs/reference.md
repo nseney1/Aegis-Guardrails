@@ -45,6 +45,7 @@ The manager `workspace` namespace requires `--config` and refuses `--workspace`.
 | `aegis status` | Daily Workflow & Verification | Show active rules and stats |
 | `aegis team` | Daily Workflow & Verification | Lease lane paths for parallel agents (claim, renew, transfer, release, gc, list, status, metrics) |
 | `aegis workspace` | Daily Workflow & Verification | Audit management decisions using a separately approved manager policy |
+| `aegis proposal` | Rule Evolution & Intelligence | List, show, snooze or reject rule proposals |
 | `aegis rule` | Rule Evolution & Intelligence | Manage rule lifecycle (list, create, promote, demote, archive) and share rules as unsigned packs |
 | `aegis sync` | Rule Evolution & Intelligence | Rebuild rule fitness from the ledger and suggest promotions (--apply to apply them) |
 | `aegis benchmark` | Plumbing | Measure scan and hook latency, payload size and Layer 1 throughput (not an efficacy measure) |
@@ -688,6 +689,48 @@ Inspect audit, approval and native enforcement states
 | --- | --- | --- | --- |
 | `--config` | `CONFIG` |  | Explicit manager configuration path |
 
+### `aegis proposal`
+
+List, show, snooze or reject rule proposals
+
+Category: Rule Evolution & Intelligence. Subcommands: `list`, `reject`, `show`, `snooze`.
+
+### `aegis proposal list`
+
+List open proposals by evidence count
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--source` | `SOURCE` |  | Filter by source (insight, mine, one, lint) |
+| `--status` | `STATUS` |  | Show one state (needs_draft, proposal, snoozed, rejected, merged, accepted) |
+
+### `aegis proposal reject`
+
+Reject proposals with --reason or --noise
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `ids` | `ID [ID ...]` |  | Proposal ids (required) |
+| `--reason` | `TEXT` |  | Stored in the repository under .aegis/proposals/decisions, or in the private log if an insight is a source |
+| `--noise` |  |  | Mark as noise without a reason |
+
+### `aegis proposal show`
+
+Show a proposal and its reported evidence
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `ids` | `ID` |  | Proposal id (required) |
+
+### `aegis proposal snooze`
+
+Defer proposals until a future UTC day
+
+| Argument | Value | Default | Description |
+| --- | --- | --- | --- |
+| `ids` | `ID [ID ...]` |  | Proposal ids (required) |
+| `--until` | `DATE` |  | First open day, YYYY-MM-DD (default in 30 days) |
+
 ### `aegis rule`
 
 Manage rule lifecycle (list, create, promote, demote, archive) and share rules as unsigned packs
@@ -813,6 +856,8 @@ List insights with their top-3 neighbours or record a decision on some
 ### `aegis rule lint`
 
 Report rule lint findings without changing rules
+
+Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated.
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |

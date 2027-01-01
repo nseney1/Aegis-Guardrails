@@ -156,29 +156,90 @@ def _ensure_hs(host: str, session: Optional[str], home: Optional[Path] = None) -
     return session_hs(host, session, key, home=home)
 
 
-def _fast_git_common_and_top(root: Path) -> Optional[Tuple[Path, Path]]:
+def _entry_generation(info: os.stat_result) -> Tuple[int, ...]:
+    # Git writes into its directory all the time; that changes times and size, never the place.
+    place = info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+    return place if stat.S_ISDIR(info.st_mode) else (*place, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _leads_to(dot_git: Path, entry: os.stat_result) -> Optional[os.stat_result]:
+    """What a ``.git`` entry stands for: itself, or the target of a link or a Windows junction."""
+    if not (stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_reparse_tag", 0)):
+        return entry
+    try:
+        return os.stat(dot_git)
+    except OSError:
+        return None
+
+
+def _require_first_look(dot_git: Path, entry: os.stat_result, target: Optional[os.stat_result],
+                        located: Optional[Path] = None) -> None:
+    """Refuse when the entry, or what it leads to, is no longer what the walk found first.
+
+    An entry that took its place could name an outer repository. ``located`` is the resolved
+    path of a directory and must be that directory. ``os.stat`` opens nothing, so a pipe left
+    in the place cannot block.
+    """
+    try:
+        if (target is not None and _entry_generation(os.stat(dot_git)) == _entry_generation(target)
+                and (located is None or stat.S_ISDIR(target.st_mode)
+                     and os.path.samestat(os.lstat(located), target))
+                and _entry_generation(os.lstat(dot_git)) == _entry_generation(entry)):
+            return
+    except OSError:
+        pass
+    raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
+                           git_path_source="gitfile")
+
+
+def _names_a_parent(top: Optional[Path], stopped: Path) -> bool:
+    """True when Git's toplevel is strictly above the directory where discovery stopped."""
+    if top is None:
+        return False
+    try:
+        found = Path(os.path.realpath(top))
+        here = Path(os.path.realpath(stopped))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return found in here.parents
+
+
+def _fast_git_common_and_top(root: Path) -> Optional[Tuple[Optional[Path], Path]]:
+    """Common dir and work tree, or ``(None, stopped)`` when a marker ends the walk.
+
+    ``None`` means no marker was found. A stopped walk must not take a repository
+    above ``stopped``; the caller asks Git and refuses that answer.
+    """
     cur = Path(os.path.realpath(root))
     for cand in git_discovery_paths(cur):
         dot_git = cand / ".git"
         st = _lstat_or_none(dot_git)
         if not st:
             continue
+        target = _leads_to(dot_git, st)
         if stat.S_ISDIR(st.st_mode):
-            return Path(os.path.realpath(dot_git)), cand
+            located = Path(os.path.realpath(dot_git))
+            _require_first_look(dot_git, st, target, located)
+            return located, cand
         linked = stat.S_ISLNK(st.st_mode)
         if stat.S_ISREG(st.st_mode) or linked:
             from aegis_core.git_path_codec import path_text, read_marker
 
             try:
-                raw, parent = read_marker(dot_git, checkout=cand, missing_ok=linked)
+                raw, parent = read_marker(dot_git, checkout=cand, missing_ok=linked, first_look=target)
             except gitsafe.GitError as exc:
-                if exc.marker_alias:
+                # Reached this directory but did not see a regular file: the entry
+                # was replaced, or was never a file. Without descriptors the parent
+                # stays unset, and Git is still asked for this same directory.
+                if exc.marker_alias or (exc.marker_parent is not None and not exc.marker_file_seen):
                     raise
-                break
-            if raw is None:
-                continue  # A directory alias can still be discovered by Git.
+                return None, cand
+            located = Path(os.path.realpath(dot_git)) if raw is None else None
+            _require_first_look(dot_git, st, target, located)
+            if located is not None:
+                return located, cand
             if not raw.startswith(b"gitdir: "):
-                break  # Let Git's discovery decide whether this marker bounds identity.
+                return None, cand
             g_raw = path_text(raw, gitfile=True)
             gitdir = parent / g_raw
             try:
@@ -198,6 +259,10 @@ def _fast_git_common_and_top(root: Path) -> Optional[Tuple[Path, Path]]:
                     raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
                                            git_path_source="commondir") from None
             return resolved_gitdir, cand
+        # An existing entry that is neither a directory, a regular file nor a
+        # link is unavailable. Skipping it would adopt an outer repository.
+        raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
+                               git_path_source="gitfile")
     return None
 
 
@@ -212,6 +277,9 @@ def insight_workspace_id(workspace: Any) -> str:
     except (OSError, RuntimeError, ValueError):
         raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
                                git_path_source="query") from None
+    stopped = fast[1] if fast is not None and fast[0] is None else None
+    if stopped is not None:
+        fast = None
     if fast is not None:
         common, top = fast
         norm_root, norm_top = real_key(root), real_key(top)
@@ -221,18 +289,26 @@ def insight_workspace_id(workspace: Any) -> str:
             rel = "."
         canon = f"{common.as_posix()}\x00{rel}"
     else:
-        # Explicit layouts bypass ceilings, retaining ancestor validation.
-        top_fb = gitsafe.toplevel(root)
-        if top_fb is not None:
-            try:
-                top_fb = top_fb.resolve()
-            except (OSError, RuntimeError, ValueError):
-                top_fb = None
-        explicit = "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ
-        permitted = (top_fb is not None and (top_fb == root or top_fb in root.parents)
-                     and (explicit or top_fb in git_discovery_paths(root)))
-        c_fb = gitsafe.common_dir(root) if permitted else None
-        r_fb = workspace_relative(root) if c_fb is not None else None
+        # One answer of Git serves all three questions. The marker can change between
+        # two calls, and a later one would then name an outer repository.
+        with gitsafe.memo():
+            # Explicit layouts bypass ceilings, retaining ancestor validation.
+            top_fb = gitsafe.toplevel(root)
+            if top_fb is not None:
+                try:
+                    top_fb = top_fb.resolve()
+                except (OSError, RuntimeError, ValueError):
+                    top_fb = None
+            explicit = "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ
+            # The marker that stopped the walk owns this directory. Git may name that
+            # directory, or no repository; an ancestor is the outer repository.
+            if stopped is not None and not explicit and _names_a_parent(top_fb, stopped):
+                raise gitsafe.GitError("Git metadata path is unavailable.", code="git_path_unavailable",
+                                       git_path_source="gitfile")
+            permitted = (top_fb is not None and (top_fb == root or top_fb in root.parents)
+                         and (explicit or top_fb in git_discovery_paths(root)))
+            c_fb = gitsafe.common_dir(root) if permitted else None
+            r_fb = workspace_relative(root) if c_fb is not None else None
         if c_fb and r_fb:
             canon = f"{Path(os.path.realpath(c_fb)).as_posix()}\x00{r_fb}"
         else:

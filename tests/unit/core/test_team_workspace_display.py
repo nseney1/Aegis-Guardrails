@@ -164,3 +164,35 @@ def test_queue_report_bounds_before_projection_and_valid_retry(oversized):
         display.queue_facts(requests, "2026-11-17T14:00:00Z", kinds=kinds)
     assert error.value.reason == "too_large" and error.value.code == 1 and error.value.next_action
     assert display.queue_facts({}, "2026-11-17T14:00:00Z", kinds=["writer"])["writer"]["queued"] == 0
+
+
+def test_diagnostic_fingerprints_cover_the_complete_input():
+    diagnostic = "reference parent changed while opening"
+    for raw in (diagnostic, diagnostic + ": /tmp/SYNTHETIC\n", "unknown failure"):
+        expected = "<redacted len=%d sha256=%s>" % (len(raw), hashlib.sha256(raw.encode()).hexdigest()[:12])
+        assert display.display(raw) == expected
+        assert legacy._display(raw) == expected
+    assert display.display("src/ordinary.py") == "src/ordinary.py"
+
+
+def test_render_report_validates_optional_queue_total():
+    from aegis_core.team_mailbox_primitives import MAX_RECORDS
+    capacity = {kind: {"used": 0, "limit": 1} for kind in ("writer", "heavy", "heavy-tests")}
+    capacity["queue"] = [{}]
+    data = {"capacity": capacity, "generated_at": "unsafe\nmarker", "initiatives": []}
+    assert display.render_report(data).splitlines()[1].endswith("queued 1")
+    for total in (True, "2", 2.0, -1, 0, 1, MAX_RECORDS + 1):
+        capacity["queue_total"] = total
+        with pytest.raises(display.WorkspaceRefusal) as error:
+            display.render_report(data)
+        assert str(error.value) == "workspace refused: invalid_record"
+        assert error.value.as_dict() == {
+            "status": "refused", "code": 1, "reason": "invalid_record",
+            "next_action": "Reconcile the input and stored history against the workspace schema."}
+        capacity["queue_total"] = MAX_RECORDS
+        result = display.render_report(data)
+        assert "marker" not in result and result.splitlines()[1].endswith("queued %d" % MAX_RECORDS)
+    capacity["queue"] = []
+    capacity["queue_total"] = True
+    with pytest.raises(display.WorkspaceRefusal, match="^workspace refused: invalid_record$"):
+        display.render_report(data)

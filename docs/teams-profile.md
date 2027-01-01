@@ -101,8 +101,8 @@ Layers are applied in this order:
 5. Explicit flags passed to the resolver by a caller.
 
 Objects merge recursively; arrays and scalar values replace. Empty objects do
-not clear prior settings. Policy blocks (`policy.review`, `policy.gates`,
-`policy.landing`, `run_config.autopilot` and `run_config.limits`) are settable
+not clear prior settings. Policy blocks (`policy.review`, `policy.owner_waiver`, `policy.gates`,
+`policy.landing`, `policy.write_boundary`, `run_config.autopilot` and `run_config.limits`) are settable
 only in the repository layer. User and flag layers refuse these blocks even
 when they repeat the existing value. `policy.review.require_cross_family` is one
 of those values: it defaults to false, an explicit preset may replace the default,
@@ -173,6 +173,8 @@ generic object merge: the repository layer may only narrow them. See
 | Section | Area | Fields |
 | --- | --- | --- |
 | `policy` | `review` | `require_cross_family` boolean, default false, repository profile only; `cap` positive integer or null; `mode` full/delta; `extra_lens_blocks_on` confirmed; `lenses` array of name, host_pref array, voting and pinned_family; optional `vote_deadline_s` and `recurrence_threshold` |
+| `policy` | `write_boundary` | `unproven_writers` array of distinct registered host kinds, default `["codex-cli", "claude-code"]`, repository profile only |
+| `policy` | `owner_waiver` | Optional object requiring `person` and `signers_sha256`, repository profile only |
 | `policy` | `gates` | Array of name, runner, selector (impacted/whole/list), tests array, python string, must_pass and reuse_identical_tree booleans |
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
@@ -206,6 +208,9 @@ Duplicate JSON keys refuse. Native `codex` app threads remain registry entries
 that cannot bind team-run roles. `codex-cli` and `claude-code` retain the registry's
 qualification boundaries; finding a CLI proves neither login nor OS isolation.
 Claude writers explicitly show `write scope: permission rules, not OS-enforced`.
+A host may write only if the registry proves OS enforcement for its kind or
+`policy.write_boundary.unproven_writers` names that kind. Otherwise only its
+own writer seat stops. See [Writer boundaries](#writer-boundaries).
 Every role accepting `pinned_family` requires a single-family host chain; pinned
 review lenses also refuse transitive review fallbacks that change family.
 Per-host usage is never summed; the host commands read configured usage through
@@ -246,6 +251,45 @@ cannot override repository policy. Auth modes, credentials, runner pools and
 runner budgets remain user-layer-only. Token budgets use `run_config.token_budgets`
 outside the governed concurrency limits; the obsolete `limits.token_budgets` key
 is refused. For example, the user layer can set `{"run_config":{"token_budgets":{"writer":1000}}}`.
+
+### Writer boundaries
+
+In `.aegis/team/profile.json`, set `policy.write_boundary.unproven_writers`
+to the host kinds that may write without a proven OS write limit. The repository
+list replaces the entire default of `["codex-cli", "claude-code"]`, so include
+any later writer kind that lacks proof. Listing a kind cannot qualify it for
+team roles. Naming a kind twice causes profile validation to fail.
+
+If a host has no proven OS write limit and its kind is absent from the list,
+only its writer seat stops. The profile stays valid and the host keeps its
+other seats. Its family still counts as a writer family for cross-family
+review, so changing the list never changes which reviewers are independent.
+
+#### Where a writer is chosen
+
+| Surface | What happens to a writer without proof or permission |
+| --- | --- |
+| `aegis team hosts check HOST writer`, `hosts status`, `aegis team doctor` and the MCP host view | The check passes over the host and tries the next host in the chain. It returns one `hold` if none is left. A pinned writer holds without fallback. A timed override cannot select the host. |
+| `route_advice` and `queued_route` for `writer` and the MCP `role_tiers` | The tier is held and the next tier is considered. The decision is `hold` if none can be used. |
+| `aegis_core.team_lane.writer` | A new launch refuses with `writer_unproven`. Recovery of a started attempt stays available. |
+
+A team run started with `tools/hierarchy_team.py` takes its host from the run
+configuration and does not read this setting. Queue claims reserve an item
+for a lane and choose no host. The supervisor's capacity observation reports
+usage only and does not show this setting.
+
+### Owner waiver
+
+Only the named person can sign a decision excusing one specific review
+obligation. The coordinator may prepare the text. The vote stays unchanged.
+Without this entry a person must decide. Changes take effect only after they
+land on the target branch.
+
+Set `person` to one person's ID matching `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`.
+Copy `signers_sha256` from `trusted_signers_digest` in the pinned manager
+configuration. It is the lowercase SHA-256 of the allowed signers file.
+That file may hold one key only, the key of `owner`. A second line for
+anyone else is refused too. Never enter a key that several people use.
 
 ### Landing policy
 
@@ -298,10 +342,16 @@ exclude `.git` components.
 | `speculative_wait_s` | Integer 0–3,600 seconds | `0` |
 | `speculative_enabled` | Boolean | `false` |
 | `reliable_slot` | Identifier | Absent, leaving the slot unchanged |
-| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent, leaving leg selection to the caller |
+| `required_legs` | Up to 64 nonempty single-line strings, each at most 128 characters and without NUL | Absent; the merge queue does not open until a test is named |
 
 Omitted `reliable_slot` and `required_legs` stay absent from the resolved
-profile. An explicit `required_legs: []` resolves as an empty list.
+profile. An explicit `required_legs: []` resolves as an empty list, and the
+merge queue refuses it like an absent one. The queue takes 1 to 32 different
+names of letters, digits, `_`, `.` and `-`. A name starts with a letter or
+digit, has no `..` and does not end in `.` or `.lock`. The first name is the
+test that a lane needs to enter; all of them are needed to land. A saved queue
+keeps its list and refuses with `required_tests_changed` when the setting or
+its order changes.
 
 The shipped resolver accepts these settings in `.aegis/team/profile.json`.
 User settings and flags that supply `policy.landing` are refused. Changes to
@@ -461,8 +511,9 @@ Provenance path strings never decide ownership. Invalid preset/host command
 usage remains a flag-layer usage refusal.
 
 Doctor lists every declared host, its registered CLI and whether it is found on
-PATH. It evaluates every preset with each installed qualified writer kind using
-the same bindings as init, reports those in `runnable_bindings`, and lists
+PATH. When evaluating preset bindings, doctor skips installed writer kinds
+that lack both proven OS enforcement and a place in the default list.
+It uses the same bindings as init, reports those in `runnable_bindings`, and lists
 `runnable_presets` (also retaining a runnable current resolved profile, including
 repository overrides) and `suggested_presets`; pair and mixed are
 suggested only when two qualified host families' CLIs are available. Runnable
@@ -568,12 +619,20 @@ writer restart cannot make an otherwise valid reviewer appear dependent.
 Checks within each route kind run across its restarted plans in that order.
 Pinned routes retain their existing rule: fallback admission is inactive, and
 review fallbacks are still checked against the pinned family. Profile bounds,
-declarations, role-family pins and required review bindings are checked first.
+declarations, role-family pins, a duplicate in the write-boundary list and
+required review bindings are checked first.
 
 Check exits are 0 `go`, 3 `hold`, 4 `fallback:HOST`, 5 `skip`, 1 refusal or 2 usage.
 Each decision includes its reason and next action. Writer decisions identify
 `selected_host` and that host's `write_scope` and `write_boundary`, including a
 fallback's weaker boundary: Claude reports `permission rules, not OS-enforced`.
+In `write_boundary`, `os_enforced` is `true` for proven OS enforcement,
+`false` for a known lack of enforcement, or `null` when unknown.
+`allowed_by` names `policy.write_boundary.unproven_writers` when that setting
+allows the selected host. It is `null` for a proven limit and also when nothing
+allows the host. In the latter case the decision is `hold`. If this rule
+refuses any host, the writer decision adds `passed_over` with `host`,
+`host_kind` and `reason` for each passed-over host in the order judged.
 Status and doctor retain the same destination boundary information.
 
 ### Attempt-bound route advice
@@ -620,7 +679,7 @@ hold on one tier leaves another tier's reading available.
 | Decision | Meaning |
 | --- | --- |
 | `route` | Current attempt with an eligible binding and usable capacity. Includes the registry's base model, native effort, encoding, selected usage and profile source paths. |
-| `hold` | The consulted eligible tiers include exhausted capacity. `held_tiers` lists only tiers observed at their limit. |
+| `hold` | The consulted eligible tiers include exhausted capacity, or a writer tier whose host may not write. `held_tiers` lists only those tiers, and `reason` names each cause. |
 | `refused` | The attempt shape, role, route or voting policy disallows the request. |
 | `unavailable` | An eligible route lacks usable current capacity evidence. |
 | `historical` | A settled or expired attempt, including a current status at or past its deadline. There is no binding or route. |

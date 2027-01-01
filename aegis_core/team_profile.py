@@ -27,6 +27,7 @@ from aegis_core.team_profile_display import (
     provenance_values as _display_values,
     render_profile as _render_profile,
 )
+from aegis_core.team_profile_schema import writer_boundary_allowed, writer_destinations
 from aegis_core.workspace.layout import AEGIS_DIRNAME, UserLayout
 
 __all__ = [
@@ -68,18 +69,19 @@ USER_PATH = (".config", "aegis", "team.json")
 # data, never a profile-controlled boolean. TP-9 may add the optional third lens.
 PRESET_DATA = {
     "hosts": {
-        "codex-cli": {"cli": "codex", "family": "codex", "writer": True,
+        "codex-cli": {"cli": "codex", "family": "codex", "writer": True, "os_enforced": None,
                       "boundary": "OS sandbox, qualification pending T2(b)"},
-        "claude-code": {"cli": "claude", "family": "claude", "writer": True,
+        "claude-code": {"cli": "claude", "family": "claude", "writer": True, "os_enforced": False,
                         "boundary": "permission rules, not OS-enforced"},
-        "codex": {"cli": "codex", "family": "codex", "writer": False, "boundary": None},
+        "codex": {"cli": "codex", "family": "codex", "writer": False, "os_enforced": None, "boundary": None},
         **{spec.id: {"cli": spec.binaries[0], "family": spec.team_family,
-                     "writer": False, "boundary": None}
+                     "writer": False, "os_enforced": None, "boundary": None}
            for spec in host_registry.all_hosts() if spec.team_adapter},
     },
     "defaults": {
         "version": 1, "preset": "solo",
         "policy": {
+            "write_boundary": {"unproven_writers": ["codex-cli", "claude-code"]},
             "review": {"require_cross_family": False, "cap": None, "mode": "full",
                        "extra_lens_blocks_on": "confirmed", "lenses": []},
             "gates": [{"name": "full", "runner": "local", "selector": "whole", "must_pass": True,
@@ -163,7 +165,7 @@ _THRESHOLDS = _object({name: {"type": "number", "minimum": 0, "maximum": 100} fo
 _USER_CAPACITY = _object({"usage_source": {"type": "string", "enum": ["subscription-window", "credits", "none"]},
                           "thresholds": _THRESHOLDS,
                           "fallback": _object({kind: _array(_IDENTIFIER, MAX_FALLBACK_CHAIN) for kind in CAPACITY_KINDS})})
-_CAPACITY = _object({**_USER_CAPACITY["properties"],
+_CAPACITY = _object({**_USER_CAPACITY["properties"], "fresh_s": _INT, "hold_unknown": _BOOL,
                      "window_thresholds": {
                          **_map(_THRESHOLDS, MAX_CAPACITY_WINDOWS, pattern=CAPACITY_WINDOW_PATTERN),
                          "unknown_key_refusal": "invalid capacity window name"}})
@@ -177,7 +179,8 @@ JSON_SCHEMA = {
     **_object({
         "version": {"type": "integer", "enum": [1], "invalid_refusal": "unsupported profile version; upgrade aegis"},
         "preset": {"type": "string", "enum": list(PRESET_DATA["presets"])},
-        "policy": _object({
+        "policy": _object({"owner_waiver": team_profile_schema.OWNER_WAIVER,
+            "write_boundary": _object({"unproven_writers": _array(_HOST["properties"]["kind"])}),
             "review": _object({"require_cross_family": _BOOL, "cap": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000},
                                "vote_deadline_s": {"type": "integer", "minimum": 1, "maximum": 86400},
                                "recurrence_threshold": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -397,13 +400,6 @@ def _lens_identities(profile):
         names.add(lens["name"])
 
 
-def writer_destinations(plans, admitted):
-    """Collect admitted writer hosts from the plans for all legal starts."""
-    return {entry["host"] for route in plans
-            for entry in (route["entries"][:1] if route["pinned"] else route["entries"])
-            if entry.get("host") in admitted}
-
-
 def _review_routes(profile, families):
     roles, hosts = profile["model_settings"]["roles"], profile["model_settings"]["hosts"]
     kinds = [kind for kind in sorted(roles) if roles[kind]["hosts"]]
@@ -422,6 +418,7 @@ def _review_routes(profile, families):
     admitted = {kind: set(binding["admitted"]) for kind, binding in bindings.items()}
     writers = writer_destinations((planned(kind, host) for kind, host in starts if kind == "writer"),
                                   admitted.get("writer", ()))
+    team_profile_schema.require_distinct_writers(profile["policy"]["write_boundary"]["unproven_writers"], ProfileError)
     writer_families = {families[host] for host in writers}
     checked = {kind: set() for kind in kinds}
     cross_family = profile["policy"]["review"]["require_cross_family"]
@@ -533,7 +530,7 @@ def _policy_layer(document, layer):
                        any(key in value for key in ("hosts", "optional", "pinned_family"))
                        for name, value in settings.get("roles", {}).items())
                 or any("kind" in value for value in settings.get("hosts", {}).values())
-                or any("window_thresholds" in value for value in settings.get("capacity", {}).values()))
+                or any({"window_thresholds", "fresh_s", "hold_unknown"}.intersection(v) for v in settings.get("capacity", {}).values()))
     if governed:
         raise _context(ProfileError("governance policy is repository-only; use the approval-before-merge path"), layer)
 
@@ -955,8 +952,10 @@ def doctor(resolved, root=None):
     hosts = [{"name": name, "kind": host["kind"], "cli": PRESET_DATA["hosts"][host["kind"]]["cli"],
               "found": installed[host["kind"]]} for name, host in resolved["profile"]["model_settings"]["hosts"].items()]
     available, bindings = [], []
+    listed = PRESET_DATA["defaults"]["policy"]["write_boundary"]["unproven_writers"]
+    kinds = [kind for kind, data in PRESET_DATA["hosts"].items()
+             if data["writer"] and installed[kind] and writer_boundary_allowed(data, kind, listed)]
     for preset in PRESET_DATA["presets"]:
-        kinds = [kind for kind, data in PRESET_DATA["hosts"].items() if data["writer"] and installed[kind]]
         for kind in [None] if preset == "ci-only" else kinds:
             candidate = resolve(repo=_preset_document(preset, kind))["profile"]["model_settings"]["hosts"]
             if all(installed[host["kind"]] for host in candidate.values()):

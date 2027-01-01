@@ -11,8 +11,9 @@ from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import clip_rendered_text, guidance_value
 
 __all__ = [
+    "BOUNDARY_ERRORS", "refusal_boundary",
     "BusyError", "MailboxReasonError", "MailboxRefusal", "RecordRefusal",
-    "render_mailbox_refusal", "manifest_field", "cursor_repair_refusal", "error_result",
+    "render_mailbox_refusal", "rebuild_mailbox_refusal", "manifest_field", "cursor_repair_refusal", "error_result",
     "MAX_BYTES", "MAX_CHARS", "NEXT_ACTIONS", "OWNER_EVIDENCE_LOCK",
     "LockAdvice", "lock_display", "require", "safe_path",
 ]
@@ -20,6 +21,7 @@ __all__ = [
 MAX_BYTES = 262144
 MAX_CHARS = 60000
 OWNER_EVIDENCE_LOCK = "team-mailbox-evidence.lock"
+BOUNDARY_ERRORS = (ValueError, KeyError, UnicodeError, RecursionError, OverflowError)
 
 
 _NEXT = {
@@ -75,6 +77,27 @@ def cursor_repair_refusal(reason):
 
 
 @contextmanager
+def refusal_boundary(*, passthrough=(), translate=None):
+    """Render mailbox failures first, preserving domain errors and programming errors."""
+    try:
+        yield
+    except MailboxRefusal as error:
+        if translate is None:
+            raise rebuild_mailbox_refusal(error) from None
+        raise translate("refusal", render_mailbox_refusal(error)["reason"]) from None
+    except passthrough:
+        raise
+    except OSError:
+        if translate is None:
+            raise MailboxRefusal("io") from None
+        raise translate("io", "io") from None
+    except BOUNDARY_ERRORS:
+        if translate is None:
+            raise MailboxRefusal("invalid_record") from None
+        raise translate("invalid", "invalid_record") from None
+
+
+@contextmanager
 def manifest_field(field):
     """Attach only source-selected advice; legacy labels may contain input values."""
     try:
@@ -83,7 +106,7 @@ def manifest_field(field):
         payload = render_mailbox_refusal(error)
         refusal = MailboxRefusal(payload["reason"])
         refusal.next_action = _MANIFEST_REPAIR_ACTIONS[field]
-        render_mailbox_refusal(refusal, reraise=True)
+        raise rebuild_mailbox_refusal(refusal) from None
 
 
 class MailboxReasonError(Exception):
@@ -177,14 +200,8 @@ def _refusal_values(state, table, contract):
     return {"status": status, "reason": reason, "next_action": action, "code": code}, record, contract
 
 
-
-def render_mailbox_refusal(error, *, record=False, reraise=False):
-    """Render known-family state; optionally rethrow a safe family instance.
-
-    Subclass metadata and instance methods supply no rendering authority.
-    Rebuilding exceptions also prevents a later caller from invoking an
-    overridden serializer after the boundary has validated their raw state.
-    """
+def _checked_refusal(error):
+    """Select a trusted family and validate raw state without subclass hooks."""
     family = None
     for base in type.__getattribute__(type(error), "__mro__"):
         if base is BusyError or base is MailboxRefusal or base is RecordRefusal:
@@ -196,16 +213,26 @@ def render_mailbox_refusal(error, *, record=False, reraise=False):
                 "record_codec" if family is RecordRefusal else "mailbox")
     state = object.__getattribute__(error, "__dict__")
     payload, envelope, _contract = _refusal_values(state, _NEXT, contract)
-    if reraise:
-        refusal = ValueError.__new__(family)
-        refusal.reason, refusal.next_action = payload["reason"], payload["next_action"]
-        refusal.code, refusal.status = payload["code"], payload["status"]
-        if contract == "record_codec":
-            refusal.record_error = envelope
-        if contract == "busy":
-            refusal._busy_advice = state.get("_busy_advice")
-        ValueError.__init__(refusal, _refusal_message(payload, contract))
-        raise refusal from None
+    return family, contract, payload, envelope, state.get("_busy_advice")
+
+
+def rebuild_mailbox_refusal(error):
+    """Return a fresh base-family exception for the caller to raise."""
+    family, contract, payload, envelope, advice = _checked_refusal(error)
+    refusal = ValueError.__new__(family)
+    refusal.reason, refusal.next_action = payload["reason"], payload["next_action"]
+    refusal.code, refusal.status = payload["code"], payload["status"]
+    if contract == "record_codec":
+        refusal.record_error = envelope
+    if contract == "busy":
+        refusal._busy_advice = advice
+    ValueError.__init__(refusal, _refusal_message(payload, contract))
+    return refusal
+
+
+def render_mailbox_refusal(error, *, record=False):
+    """Project checked state without invoking instance serializers."""
+    _, contract, payload, envelope, _ = _checked_refusal(error)
     return envelope if record and contract == "record_codec" else payload
 
 

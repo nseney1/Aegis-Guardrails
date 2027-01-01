@@ -8,6 +8,13 @@ from aegis_cli import team
 from aegis_core import team_hosts as hosts, team_profile as profile
 
 
+def fixed_clock(monkeypatch):
+    from types import SimpleNamespace
+    from tests.unit.core.test_team_route_policy import NOW
+
+    monkeypatch.setattr(team, "time", SimpleNamespace(time=lambda: NOW))
+
+
 def invoke(root, capsys, *argv, machine=True):
     parser = argparse.ArgumentParser()
     team.TeamCommand().configure_parser(parser)
@@ -31,6 +38,7 @@ def configured(tmp_path, monkeypatch):
     ("go", [], 10, 0), ("hold", [], 100, 3),
     ("fallback:other", ["other"], 100, 4), ("skip", ["skip"], 100, 5)])
 def test_check_exit_codes_and_standalone_context(configured, monkeypatch, capsys, decision, chain, used, expected):
+    fixed_clock(monkeypatch)
     root, doc = configured
     doc["profile"]["model_settings"]["capacity"]["primary"]["fallback"]["doc"] = chain
     monkeypatch.setattr(hosts, "usage_adapter", lambda kind: hosts.FakeUsageAdapter({
@@ -116,6 +124,7 @@ def test_public_entrypoint(configured, monkeypatch, capsys):
 
 
 def bind_graph(monkeypatch, *, roles=None, lenses=None, fallbacks=None, used=100):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     document = {"preset": "ci-only", "model_settings": {
         "hosts": {"primary": {"kind": "codex-cli"}, "other": {"kind": "claude-code"}},
@@ -219,6 +228,111 @@ def test_custom_lens_threshold_matches_voting_status(tmp_path, monkeypatch, caps
         assert next(d for d in view["hosts"][0]["decisions"] if d["kind"] == "audit")["decision"] == expected
 
 
+WRITER_SETTING = "policy.write_boundary.unproven_writers"
+WRITER_BLOCK = "writer host has no proven OS write limit; name its kind in " + WRITER_SETTING
+
+
+def test_empty_writer_list_stops_only_writer(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    if not profile.descriptor_supported():
+        pytest.skip("requires descriptor-relative nofollow operations")
+    root = tmp_path.resolve()
+    target = root.joinpath(*profile.REPO_PATH)
+    target.parent.mkdir(parents=True)
+    document = {"version": 1, "policy": {"write_boundary": {"unproven_writers": []}}}
+    target.write_text(json.dumps(document), encoding="utf-8")
+    load = profile.load
+    monkeypatch.setattr(profile, "load", lambda workspace: load(workspace, user_root=root))
+    monkeypatch.setattr(profile, "pathlookup", SimpleNamespace(which=lambda *a, **kw: "/installed/cli"))
+    code, writer = invoke(root, capsys, "hosts", "check", "primary", "writer")
+    assert code == 3 and writer["decision"] == "hold"
+    assert writer["reason"] == WRITER_BLOCK + "; fallback chain exhausted or held"
+    assert writer["write_boundary"]["allowed_by"] is None
+    assert writer["passed_over"] == [{"host": "primary", "host_kind": "codex-cli", "reason": WRITER_BLOCK}]
+    assert WRITER_SETTING in writer["next_action"] and "another writer" in writer["next_action"]
+    assert "approval" in writer["next_action"] and "merge" in writer["next_action"]
+    for command in (("hosts", "check", "primary", "doc"), ("hosts", "status"), ("hosts", "usage"),
+                    ("doctor",), ("config", "show")):
+        code, doc = invoke(root, capsys, *command)
+        assert code == 0 and doc["status"] == "done"
+        if command in (("hosts", "status"), ("doctor",)):
+            decisions = doc["hosts"][0]["decisions"]
+            assert [row["kind"] for row in decisions if row["decision"] == "hold"] == ["writer"]
+        elif command[-1] == "doc":
+            assert doc["decision"] == "go" and "passed_over" not in doc
+
+
+def test_writer_boundary_fallback(tmp_path, monkeypatch, capsys):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}}, used=10)
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+    code, decision = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert code == 4 and decision["decision"] == "fallback:other"
+    assert decision["write_boundary"]["allowed_by"] == WRITER_SETTING
+    assert decision["passed_over"] == [{"host": "primary", "host_kind": "codex-cli", "reason": WRITER_BLOCK}]
+    code, decision = invoke(tmp_path, capsys, "hosts", "check", "other", "writer")
+    assert code == 0 and decision["decision"] == "go" and "passed_over" not in decision
+
+
+def test_writer_usage_only_fallback_unchanged(tmp_path, monkeypatch, capsys):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}})
+    code, result = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert code == 4 and result["decision"] == "fallback:other" and "passed_over" not in result
+    assert result["reason"] == "usage reaches capacity threshold; fallback usage tracking disabled by profile"
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["claude-code", "codex-cli"]}
+    again, explicit = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert again == code
+    for view in (result, explicit):
+        view.pop("checked_at")
+    assert json.dumps(explicit) == json.dumps(result)
+
+
+def test_writer_mixed_hold(tmp_path, monkeypatch, capsys):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}})
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["codex-cli"]}
+    passed = [{"host": "primary", "host_kind": "codex-cli", "reason": "usage reaches capacity threshold"},
+              {"host": "other", "host_kind": "claude-code", "reason": WRITER_BLOCK}]
+    code, result = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert code == 3 and result["decision"] == "hold" and result["passed_over"] == passed
+    for command in (("hosts", "status"), ("doctor",)):
+        code, result = invoke(tmp_path, capsys, *command)
+        assert code == 0
+        first, second = [next(d for d in row["decisions"] if d["kind"] == "writer") for row in result["hosts"]]
+        assert first["decision"] == second["decision"] == "hold"
+        assert first["passed_over"] == passed and second["passed_over"] == passed[1:]
+        assert first["write_boundary"]["allowed_by"] == WRITER_SETTING
+        assert second["write_boundary"]["allowed_by"] is None
+
+
+def test_pinned_unlisted_writer_holds(tmp_path, monkeypatch, capsys):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary"], "pinned_family": True}},
+                     fallbacks={"writer": ["other"]}, used=10)
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+    code, result = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert code == 3 and result["decision"] == "hold"
+    assert result["reason"] == WRITER_BLOCK + "; pinned role or lens cannot fall back"
+    assert result["write_boundary"]["allowed_by"] is None
+
+
+def test_writer_capacity_ignores_write_boundary(monkeypatch):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}}, used=10)
+    doc["policy"]["write_boundary"] = {"unproven_writers": []}
+    service = hosts.HostCapacity(profile.resolve(repo=doc))
+    assert [state for row, state in service.writer_capacity()] == ["available", "available"]
+
+
+def test_proven_writer_needs_no_listing(tmp_path, monkeypatch, capsys):
+    rows = profile.PRESET_DATA["hosts"]
+    proven = {**rows["codex-cli"], "os_enforced": True}
+    monkeypatch.setattr(profile, "PRESET_DATA", {**profile.PRESET_DATA, "hosts": {**rows, "codex-cli": proven}})
+    document = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary"]}}, used=10)
+    document["policy"]["write_boundary"] = {"unproven_writers": []}
+    code, doc = invoke(tmp_path, capsys, "hosts", "check", "primary", "writer")
+    assert code == 0
+    assert doc["write_boundary"]["os_enforced"] is True
+    assert doc["write_boundary"]["allowed_by"] is None
+
+
 def test_writer_destination_boundary_in_check_status_and_doctor(tmp_path, monkeypatch, capsys):
     bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary"]}}, fallbacks={"writer": ["other"]})
     for host in ("primary", "other"):
@@ -226,11 +340,15 @@ def test_writer_destination_boundary_in_check_status_and_doctor(tmp_path, monkey
         assert code == (4 if host == "primary" else 0)
         assert doc["selected_host"] == "other"
         assert doc["write_scope"] == ["write scope: permission rules, not OS-enforced"]
+        assert doc["write_boundary"]["os_enforced"] is False
+        assert doc["write_boundary"]["allowed_by"] == "policy.write_boundary.unproven_writers"
     for command in (("hosts", "status"), ("doctor",)):
         code, doc = invoke(tmp_path, capsys, *command)
         assert code == 0
         writer = next(d for d in doc["hosts"][0]["decisions"] if d["kind"] == "writer")
         assert writer["selected_host"] == "other" and "not OS-enforced" in str(writer["write_scope"])
+        assert writer["write_boundary"]["os_enforced"] is False
+        assert writer["write_boundary"]["allowed_by"] == "policy.write_boundary.unproven_writers"
         if command == ("doctor",):
             assert "not OS-enforced" in str(doc["write_scope"])
 
@@ -258,6 +376,7 @@ def test_nested_terminal_excludes_later_branches(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("route", profile.CAPACITY_KINDS)
 def test_argon_every_fallback_identifier_is_preserved(tmp_path, monkeypatch, capsys, route):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     name = "ghp_" + "A" * 20
     roles = {} if route == "doc" else {({"review": "reviewer.correctness", "extra-review": "lens.extra"}.get(route, route)): {"hosts": ["primary"]}}
@@ -329,6 +448,8 @@ def test_later_host_can_fall_back_to_available_earlier_host(tmp_path, monkeypatc
     assert decision["selected_host"] == "primary"
     if kind == "writer":
         assert decision["write_boundary"]["host"] == "primary"
+        assert decision["write_boundary"]["os_enforced"] is None
+        assert decision["write_boundary"]["allowed_by"] == "policy.write_boundary.unproven_writers"
         assert "OS sandbox" in decision["write_scope"][0]
 
 
@@ -504,6 +625,7 @@ def test_unrecognized_action_literal_is_free_text():
 
 @pytest.mark.parametrize("command", ("check", "status", "doctor"))
 def test_arg0841_exact_solo_subscription_writer_action(tmp_path, monkeypatch, capsys, command):
+    fixed_clock(monkeypatch)
     from types import SimpleNamespace
     host = "ghp_" + "A" * 20
     document = {"preset": "solo", "model_settings": {
@@ -525,6 +647,8 @@ def test_arg0841_exact_solo_subscription_writer_action(tmp_path, monkeypatch, ca
     assert decision["decision"] == "fallback:" + host
     assert "aegis team hosts check " + host + " writer --json" in decision["next_action"]
     assert decision["write_boundary"]["host"] == host
+    assert decision["write_boundary"]["os_enforced"] is False
+    assert decision["write_boundary"]["allowed_by"] == "policy.write_boundary.unproven_writers"
 
 
 PLAN_KINDS = ("writer", "reviewer.correctness", "review", "reviewer.security", "research",
@@ -700,3 +824,20 @@ def test_timed_override_operator_views(tmp_path, monkeypatch, capsys, machine, f
             assert check["headroom"] is None
     else:
         assert "override" not in check
+
+
+def test_paid_reader_failure_advice(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    doc = profile.resolve(repo={"model_settings": {"capacity": {"primary": {"usage_source": "credits"}}}})
+    reader = hosts.FakeUsageAdapter({"primary": OSError("private")})
+    monkeypatch.setattr(team, "time", SimpleNamespace(time=lambda: 100))
+    monkeypatch.setattr(profile, "load", lambda root: doc)
+    monkeypatch.setattr(profile, "pathlookup", SimpleNamespace(which=lambda *a, **kw: "/installed/cli"))
+    monkeypatch.setattr(hosts, "usage_adapter", lambda kind: reader)
+    for args in (("doctor",), ("hosts", "status"), ("hosts", "usage"), ("hosts", "check", "primary", "writer")):
+        code, view = invoke(tmp_path, capsys, *args)
+        assert code == (3 if "check" in args else 0)
+        row = view["usage"] if "check" in args else view["hosts"][0]
+        assert row["next_action"] == "Configure or repair this host kind's usage adapter, then recheck."
+        assert "private" not in str(view) and "does not block" not in str(view)

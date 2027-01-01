@@ -9,8 +9,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
+from itertools import permutations
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 
 from tests.conftest import symlink_or_skip
@@ -573,6 +575,208 @@ def test_latest_applicable_attempt_supersedes_older_pass_and_ties_favor_red():
         assert tied["reusable"] is False
         assert tied["evidence_state"] == "red"
         assert tied["reason"] == "red_evidence"
+
+
+def _retry_receipt(attempt, **kwargs):
+    return _gate_receipt(attempt=attempt, finished_at=f"2026-11-24T02:00:0{attempt}Z", **kwargs)
+
+
+def _kept_retry(path="run/junit.xml", name="art/run/junit.xml"):
+    kept = {"path": path, "copy": name, "sha256": "d" * 64, "bytes": 10}
+    return _retry_receipt(2, extra={"kept": [kept]})
+
+
+def _check_unresolved_retry(report, root=None):
+    older, passed = _gate_receipt(), _retry_receipt(2)
+    for rows in ([older, passed, report], [older, report, passed], [report, passed]):
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(report))]["artifact_dir"] = "art"
+        result = team_gate.decide_reuse(rows, root=root, **_REQUEST, **owner)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "missing_test_evidence")
+        assert result["tests"] is None
+        assert result["incomplete_shards"] == ["default"]
+        assert result["superseded_pass_count"] == int(older in rows)
+
+
+def test_kept_junit_without_root_cannot_credit_a_tied_pass(tmp_path):
+    for path in ("run/junit.xml", "junit.xml"):
+        for name in ("art/" + path, str(tmp_path / "art" / path)):
+            _check_unresolved_retry(_kept_retry(path, name))
+
+
+def test_missing_kept_junit_with_root_cannot_credit_a_tied_pass(tmp_path):
+    report = _retry_receipt(2, extra={"kept": [{"path": "run/junit.xml", "error": "missing"}]})
+    _check_unresolved_retry(report, make_store(tmp_path))
+
+
+_DOUBLE_PREFIX_COPIES = (
+    r"\\server\share\art\run\junit.xml", "//server/share/art/run/junit.xml",
+    r"\/server/art/run/junit.xml", r"/\server/art/run/junit.xml",
+)
+
+
+@pytest.mark.parametrize("name", [
+    "art/run/other.xml", "prefix/art/run/junit.xml", 42,
+    "/other/run/junit.xml", "/art/../art/run/junit.xml", "/./art/run/junit.xml", "/tmp//art/run/junit.xml",
+    "/art/./run/junit.xml", "/art//run/junit.xml", "/art/run/junit.xml/",
+    "/line\nbreak/art/run/junit.xml", "/nul\x00byte/art/run/junit.xml", "//prefix/art/run/junit.xml",
+    *_DOUBLE_PREFIX_COPIES,
+], ids=["wrong", "prefix", "number", "folder", "parent", "dot", "double", "inner-dot", "inner-double",
+        "trailing", "newline", "nul", "leading-double", "unc", "network", "backslash-slash", "slash-backslash"])
+def test_kept_copy_without_root_still_checks_name(tmp_path, name):
+    if isinstance(name, str) and name.startswith("/") and not name.startswith(("//", "/\\")):
+        name = str(tmp_path) + name.replace("/", os.sep)
+    rows = [_kept_retry(name=name)]
+    owner = _owner_evidence(rows)
+    owner["admissions"]["0"]["artifact_dir"] = "art"
+    with pytest.raises(team_gate.GateRefusal) as error:
+        team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+@pytest.mark.parametrize("path_type,local,foreign", [
+    (PurePosixPath, "/kept/art/run/junit.xml", r"C:\kept\art\run\junit.xml"),
+    (PureWindowsPath, r"C:\kept\art\run\junit.xml", "/kept/art/run/junit.xml"),
+], ids=["posix", "windows"])
+def test_rootless_copy_requires_plain_local_spelling(monkeypatch, path_type, local, foreign):
+    monkeypatch.setattr(team_gate, "PurePath", path_type)
+    for name in ("art/run/junit.xml", local):
+        _check_unresolved_retry(_kept_retry(name=name))
+    for name in (*_DOUBLE_PREFIX_COPIES, foreign, r"\kept\art\run\junit.xml"):
+        rows = [_kept_retry(name=name)]
+        owner = _owner_evidence(rows)
+        owner["admissions"]["0"]["artifact_dir"] = "art"
+        with pytest.raises(team_gate.GateRefusal) as error:
+            team_gate.decide_reuse(rows, **_REQUEST, **owner)
+        assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+def test_rooted_copy_requires_exact_join_or_relative_name(tmp_path):
+    root = make_store(tmp_path)
+    _, receipt, owner = _stored_receipt(root, direct=True)
+    kept = receipt["kept"][0]
+    relative = owner["admissions"]["0"]["artifact_dir"] + "/" + kept["path"]
+    for name in (relative, str(root / relative), str(root / "other" / relative), *_DOUBLE_PREFIX_COPIES):
+        kept["copy"] = name
+        owner["completions"]["0"]["result_sha256"] = team_gate.evidence_digest(receipt)
+        if name in (relative, str(root / relative)):
+            result = team_gate.decide_reuse([receipt], root=root, **_REQUEST, **owner)
+            assert result["reason"] == "stale_incomplete"
+        else:
+            with pytest.raises(team_gate.GateRefusal) as error:
+                team_gate.decide_reuse([receipt], root=root, **_REQUEST, **owner)
+            assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+@pytest.mark.parametrize("path", ["out.txt", "run/junit.xml"])
+def test_rootless_copy_requires_junit_and_admitted_folder(path):
+    rows = [_kept_retry(path, "art/" + path)]
+    owner = _owner_evidence(rows)
+    if path == "out.txt":
+        owner["admissions"]["0"]["artifact_dir"] = "art"
+    with pytest.raises(team_gate.GateRefusal) as error:
+        team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert (error.value.code, error.value.exit_code) == ("invalid_receipt", 1)
+
+
+def _red_attempt(attempt, **kwargs):
+    counts = {"total": 5, "passed": 4, "failed": 1, "errors": 0, "skipped": 0}
+    return _retry_receipt(attempt, state="failed", exit_code=1, tests=counts, **kwargs)
+
+
+def test_tied_incomplete_retry_keeps_earlier_failure_advice():
+    incomplete = _retry_receipt(2, extra={"after": None})
+    for rows in permutations([_red_attempt(1), _retry_receipt(2), incomplete]):
+        result = team_gate.decide_reuse(rows, **_REQUEST, **_owner_evidence(rows))
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "stale_incomplete")
+        assert (result["red_shards"], result["incomplete_shards"], result["tests"]) == ([], ["default"], None)
+        assert result["next_action"] == (
+            "Fix the failing gate run. Run the configured local gate afresh to replace incomplete evidence."
+        )
+
+
+def test_retry_advice_clears_after_settled_pass_and_ignores_earlier_pass():
+    repaired = _decide([_red_attempt(1), _retry_receipt(2)], **_REQUEST)
+    assert (repaired["decision"], repaired["reusable"], repaired["reason"]) == ("reuse", True, "exact_tree_pass")
+    assert "Fix" not in repaired["next_action"]
+    pending = _decide([_gate_receipt(), _retry_receipt(2, extra={"after": None})], **_REQUEST)
+    assert pending["reason"] == "stale_incomplete"
+    assert "Fix" not in pending["next_action"]
+
+
+def test_only_a_strictly_later_pass_repairs_red_before_incomplete_retry():
+    incomplete = _retry_receipt(3, extra={"after": None})
+    for red, passed, needs_fix in ((1, 2, False), (2, 1, True), (2, 2, True)):
+        for rows in permutations([_red_attempt(red), _retry_receipt(passed), incomplete]):
+            result = _decide(rows, **_REQUEST)
+            assert result["reason"] == "stale_incomplete"
+            assert result["superseded_pass_count"] == 1
+            assert ("Fix" in result["next_action"]) is needs_fix
+
+
+@pytest.mark.parametrize("history,needs_fix,passes", [
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(2, extra={"after": None})], True, 1),
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(2, tests=False)], True, 1),
+    ([_red_attempt(1), _retry_receipt(2)], False, 1),
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(3), _retry_receipt(3, extra={"after": None})], False, 2),
+], ids=["incomplete", "missing-tests", "pass", "pass-before-tie"])
+def test_only_a_whole_passing_attempt_clears_failure_advice(history, needs_fix, passes):
+    latest = _retry_receipt(history[-1]["attempt"] + 1, extra={"after": None})
+    for rows in permutations([*history, latest]):
+        result = _decide(rows, **_REQUEST)
+        assert (result["decision"], result["reason"]) == ("run", "stale_incomplete")
+        assert result["superseded_pass_count"] == passes
+        assert result["next_action"].startswith("Fix the failing gate run.") is needs_fix
+
+
+def test_repaired_shard_does_not_add_fix_advice_to_incomplete_shard():
+    gate = _gate_config(shards=["unit", "integration"])
+    rows = [
+        _red_attempt(1, gate=gate, shard="unit"),
+        _retry_receipt(2, gate=gate, shard="unit"),
+        _retry_receipt(1, gate=gate, shard="integration"),
+        _retry_receipt(2, gate=gate, shard="integration", extra={"after": None}),
+    ]
+    result = _decide(rows, tree=TREE_A, command=LOCAL_CMD, gate=gate)
+    assert (result["reason"], result["passed_shards"], result["incomplete_shards"]) == (
+        "partial_evidence", ["unit"], ["integration"],
+    )
+    assert "Fix" not in result["next_action"]
+
+
+def test_missing_tests_keep_earlier_failure_advice():
+    rows = [_red_attempt(1), _retry_receipt(2, tests=False)]
+    result = _decide(rows, **_REQUEST)
+    assert result["reason"] == "missing_test_evidence"
+    assert result["next_action"].startswith("Fix the failing gate run.")
+
+
+def test_outstanding_retry_waits_before_earlier_failure_advice():
+    rows = [_red_attempt(1), _retry_receipt(2)]
+    owner = _owner_evidence(rows)
+    owner["completions"]["1"]["settled"] = False
+    result = team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert result["next_action"] == (
+        "Wait for all outstanding gate attempts to settle before launching any gate run. Fix the failing gate run."
+    )
+    owner["completions"]["1"]["settled"] = True
+    assert team_gate.decide_reuse(rows, **_REQUEST, **owner)["reason"] == "exact_tree_pass"
+
+
+def test_concurrent_reuse_decisions_keep_unresolved_report_and_repair_separate():
+    rows = [_red_attempt(1), _kept_retry()]
+    repaired = [*rows, _retry_receipt(3)]
+    owner = _owner_evidence(rows)
+    owner["admissions"]["1"]["artifact_dir"] = "art"
+    fresh = _owner_evidence(repaired)
+    fresh["admissions"]["1"]["artifact_dir"] = "art"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        unresolved = pool.submit(team_gate.decide_reuse, rows, **_REQUEST, **owner)
+        settled = pool.submit(team_gate.decide_reuse, repaired, **_REQUEST, **fresh)
+        result = unresolved.result(timeout=10)
+        assert result["reason"] == "missing_test_evidence"
+        assert result["next_action"].startswith("Fix the failing gate run.")
+        assert settled.result(timeout=10)["reason"] == "exact_tree_pass"
 
 
 def test_timestamp_ordering_when_attempt_is_absent_and_stale_tree_does_not_poison_current_pass():
@@ -1965,7 +2169,8 @@ def test_round1e_ambiguous_xml_cannot_supply_pass_credit(round1c_decide, tmp_pat
         decide(ambiguous)
     assert (error.value.code, error.value.exit_code) == ("invalid_receipt", 1)
     failed = decide("<testcase><failure/></testcase>")
-    assert (failed["reason"], failed["red_shards"], failed["tests"]) == ("red_evidence", ["default"], None)
+    counts = {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+    assert (failed["reason"], failed["red_shards"], failed["tests"]) == ("red_evidence", ["default"], counts)
     assert decide("<testcase/>")["reason"] == "stale_incomplete"
 
 
@@ -2101,7 +2306,7 @@ def test_round1f_missing_counts_and_optional_counts_keep_their_gate_contract(rou
 @pytest.mark.parametrize("kind", ["direct", "producer"])
 @pytest.mark.parametrize("storage", ["inline", "junit.xml", "run/junit.xml"])
 @pytest.mark.parametrize("outcome", ["failure", "mixed", "error", "summary-only", "summary-fallback", "summary-sibling", "zero-pass"])
-def test_round1g_xml_is_excluded_from_gate_totals(round1c_decide, tmp_path, kind, storage, outcome):
+def test_round1g_red_xml_adds_only_closed_totals(round1c_decide, tmp_path, kind, storage, outcome):
     gate = _gate_config(shards=["plain", "report"])
     plain = _gate_receipt(shard="plain", gate=gate)
     receipt = _gate_receipt if kind == "direct" else _job_result_receipt
@@ -2143,11 +2348,11 @@ def test_round1g_xml_is_excluded_from_gate_totals(round1c_decide, tmp_path, kind
         owner["admissions"]["1"]["artifact_dir"] = "report"
     current = {name: {key: values[key] for key in ("0", "1")} for name, values in owner.items()}
     decision = round1c_decide(rows[:2], gate=gate, owner=current, **options)
-    if outcome in ("summary-only", "summary-fallback", "summary-sibling", "zero-pass"):
-        assert (decision["reason"], decision["red_shards"]) == ("partial_evidence", [])
-    else:
-        assert (decision["reason"], decision["red_shards"]) == ("red_evidence", ["report"])
-    assert (decision["passed_shards"], decision["tests"]) == (["plain"], None)
+    assert (decision["reason"], decision["red_shards"]) == ("red_evidence", ["report"])
+    totals = {**counts, "total": 7, "passed": 5 + counts["passed"]}
+    if outcome in ("mixed", "summary-fallback", "summary-sibling"):
+        totals = None
+    assert (decision["passed_shards"], decision["tests"]) == (["plain"], totals)
     if storage != "inline":
         path.unlink()
     owner["completions"]["1"]["settled"] = False
@@ -2195,7 +2400,7 @@ def test_round1h_tied_outstanding_attempt_blocks_launch_and_keeps_fix_advice(rou
     assert "Wait" not in settled["next_action"]
 
 
-def test_round1h_tied_xml_counters_cannot_create_or_discard_red(round1c_decide):
+def test_round1h_tied_xml_counters_keep_red_without_totals(round1c_decide):
     gate = _gate_config(shards=["tied", "plain"])
     passed = _gate_receipt(gate=gate, shard="plain")
     failed = _gate_receipt(gate=gate, shard="tied", tests={"total": 1, "passed": 0, "failed": 1,
@@ -2205,7 +2410,7 @@ def test_round1h_tied_xml_counters_cannot_create_or_discard_red(round1c_decide):
     assert (result["reason"], result["red_shards"], result["tests"]) == ("red_evidence", ["tied"], None)
     clean = _gate_receipt(gate=gate, shard="tied")
     result = round1c_decide([passed, clean, xml], gate=gate)
-    assert (result["reason"], result["red_shards"], result["tests"]) == ("partial_evidence", [], None)
+    assert (result["reason"], result["red_shards"], result["tests"]) == ("red_evidence", ["tied"], None)
     xml["junit_xml"] = '<testsuite tests="1"><testcase><unknown/></testcase></testsuite>'
     with pytest.raises(team_gate.GateRefusal) as error:
         round1c_decide([passed, failed, xml], gate=gate)
@@ -2266,6 +2471,353 @@ def test_round1i_kept_refusal_repairs_and_requires_re_evaluation(round1c_decide,
         with pytest.raises(team_gate.GateRefusal) as error:
             round1c_decide(rows, owner=owner, root=root, gate=gate)
         _assert_round1i_refusal(error.value, code)
+
+
+def test_junit_failure_and_total_boundaries_are_isolated():
+    """Concurrent reads and retries must keep proof of failure separate from proof of totals."""
+    failed = {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+    closed = _junit_xml(tests=1, failures=1)
+    examples = [
+        (closed, "completed", 0, "red_evidence", failed),
+        (closed, "failed", 1, "red_evidence", failed),
+        (closed, "timed_out", 1, "red_evidence", None),
+        (b'<testsuite tests="1" failures="1"/>', "completed", 0, "red_evidence", None),
+        (closed.replace(b"/>", b">extra</testsuite>"), "failed", 1, "red_evidence", None),
+        (closed.replace(b"/>", b' other="1"/>'), "failed", 1, "red_evidence", None),
+        (closed.replace(b"/>", b"><extra/></testsuite>"), "completed", 0, "red_evidence", None),
+        (b"<testsuite/>", "completed", 0, "stale_incomplete", None),
+    ]
+
+    def check(example):
+        raw, state, status, reason, totals = example
+        counts = failed if raw != b"<testsuite/>" else dict.fromkeys(failed, 0)
+        assert team_gate.junit_counts(raw) == (counts, None)
+        row = _gate_receipt(junit_xml=raw, state=state, exit_code=status, tests=False)
+        decision = _decide([row], **_REQUEST)
+        assert (decision["reason"], decision["tests"]) == (reason, totals), (raw, state)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(check, examples * 2, timeout=30))
+
+
+def _report_options(tmp_path, row, storage, raw, *, expects=None):
+    options = {}
+    if storage == "inline":
+        row["junit_xml"] = raw.decode()
+    else:
+        root = make_store(tmp_path)
+        report = root / "evidence" / storage
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_bytes(raw)
+        row["kept"] = [{"path": storage, "copy": "evidence/" + storage,
+                        "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}]
+        options["root"] = root
+    owner = _owner_evidence([row])
+    if storage != "inline":
+        owner["admissions"]["0"]["artifact_dir"] = "evidence"
+    if expects is not None:
+        owner["admissions"]["0"]["expects_tests"] = expects
+    return dict(options, owner=owner)
+
+
+def _bounded_xml(limit, extra):
+    if limit == "depth":
+        depth = 64 + extra
+        return b"<testsuite>" * depth + b"</testsuite>" * depth
+    if limit == "elements":
+        return b"<testsuite>" + b"<x/>" * (65535 + extra) + b"</testsuite>"
+    if limit == "bytes":
+        return b"<testsuite/>".ljust(team_gate.MAX_JUNIT_BYTES + extra)
+    return b'<testsuite tests="' + b"9" * (12 + extra) + b'"/>'
+
+
+@pytest.mark.parametrize("limit,problem", [
+    ("elements", "limit_exceeded"), ("depth", "limit_exceeded"),
+    ("bytes", "oversized_junit"), ("digits", "invalid_receipt"),
+])
+def test_junit_limit_boundaries(limit, problem):
+    total = 999999999999 if limit == "digits" else 0
+    counts = {"total": total, "passed": total, "failed": 0, "errors": 0, "skipped": 0}
+    assert team_gate.junit_counts(_bounded_xml(limit, 0)) == (counts, None)
+    assert team_gate.junit_counts(_bounded_xml(limit, 1)) == (None, problem)
+
+
+def _child_sum_report(counter, nested, total):
+    def child(size):
+        if counter == "tests":
+            return _junit_xml(tests=size, failures=1)
+        return _junit_xml(tests=size, **{counter: size})
+
+    children = child(total - 2) + child(2)
+    if nested:
+        children = b"<testsuite>" + children + b"</testsuite>"
+    return b"<testsuites>" + children + b"</testsuites>"
+
+
+def _child_sum_decision(decide, tmp_path, storage, raw):
+    row = _gate_receipt(tests=False)
+    options = _report_options(tmp_path, row, storage, raw)
+    try:
+        decision = decide([row], **options)
+    except team_gate.GateRefusal as error:
+        _assert_round1i_refusal(error, "invalid_receipt")
+        return None, error.code
+    assert decision["reason"] == "red_evidence"
+    return decision["tests"], None
+
+
+def test_junit_child_sums_obey_counter_limit(round1c_decide, tmp_path):
+    limit = 999_999_999_999
+    # Retry a valid report on the same path immediately after an overflow.
+    totals = (limit - 1, limit, limit + 1, limit)
+    stores = ["inline"]
+    if team_gate.descriptor_supported():
+        stores.extend(["junit.xml", "run/junit.xml"])
+    mismatches = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for counter in ("tests", "failures", "errors", "skipped"):
+            for nested in (False, True):
+                reports = [_child_sum_report(counter, nested, total) for total in totals]
+                results = pool.map(team_gate.junit_counts, reports, timeout=30)
+                for total, raw, result in zip(totals, reports, results):
+                    counts = {"total": total, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+                    if counter == "tests":
+                        counts.update(passed=total - 2, failed=2)
+                    else:
+                        counts["failed" if counter == "failures" else counter] = total
+                    expected = (None, "invalid_receipt") if total > limit else (counts, None)
+                    observed = {"reader": result}
+                    for storage in stores:
+                        observed[storage] = _child_sum_decision(round1c_decide, tmp_path, storage, raw)
+                    for source, actual in observed.items():
+                        if actual != expected:
+                            mismatches.append((counter, nested, total, source, actual))
+    assert not mismatches, "\n".join(map(str, mismatches))
+
+
+@pytest.mark.parametrize("limit,storage", [("depth", "inline"), ("elements", "run/junit.xml")])
+def test_junit_gate_structural_limits(round1c_decide, tmp_path, limit, storage):
+    row = _gate_receipt(tests=False)
+    options = _report_options(tmp_path, row, storage, _bounded_xml(limit, 1))
+    with pytest.raises(team_gate.GateRefusal) as error:
+        round1c_decide([row], **options)
+    _assert_round1i_refusal(error.value, "limit_exceeded")
+
+
+@pytest.mark.parametrize("raw,problem", [
+    (b"\xff", "non_utf8_junit"), (b"<testsuite>", "malformed_junit_xml"),
+    (b"<testsuite><error/></testsuite>", "invalid_receipt"),
+    (b"<!dOcTyPe testsuite><testsuite/>", "unsafe_xml_declaration"),
+    (b"<testsuite><![CDATA[<!DOCTYPE]]></testsuite>", "unsafe_xml_declaration"),
+    (b"<!-- <!DOCTYPE --> <testsuite/>", "unsafe_xml_declaration"),
+    (b'<!ENTITY x "<failure/>">', "unsafe_xml_declaration"),
+    (b'<!DOCTYPE testsuite [<!ENTITY x "<failure/>">]><testsuite><testcase>&x;</testcase></testsuite>',
+     "unsafe_xml_declaration"),
+])
+def test_junit_problem_codes(round1c_decide, raw, problem):
+    assert team_gate.junit_counts(raw) == (None, problem)
+    if raw.isascii():
+        with pytest.raises(team_gate.GateRefusal) as error:
+            round1c_decide([_gate_receipt(tests=False, junit_xml=raw.decode())])
+        _assert_round1i_refusal(error.value, "invalid_receipt")
+
+
+def test_junit_counts_requires_bytes():
+    with pytest.raises(team_gate.GateRefusal) as error:
+        team_gate.junit_counts("<testsuite/>")
+    assert (error.value.code, error.value.exit_code) == ("invalid_receipt", 1)
+
+
+@pytest.mark.parametrize("value", [7, False, [], {}])
+def test_junit_receipt_requires_text_or_bytes(round1c_decide, value):
+    with pytest.raises(team_gate.GateRefusal) as error:
+        round1c_decide([_gate_receipt(junit_xml=value)])
+    _assert_round1i_refusal(error.value, "invalid_receipt")
+
+
+@pytest.mark.parametrize("receipt", [_gate_receipt, _job_result_receipt])
+@pytest.mark.parametrize("storage", ["inline", "junit.xml", "run/junit.xml"])
+@pytest.mark.parametrize("state", ["completed", "failed", "timed_out"])
+@pytest.mark.parametrize("form", ["summary", "cases"])
+def test_junit_exit_and_report_agreement(round1c_decide, tmp_path, receipt, storage, state, form):
+    for outcome in ("failure", "error", "skipped", "empty", "green"):
+        counts = {"total": int(outcome != "empty"), "passed": int(outcome == "green"),
+                  "failed": int(outcome == "failure"), "errors": int(outcome == "error"),
+                  "skipped": int(outcome == "skipped")}
+        raw = _junit_xml(tests=counts["total"], failures=counts["failed"],
+                         errors=counts["errors"], skipped=counts["skipped"])
+        if form == "cases" and outcome != "empty":
+            child = "" if outcome == "green" else f"<{outcome}/>"
+            raw = raw.replace(b"/>", f"><testcase>{child}</testcase></testsuite>".encode())
+        row = receipt(tests=counts, state=state, exit_code=0 if state == "completed" else 1)
+        result = round1c_decide([row], **_report_options(tmp_path, row, storage, raw))
+        assert result["decision"] == "run" and result["reusable"] is False
+        if state == "completed" and outcome == "green":
+            assert result["reason"] == "stale_incomplete" and result["next_action"].startswith("Run")
+            assert result["red_shards"] == [] and result["tests"] is None
+        else:
+            assert (result["reason"], result["red_shards"]) == ("red_evidence", ["default"])
+            explained = state == "completed" or (state == "failed" and outcome in ("failure", "error"))
+            assert result["tests"] == (counts if explained else None)
+        row["tests"].update(total=counts["total"] + 1, passed=counts["passed"] + 1)
+        options = _report_options(tmp_path, row, storage, raw)
+        with pytest.raises(team_gate.GateRefusal) as error:
+            round1c_decide([row], **options)
+        _assert_round1i_refusal(error.value, "invalid_receipt")
+
+
+@pytest.mark.parametrize("receipt", [_gate_receipt, _job_result_receipt])
+@pytest.mark.parametrize("storage", ["inline", "junit.xml", "run/junit.xml"])
+def test_junit_contradictory_reports(round1c_decide, tmp_path, storage, receipt):
+    for raw in (
+        b'<testsuite tests="1"><testcase><failure/></testcase><testcase><error/></testcase></testsuite>',
+        b'<testsuite tests="1" errors="1" failures="1"/>',
+        b"<testsuite><testcase><failure/><error/></testcase></testsuite>",
+        b"<testsuites><testcase/></testsuites>",
+        b"<testsuite><other><testsuite/></other></testsuite>",
+        b'<testsuite xmlns="urn:example"/>',
+    ):
+        row = receipt(tests=False)
+        options = _report_options(tmp_path, row, storage, raw)
+        with pytest.raises(team_gate.GateRefusal) as error:
+            round1c_decide([row], **options)
+        _assert_round1i_refusal(error.value, "invalid_receipt")
+
+
+@pytest.mark.parametrize("storage", ["inline", "junit.xml", "run/junit.xml"])
+@pytest.mark.parametrize("expects", [False, True])
+@pytest.mark.parametrize("summary", [False, True])
+def test_junit_producer_required_evidence(round1c_decide, tmp_path, storage, expects, summary):
+    missing = expects and (not summary or storage != "run/junit.xml")
+    for failure in (True, False):
+        counts = {"total": 1, "passed": int(not failure), "failed": int(failure), "errors": 0, "skipped": 0}
+        row = _job_result_receipt(tests=counts if summary else False)
+        raw = _junit_xml(tests=1, failures=int(failure))
+        result = round1c_decide([row], **_report_options(tmp_path, row, storage, raw, expects=expects))
+        incomplete = "missing_test_evidence" if missing else "stale_incomplete"
+        assert result["reason"] == ("red_evidence" if failure else incomplete)
+        assert result["tests"] == (counts if failure and not missing else None)
+
+
+@pytest.mark.parametrize("receipt", [_gate_receipt, _job_result_receipt])
+@pytest.mark.parametrize("storage", ["inline", "junit.xml", "run/junit.xml"])
+def test_open_junit_never_supplies_numbers(round1c_decide, tmp_path, receipt, storage):
+    for failure in (False, True):
+        case = "<testcase><failure/></testcase>" if failure else "<testcase/>"
+        suite = f"<testsuite>{case}</testsuite>"
+        for xml in (
+            f"<testsuite><other/>{case}</testsuite>",
+            f'<testsuite other="x">{case}</testsuite>',
+            f'<testsuite xmlns:s="urn:x" s:name="x">{case}</testsuite>',
+            f"<testsuite><property/>{case}</testsuite>",
+            f"<testsuite>extra{case}</testsuite>",
+            f"<testsuite>{case}\u00a0</testsuite>",
+            f"<testsuites><system-out/>{suite}</testsuites>",
+            f"<testsuites>{suite}<testsuite/></testsuites>" if failure else "<testsuite/>",
+            f'<testsuite tests="1" failures="{int(failure)}"/>',
+            suite.replace("<failure/>", "<failure><extra/></failure>") if failure
+            else "<testsuite><testcase><skipped><extra/></skipped></testcase></testsuite>",
+        ):
+            row = receipt(state="failed" if failure else "completed", exit_code=int(failure), tests=False)
+            result = round1c_decide([row], **_report_options(tmp_path, row, storage, xml.encode()))
+            assert result["reason"] == ("red_evidence" if failure else "stale_incomplete"), xml
+            assert result["tests"] is None, xml
+
+
+@pytest.mark.parametrize("comment", ["", "<!-- note -->"])
+def test_junit_closed_metadata_and_escaped_text(round1c_decide, comment):
+    xml = (
+        '<?xml version="1.0"?><?note ok?><testsuites name="suite" xmlns:x="urn:unused">\n'
+        '<testsuite hostname="host" id="1" package="p" file="a" timestamp="now" time="0.1">'
+        '<properties><property name="n" value="v">text</property></properties>'
+        f'{comment}<testcase name="n" classname="c" file="f" line="1" time="0.1" timestamp="now">'
+        '<failure message="failed" type="assertion">&lt;!DOCTYPE</failure></testcase>'
+        '<system-out>out</system-out><system-err>err</system-err>\n</testsuite></testsuites>'
+    )
+    row = _gate_receipt(state="failed", exit_code=1, tests=False, junit_xml=xml)
+    result = round1c_decide([row])
+    assert result["tests"] == {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+
+
+@pytest.mark.parametrize("change", [
+    "multi", "changed", "dirty", "no-step", "no-code", "zero", "timeout", "unverified", "unsettled",
+    "stop", "provenance", "missing-after",
+])
+def test_failed_junit_requires_one_proved_exit(round1c_decide, change):
+    command = [LOCAL_CMD, LOCAL_CMD] if change == "multi" else LOCAL_CMD
+    row = _job_result_receipt(state="failed", exit_code=-1, tests=False, command=command)
+    row["junit_xml"] = _junit_xml(tests=1, failures=1).decode()
+    if change == "changed":
+        row["after"] = _clean_witness(TREE_B)
+    elif change == "dirty":
+        row["dirty"] = True
+    elif change == "no-step":
+        row["steps"] = []
+        row["command"] = [list(LOCAL_CMD)]
+    elif change in ("no-code", "zero"):
+        row["steps"][0]["exit_code"] = None if change == "no-code" else 0
+    elif change == "timeout":
+        row["steps"][0]["timed_out"] = True
+    elif change == "stop":
+        row["process_stopped_confirmed"] = False
+    elif change == "provenance":
+        row["provenance_unverified"] = True
+    elif change == "missing-after":
+        del row["after"]
+    owner = _owner_evidence([row])
+    if change in ("unverified", "unsettled"):
+        owner["completions"]["0"]["verified" if change == "unverified" else "settled"] = False
+    decision = round1c_decide([row], command=command, owner=owner)
+    assert decision["reason"] == ("stale_incomplete" if change == "unverified" else "red_evidence")
+    assert decision["tests"] is None
+
+
+def test_completed_junit_needs_proved_end(round1c_decide):
+    row = _gate_receipt(tests=False, junit_xml=_junit_xml(tests=1, failures=1).decode())
+    owner = _owner_evidence([row])
+    owner["completions"]["0"]["settled"] = False
+    result = round1c_decide([row], owner=owner)
+    assert (result["reason"], result["tests"]) == ("stale_incomplete", None)
+    row["after"] = _clean_witness(TREE_B)
+    result = round1c_decide([row])
+    assert (result["reason"], result["tests"]) == ("red_evidence", None)
+
+
+@pytest.mark.parametrize("declaration", [{"junit_xml": None}, {"kept": [{"path": "junit.xml", "error": "gone"}]}])
+def test_failed_junit_cannot_use_unread_report(round1c_decide, declaration):
+    counts = {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+    row = _gate_receipt(state="failed", exit_code=1, tests=counts, extra=declaration)
+    result = round1c_decide([row])
+    assert (result["reason"], result["tests"]) == ("red_evidence", None)
+
+
+def test_junit_shard_totals_require_every_report(round1c_decide):
+    gate = _gate_config(shards=["a", "b"])
+    first = _gate_receipt(gate=gate, shard="a", tests=False, junit_xml=_junit_xml(tests=1, failures=1).decode())
+    second = _gate_receipt(gate=gate, shard="b", tests=False)
+    for xml, totals in (
+        (_junit_xml(tests=2, errors=1).decode(), {"total": 3, "passed": 1, "failed": 1, "errors": 1, "skipped": 0}),
+        ('<testsuite tests="2" errors="1"/>', None),
+        (_junit_xml().decode(), None),
+    ):
+        second["junit_xml"] = xml
+        result = round1c_decide([first, second], gate=gate)
+        assert result["reason"] == "red_evidence" and result["tests"] == totals
+
+
+def test_junit_inline_and_kept_must_both_explain_result(round1c_decide, tmp_path):
+    closed = _junit_xml(tests=1, errors=1)
+    opened = b'<testsuite tests="1" errors="1"/>'
+    counts = {"total": 1, "passed": 0, "failed": 0, "errors": 1, "skipped": 0}
+    for inline, kept, expected in ((closed, closed, counts), (opened, closed, None), (closed, opened, None)):
+        row = _gate_receipt(tests=False, junit_xml=inline.decode())
+        decision = round1c_decide([row], **_report_options(tmp_path, row, "junit.xml", kept))
+        assert (decision["reason"], decision["tests"]) == ("red_evidence", expected)
+    row = _gate_receipt(tests=False, junit_xml=closed.decode())
+    options = _report_options(tmp_path, row, "junit.xml", _junit_xml())
+    with pytest.raises(team_gate.GateRefusal) as error:
+        round1c_decide([row], **options)
+    _assert_round1i_refusal(error.value, "invalid_receipt")
 
 
 @pytest.mark.parametrize("input_kind", ["memory", "file", "missing-file"])

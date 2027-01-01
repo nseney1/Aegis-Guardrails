@@ -8,8 +8,8 @@ import warnings
 from aegis_core import gitsafe, team, team_paths
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
-__all__ = ["block", "blockers", "capacity", "claim_constraints", "claim_index",
-           "foreign_lease", "live", "ReleaseTarget", "release_condition", "validate_holds"]
+__all__ = ["block", "blockers", "capacity", "claim_constraints", "claim_index", "claimable", "valid_commit",
+           "compare_migration", "foreign_lease", "live", "ReleaseTarget", "release_condition", "validate_holds"]
 
 _PATH = re.compile(r"[A-Za-z0-9_./-]+")
 _SELECTOR = re.compile(r"[A-Za-z0-9_./-]+(?:::[A-Za-z0-9_.-]+)*(?:\[[A-Za-z0-9_., -]+\])?")
@@ -49,14 +49,26 @@ def _validate_release(condition, scope, *, require, strings, check_text, limit):
     require(len(set(selectors)) == len(selectors))
 
 
-def validate_holds(conditions, scope, *, require, strings, check_text, valid_key, limit):
+def valid_commit(value):
+    return (type(value) is str and len(value) in (40, 64) and value.isascii()
+            and _OBJECT_ID.fullmatch(value.encode("ascii")) is not None and value.strip("0") != "")
+
+
+def validate_holds(conditions, scope, *, identifier, require, strings, check_text, valid_key, limit):
     require(type(conditions) is list and len(conditions) <= limit)
+    installed = set()
     has_release = False
     for condition in conditions:
         require(type(condition) is dict and 1 <= len(condition) <= 4)
         kind = condition.get("kind")
-        require(type(kind) is str and kind in ("lease_free", "milestone", "owner", "coordinator", "release"))
-        if kind == "release":
+        require(type(kind) is str and kind in ("lease_free", "milestone", "owner", "coordinator", "release", "installed"))
+        if kind == "installed":
+            require(condition.keys() == {"kind", "item_id", "installed_revision"})
+            key = condition["item_id"]
+            require(valid_key(key) and key != identifier and key not in installed)
+            require(valid_commit(condition["installed_revision"]))
+            installed.add(key)
+        elif kind == "release":
             require(not has_release)
             _validate_release(condition, scope, require=require, strings=strings, check_text=check_text, limit=limit)
             has_release = True
@@ -104,6 +116,7 @@ class ReleaseTarget:
 
     def __init__(self, root, branch):
         self.root, self.branch = root, branch
+        self.observed_tip = None
 
     def current_tip(self):
         try:
@@ -114,6 +127,7 @@ class ReleaseTarget:
     @cached_property
     def snapshot(self):
         tip = self.current_tip()
+        self.observed_tip = tip
         try:
             return tip, _tree_entries(self.root, tip) if tip is not None else None
         except gitsafe.GitError:
@@ -223,7 +237,7 @@ def block(reason, action, **fields):
     return {"refused": True, "reason": reason, "next_action": action, **fields}
 
 
-def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_checked=True, leases_checked=True, release_checked=False):
+def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_checked=True, leases_checked=True, release_checked=False, installs=None):
     blockers = []
     current = state["items"].get(item["id"])
     holder = current["lane"] if current is not None and live(current, now) else None
@@ -236,7 +250,13 @@ def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_che
             blockers.append(block("after", "Complete the prerequisite item before retrying.", item_id=dependency))
     for condition in item.get("hold_until", []):
         kind = condition["kind"]
-        if kind in ("owner", "coordinator"):
+        if kind == "installed":
+            key, revision = condition["item_id"], condition["installed_revision"]
+            verdict = installs.verify(key, revision) if installs is not None else "install_unavailable"
+            if isinstance(verdict, str):
+                blockers.append(block(kind, _INSTALL_ACTIONS[verdict], item_id=key,
+                                      installed_revision=revision, cause=verdict))
+        elif kind in ("owner", "coordinator"):
             blockers.append(block(kind, "Wait for the named actor to record a decision; this condition never self-clears."))
         elif kind == "milestone" and condition["name"] not in state["milestones"]:
             blockers.append(block(kind, "Wait for the coordinator to record the milestone.", milestone=condition["name"]))
@@ -255,10 +275,10 @@ def blockers(item, state, lanes, found, now, queue_paths, *, overlap, config_che
     return blockers
 
 
-def claim_constraints(row, state, lanes, found, now, queue_paths, index, overlap, observed=None):
+def claim_constraints(row, state, lanes, found, now, queue_paths, index, overlap, observed=None, *, installs=None):
     """Evaluate item-wide conditions once; typed paths remain inert globs."""
     item = row["item"]
-    conditions = (blockers(item, state, lanes, found, now, queue_paths, overlap=overlap, release_checked=True)
+    conditions = (blockers(item, state, lanes, found, now, queue_paths, overlap=overlap, release_checked=True, installs=installs)
                   if observed is None else list(observed))
     scope = queue_paths[item["id"]]
     overlaps = [other for other in index["live"] if overlap(queue_paths[other["item"]["id"]], scope)]
@@ -277,6 +297,102 @@ def claim_index(state, found, now):
             "occupied": busy | {lease.lane for lease in leases}}
 
 
+def _legacy_delta(text, refusal):
+    if text in ("owner", "coordinator"):
+        return "hold_until", [{"kind": text}]
+    kind, separator, operand = text.partition(":")
+    if not separator or kind not in ("after", "milestone", "lease_free", "installed"):
+        raise refusal("unknown_hold", next_action="Ask the holding actor to classify the legacy hold.")
+    if kind == "after":
+        first, comma, second = operand.partition(",")
+        if comma and first == second:
+            raise refusal("invalid_item")
+        return "after", [first, second] if comma else [first]
+    if kind == "milestone":
+        condition = {"kind": kind, "name": operand}
+    elif kind == "lease_free":
+        if "," in operand:
+            raise refusal("invalid_item")
+        condition = {"kind": kind, "paths": [operand]}
+    else:
+        key, _, revision = operand.partition("@")
+        condition = {"kind": kind, "item_id": key, "installed_revision": revision}
+    return "hold_until", [condition]
+
+
+def _project_hold(item, validate, limit, refusal):
+    candidate = item.copy()
+    if not item.get("hold"):
+        return candidate, None
+    try:
+        field, proposed = _legacy_delta(candidate.pop("hold"), refusal)
+        existing = item.get(field, [])
+        added = [entry for entry in proposed if entry not in existing]
+        if len(existing) + len(added) > limit:
+            raise refusal("invalid_item")
+        candidate[field] = existing + added
+        validate(candidate)
+    except refusal as error:
+        if error.reason == "unknown_hold":
+            raise
+        raise refusal("malformed_hold", next_action="Ask the holding actor for corrected typed evidence.") from None
+    return candidate, {"field": field, "added": added}
+
+
+class _PreviewTarget:
+    """Both passes have identical release inputs, including the brief and selectors."""
+
+    def __init__(self, target):
+        self.target = target
+        self.verdict = None
+
+    def blockers(self, item, condition):
+        if self.verdict is None:
+            self.verdict = tuple(self.target.blockers(item, condition))
+        return list(self.verdict)
+
+
+def compare_migration(payload, root, state, row, lanes, found, moment, queue_paths, comparisons, installs,
+                      *, lane, capabilities, branch, validate, limit, check, observation, refusal):
+    """Compare candidate admission only. A later publication needs its own fresh evidence."""
+    item = row["item"]
+    release = release_condition(item)
+    index = claim_index(state, found, moment)
+    observed = None
+
+    def observe():
+        nonlocal observed
+        if observed is None:
+            tip, error, policy, target = observation(root, branch, release is not None)
+            observed = tip, error, policy, _PreviewTarget(target)
+        return observed
+
+    def evaluate(candidate):
+        try:
+            check(root, state, candidate, lanes, found, moment, queue_paths, comparisons, installs,
+                  lane=lane, capabilities=capabilities, branch=branch, observe=observe, index=index)
+        except refusal as error:
+            return dict(claimable=False, reason=error.reason, blockers=error.blockers or [], wait_until=error.wait_until)
+        return dict(claimable=True, reason=None, blockers=[], wait_until=None)
+
+    before = evaluate(row)
+    comparison = dict(item_id=item["id"], revision=row["revision"], before=before, after=None, changed=None,
+                      target_tip=observed[3].target.observed_tip if observed else None,
+                      proposed_change=None, release_retained=False)
+    try:
+        candidate, delta = _project_hold(item, validate, limit, refusal)
+    except refusal:
+        payload.update(comparison)
+        raise
+    after = evaluate(dict(row, item=candidate))
+    changed = before["claimable"] != after["claimable"]
+    payload.update(comparison, after=after, changed=changed, proposed_change=delta,
+                   release_retained=release is not None and release_condition(candidate) == release)
+    if changed and after["claimable"]:
+        raise refusal("premature_eligibility",
+                      next_action="Retain the original hold and ask its owner for fresh matching release qualification.")
+
+
 def foreign_lease(covering, lane, found, now):
     blockers = [
         block("foreign_lease", "Reconcile the expired lease and its checkout before retrying."
@@ -293,3 +409,37 @@ def capacity(index, lane, policy):
     return len(index["occupied"]) + (lane not in index["occupied"]) <= policy["writers_max"]
 
 
+_INSTALL_ACTIONS = {
+    "install_missing": "Obtain or restore the verified installation receipt for this item.",
+    "install_pending": "Reconcile the pending activation with the installer.",
+    "install_wrong_item": "Reconcile the receipt item binding with the installer.",
+    "install_wrong_revision": "Install the approved revision for this item.",
+    "install_stale": "Reconcile the installation target and current generation with the owner.",
+    "install_invalid": "Restore a valid installation record from owner evidence.",
+    "install_untrusted": "Restore the trusted installation store and its custody.",
+    "install_unavailable": "Restore access to the trusted installer and its receipts.",
+    "install_changed": "Obtain a stable installation observation and retry.",
+}
+
+
+def claimable(state, lanes, found, moment, queue_paths, policy, leases_checked, item_blockers, comparisons,
+              *, check_capacity):
+    result = []
+    if not leases_checked or not policy["valid"]:
+        return result
+    index = claim_index(state, found, moment)
+    eligible = {lane for lane in (lanes or {})
+                if lane not in index["busy"] and check_capacity(index, lane, policy)}
+    for identifier, row in sorted(state["items"].items()):
+        if row["state"] == "done" or live(row, moment):
+            continue
+        constraints = claim_constraints(row, state, lanes, found, moment, queue_paths, index, comparisons.overlap,
+                                         item_blockers[identifier])
+        if constraints["blockers"] or constraints["overlaps"] or found.unreadable:
+            continue
+        # No covering lease permits any eligible lane; one requires that lane.
+        # Multiple covering lanes always imply a foreign lease for every lane.
+        covering = constraints["covering"]
+        if eligible and (not covering or (len(covering) == 1 and covering.keys() <= eligible)):
+            result.append([identifier, row["revision"]])
+    return result

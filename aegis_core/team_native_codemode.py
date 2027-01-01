@@ -124,9 +124,25 @@ def _js_tokens(source):
     return tokens
 
 
+def _plain_quoted(text):
+    """Return the inside of an admitted plain quote, or None when strict JSON is required."""
+    size = len(text)
+    if size < 2 or size > MAX_RECORD_BYTES or text[0] != '"' or text[-1] != '"':
+        return None
+    for index in range(1, size - 1):
+        character = text[index]
+        code = ord(character)
+        if character in ('"', "\\") or code <= 0x1F or 0xD800 <= code <= 0xDFFF:
+            return None
+    return text[1:-1]
+
+
 def _js_string(token):
     if token[0] != "string":
         raise Unrecognized("not a double-quoted string literal")
+    plain = _plain_quoted(token[1])
+    if plain is not None:
+        return plain
     try:
         return _decode(token[1])
     except MailboxRefusal:
@@ -493,10 +509,10 @@ class _PendingMatch:
                 self.option_bytes -= 8 + evidence_text_bytes(option)
                 self.views.clear()
 
-    def cover_first(self, scripts):
+    def cover_first(self, pending):
         if self.queue:
             script_id, indices = next(iter(self.queue.items()))
-            scripts[script_id]["covered"].add(indices.popleft())
+            pending[script_id].script["covered"].add(indices.popleft())
             if not indices:
                 self.queue.popitem(last=False)
 
@@ -540,13 +556,13 @@ class CodeModeMatches:
             if not group.by_script:
                 del self.groups[key]
 
-    def cover(self, scripts, typed, shell, *, active_turn, completed, reserve):
+    def cover(self, pending, typed, shell, *, active_turn, completed, reserve):
         turn = typed["turn_id"]
         key = turn, shell, _typed_text(typed) if shell else frozenset(typed["paths"])
         group = self.groups.get(key)
         uncertain = turn in self.uncertain_turns or (turn is None and active_turn in self.uncertain_turns)
         if group is not None and completed:
-            group.cover_first(scripts)
+            group.cover_first(pending)
             options = group.options(uncertain, reserve)
         elif uncertain and reserve(16 + len(_UNCERTAIN_OPTION)):
             options = self.uncertain_options
@@ -556,15 +572,30 @@ class CodeModeMatches:
             typed["options"] = options
 
 
+def _unpaired_reason(payload, parts, results, emitted):
+    """One script-level reason when an uncovered call was emitted unpaired."""
+    if not emitted or results is not None:
+        return None
+    if payload is None:
+        return "missing_output"
+    if parts is None:
+        return "unsupported_header"
+    return "result_mismatch"
+
+
 def code_mode_close(script, payload, witness, emit):
-    results = None
+    parts, results = None, None
     if payload is not None:
         parts = _code_mode_parts(payload)
         if parts is not None and script["paired"]:
             results = _code_mode_results(script["calls"], parts)
+    emitted = False
     for index, call in enumerate(script["calls"]):
         result = None if results is None else results[index]
         if index in script["covered"] or result == "not_run":
             continue
-        entry = _code_mode_entry(call, result, script["turn"], script["call_id"], {**witness, "call_line": script["line"]})
+        entry = _code_mode_entry(call, result, script["turn"], script["call_id"],
+                                 {**witness, "call_line": script["line"]})
         emit(entry, call["tool"] == "exec_command")
+        emitted = emitted or entry["status"] == "unpaired"
+    return _unpaired_reason(payload, parts, results, emitted)

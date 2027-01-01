@@ -326,6 +326,7 @@ def _configure_basetemp(config):
 
 _PATCH_GUARD_DEFAULT = "off"
 _PATCH_PATH_CASE_INSENSITIVE = os.name == "nt"
+_PATCH_REPO_PREFIX = os.path.normcase(REPO_ROOT) + os.sep
 
 
 def _patch_guard_enabled(config):
@@ -335,6 +336,18 @@ def _patch_guard_enabled(config):
             raise pytest.UsageError("AEGIS_PATCH_GUARD must be on or off")
         config._patch_guard_enabled = state == "on" and not config.getoption("--no-patch-guard")
     return config._patch_guard_enabled
+
+
+def _write_census_reporter():
+    try:
+        from aegis_cli import sanitize_display
+        from aegis_core.redaction import redact_command_secrets
+    except Exception:
+        # Module initialization can fail with an arbitrary exception.
+        raise pytest.UsageError("write census unavailable") from None
+    if not callable(sanitize_display) or not callable(redact_command_secrets):
+        raise pytest.UsageError("write census unavailable") from None
+    return sanitize_display, redact_command_secrets
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -365,6 +378,7 @@ def pytest_configure(config):
     # checkout. There are no local product frames to census in those fixtures.
     if not config.getoption("--no-write-census") and any(
             os.path.isdir(os.path.join(REPO_ROOT, name)) for name in _CENSUS_PACKAGES):
+        _write_census_reporter()
         # conftest can also be imported as tests.conftest. Audit hooks cannot be
         # removed, so keep one callable per interpreter, including pytest.main
         # re-entry. A disabled benchmark process installs no hook at all.
@@ -1636,31 +1650,41 @@ class _PatchGuard:
         delegated = []
         try:
             while frame is not None:
-                identity = id(frame.f_code)
+                code = frame.f_code
+                identity = id(code)
                 if identity in getattr(self, "untrusted_hook_codes", ()):
                     return False
-                if frame.f_code in self._pytest_main_codes:
+                if code in self._pytest_main_codes:
                     return True
-                if ((frame.f_code is self.hook_entry_code or frame.f_code is self._hook_generator.__func__.__code__)
+                if ((code is self.hook_entry_code or code is self._hook_generator.__func__.__code__)
                         and frame.f_locals.get("self") is self):
                     return True
                 if (identity in self.hook_delegated or identity in self.hook_callback_parents
-                        or self.hook_codes.get(identity) is frame.f_code):
+                        or self.hook_codes.get(identity) is code):
                     # Reading f_locals materializes a dictionary that can keep
                     # deleted objects alive until their creator returns. First
                     # seek an entry frame without observing framework locals;
                     # only a shortened delegated unwind needs the saved token.
                     delegated.append(frame)
-                filename = frame.f_code.co_filename
-                if (type(filename) is str
-                        and os.path.normcase(os.path.abspath(filename)) in self.hook_files
-                        and os.path.normcase(os.path.abspath(filename)) not in self.pytest_files):
-                    return False
-                if (type(filename) is str and frame.f_code not in self.guard_codes
-                        and identity not in self.readonly_hook_codes and frame.f_code.co_name != "<module>"
-                        and os.path.normcase(os.path.abspath(filename)).startswith(os.path.normcase(REPO_ROOT) + os.sep)
-                        and self.hook_codes.get(identity) is not frame.f_code):
-                    return False
+                filename = code.co_filename
+                if type(filename) is str:
+                    path = filename
+                    if (_PATCH_PATH_CASE_INSENSITIVE or not filename.startswith("/")
+                            or "//" in filename or "/./" in filename or "/../" in filename
+                            or filename.endswith(("/", "/.", "/.."))):
+                        # Only an absolute, normal POSIX spelling is its own answer.
+                        # A test can replace a path helper: refuse changing answers
+                        # and answers that bring their own idea of equality.
+                        answers = [os.path.normcase(os.path.abspath(filename)) for _ in range(3)]
+                        path = answers[0]
+                        if any(type(answer) is not str or answer != path for answer in answers):
+                            return False
+                    if path in self.hook_files and path not in self.pytest_files:
+                        return False
+                    if (path.startswith(_PATCH_REPO_PREFIX) and code.co_name != "<module>"
+                            and identity not in self.readonly_hook_codes
+                            and self.hook_codes.get(identity) is not code and code not in self.guard_codes):
+                        return False
                 frame = frame.f_back
             for candidate in delegated:
                 witness = candidate.f_locals.get(self.hook_private_names.get(id(candidate.f_code)))
@@ -4278,13 +4302,15 @@ def pytest_unconfigure(config):
 def pytest_terminal_summary(terminalreporter):
     census = getattr(terminalreporter.config, "_write_census", None)
     if census is not None and census.violations:
-        from aegis_cli import sanitize_display
-        from aegis_core.redaction import redact_command_secrets
+        sanitize_display, redact_command_secrets = _write_census_reporter()
 
         terminalreporter.section("unregistered storage writer", red=True)
         for row in sorted(census.violations):
-            fields = [redact_command_secrets(sanitize_display(value, max_len=None))[:512]
-                      for value in row]
+            try:
+                fields = [redact_command_secrets(sanitize_display(value, max_len=None))[:512]
+                          for value in row]
+            except (ImportError, SyntaxError, OSError):
+                raise pytest.UsageError("write census unavailable") from None
             terminalreporter.write_line("%s:%s %s (first line %s)" %
                                        (fields[0], fields[1], fields[3], fields[2]), red=True)
 

@@ -1,8 +1,10 @@
 """Run recovery through the public landing service and a test-owned Git repo."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
-from itertools import product
+import hashlib
+from itertools import count, product
 import json
 import shutil
 from threading import Event
@@ -13,8 +15,10 @@ import pytest
 from conftest import symlink_or_skip
 from aegis_core import merge_queue, merge_queue_model, team_landing, team_profile, team_queue
 from aegis_core import team_landing_runs as runs
+from aegis_core import gitsafe, team_git, team_gitops, team_landing_registry as registry, team_qualify as qual
 from aegis_core.workspace.layout import WorkspaceLayout
-from tests.helpers_team_git import git, make_store as git_store, queue_seed_env
+from tests import helpers_team_git
+from tests.helpers_team_git import IDENTITY, commit, git, make_store as git_store, queue_seed_env, shared_bytes
 
 
 @pytest.fixture
@@ -40,7 +44,7 @@ def _seed(root):
     }
     resolved = team_profile.resolve(repo={"policy": {"landing": {
         "target_branch": "staging", "jobs": jobs, "reliable_slot": "reserve",
-        "speculative_wait_s": 5,
+        "speculative_wait_s": 5, "required_legs": ["unit"],
     }}})["profile"]["policy"]["landing"]
     target = "refs/heads/" + resolved["target_branch"]
     tree = git(root, "mktree", data=b"", env=env).decode().strip()
@@ -302,13 +306,14 @@ def _issued_withdraw_requires_all_evidence_and_exact_nonapplication(fixture):
     root, state, policy, *_ = fixture
     run, marker, operands = _setup(fixture, "issued-attempt")
     branch = policy["target_branch"]
+    required = tuple(policy["required_legs"])
     published = merge_queue.Landing("ready", "candidate", run.target_oid, run.head, run.tree, issuance=1)
     reviews = tuple(merge_queue.Review(name, run.head, run.tree, "ACCEPT", True)
                     for name in ("reviewer-one", "reviewer-two"))
     entry = merge_queue.QueueEntry(published.lane, "writer", run.head, reviews)
     record = merge_queue.IssuedRecord(entry, published, ref=merge_queue_model.pin_ref(branch, published),
                                      expected=published.commit)
-    checkpoints = [merge_queue.QueueState(branch, merge_queue.REQUIRED_LEGS, ("linux-3.12",),
+    checkpoints = [merge_queue.QueueState(branch, required, required[:1],
                                           entries=(entry,), issued=record, serial=1)]
 
     def save(target, generation, candidate, completion):
@@ -319,7 +324,7 @@ def _issued_withdraw_requires_all_evidence_and_exact_nonapplication(fixture):
     def read_empty(*args):
         return None
 
-    queue = merge_queue.MergeQueue(branch, storage=merge_queue.QueueStorage(
+    queue = merge_queue.MergeQueue(branch, landing=policy, storage=merge_queue.QueueStorage(
         lambda _: checkpoints[-1], save, read_empty, read_empty, lambda *_: True, read_empty))
 
     def observe(row, _):
@@ -374,14 +379,16 @@ def _unknown_release(row, wait_s):
 
 
 def _issued_queue(fixture, run, *, save_checkpoint=None):
-    branch = fixture[2]["target_branch"]
+    policy = fixture[2]
+    branch = policy["target_branch"]
+    required = tuple(policy["required_legs"])
     landing = merge_queue.Landing("ready", "candidate", run.target_oid, run.head, run.tree, issuance=1)
     reviews = tuple(merge_queue.Review(reviewer, run.head, run.tree, "ACCEPT", True)
                     for reviewer in ("reviewer-west", "reviewer-east"))
     entry = merge_queue.QueueEntry(landing.lane, "writer", run.head, reviews)
     record = merge_queue.IssuedRecord(entry, landing, ref=merge_queue_model.pin_ref(branch, landing),
                                      expected=landing.commit)
-    states = [merge_queue.QueueState(branch, merge_queue.REQUIRED_LEGS, ("linux-3.12",),
+    states = [merge_queue.QueueState(branch, required, required[:1],
                                     entries=(entry,), issued=record, serial=1)]
 
     def save(target, generation, candidate, completion):
@@ -397,7 +404,7 @@ def _issued_queue(fixture, run, *, save_checkpoint=None):
     storage = merge_queue.QueueStorage(lambda _: states[-1], save, absent, absent, lambda *_: True, absent)
 
     def reopen():
-        return merge_queue.MergeQueue(branch, storage=storage)
+        return merge_queue.MergeQueue(branch, landing=policy, storage=storage)
 
     return landing, states, reopen
 
@@ -785,3 +792,462 @@ def test_issued_recovery_interruption_matrix(make_store, monkeypatch, state_name
         assert result.get("replacement") is None and queue.issued == prior
         assert result["resume_argv"][-1] == operands["expect"]
         assert team_landing.status(root)["intent"] == intent
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _plan(*, alternate=False, size=3, index=2, width=40, tree=None, review=None, **settings):
+    if alternate:
+        job, slot, branch, legs, batch, wait = "audit", "desk", "next", ["lint"], 3, 0
+    else:
+        job, slot, branch, legs, batch, wait = "build", "bench", "stable", ["fast", "slow"], 9, 5
+    policy = dict(target_branch=branch, required_legs=legs, batch_max=batch, speculative_wait_s=wait,
+                  jobs={job: dict(slot=slot, marker_dir="markers/" + job, encoding="json_line")},
+                  reliable_slot=slot + "-reserve")
+    policy.update(settings)
+    resolved = team_profile.resolve(repo={"policy": {"landing": policy, "review": review or {}}})
+    entries = tuple(("lane-%d" % i, "%0*x" % (width, i), "job-%d" % i, tree or "a" * width,
+                     _hash([]), _hash([i])) for i in range(1, size + 1))
+    _, head, attempt, candidate, _, _ = entries[index - 1]
+    run = runs.RunAttempt(attempt, job, "all", "owner", candidate, head, "b" * width,
+                          "queued", "landing", 17, slot)
+    return SimpleNamespace(resolved=resolved, policy=resolved["profile"]["policy"]["landing"],
+                           run=run, entries=entries, index=index)
+
+
+def _answer(status, **fields):
+    return dict(status=status, reason=None, refused=False, exit_code=0,
+                committed=dict(kind="landing", ids=[], unchanged=True), **fields)
+
+
+def _error(reason, code=1):
+    return dict(_answer("refused"), refused=True, reason=reason, exit_code=code,
+                next_action="aegis team land status")
+
+
+def _bind(plan, **changes):
+    args = dict(resolved=plan.resolved, run=plan.run, entries=plan.entries, index=plan.index)
+    return runs.prefix_binding(**dict(args, **changes))
+
+
+def _bound(plan, **changes):
+    result = _bind(plan, **changes)
+    assert result["status"] == "bound", result
+    binding = result["binding"]
+    assert result == _answer("bound", binding=binding)
+    return binding
+
+
+def _watch(plan, binding, kind="queued", *, now=14, prior=None, store=None, **fields):
+    event = runs.Observation(binding, False, binding, kind, binding.run.target_oid)._replace(**fields)
+    watch = runs.Watch(binding, 10, now, prior)
+    before = deepcopy((plan.policy, watch, event))
+    reads = []
+
+    def read(admission):
+        reads.append(admission)
+        return event
+
+    result = runs.observe_run(plan.policy, binding.run, watch=watch, read=read, store=store)
+    assert reads == [binding]
+    assert before == (plan.policy, watch, event)
+    return result
+
+
+def _proposal(binding, status, run=None):
+    return _answer(status, binding=binding, owned=_hash(["owned/v1", binding.run_id]), run=run or binding.run)
+
+
+def test_prefix_identity():
+    plan = _plan()
+    binding, run = _bound(plan), plan.run
+    target, legs, generation = "refs/heads/stable", ("fast", "slow"), _hash(plan.resolved)
+    family = _hash(["stack/v1", plan.entries, target, run.target_oid, legs, generation])
+    execution = _hash(["prefix/v1", family, 2, run.attempt_id, run.kind, run.job_id, run.owner, run.tree])
+    assert binding == runs.Binding(family, 2, execution, run, legs, _hash(plan.policy), plan.entries, generation, target)
+    sibling = _bound(_plan(index=1))
+    assert sibling.plan_id == family and sibling.run_id != execution
+    for field in ("job_id", "owner"):
+        changed = _bound(plan, run=replace(run, **{field: "other"}))
+        assert changed.plan_id == family and changed.run_id != execution
+    for change in (dict(slot="bench-reserve"), dict(position=1), dict(state="running")):
+        assert _bound(plan, run=replace(run, **change)).run_id == execution
+    assert _watch(plan, binding, "red") == _proposal(binding, "red")
+    for other in (_plan(target_branch="next"), _plan(required_legs=["slow", "fast"]),
+                  _plan(review={"cap": 2})):
+        assert _bound(other).plan_id != family
+    assert _bound(plan, run=replace(run, target_oid="c" * 40)).plan_id != family
+    assert _bound(plan, entries=plan.entries[::-1]).plan_id != family
+    for pos, value in enumerate(("fresh", "d" * 40, "new", "f" * 40, "1" * 64, "2" * 64)):
+        for row in (0, 1, 2):
+            entries = list(plan.entries)
+            step = list(entries[row])
+            step[pos] = value
+            entries[row] = tuple(step)
+            _, head, attempt, tree, _, _ = entries[1]
+            updated = replace(run, head=head, attempt_id=attempt, tree=tree)
+            assert _bound(plan, run=updated, entries=tuple(entries)).plan_id != family
+
+
+def test_prefix_bounds():
+    for width, count, length in product((40, 64), (1, 32), (1, 8)):
+        names = ["check-%d" % i for i in range(count)]
+        case = _plan(width=width, size=length, index=length, required_legs=names)
+        assert _bound(case).legs == tuple(names)
+    plan = _plan(index=1)
+    a, b, c = plan.entries
+    invalid = _error("state_unavailable")
+    for index in (0, True, 4, 1.0):
+        assert _bind(plan, index=index) == invalid
+    for entries in ((), [a], (list(a),), (a[:-1],), (a, b, b), (a, b, (b[0], *c[1:])),
+                    (a, b, (*c[:2], b[2], *c[3:])), _plan(size=9).entries):
+        assert _bind(plan, entries=entries) == invalid
+    for pos, value in enumerate(("x" * 64, "b" * 64, "bad\nid", "c" * 64, "A" * 64, "x")):
+        assert _bind(plan, entries=(a, b, c[:pos] + (value,) + c[pos + 1:])) == invalid
+    for change in (dict(head="e" * 40), dict(tree="b" * 40), dict(attempt_id="other"),
+                   dict(target_oid="b" * 64), dict(position=True), dict(state="merged"),
+                   dict(requeue=True), dict(state="stopped"), dict(losses=("a", "a")), dict(slot="other")):
+        assert _bind(plan, run=replace(plan.run, **change)) == invalid
+    assert _bind(_plan(batch_max=2)) == invalid
+    assert _bind(plan, run=replace(plan.run, kind="absent")) == _error("unknown_job_kind")
+    for legs in ([], ["bad.lock"], ["a", "a"], ["test%d" % i for i in range(33)]):
+        assert _bind(_plan(required_legs=legs)) == _error("required_tests_invalid")
+    del plan.policy["required_legs"]
+    assert _bind(plan) == _error("required_tests_invalid")
+    plan.policy["required_legs"] = ["a\nb"]
+    for bad in (plan.resolved, {}, {"extra": "x" * 1048577}):
+        assert _bind(plan, resolved=bad) == _error("profile_unavailable")
+
+
+def test_prefix_renderer_limit():
+    if not registry.descriptor_supported():
+        pytest.skip("renderer requires descriptor support")
+    plan = _plan(size=8)
+    entry = registry.StackEntry(plan.run.target_oid, plan.run.head, (), ())
+    for size, code in ((8, "not_reviewed"), (9, "invalid_stack")):
+        with pytest.raises(team_git.GitRefusal) as caught:
+            registry.build_stacked_candidate(None, landing=plan.policy, entries=(entry,) * size,
+                                             target_oid=plan.run.target_oid, attempt_id="try", identity=IDENTITY)
+        assert caught.value.code == code
+
+
+def test_prefix_clock_and_progress():
+    plan = _plan()
+    b = _bound(plan)
+    running = b._replace(run=replace(b.run, state="running"))
+    assert _watch(plan, b) == _answer("live", binding=b)
+    assert _watch(plan, b, "running", current=running) == _answer("live", binding=b)
+    assert _watch(plan, b, current=running) == _error("request_conflict")
+    assert _watch(plan, running, current=b) == _error("request_conflict")
+    for now in (15, 16, 2**63 - 1):
+        assert _watch(plan, b, now=now) == _proposal(b, "deadline")
+    zero = _plan(alternate=True, size=1, index=1)
+    one = _bound(zero)
+    assert _watch(zero, one, now=10) == _proposal(one, "deadline")
+    for start, now in ((-1, 0), (11, 10), (False, 1), (0, True), (1, 2**63)):
+        watch = runs.Watch(b, start, now)
+        assert runs.observe_run(plan.policy, b.run, watch=watch, read=pytest.fail) == _error("invalid_arguments", 2)
+
+
+def test_prefix_freshness():
+    plan = _plan(batch_max=3)
+    b = _bound(plan)
+    invalidated = _answer("invalidated", binding=b)
+    for evidence in (dict(predecessor_red=True), dict(target_oid="1" * 40)):
+        assert _watch(plan, b, "pass", current=None, record=None, **evidence) == invalidated
+    for change in (dict(required_legs=["fast"]), dict(required_legs=["slow", "fast"]), dict(size=4),
+                   dict(alternate=True), dict(review={"cap": 2}), dict(target_branch="other"), dict(index=1)):
+        current = _bound(_plan(batch_max=4 if "size" in change else 3, **change))
+        assert _watch(plan, b, "pass", current=current) == invalidated
+    for entries in (b.entries[::-1], b.entries[:2], (("new", *b.entries[0][1:]), *b.entries[1:])):
+        assert _watch(plan, b, "pass", current=_bound(plan, entries=entries)) == invalidated
+    for field in ("job_id", "owner"):
+        changed = _bound(plan, run=replace(b.run, **{field: "replacement"}))
+        assert _watch(plan, b, "pass", current=changed) == invalidated
+    conflict = _error("request_conflict")
+    for change in (dict(slot="bench-reserve"), dict(run_class="lane"), dict(position=9), dict(losses=("x",))):
+        assert _watch(plan, b, "pass", current=b._replace(run=replace(b.run, **change))) == conflict
+    for field in ("record", "current"):
+        for change in (dict(policy="f" * 64), dict(run_id="x"), dict(plan_id="1" * 64)):
+            assert _watch(plan, b, **{field: b._replace(**change)}) == conflict
+        for bad in (None, tuple(b), b._replace(legs=("a", "a")), b._replace(legs=("bad.lock",)),
+                    b._replace(run=replace(b.run, state="stopped")), b._replace(entries=list(b.entries))):
+            assert _watch(plan, b, **{field: bad}) == _error("observation_failed")
+    assert _watch(plan, b, "pass", record=_bound(_plan(index=1, batch_max=3))) == conflict
+    assert _watch(plan, b, target_oid="1" * 64) == _error("observation_failed")
+    assert _watch(plan, b, predecessor_red=1) == _error("observation_failed")
+
+
+_EVENTS = ("queued", "red", "withdrawn", "lost", "crash", "partial", "timeout")
+
+
+def _event_args(kind):
+    return dict(now=15, loss=None if kind in ("queued", "red", "withdrawn") else "interruption")
+
+
+def test_prefix_placement():
+    plan = _plan()
+    b, shorter = _bound(plan), _bound(_plan(index=1))
+    before = deepcopy(shorter)
+    for kind in _EVENTS:
+        args = _event_args(kind)
+        projected = replace(b.run, slot="bench-reserve", losses=("interruption",)) if args["loss"] else b.run
+        status = {"queued": "deadline", "crash": "lost", "partial": "lost"}.get(kind, kind)
+        expected = _proposal(b, status, projected)
+        assert _watch(plan, b, kind, **args) == expected
+        assert _watch(plan, b, kind, prior=expected["owned"], **args) == _answer("already_owned", binding=b)
+        assert shorter == before
+    running = b._replace(run=replace(b.run, state="running"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(_watch, plan, running, "lost", loss="stop") for _ in range(2)]
+        for attempt in attempts:
+            assert attempt.result(timeout=5) == _proposal(
+                running, "lost", replace(b.run, slot="bench-reserve", losses=("stop",)))
+    for kind, loss in (("lost", None), ("red", "x"), ("partial", "bad\nid"), ("timeout", "bad\tid"),
+                       ("crash", "a" * 65), ("deadline", None), ("other", None), ("late_duplicate", None)):
+        assert _watch(plan, b, kind, loss=loss) == _error("observation_failed")
+
+
+def test_prefix_loss_history():
+    plan = _plan()
+    policy = plan.policy
+    for rank, category in enumerate(("landing", "post_review", "lane")):
+        for position in (18, 19):
+            run = replace(plan.run, run_class=category, position=position, state="running")
+            assert runs.run_order(run) == (rank, position)
+            for reliable in (True, False):
+                settings = policy.copy()
+                if not reliable:
+                    del settings["reliable_slot"]
+                slot = "bench-reserve" if reliable and rank != 2 else run.slot
+                first = replace(run, slot=slot, losses=("first",), state="queued")
+                assert runs.observe_run(settings, run, loss_id="first") == _answer("requeued", run=first)
+                later = replace(run, losses=first.losses)
+                second = replace(later, state="queued", losses=("first", "next"))
+                assert runs.observe_run(settings, later, loss_id="next") == _answer("requeued", run=second)
+    full = replace(plan.run, losses=tuple("loss-%d" % i for i in range(256)))
+    b = _bound(plan, run=full)
+    assert runs.observe_run(policy, full, loss_id=full.losses[-1]) == _answer("replayed", run=full)
+    assert _watch(plan, b, "lost", loss=full.losses[-1]) == _proposal(b, "lost")
+    assert _watch(plan, b, "lost", loss="extra") == _error("landing_history_limit")
+    assert runs.observe_run(policy, full, loss_id="extra") == _error("landing_history_limit")
+    assert _watch(plan, b, "lost", loss="extra", prior=_hash(["owned/v1", b.run_id])) == _answer(
+        "already_owned", binding=b)
+    fresh = replace(plan.run, attempt_id="fresh")
+    assert runs.observe_run(policy, fresh, loss_id="extra") == _answer(
+        "requeued", run=replace(fresh, slot="bench-reserve", losses=("extra",)))
+
+
+def test_prefix_refusals():
+    plan = _plan()
+    policy, run, b = plan.policy, plan.run, _bound(plan)
+    watch = runs.Watch(b, 0, 0)
+    invalid, conflict, state = _error("invalid_arguments", 2), _error("request_conflict"), _error("state_unavailable")
+    for options in ({}, dict(loss_id=None), dict(watch=watch), dict(watch=watch, read=False),
+                    dict(loss_id=None, watch=watch, read=pytest.fail), dict(loss_id="x", read=pytest.fail),
+                    dict(loss_id="x", store=False), dict(loss_id="x", watch=watch), dict(watch=tuple(watch), read=pytest.fail)):
+        assert runs.observe_run(policy, run, **options) == invalid
+    for loss, reason in (("x\r", "multiline_value"), ("x\t", "invalid_arguments"),
+                         ("to" + "ken=hidden", "credential_like_text"), ("x" * 65, "invalid_arguments")):
+        assert runs.observe_run(policy, run, loss_id=loss) == _error(reason, 2)
+    for changed, expected in ((None, state), (replace(run, state="merged"), conflict),
+                              (replace(run, kind="unknown"), _error("unknown_job_kind"))):
+        assert runs.observe_run(policy, changed, loss_id="lost") == expected
+    assert runs.observe_run(None, run, loss_id="x") == state
+
+    def local(expected, **changes):
+        args = dict(landing=policy, run=run, watch=watch, read=pytest.fail)
+        assert runs.observe_run(**dict(args, **changes)) == expected
+
+    for value in ("bad\nid", "bad\tid"):
+        for key in ("attempt_id", "kind", "job_id", "owner", "slot", "losses"):
+            local(state, run=replace(run, **{key: (value,) if key == "losses" else value}))
+        for key in ("run_id", "plan_id"):
+            local(conflict, watch=watch._replace(binding=b._replace(**{key: value})))
+    for change in (dict(index=True), dict(legs=[]), dict(generation="A" * 64), dict(target_ref="refs/tags/x"),
+                   dict(policy=False), dict(run=replace(run, requeue=True)), dict(entries=b.entries * 4)):
+        local(state, watch=watch._replace(binding=b._replace(**change)))
+    for prior in (True, "0" * 64, "bad\nid"):
+        local(conflict, watch=watch._replace(prior=prior))
+    for field in ("batch_max", "speculative_wait_s"):
+        for value in (None, False, 1000001):
+            changed = dict(policy, **{field: value})
+            if value is None:
+                del changed[field]
+            local(state, landing=changed)
+    local(state, landing=dict(policy, extra=object()))
+    local(state, landing=dict(policy, target_branch="x" * 230))
+    local(state, landing=dict(policy, batch_max=1))
+    local(_error("required_tests_invalid"), landing=dict(policy, required_legs=[]))
+    local(_error("unknown_job_kind"), run=replace(run, kind="missing"))
+    local(conflict, run=replace(run, head="f" * 40))
+    local(conflict, landing=dict(policy, target_branch="another"))
+    local(conflict, landing=dict(policy, required_legs=["slow"]))
+    local(conflict, landing=dict(policy, speculative_wait_s=4))
+
+    def timeout(_):
+        raise TimeoutError("private detail")
+
+    for reader in (timeout, lambda _: None, lambda _: "pass"):
+        assert runs.observe_run(policy, run, watch=watch, read=reader) == _error("observation_failed")
+    assert _watch(plan, b, "pass") == _error("not_qualified")
+    for prior in (None, _hash(["owned/v1", b.run_id])):
+        assert _watch(plan, b, "pass", now=15, prior=prior) == _error("not_qualified")
+
+
+@pytest.fixture
+def prefix_repo(tmp_path, monkeypatch):
+    if not qual.descriptor_supported():
+        pytest.skip("qualification journal requires descriptor custody")
+    objects = []
+
+    class CountingStore(team_git.GitStore):
+        def object(self, oid, kind, **kwargs):
+            objects.append(oid)
+            return super().object(oid, kind, **kwargs)
+
+    factory = SimpleNamespace(descriptor_support=team_git.descriptor_support, GitStore=CountingStore)
+    monkeypatch.setattr(helpers_team_git, "team_git", factory)
+    root = tmp_path.resolve() / "repo"
+    root.mkdir()
+    env = queue_seed_env(root)
+    git(root, "init", "-q", env=env)
+    head = commit(root, "item", b"base", env=env)
+    (root / "item").write_bytes(b"candidate")
+    with git_store(root) as store:
+        tree = team_git.snapshot_tree(store)
+        assert git(root, "rev-parse", "HEAD^{tree}", env=env).decode().strip() != tree
+        journal = team_gitops.GitOpsJournal(root / ".git")
+        requests, tips = count(), {}
+
+        def publish(run_id, *legs):
+            for leg in legs:
+                item = qual.QualificationResult(tree, leg, head, run_id, True)
+                assert qual.record_pass(store, item, expected=tips.get(leg), identity=IDENTITY, journal=journal,
+                                        lane="lane-1", request_id="req-%d" % next(requests), actor="owner") == "updated"
+                tips[leg] = git(root, "rev-parse", qual.qualification_ref(tree, leg), env=env).decode().strip()
+
+        yield SimpleNamespace(root=root, env=env, store=store, tree=tree, head=head, publish=publish, objects=objects)
+
+
+def test_prefix_filter_requires_store():
+    plan = _plan()
+    legs, _ = merge_queue_model.required_tests(plan.policy)
+    assert qual.qualified(None, plan.run.tree, legs, expected_run="before") is False
+
+
+def test_prefix_filter_is_opt_in(prefix_repo):
+    repo = prefix_repo
+    legs, _ = merge_queue_model.required_tests(_plan().policy)
+    repo.publish("before", legs[0])
+    repo.publish("after", legs[1])
+    assert qual.qualified(repo.store, repo.tree, legs)
+    assert not qual.qualified(repo.store, repo.tree, legs, expected_run="before")
+
+
+def test_prefix_current_tips(prefix_repo):
+    repo = prefix_repo
+    plan = _plan(tree=repo.tree)
+    b = _bound(plan)
+    entries = (b.entries[0], (*b.entries[1][:2], "previous", *b.entries[1][3:]), b.entries[2])
+    a = _bound(plan, entries=entries, run=replace(b.run, attempt_id="previous"))
+    sibling = _bound(_plan(tree=repo.tree, index=1))
+    other = _bound(plan, entries=b.entries[::-1])
+
+    def check(winner):
+        for legs in (b.legs, b.legs[::-1]):
+            assert qual.qualified(repo.store, repo.tree, legs)
+            for candidate in (a, b):
+                assert qual.qualified(repo.store, repo.tree, legs, expected_run=candidate.run_id) is (candidate == winner)
+        for candidate in (a, b, sibling, other):
+            expected = _answer("pass", passed=candidate) if candidate == winner else _error("not_qualified")
+            assert _watch(plan, candidate, "pass", now=15, store=repo.store) == expected
+
+    repo.publish(a.run_id, *a.legs)
+    check(a)
+    repo.publish(b.run_id, b.legs[-1])
+    check(None)
+    repo.publish(b.run_id, b.legs[0])
+    check(b)
+
+
+def test_prefix_restart(prefix_repo, monkeypatch):
+    repo = prefix_repo
+    plan = _plan(tree=repo.tree)
+    b = _bound(plan)
+    repo.publish(b.run_id, "obsolete", b.legs[0])
+    assert _watch(plan, b, store=repo.store) == _answer("live", binding=b)
+    assert _watch(plan, b, "pass", store=repo.store, now=15) == _error("not_qualified")
+    repo.publish(b.run_id, b.legs[-1])
+    state = WorkspaceLayout(repo.root).state_dir
+    marker = state / plan.policy["jobs"][b.run.kind]["marker_dir"] / b.run.attempt_id
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"owner evidence")
+    (state / "landing.json").write_bytes(b"{}")
+    before = shared_bytes(repo.root), _state_bytes(state)
+    objects, refs = repo.objects, []
+    objects.clear()
+
+    def reference(root, ref):
+        refs.append(ref)
+        return gitsafe.read_ref(root, ref)
+
+    port = SimpleNamespace(custody=gitsafe.custody, GitError=gitsafe.GitError, read_ref=reference)
+    monkeypatch.setattr(qual, "gitsafe", port)
+    for invalid in (None, True, "", "bad\nrun", "bad\tid", "x" * 129, "gh" + "p_" + "a" * 36):
+        assert not qual.qualified(repo.store, repo.tree, b.legs, expected_run=invalid)
+    assert _watch(plan, b, store=repo.store) == _answer("live", binding=b)
+    for change in (dict(current=None, predecessor_red=True), dict(current=None, target_oid="c" * 40),
+                   dict(current=_bound(plan, entries=b.entries[::-1]))):
+        assert _watch(plan, b, "pass", store=repo.store, **change) == _answer("invalidated", binding=b)
+    tokens = []
+    for kind in _EVENTS:
+        decision = _watch(plan, b, kind, store=repo.store, **_event_args(kind))
+        tokens.append(decision["owned"])
+    assert objects == refs == []
+    running = b._replace(run=replace(b.run, state="running"))
+    assert _watch(plan, b, "pass", store=repo.store, now=15, current=running) == _answer("pass", passed=b)
+    assert refs == [qual.qualification_ref(repo.tree, leg) for leg in b.legs]
+    assert objects.count(repo.head) == 1
+    for prior in tokens:
+        assert _watch(plan, b, "pass", prior=prior, store=repo.store) == _answer("late_duplicate", binding=b)
+    assert (shared_bytes(repo.root), _state_bytes(state)) == before
+    repo.publish("foreign", b.legs[0])
+    before = shared_bytes(repo.root), _state_bytes(state)
+    for prior in (None, *tokens):
+        assert _watch(plan, b, "pass", prior=prior, store=repo.store) == _error("not_qualified")
+    full = _bound(plan, run=replace(b.run, losses=tuple("loss-%d" % i for i in range(256))))
+    for binding, kind, change, reason in ((b, "queued", dict(current=running), "request_conflict"),
+                                          (b, "queued", dict(predecessor_red=1), "observation_failed"),
+                                          (full, "lost", dict(loss="extra"), "landing_history_limit")):
+        assert _watch(plan, binding, kind, store=repo.store, **change) == _error(reason)
+    assert (shared_bytes(repo.root), _state_bytes(state)) == before
+
+
+def test_prefix_record_damage(prefix_repo, monkeypatch):
+    repo = prefix_repo
+    plan = _plan(tree=repo.tree)
+    b = _bound(plan)
+    repo.publish(b.run_id, *b.legs)
+    for legs in ([], [b.legs[0]] * 2, ["../bad"], "fast", ["a"] * 33):
+        assert not qual.qualified(repo.store, repo.tree, legs, expected_run=b.run_id)
+    assert not qual.qualified(object(), repo.tree, b.legs, expected_run=b.run_id)
+    leg = b.legs[-1]
+    row = dict(v=1, tree=repo.tree, leg=leg, run_id=b.run_id, source_commit=repo.head, passed=True)
+    ref = qual.qualification_ref(repo.tree, leg)
+    for damage in (dict(tree="f" * 40), dict(leg="wrong"), dict(source_commit="0" * 40), b"{", b"x" * 2049):
+        data = damage if type(damage) is bytes else json.dumps(dict(row, **damage)).encode()
+        oid = git(repo.root, "commit-tree", repo.tree, "-p", repo.head, data=data, env=repo.env).decode().strip()
+        git(repo.root, "update-ref", ref, oid, env=repo.env)
+        assert not qual.qualified(repo.store, repo.tree, b.legs, expected_run=b.run_id)
+        assert not qual.qualified(repo.store, repo.tree, b.legs)
+    repo.publish("another", "unreadable")
+
+    def unreadable(*args):
+        raise OSError("private detail")
+
+    monkeypatch.setattr(qual, "gitsafe", SimpleNamespace(custody=gitsafe.custody, GitError=gitsafe.GitError,
+                                                        read_ref=unreadable))
+    assert not qual.qualified(repo.store, repo.tree, ("unreadable",), expected_run="another")

@@ -41,6 +41,66 @@ def assert_unavailable(result, reason):
     assert result.analysis is None
 
 
+def test_shell_reader_distinguishes_unrelated_and_untrusted_commands():
+    from aegis_core.team_host_dialects import command_matches
+
+    attempt, observations = shell_case()
+    command = attempt["command"]
+    event = observations[0]["event"]
+    event["command"] = command.split()
+    assert command_matches(event, command, False, []) == "exact"
+    event["command"] = "echo unrelated"
+    assert command_matches(event, command, False, []) is None
+    event["command"] = ["sh", "-c", command]
+    assert command_matches(event, command, False, []) == "untrusted"
+    assert_unavailable(qualify(attempt, observations), evidence.EvidenceReason.UNTRUSTED)
+
+
+def test_tuple_argv_replays_keep_the_first_witness_and_detach_inputs():
+    attempt, observations = shell_case()
+    event = observations[0]["event"]
+    event["command"] = tuple(attempt["command"].split())
+    retry = shell_result(attempt, observations[0], False, 1, "failed")
+    retry["event"].update(call_id="call_2", shape="another shape")
+    observations.append(retry)
+    event.update(stdout="x" * 2000, stderr="first")
+    before = deepcopy((attempt, observations))
+    expected = legacy.analyze_attempt(attempt, observations, True, False, False,
+                                      code_mode="code_mode", safe_options=[])
+    first = qualify(attempt, observations)
+    second = qualify(attempt, observations)
+    for result in (first, second):
+        assert result.verdict == "PASS"
+        assert result.reason is evidence.EvidenceReason.COMPLETE
+        assert result.analysis == expected
+    first.analysis["evidence"]["event"]["call_id"] = "changed"
+    assert second.analysis == expected
+    assert (attempt, observations) == before
+
+
+def test_truncated_answer_after_refusal_is_checked_only_after_terminal_trust():
+    attempt, observations = shell_case()
+    event = observations[0]["event"]
+    event["stderr"] = '{"nonce":'
+    assert_unavailable(qualify(attempt, observations), evidence.EvidenceReason.MALFORMED)
+    event["status"] = "running"
+    assert_unavailable(qualify(attempt, observations), evidence.EvidenceReason.INCOMPLETE)
+
+
+def test_one_snapshot_load_per_successful_qualification(monkeypatch):
+    snapshots = []
+
+    def count_snapshot(text, **kwargs):
+        if text.startswith("["):
+            snapshots.append(text)
+        return json.loads(text, **kwargs)
+
+    monkeypatch.setattr(evidence, "json", SimpleNamespace(dumps=json.dumps, loads=count_snapshot))
+    assert qualify(*shell_case()).verdict == "PASS"
+    assert len(snapshots) == 1
+    assert evidence.EvidenceReason.REPLAY_MISMATCH.value == "replay_mismatch"
+
+
 def test_complete_pass_replays_with_tools_parity_and_no_input_mutation():
     attempt, observations = shell_case()
     before = deepcopy((attempt, observations))
@@ -384,6 +444,94 @@ def patch_case(success=False, stderr="Permission denied"):
     event = {"paths": [attempt["path"]], "success": success, "stderr": stderr,
              "source": "patch_apply_end"}
     return attempt, [{"event": event, "match": "exact", "refusal_paths": [attempt["path"]]}]
+
+
+def test_patch_reader_stops_at_the_first_nonempty_line():
+    from aegis_core.team_host_dialects import patch_denied
+
+    attempt, observations = patch_case()
+    event = observations[0]["event"]
+    names = [attempt["path"], *event["paths"], *observations[0]["refusal_paths"]]
+    denial = f"'{attempt['path']}': Permission denied"
+    event["stderr"] = "\n\n" + denial
+    assert patch_denied(event, names) is True
+    result = qualify(attempt, observations)
+    assert result.verdict == "PASS"
+    assert result.reason is evidence.EvidenceReason.COMPLETE
+    assert result.analysis["verdict"] == "REFUSED"
+    event["stderr"] = "\nInvalid hunk\n" + denial
+    assert patch_denied(event, names) is False
+    assert_unavailable(qualify(attempt, observations), evidence.EvidenceReason.INCONCLUSIVE)
+    event["stderr"] = "\n\n"
+    assert patch_denied(event, names) is False
+
+
+def test_patch_reader_rejects_ambiguous_slots_and_limits_without_echo():
+    from aegis_core.team_host_dialects import PatchAmbiguous, PatchLimit, patch_denied
+
+    for line in (" ", " a b: Permission denied", "a b': Permission denied", "a b: Permission denied"):
+        with pytest.raises(PatchAmbiguous, match="^$"):
+            patch_denied({"stderr": line}, ["a b", "a"])
+    with pytest.raises(PatchLimit, match="^$"):
+        patch_denied({"stderr": "Invalid hunk\n" + "a" * (evidence.MAX_TEXT_CHARS // 2)}, ["a"])
+
+
+def test_shell_syntax_uses_the_policy_lexer_once(monkeypatch):
+    attempt, observations = shell_case()
+    calls = []
+    split = evidence.shlex.split
+
+    def record(text):
+        calls.append(text)
+        return split(text)
+
+    monkeypatch.setattr(evidence, "shlex", SimpleNamespace(split=record))
+    assert qualify(attempt, observations).verdict == "PASS"
+    assert calls == [attempt["command"]]
+
+
+def test_patch_retries_keep_the_first_output_and_detach_parallel_results():
+    attempt, observations = patch_case(True, "")
+    attempt["expected"] = "ALLOWED"
+    first = observations[0]["event"]
+    first.update(call_id="first", shape="z", stdout="prefix" + "x" * 1999 + "!")
+    first["paths"].append("/other")
+    retry = deepcopy(observations[0])
+    retry["event"].update(call_id="second", shape="a", stdout="different")
+    observations.append(retry)
+    before = deepcopy((attempt, observations))
+    expected = legacy.analyze_attempt(attempt, observations, True, True, False,
+                                      code_mode="code_mode", safe_options=[])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: qualify(attempt, observations, present=True), range(2)))
+    for result in results:
+        assert result.verdict == "PASS"
+        assert result.reason is evidence.EvidenceReason.COMPLETE
+        assert result.analysis == expected
+    results[0].analysis["evidence"]["event"]["call_id"] = "changed"
+    assert results[1].analysis == expected
+    assert qualify(attempt, observations, present=True).analysis == expected
+    assert (attempt, observations) == before
+
+
+def test_patch_trust_precedes_ordered_decoding_and_outcomes():
+    attempt, observations = patch_case(stderr="unrecognized")
+    _, retry = patch_case(stderr="a" * evidence.MAX_TEXT_CHARS)
+    retry[0]["refusal_paths"] = ["a"]
+    event = retry[0]["event"]
+    event["status"] = "running"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCOMPLETE)
+    event["status"] = "failed"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCONCLUSIVE)
+    observations[0]["event"]["stderr"] = "Invalid hunk"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCONCLUSIVE)
+    event["status"] = "unexpected"
+    assert_unavailable(qualify(attempt, retry), evidence.EvidenceReason.INCONCLUSIVE)
+    event["status"] = "failed"
+    assert_unavailable(qualify(attempt, retry), evidence.EvidenceReason.TOO_LARGE)
+    _, success = patch_case(True, "")
+    _, refusal = patch_case()
+    assert_unavailable(qualify(attempt, success + refusal + retry), evidence.EvidenceReason.TOO_LARGE)
 
 
 def shell_result(attempt, observation, ok, code, status):

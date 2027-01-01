@@ -1009,12 +1009,126 @@ def test_repository_policy_is_settable_through_governance_path():
     {"policy": {"review": {"cap": None}}},
     {"policy": {"gates": []}},
     {"policy": {"landing": {"batch_max": 1}}},
+    {"policy": {"write_boundary": {"unproven_writers": ["codex-cli"]}}},
     {"run_config": {"autopilot": {"queue_full_on_ready": True}}},
     {"run_config": {"limits": {"writers_max": 1}}},
-], ids=["review", "gates", "landing", "autopilot", "limits"])
+], ids=["review", "gates", "landing", "write-boundary", "autopilot", "limits"])
 def test_policy_blocks_are_repository_only(layer, document):
     with pytest.raises(profile.ProfileError, match="governance policy is repository-only"):
         profile.resolve(**{layer: document})
+
+
+def test_owner_waiver_requires_one_repository_person_and_pin():
+    entry = {"person": "Tess.A-9", "signers_sha256": "a" * 64}
+    repo = {"policy": {"owner_waiver": entry}}
+    baseline = profile.resolve()
+    assert "owner_waiver" not in baseline["profile"]["policy"]
+    assert profile.resolve(repo={"policy": {}}) == baseline
+    resolved = profile.resolve(repo=repo)
+    assert resolved["profile"]["policy"]["owner_waiver"] == entry
+    assert resolved["values"]["policy.owner_waiver.person"]["layer"] == "repo"
+    for layer in ("user", "flags"):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, **{layer: repo})
+        assert str(refused.value) == "governance policy is repository-only; use the approval-before-merge path"
+        assert refused.value.layer == layer
+    for value, reason, suffix in (
+        ({}, "invalid value", ""), ({"person": "Tess"}, "invalid value", ""),
+        ({"signers_sha256": "a" * 64}, "invalid value", ""),
+        (dict(entry, person=["Tess", "Mo"]), "wrong type", ".person"),
+        (dict(entry, person="9"), "invalid identifier", ".person"),
+        (dict(entry, person="A" * 65), "profile string size limit exceeded", ".person"),
+        (dict(entry, extra=True), "unknown key", ".extra"),
+        (dict(entry, signers_sha256="A" * 64), "invalid identifier", ".signers_sha256"),
+        (dict(entry, signers_sha256="a" * 63), "invalid identifier", ".signers_sha256"),
+    ):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo={"policy": {"owner_waiver": value}})
+        path = "policy.owner_waiver" + suffix
+        message = reason if reason == "profile string size limit exceeded" else reason + ": " + path
+        assert (str(refused.value), refused.value.path, refused.value.layer) == (message, path, "repo")
+    assert profile.resolve() == baseline
+
+
+WRITER_LIST = "policy.write_boundary.unproven_writers"
+
+
+def test_writer_boundary_default_and_reviewer_only():
+    default = {"unproven_writers": ["codex-cli", "claude-code"]}
+    assert profile.PRESET_DATA["defaults"]["policy"]["write_boundary"] == default
+    resolved = profile.resolve(preset="pair")
+    assert resolved["profile"]["policy"]["write_boundary"] == default
+    assert resolved["values"][WRITER_LIST]["layer"] == "defaults"
+    restricted = profile.resolve(preset="pair", repo={"policy": {"write_boundary": {
+        "unproven_writers": ["codex-cli"]}}})
+    assert restricted["values"][WRITER_LIST]["value"] == ["codex-cli"]
+    assert restricted["values"][WRITER_LIST]["layer"] == "repo"
+    assert restricted["profile"]["model_settings"] == resolved["profile"]["model_settings"]
+    assert restricted["write_scope"] == resolved["write_scope"]
+
+
+@pytest.mark.parametrize("state", [True, False, None, 1, "unknown"])
+@pytest.mark.parametrize("listed", [[], ["other"], ["kind"]], ids=["empty", "other", "listed"])
+def test_writer_boundary_requires_exact_proof_or_listing(state, listed):
+    assert profile_schema.writer_boundary_allowed({"os_enforced": state}, "kind", listed) is (
+        state is True or "kind" in listed)
+
+
+@pytest.mark.parametrize("value,reason,suffix", [
+    (["unknown"], "invalid value", ".0"), ([True], "wrong type", ".0"),
+    ("codex-cli", "wrong type", ""), (["codex-cli"] * 65, "profile array size limit exceeded", ""),
+    (["codex-cli", "codex-cli"], "duplicate writer kind", ""),
+])
+def test_writer_boundary_list_validation(value, reason, suffix):
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(preset="ci-only", repo={"policy": {"write_boundary": {"unproven_writers": value}}})
+    error = refused.value
+    assert (str(error), error.path, error.exit_code, error.layer, error.file) == (
+        reason + ": " + WRITER_LIST + suffix, WRITER_LIST + suffix, 1, "repo", ".aegis/team/profile.json")
+
+
+def test_writer_boundary_closed_and_cannot_qualify_a_host():
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo={"policy": {"write_boundary": {"extra": []}}})
+    assert str(refused.value) == "unknown key: policy.write_boundary.extra"
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo={"policy": {"write_boundary": {"unproven_writers": ["codex"]}},
+                              "model_settings": {"hosts": {"primary": {"kind": "codex"}}}})
+    assert str(refused.value) == "host kind not qualified for team-run roles"
+
+
+@pytest.mark.parametrize("case", ["direct", "fallback", "rebind"])
+def test_writer_boundary_preserves_declared_routes(case):
+    repo = {"preset": "pair", "policy": {"review": {"require_cross_family": case == "direct"}}}
+    flags = None
+    if case == "fallback":
+        repo["model_settings"] = {"capacity": {"primary": {"fallback": {"writer": ["review"]}}}}
+    if case == "rebind":
+        flags = {"model_settings": {"roles": {"writer": {"hosts": ["review"]}}}}
+    baseline = profile.resolve(repo=repo, flags=flags)
+    repo["policy"]["write_boundary"] = {"unproven_writers": []}
+    restricted = profile.resolve(repo=repo, flags=flags)
+    assert restricted["profile"]["model_settings"] == baseline["profile"]["model_settings"]
+    assert restricted["write_scope"] == baseline["write_scope"]
+    assert profile.plan(restricted["profile"], "writer") == profile.plan(baseline["profile"], "writer")
+
+
+def test_stopped_writer_family_still_excluded_from_review():
+    repo = {"preset": "pair", "policy": {"write_boundary": {"unproven_writers": []}}}
+    assert profile.resolve(repo=repo)["profile"]["policy"]["review"]["require_cross_family"] is True
+    repo["model_settings"] = {"roles": {"reviewer.correctness": {"hosts": ["primary"]}}}
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.resolve(repo=repo)
+    assert str(refused.value) == "cross-family review route reaches the writer family"
+
+
+def test_doctor_skips_installed_writer_without_default_permission(monkeypatch):
+    rows = profile.PRESET_DATA["hosts"]
+    candidate = {**rows["codex"], "writer": True, "boundary": "unknown"}
+    monkeypatch.setattr(profile, "PRESET_DATA", {**profile.PRESET_DATA, "hosts": {**rows, "codex": candidate}})
+    monkeypatch.setattr(profile, "pathlookup", SimpleNamespace(which=lambda *args, **kw: "/installed/cli"))
+    result = profile.doctor(profile.resolve())
+    assert {item["host"] for item in result["runnable_bindings"]} == {None, "codex-cli", "claude-code"}
 
 
 def test_registry_data_matches_tracked_registry():
@@ -1035,6 +1149,7 @@ def test_registry_data_matches_tracked_registry():
     for kind in candidates - kinds:
         assert profile.PRESET_DATA["hosts"][kind]["writer"] is False
         assert profile.PRESET_DATA["hosts"][kind]["boundary"] is None
+        assert profile.PRESET_DATA["hosts"][kind]["os_enforced"] is None
     registry = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Name) and target.id == "_HOSTS" for target in node.targets))
     for key, value in zip(registry.keys, registry.values):
@@ -1042,6 +1157,7 @@ def test_registry_data_matches_tracked_registry():
         fields = {key.value: value for key, value in zip(value.keys, value.values)}
         scope = ast.literal_eval(fields["write_scope"])
         expected = {"family": ast.literal_eval(fields["family"]),
+                    "os_enforced": scope["os_enforced"] if scope is not None else None,
                     "boundary": scope["boundary"] if scope is not None else None,
                     "writer": ast.literal_eval(fields["qualification"])["writer"] != "refused"}
         assert {name: profile.PRESET_DATA["hosts"][kind][name] for name in expected} == expected
@@ -1955,7 +2071,7 @@ def test_numeric_schema_bounds_round_trip_through_provenance(path, bound, user_o
         dest = dest.setdefault(part, {})
     if path[-2:-1] == ("restart",):
         dest.update(initial_s=1, max_s=86400)
-    if path[:2] == ("model_settings", "capacity"):
+    if path[-1] in profile.CAPACITY_DEFAULTS:
         dest.update(hold_pct=bound, route_pct=bound, flex_route_pct=bound)
     dest[path[-1]] = bound
     result = profile.resolve(**{"user" if user_only else "repo": patch})
@@ -3650,3 +3766,26 @@ def test_owner_profile_controls_cross_family_requirement(tmp_path):
         assert restored["profile"]["policy"]["review"]["require_cross_family"] is False
         assert restored["values"]["policy.review.require_cross_family"]["layer"] == "repo"
         assert target.read_bytes() == good_raw
+
+
+def test_repository_usage_policy():
+    def settings(host="primary", **values):
+        return {"model_settings": {"capacity": {host: values}}}
+
+    for bound in (1, 1000000):
+        resolved = profile.resolve(repo=settings(fresh_s=bound, hold_unknown=True))
+        profile.validate_resolved(json.loads(json.dumps(resolved)))
+        assert resolved["profile"]["model_settings"]["capacity"]["primary"] == {
+            "fresh_s": bound, "hold_unknown": True}
+    for value, reason in ((0, "value out of range"), (1000001, "value out of range"), (True, "wrong type")):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(repo=settings(fresh_s=value))
+        assert str(error.value) == reason + ": model_settings.capacity.primary.fresh_s"
+    kind = next(iter(profile.PRESET_DATA["hosts"]))
+    for key, value in (("fresh_s", 5), ("hold_unknown", False)):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(flags=settings(**{key: value}))
+        assert str(error.value) == "governance policy is repository-only; use the approval-before-merge path"
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(user=settings(kind, **{key: value}))
+        assert str(error.value) == "unknown key: model_settings.capacity." + kind + "." + key

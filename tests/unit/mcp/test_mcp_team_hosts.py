@@ -14,7 +14,7 @@ from aegis_mcp import server, team_hosts as projection
 from aegis_mcp.team_hosts import project_hosts
 from tests.unit.cli.test_team_hosts_cli import invoke
 from tests.unit.core.test_team_profile import make_store
-from tests.unit.core.test_team_route_policy import NOW, RESET, ROLE, advise, document
+from tests.unit.core.test_team_route_policy import NOW, RESET, ROLE, advise, attempt, document
 
 
 def instant(seconds):
@@ -101,7 +101,7 @@ def assert_matches_cli(project, root, capsys, reader, mode, seconds):
     assert code == 0
     displayed = role_at(result)
     cli_check = role_at(status)
-    for key in ("host", "kind", "decision", "selected_host", "exit_code", "headroom"):
+    for key in ("host", "kind", "decision", "selected_host", "exit_code", "headroom", "reason", "availability"):
         assert displayed[key] == cli_check[key]
     code, usage = invoke(root, capsys, "hosts", "usage")
     assert code == 0
@@ -255,6 +255,96 @@ def test_projection_capacity_identity(repository, monkeypatch, capsys):
     assert expired["binding"]["host"] == expired["binding"]["tier"] == peer
 
 
+def writer_routes():
+    repo = document()
+    repo["policy"]["review"]["require_cross_family"] = False
+    settings = repo["model_settings"]
+    settings["hosts"]["maple"]["kind"] = "codex-cli"
+    settings["roles"]["writer"]["hosts"] = ["birch", "maple"]
+    settings["route_policy"]["chains"]["writer"] = ["swift", "spare"]
+    return repo
+
+
+@pytest.mark.parametrize("listed,expected,held", [
+    (["claude-code", "codex-cli"], "swift", []),
+    (["codex-cli"], "spare", ["swift"]),
+    ([], None, ["swift", "spare"]),
+], ids=["both", "second", "neither"])
+def test_writer_tier_boundary(repository, monkeypatch, listed, expected, held):
+    repo = writer_routes()
+    repo["policy"]["write_boundary"] = {"unproven_writers": listed}
+    write_profile(repository, repo)
+    data = snapshots("available")
+    reader = capacity.FakeUsageAdapter(data)
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+    evidence = {"swift": data["birch"], "spare": data["maple"]}
+    resolved = team_profile.resolve(repo=repo)
+    advice = advise(resolved, evidence, role="writer")
+    queued = capacity.queued_route(resolved, "writer", evidence, attempt(), session="session", now=NOW)
+    view = project_hosts(repository, {}, now=instant(NOW))
+    tier = tier_at(view, "writer")
+    check = role_at(view, kind="writer")
+    assert advice["decision"] == queued["decision"] == tier["decision"] == ("route" if expected else "hold")
+    assert advice["held_tiers"] == tier["held_tiers"] == held
+    assert check["decision"] == {"swift": "go", "spare": "fallback:maple", None: "hold"}[expected]
+    assert [row["host"] for row in check.get("passed_over", [])] == [
+        {"swift": "birch", "spare": "maple"}[name] for name in held]
+    if expected:
+        assert advice["binding"]["tier"] == queued["proposal"]["tier"] == tier["binding"]["tier"] == expected
+        assert check["selected_host"] == queued["proposal"]["host"] == tier["binding"]["host"]
+    else:
+        assert advice["binding"] is queued["proposal"] is tier["binding"] is None
+        assert advice["reason"] == capacity.WRITER_UNPROVEN
+        assert queued["measurement"] == "unknown"
+
+
+def test_writer_tier_mixed_hold():
+    repo = writer_routes()
+    repo["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+    evidence = {"swift": snapshots("available")["birch"]}
+    evidence["swift"]["windows"]["5h"]["used_pct"] = 100
+    result = advise(team_profile.resolve(repo=repo), evidence, role="writer")
+    assert result["decision"] == "hold" and result["held_tiers"] == ["swift", "spare"]
+    assert result["reason"].count(capacity.WRITER_UNPROVEN) == 1
+    assert result["reason"].count("A configured tier has reached its capacity limit.") == 1
+
+
+def test_writer_tier_hold_needs_no_measurement():
+    repo = writer_routes()
+    repo["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+    resolved = team_profile.resolve(repo=repo)
+    for evidence in (None, {}):
+        result = advise(resolved, evidence, role="writer")
+        assert (result["decision"], result["held_tiers"], result["reason"]) == (
+            "hold", ["spare"], capacity.WRITER_UNPROVEN)
+
+
+def test_writer_override_requires_permission(repository, monkeypatch):
+    repo = writer_routes()
+    repo["model_settings"]["route_policy"]["overrides"] = [
+        {"role": "writer", "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}]
+    data = snapshots("available")
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: capacity.FakeUsageAdapter(data))
+    for allowed in (True, False):
+        if not allowed:
+            repo["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+        write_profile(repository, repo)
+        view = project_hosts(repository, {}, now=instant(NOW))
+        assert view["status"] == "done", view
+        check = role_at(view, kind="writer")
+        tier = tier_at(view, "writer")
+        assert check["override"]["applied"] is tier["override_applied"] is allowed
+        assert check["selected_host"] == tier["binding"]["host"] == ("maple" if allowed else "birch")
+        assert tier["held_tiers"] == ([] if allowed else ["spare"])
+        evidence = {"swift": data["birch"], "spare": data["maple"]}
+        advice = advise(team_profile.resolve(repo=repo), evidence, role="writer")
+        assert advice["binding"] == tier["binding"] and advice["held_tiers"] == tier["held_tiers"]
+        assert ("override" in advice["provenance"]) is allowed
+        if not allowed:
+            assert check["passed_over"] == [
+                {"host": "maple", "host_kind": "codex-cli", "reason": capacity.WRITER_UNPROVEN}]
+
+
 def test_projection_role_tier(repository, monkeypatch):
     for mode, seconds, expected in (
         ("available", NOW, "spare"), ("available", NOW + 10, "swift"),
@@ -309,14 +399,13 @@ def test_projection_window_expiry(repository, monkeypatch):
                 assert row["usage"] == reading and "stale_usage" not in row
             elif mixed:
                 assert row["usage_status"] == "known" and check["decision"] == "go"
-                assert row["usage"] == {"windows": {"5h": fresh}}
-                assert row["stale_usage"] == {"windows": {"7d": ended}}
+                assert row["usage"] == reading and "stale_usage" not in row
                 assert set(check["headroom"]["windows"]) == {"5h"}
             else:
-                assert row["usage_status"] == "stale"
-                assert row["usage"] == {} and row["stale_usage"] == reading
-                assert check["decision"] == "hold" and check["headroom"] is None
-                assert check["exit_code"] == 3 and "next_action_parts" not in check
+                assert row["usage_status"] == "unknown" and row["unknown_since"] == ended["resets_at"]
+                assert row["usage"] == reading and "stale_usage" not in row
+                assert check["decision"] == "go" and check["headroom"] is None
+                assert check["exit_code"] == 0 and "next_action_parts" not in check
                 assert tier_at(result)["binding"]["host"] == "maple"
 
     write_profile(repository, orchard("available"))
@@ -327,8 +416,8 @@ def test_projection_window_expiry(repository, monkeypatch):
     result = project_hosts(repository, {}, now=instant(NOW))
     check = role_at(result)
     assert result["effective_overrides"][0]["tier"] == "spare"
-    assert check["decision"] == "hold" and check["override"]["applied"] is False
-    assert check["headroom"] is None and "next_action_parts" not in check
+    assert check["decision"] == "fallback:maple" and check["override"]["applied"] is True
+    assert set(check["headroom"]["windows"]) == {"5h"} and "next_action_parts" in check
     assert tier_at(result)["binding"]["tier"] == "swift"
 
 
@@ -425,3 +514,28 @@ def test_public_hosts_refuses_unsupported_platform(public_connection, tmp_path, 
         True, {"status": "refused", "reason": "profile_unavailable", "exit_code": 1},
     )
     assert reader.calls == []
+
+
+def test_host_check_and_cli_share_evidence(repository, monkeypatch, capsys):
+    repo = orchard("available")
+    repo["model_settings"]["route_policy"]["overrides"] = []
+    write_profile(repository, repo)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(time=lambda: NOW))
+    ended = {"used_pct": 100, "resets_at": instant(NOW).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    low = {"used_pct": 10, "resets_at": RESET}
+    for reading, expected in (
+        ({"window": ended}, "go"), (RuntimeError("private"), "go"),
+        ({"windows": {"5h": low, "7d": {**low, "used_pct": 100}}}, "fallback:maple"),
+        ({"windows": {"5h": {"used_pct": 100}, "7d": low}}, "fallback:maple"),
+    ):
+        reader = capacity.FakeUsageAdapter({**snapshots("available"), "birch": reading})
+        monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+        result = project_hosts(repository, {}, now=instant(NOW))
+        check = role_at(result)
+        code, direct = invoke(repository, capsys, "hosts", "check", "birch", ROLE)
+        assert check["decision"] == expected and check["exit_code"] == code
+        for key in ("decision", "reason", "availability", "headroom"):
+            assert check[key] == direct[key]
+        if isinstance(reading, dict) and reading.get("windows", {}).get("7d") == low:
+            assert "reset unknown" in check["reason"]
+            assert tier_at(result)["binding"]["host"] == "maple"

@@ -644,9 +644,11 @@ def _capture_limits(policy, timeout, stdin, error):
             or not 0 < timeout <= 300 or not math.isfinite(timeout)):
         raise error("invalid custody capture", code="invalid_custody")
     if stdin is not None and (not isinstance(stdin, bytes) or len(stdin) > _MAX_INPUT): raise error("git custody input limit exceeded", code="git_input_limit")
-def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None):
+def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None, _stream_limit=None):
     replacement = _replacement_environment(env, allow=effect_fds is None and _lane is None and _policy is None, error=error)
     policy = _CUSTODY.get() if _policy is None else _policy
+    if replacement is not None and _stream_limit is not None:
+        policy = replace(policy, stdout_limit=_stream_limit, stderr_limit=min(policy.stderr_limit, 65536))
     error = _lane.services.error if _lane is not None else (GitError if policy is not None and policy.strict_lane else error)
     source_envelope = type(env) is Environment
     if policy is not None and policy.strict_lane and _lane is None:
@@ -937,11 +939,13 @@ def _bounded_left(deadline, timeout, error):
     return min(float(timeout), float(remain))
 def _stream_custody(error):
     active = _CUSTODY.get()
-    if active is not None and (active.strict_lane or active.replace_env):
+    if active is not None and (active.strict_lane or (active.replace_env and active.program is None)):
         _stream_error(error, "git_custody_refused")
     return active
 def _stream_scope(active):
     # Stdlib temp already exists. capture owns the anonymous stdin file there.
+    if active is not None and active.replace_env:
+        return active.scratch, None
     scratch = Path(active.scratch) if active is not None else Path(tempfile.gettempdir())
     scope = dict(active.env) if active is not None and active.env else None
     return scratch, request_environment(scrub=_SCRUB.get(), scope=scope)
@@ -957,6 +961,9 @@ def _stream_program(resolve, cwd, error):
         _stream_error(error, "git_failed")
     return program
 def _bounded_invoke(argv, cwd, stdin, timeout, policy, sink, env, error):
+    if env is None:
+        return capture(tuple(argv), cwd=cwd, env=None, stdin=stdin, timeout=timeout, error=error,
+                       _stream_limit=policy.stdout_limit, stdout_sink=sink)
     return capture(tuple(argv), cwd=cwd, env=env, stdin=stdin, timeout=timeout, error=error, _policy=policy, stdout_sink=sink)
 def _invoke_bounded(args, cwd, stdin, timeout, policy, sink, env, error, program):
     try:

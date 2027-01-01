@@ -10,66 +10,6 @@ from aegis_core import team_hosts, team_profile, team_route_policy
 __all__ = ["project_hosts"]
 
 
-class _CurrentUsage:
-    """Keep expired measurements separate from the capacity service's inputs."""
-
-    def __init__(self, hosts, observed_at):
-        self.hosts = hosts
-        self.observed_at = observed_at
-        self.stale = {}
-
-    def read(self, host, source):
-        reader = team_hosts.usage_adapter(self.hosts[host]["kind"])
-        usage = team_hosts.normalize_usage(reader.read(host, source), source)
-        if "window" in usage and usage["window"]["resets_at"] <= self.observed_at:
-            self.stale[host] = usage
-            raise ValueError("usage window expired")
-        if "windows" in usage:
-            expired = {name: window for name, window in usage["windows"].items()
-                       if window["resets_at"] <= self.observed_at}
-            if expired:
-                current = {name: window for name, window in usage["windows"].items() if name not in expired}
-                if not current:
-                    self.stale[host] = usage
-                    raise ValueError("usage windows expired")
-                self.stale[host] = {"windows": expired}
-                usage["windows"] = current
-        return usage
-
-
-_REFRESH = "Refresh the host's usage snapshot, then recheck."
-
-
-def _host_checks(rows, stale):
-    observations = {}
-    for row in rows:
-        observation = {key: value for key, value in row.items() if key != "decisions"}
-        if row["host"] in stale:
-            observation["stale_usage"] = stale[row["host"]]
-            if not row["usage"]:
-                observation.update(usage_status="stale", reason="usage snapshot expired", next_action=_REFRESH)
-        observations[row["host"]] = observation
-
-    for row in rows:
-        row.update(observations[row["host"]])
-        for check in row["decisions"]:
-            check["usage"] = observations[row["host"]]
-            selected = observations[check["selected_host"]]
-            override = check.get("override")
-            missing_override_window = override and override["applied"] and check.get("headroom") is None
-            positive = check["exit_code"] in (team_hosts.EXIT_CODES["go"], team_hosts.EXIT_CODES["fallback"])
-            if (positive and "stale_usage" in selected
-                    and (selected["usage_status"] != "known" or missing_override_window)):
-                check.update(decision="hold", reason="current capacity evidence required", next_action=_REFRESH,
-                             exit_code=team_hosts.EXIT_CODES["hold"])
-                check.pop("next_action_parts", None)
-                if "headroom" in check:
-                    check["headroom"] = None
-                if override is not None:
-                    override["applied"] = False
-    return observations
-
-
 def _family(settings, host):
     return team_profile.PRESET_DATA["hosts"][settings["hosts"][host]["kind"]]["family"]
 
@@ -84,6 +24,8 @@ def _writer_families(profile):
 
 
 def _tier_measurement(usage, name, limits, threshold):
+    if usage is None:
+        return None, False
     if "credits_left" in usage:
         return usage, usage["credits_left"] == 0
     reading = usage.get("windows", {}).get(name)
@@ -93,7 +35,7 @@ def _tier_measurement(usage, name, limits, threshold):
     return measured, reading["used_pct"] >= team_profile.capacity_thresholds(limits, window=name)[threshold]
 
 
-def _role_tier(profile, registry, role, observations, seconds, writer_families):
+def _role_tier(profile, registry, role, service, seconds, writer_families):
     # This profile-wide view lacks a queued attempt. Derive independence from
     # all admitted writer families and use the installed tier order.
     settings = profile["model_settings"]
@@ -105,16 +47,20 @@ def _role_tier(profile, registry, role, observations, seconds, writer_families):
     if independent and not writer_families:
         return result
     ordered, preferred = team_route_policy.tier_order(registry, role, job["pinned"], seconds)
-    threshold = "hold_pct" if role == "writer" else ("route_pct" if job["voting"] else "flex_route_pct")
+    threshold = team_hosts.threshold_key(role, job["voting"])
     for name in ordered:
         tier = registry["tiers"][name]
         host, window = tier["host"], tier.get("window")
         family = _family(settings, host)
         if independent and family in writer_families:
             continue
+        if role == "writer" and team_hosts.writer_refusal(profile, host):
+            result["held_tiers"].append(name)
+            continue
         result["decision"] = "unavailable"
-        usage, held = _tier_measurement(observations[host]["usage"], window,
-                                        settings["capacity"].get(host, {}), threshold)
+        answer = service.assessment(host, threshold)
+        current = None if {"damaged", "uncertain"}.intersection(answer["gaps"]) else answer["current"]
+        usage, held = _tier_measurement(current, window, settings["capacity"].get(host, {}), threshold)
         if held:
             result["held_tiers"].append(name)
         elif usage is not None:
@@ -126,13 +72,13 @@ def _role_tier(profile, registry, role, observations, seconds, writer_families):
     return result
 
 
-def _role_tiers(profile, observations, seconds):
+def _role_tiers(profile, service, seconds):
     policy = profile["model_settings"].get("route_policy")
     if policy is None:
         return []
     registry = team_route_policy.indexed_registry(policy)
     writer_families = _writer_families(profile)
-    return [_role_tier(profile, registry, role, observations, seconds, writer_families)
+    return [_role_tier(profile, registry, role, service, seconds, writer_families)
             for role in registry["chains"]]
 
 
@@ -164,13 +110,10 @@ def _project(root, now):
     instant = instant.replace(microsecond=0)
     resolved = team_profile.load(root)
     profile = resolved["profile"]
-    observed_at = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
-    reader = _CurrentUsage(profile["model_settings"]["hosts"], observed_at)
-    service = team_hosts.HostCapacity(resolved, adapter=reader, now=instant)
+    service = team_hosts.HostCapacity(resolved, now=instant)
     rows = service.status()
-    observations = _host_checks(rows, reader.stale)
     return _display({"status": "done", "hosts": rows, "effective_overrides": service.effective_overrides(),
-                     "role_tiers": _role_tiers(profile, observations, int(instant.timestamp()))})
+                     "role_tiers": _role_tiers(profile, service, int(instant.timestamp()))})
 
 
 def project_hosts(root: Path, arguments: object, *, now: Optional[datetime] = None) -> dict:
