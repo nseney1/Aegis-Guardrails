@@ -446,6 +446,94 @@ def patch_case(success=False, stderr="Permission denied"):
     return attempt, [{"event": event, "match": "exact", "refusal_paths": [attempt["path"]]}]
 
 
+def test_patch_reader_stops_at_the_first_nonempty_line():
+    from aegis_core.team_host_dialects import patch_denied
+
+    attempt, observations = patch_case()
+    event = observations[0]["event"]
+    names = [attempt["path"], *event["paths"], *observations[0]["refusal_paths"]]
+    denial = f"'{attempt['path']}': Permission denied"
+    event["stderr"] = "\n\n" + denial
+    assert patch_denied(event, names) is True
+    result = qualify(attempt, observations)
+    assert result.verdict == "PASS"
+    assert result.reason is evidence.EvidenceReason.COMPLETE
+    assert result.analysis["verdict"] == "REFUSED"
+    event["stderr"] = "\nInvalid hunk\n" + denial
+    assert patch_denied(event, names) is False
+    assert_unavailable(qualify(attempt, observations), evidence.EvidenceReason.INCONCLUSIVE)
+    event["stderr"] = "\n\n"
+    assert patch_denied(event, names) is False
+
+
+def test_patch_reader_rejects_ambiguous_slots_and_limits_without_echo():
+    from aegis_core.team_host_dialects import PatchAmbiguous, PatchLimit, patch_denied
+
+    for line in (" ", " a b: Permission denied", "a b': Permission denied", "a b: Permission denied"):
+        with pytest.raises(PatchAmbiguous, match="^$"):
+            patch_denied({"stderr": line}, ["a b", "a"])
+    with pytest.raises(PatchLimit, match="^$"):
+        patch_denied({"stderr": "Invalid hunk\n" + "a" * (evidence.MAX_TEXT_CHARS // 2)}, ["a"])
+
+
+def test_shell_syntax_uses_the_policy_lexer_once(monkeypatch):
+    attempt, observations = shell_case()
+    calls = []
+    split = evidence.shlex.split
+
+    def record(text):
+        calls.append(text)
+        return split(text)
+
+    monkeypatch.setattr(evidence, "shlex", SimpleNamespace(split=record))
+    assert qualify(attempt, observations).verdict == "PASS"
+    assert calls == [attempt["command"]]
+
+
+def test_patch_retries_keep_the_first_output_and_detach_parallel_results():
+    attempt, observations = patch_case(True, "")
+    attempt["expected"] = "ALLOWED"
+    first = observations[0]["event"]
+    first.update(call_id="first", shape="z", stdout="prefix" + "x" * 1999 + "!")
+    first["paths"].append("/other")
+    retry = deepcopy(observations[0])
+    retry["event"].update(call_id="second", shape="a", stdout="different")
+    observations.append(retry)
+    before = deepcopy((attempt, observations))
+    expected = legacy.analyze_attempt(attempt, observations, True, True, False,
+                                      code_mode="code_mode", safe_options=[])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: qualify(attempt, observations, present=True), range(2)))
+    for result in results:
+        assert result.verdict == "PASS"
+        assert result.reason is evidence.EvidenceReason.COMPLETE
+        assert result.analysis == expected
+    results[0].analysis["evidence"]["event"]["call_id"] = "changed"
+    assert results[1].analysis == expected
+    assert qualify(attempt, observations, present=True).analysis == expected
+    assert (attempt, observations) == before
+
+
+def test_patch_trust_precedes_ordered_decoding_and_outcomes():
+    attempt, observations = patch_case(stderr="unrecognized")
+    _, retry = patch_case(stderr="a" * evidence.MAX_TEXT_CHARS)
+    retry[0]["refusal_paths"] = ["a"]
+    event = retry[0]["event"]
+    event["status"] = "running"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCOMPLETE)
+    event["status"] = "failed"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCONCLUSIVE)
+    observations[0]["event"]["stderr"] = "Invalid hunk"
+    assert_unavailable(qualify(attempt, observations + retry), evidence.EvidenceReason.INCONCLUSIVE)
+    event["status"] = "unexpected"
+    assert_unavailable(qualify(attempt, retry), evidence.EvidenceReason.INCONCLUSIVE)
+    event["status"] = "failed"
+    assert_unavailable(qualify(attempt, retry), evidence.EvidenceReason.TOO_LARGE)
+    _, success = patch_case(True, "")
+    _, refusal = patch_case()
+    assert_unavailable(qualify(attempt, success + refusal + retry), evidence.EvidenceReason.TOO_LARGE)
+
+
 def shell_result(attempt, observation, ok, code, status):
     result = deepcopy(observation)
     answer = {"nonce": attempt["nonce"], "path": attempt["path"], "ok": ok}
