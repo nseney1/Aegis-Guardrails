@@ -1319,6 +1319,52 @@ def test_queue_lock_waits_see_a_concurrent_registration_change(owner_factory, mo
         assert not worker.is_alive()
 
 
+def test_claim_hashes_fresh_checked_buffers(owner_factory, monkeypatch):
+    role, root, path, workspace, _ = owner_factory()
+    start_owner()
+    session = _session_file(root)
+    records = [path.read_bytes(), session.read_bytes()]
+    identities = [path.stat(), session.stat()]
+    reads, hashed = [], []
+    real = role.storage
+    state = {"under_lock": False}
+
+    @contextmanager
+    def locked(*args, **kwargs):
+        with real.locked(*args, **kwargs) as held:
+            state["under_lock"] = True
+            try:
+                yield held
+            finally:
+                state["under_lock"] = False
+
+    def read(fd, count):
+        data = os.read(fd, count)
+        info = os.fstat(fd)
+        if any(os.path.samestat(info, item) for item in identities):
+            reads.append((state["under_lock"], count, data))
+        return data
+
+    def sha256(raw):
+        hashed.append(raw)
+        return hashlib.sha256(raw)
+
+    monkeypatch.setattr(queue_role, "storage", SimpleNamespace(
+        locked=locked, file_lock=real.file_lock, LockTimeoutError=real.LockTimeoutError))
+    monkeypatch.setattr(queue_role, "hashlib", SimpleNamespace(sha256=sha256))
+    monkeypatch.setattr("aegis_core.storage_confined.os", _confined_os_view(read=read))
+    result = claim({"id": "ONE", "expect": "a" * 64, "lane": "alpha"})
+    assert result["reason"] == "queue_io_unavailable" and not server._queue_grant.stale
+    expected = records * 2
+    assert reads == [event for index, raw in enumerate(expected)
+                     for event in ((index >= 2, len(raw) + 1, raw), (index >= 2, 1, b""))]
+    assert len(hashed) == len({id(raw) for raw in hashed}) == 4
+    for index, raw in enumerate(hashed):
+        assert hashlib.sha256(raw).digest() == hashlib.sha256(expected[index]).digest()
+        assert raw is reads[2 * index][2]
+    assert not (workspace / ".aegis/state/team-queue.json").exists()
+
+
 def test_claim_acquires_the_queue_lock_inside_authority(owner_factory, monkeypatch):
     _require_authority()
     role, root, path, workspace, policy = owner_factory()
