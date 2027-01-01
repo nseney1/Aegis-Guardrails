@@ -122,15 +122,21 @@ def test_rule_path_matrix(tmp_path, entry, kind):
 
 def module_os(*, o_path=True, **overrides):
     """An explicit owned OS boundary; the shared os module is never modified."""
-    return SimpleNamespace(
-        path=overrides.get("path", os.path), stat=overrides.get("stat", os.stat), fstat=os.fstat,
-        open=overrides.get("open", os.open), close=overrides.get("close", os.close),
-        read=overrides.get("read", os.read), O_RDONLY=os.O_RDONLY,
-        O_BINARY=getattr(os, "O_BINARY", 0), O_CLOEXEC=getattr(os, "O_CLOEXEC", 0),
-        O_NOFOLLOW=getattr(os, "O_NOFOLLOW", 0), O_NONBLOCK=getattr(os, "O_NONBLOCK", 0),
-        O_DIRECTORY=getattr(os, "O_DIRECTORY", 0),
-        **({"O_PATH": getattr(os, "O_PATH", os.O_RDONLY)} if o_path else {}),
-    )
+    ns = SimpleNamespace(**{
+        **vars(os), "path": overrides.get("path", os.path), "stat": overrides.get("stat", os.stat),
+        "open": overrides.get("open", os.open), "close": overrides.get("close", os.close),
+        "read": overrides.get("read", os.read), "O_BINARY": getattr(os, "O_BINARY", 0),
+        "O_CLOEXEC": getattr(os, "O_CLOEXEC", 0), "O_NOFOLLOW": getattr(os, "O_NOFOLLOW", 0),
+        "O_NONBLOCK": getattr(os, "O_NONBLOCK", 0), "O_DIRECTORY": getattr(os, "O_DIRECTORY", 0),
+        "O_PATH": getattr(os, "O_PATH", os.O_RDONLY),
+    })
+    if not o_path and hasattr(ns, "O_PATH"):
+        delattr(ns, "O_PATH")
+    return ns
+
+
+def dispatch_os(exists, isfile):
+    return module_os(path=SimpleNamespace(**{**vars(os.path), "exists": exists, "isfile": isfile}))
 
 
 def make_store(root):
@@ -429,8 +435,10 @@ def test_rule_path_spelling_at_read_boundaries(tmp_path, monkeypatch, slot, root
     else:
         # The inventory refusal normalizes its fixed diagnostic path, ".".
         # Joining or probing the input must still fail immediately.
-        metadata = SimpleNamespace(abspath=normalize_refusal, join=unexpected, exists=unexpected,
-                                   isfile=unexpected, islink=unexpected, isdir=unexpected)
+        metadata = SimpleNamespace(**{
+            **vars(os.path), "abspath": normalize_refusal, "join": unexpected, "exists": unexpected,
+            "isfile": unexpected, "islink": unexpected, "isdir": unexpected,
+        })
         os_boundary = module_os(path=metadata, stat=unexpected, open=unexpected)
         locate_rule = rule_inventory._rule_read_location
         monkeypatch.setattr(rule_inventory, "os", os_boundary)
@@ -891,7 +899,7 @@ def test_rule_path_spelling_preserves_legacy_file_and_text_dispatch(tmp_path, mo
         queries.append(("isfile", value))
         return value == path
 
-    monkeypatch.setattr(frontmatter, "os", SimpleNamespace(path=SimpleNamespace(exists=exists, isfile=isfile)))
+    monkeypatch.setattr(frontmatter, "os", dispatch_os(exists, isfile))
     assert parse_rule_frontmatter(path) == ({"id": "bounded"}, "body\n")
     assert parse_rule_file(path) == ({"id": "bounded"}, "body\n")
     for content in (at_limit, at_limit + "x", TEXT + "\x00"):
@@ -954,7 +962,7 @@ def test_rule_dispatch_preserves_underlying_filename(tmp_path, monkeypatch, entr
         calls.append("read")
         return read_rule_file(value, **kwargs)
 
-    monkeypatch.setattr(frontmatter, "os", SimpleNamespace(path=SimpleNamespace(exists=exists, isfile=isfile)))
+    monkeypatch.setattr(frontmatter, "os", dispatch_os(exists, isfile))
     monkeypatch.setattr(frontmatter, "read_rule_file", read)
     if existing and rendering == "valid":
         assert entry(original) == ({"id": "bounded"}, "body\n")
@@ -1030,7 +1038,7 @@ def test_custom_string_dispatch_preserves_rendering_protocol(monkeypatch, entry,
         calls.append("read")
         return read_rule_file(value, **kwargs)
 
-    monkeypatch.setattr(frontmatter, "os", SimpleNamespace(path=SimpleNamespace(exists=exists, isfile=isfile)))
+    monkeypatch.setattr(frontmatter, "os", dispatch_os(exists, isfile))
     monkeypatch.setattr(frontmatter, "read_rule_file", read)
     expected = ["render", ("length", 1)]
     if entry is parse_rule_frontmatter:
@@ -1081,9 +1089,9 @@ def test_custom_path_dispatch_preserves_filesystem_conversion_order(tmp_path, mo
         calls.append("read")
         return read_rule_file(value, **kwargs)
 
-    monkeypatch.setattr(frontmatter, "os", SimpleNamespace(path=SimpleNamespace(
-        exists=probe("exists", os.path.exists), isfile=probe("isfile", os.path.isfile),
-    )))
+    monkeypatch.setattr(frontmatter, "os", dispatch_os(
+        probe("exists", os.path.exists), probe("isfile", os.path.isfile),
+    ))
     monkeypatch.setattr(frontmatter, "read_rule_file", read)
     error = RuleReadError if mixed else RuleParseError
     with pytest.raises(error, match="^Rule file read refused$") as refused:
@@ -1121,7 +1129,7 @@ def test_standard_rule_dispatch_classifies_at_limit_once(monkeypatch, entry, mak
         return TEXT.encode()
 
     monkeypatch.setattr(frontmatter, "classify_rule_path_spelling", classify)
-    monkeypatch.setattr(frontmatter, "os", SimpleNamespace(path=SimpleNamespace(exists=exists, isfile=isfile)))
+    monkeypatch.setattr(frontmatter, "os", dispatch_os(exists, isfile))
     monkeypatch.setattr(frontmatter, "read_rule_file", read)
     assert entry(original) == ({"id": "bounded"}, "body\n")
     expected = ["classify", "exists"] if entry is parse_rule_frontmatter else ["classify"]

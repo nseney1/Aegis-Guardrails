@@ -93,6 +93,8 @@ def broker(tmp_path, request, supported_broker):
         )
         argv[argv.index("--work-seconds") + 1] = "4"
         argv[3:4] = [str(wrapper), str(ROOT), str(tmp_path / "exit-observed")]
+    elif mode == "long-work":
+        argv[argv.index("--work-seconds") + 1] = "4"
     elif mode == "spawn-failure":
         wrapper = tmp_path / "spawn_boundary.py"
         wrapper.write_text(
@@ -287,10 +289,13 @@ def test_broker_checks_current_actor_and_handle_on_retry(broker, method):
     assert len(list(directory.glob("work-*/attempt.json"))) == 1
 
 
+@pytest.mark.parametrize("broker", ["long-work"], indirect=True)
 def test_current_owner_cancel_reaps_fixed_descendant(broker):
     _, ledger, value, directory, _, _, _ = broker
     operator, result = submit(broker)
     assert result["provider_handle"] is not None, result
+    # Before this record exists the worker cannot take the signal and has no descendant to reap.
+    until(lambda: list(directory.glob("work-*/started.json")))
     response = operator.cancel(value["id"], ledger.target(value)["request_sha256"], ledger.operator, 1, "fixture stop")
     assert response["provider_state"] in {"cancel_requested", "cancelled"}, response
     done = until(lambda: (item if (item := observe(operator, ledger, value))["state"] == "completed" else None))
