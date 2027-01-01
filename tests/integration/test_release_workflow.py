@@ -933,7 +933,9 @@ def _licence_refusals(dist):
     recorded = _verify("record", str(dist))
     written = (dist / "SHA256SUMS").exists()
     _write_sums(dist)
+    original = (dist / "SHA256SUMS").read_bytes()
     verified = _verify("verify", str(dist))
+    assert (dist / "SHA256SUMS").read_bytes() == original
     for result in (recorded, verified):
         assert result.returncode == 1, result.stderr
         assert result.stderr.startswith("verify_dist: ") and result.stderr.count("\n") == 1
@@ -1021,13 +1023,32 @@ def test_source_package_refuses_conflicting_licence_list(tmp_path, declarations)
 
 
 _INNER_INFO = "aegis_guardrails.egg-info/PKG-INFO"
-_PROJECT = f'[project]\nlicense = {{text = "{EXPRESSION}"}}\n'.encode()
+_TABLE = b"[project]\n"
+_STRING = f'license = "{EXPRESSION}"\n'.encode()
+_OLD_PROJECT = _TABLE + f'license = {{text = "{EXPRESSION}"}}\n'.encode()
+_FILE_LIST = b"license-files = [\n" + b"".join(f'    "{name}",\n'.encode() for name in LICENCE_FILES) + b"]\n"
+_PROJECT = _TABLE + _STRING + _FILE_LIST
+_BLOCK_ERROR = "expected approved project licence in pyproject.toml"
 _EGG_INFO = b"[egg_info]\ntag_build = \ntag_date = 0\n\n"
 
 
 def _source_dist(tmp_path, members, *, project=True):
     entries = [(f"{_ROOT}/" + name, tarfile.REGTYPE, data) for name, data in members.items()]
     return _dist(tmp_path, sdist=_archive_bytes("sdist", entries, include_project=project))
+
+
+def test_concurrent_project_licences(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    good = _source_dist(tmp_path, {"pyproject.toml": _PROJECT.rstrip()}, project=False)
+    other = tmp_path / "other"
+    other.mkdir()
+    bad = _source_dist(other, {"pyproject.toml": _OLD_PROJECT}, project=False)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        admitted = pool.submit(_assert_both_admission_commands, good, True)
+        refused = pool.submit(_licence_refusals, bad)
+        admitted.result(timeout=150)
+        assert refused.result(timeout=150) == f"verify_dist: {_BLOCK_ERROR}\n"
 
 
 @pytest.mark.parametrize("place", ["flat", "nested", "PKG-INFO", _INNER_INFO, "another/deep/PKG-INFO"])
@@ -1068,6 +1089,7 @@ def test_record_accepts_agreeing_metadata(tmp_path, field, files):
     _assert_both_admission_commands(dist, True)
 
 
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
 @pytest.mark.parametrize("project", [
     None, b"", _PROJECT.replace(EXPRESSION.encode(), b"MIT"),
     _PROJECT.replace(b"[project]", b"[tool.other]"), _PROJECT * 2,
@@ -1080,17 +1102,43 @@ def test_record_accepts_agreeing_metadata(tmp_path, field, files):
     _PROJECT + b'dynamic = ["classifiers"]\n[tool.setuptools.dynamic]\nclassifiers = {file = "trove.txt"}\n',
 ], ids=["absent", "empty", "foreign", "table", "duplicate", "quoted", "dotted", "literal",
         "classifier", "escaped", "unknown", "encoding", "alias", "dynamic"])
-def test_record_checks_project_licence(tmp_path, project):
-    members = {} if project is None else {"pyproject.toml": project}
+def test_record_checks_project_licence(tmp_path, project, eol):
+    members = {} if project is None else {"pyproject.toml": project.replace(b"\n", eol)}
     error = _licence_refusals(_source_dist(tmp_path, members, project=False))
-    assert "pyproject.toml" in error and "MIT" not in error
+    expected = _BLOCK_ERROR
+    if project is None:
+        expected = "missing sdist pyproject.toml"
+    elif b"\xff" in project:
+        expected = "unreadable pyproject.toml"
+    assert error == f"verify_dist: {expected}\n"
 
 
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("project", [
+    _OLD_PROJECT, _OLD_PROJECT + _FILE_LIST, _OLD_PROJECT + b"[tool.setuptools]\n" + _FILE_LIST,
+    _TABLE + _STRING, _STRING + _FILE_LIST, b"[project.urls]\n" + _STRING + _FILE_LIST,
+    _TABLE + _STRING + b"[tool.setuptools]\n" + _FILE_LIST,
+    _PROJECT + _FILE_LIST, _PROJECT + b"[tool.setuptools]\n" + _FILE_LIST,
+    _PROJECT + _STRING, _PROJECT + _STRING + _FILE_LIST,
+    _PROJECT.replace(b'"LICENSE",\n    "NOTICE"', b'"NOTICE",\n    "LICENSE"'),
+    _PROJECT.replace(b'    "NOTICE",\n', b""), _PROJECT[:-2] + b'    "extra",\n]\n',
+    _TABLE + _STRING + b"# gap\n" + _FILE_LIST,
+    _PROJECT + b'dynamic = ["license"]\n', _PROJECT + b'dynamic = ["license-files"]\n',
+    _PROJECT + b"# \x00\n", b'# "' + _STRING + _FILE_LIST, _PROJECT.rstrip() + b" # tail\n",
+], ids=["old", "old-list", "old-tool", "string", "headerless", "subtable", "elsewhere",
+        "two-lists", "tool-copy", "second", "two-blocks", "order", "missing", "extra",
+        "gap", "dynamic-license", "dynamic-files", "nul", "prefix", "suffix"])
+def test_project_block_refusals(tmp_path, project, eol):
+    dist = _source_dist(tmp_path, {"pyproject.toml": project.replace(b"\n", eol)}, project=False)
+    assert _licence_refusals(dist) == f"verify_dist: {_BLOCK_ERROR}\n"
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
 @pytest.mark.parametrize("project", [_PROJECT, (Path(REPO_ROOT) / "pyproject.toml").read_bytes()],
                          ids=["minimal", "checkout"])
-def test_record_accepts_project_licence(tmp_path, project):
-    crlf = project.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    dist = _source_dist(tmp_path, {"pyproject.toml": crlf}, project=False)
+def test_record_accepts_project_licence(tmp_path, project, eol):
+    data = project.replace(b"\r\n", b"\n").replace(b"\n", eol)
+    dist = _source_dist(tmp_path, {"pyproject.toml": data}, project=False)
     _assert_both_admission_commands(dist, True)
 
 
@@ -3965,7 +4013,7 @@ _COMMON = (
 
 def _build_headers(old=False, source=False):
     lines = ["Metadata-Version: " + ("2.1" if old else "2.4"), *_COMMON]
-    lines.insert(5, _LICENSE_VALUE.rstrip())
+    lines.insert(5, _LICENSE_VALUE.rstrip() if old else f"License-Expression: {EXPRESSION}")
     if old and source:
         lines.append("Provides-Extra: dev")
     lines.extend(_LICENSE_FILES.splitlines())
@@ -4070,6 +4118,17 @@ def _check_pair(package, capsys, rule=None):
         assert results[0].count("\n") == 1 and "Traceback" not in results[0]
         assert sums.read_bytes() == original
     return results[0]
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_project_licence_precedes_checkout_and_retries(package, capsys, eol):
+    original = package.source["pyproject.toml"]
+    package.source["pyproject.toml"] = original.replace(_PROJECT, _OLD_PROJECT).replace(b"\n", eol)
+    _lists(package)
+    assert _check_pair(package, capsys, _BLOCK_ERROR) == f"verify_dist: {_BLOCK_ERROR}\n"
+    package.source["pyproject.toml"] = original.replace(b"\n", eol)
+    _lists(package)
+    _check_pair(package, capsys)
 
 
 def _missing_message(names):
@@ -4339,6 +4398,8 @@ def test_record_accepts_checkout_with_crlf(package, capsys, backend, crlf, final
     package.wheel[key] = package.wheel[key].replace(b"setuptools (84.2.1)", backend.encode())
     for files, name in ((package.wheel, _METADATA), (package.source, "PKG-INFO"), (package.source, _INNER_INFO)):
         lines = _build_headers(old, files is package.source)
+        declarations = [line for line in lines if line.startswith(("License:", "License-Expression:"))]
+        assert declarations == [_LICENSE_VALUE.rstrip() if old else f"License-Expression: {EXPRESSION}"]
         files[name] = ("\n".join(lines) + "\n\n").encode() + _README
     eol = b"\r\n" if crlf else b"\n"
     for files in (package.source, package.wheel):
@@ -4457,7 +4518,6 @@ def _header_cases():
     variants = [original, _build_headers(True)]
     for version in ("2.2", "2.3"):
         variants.append(["Metadata-Version: " + version, *original[1:]])
-    variants.append([s.replace("License: ", "License-Expression: ") for s in original])
     seen = set()
     for lines in variants:
         for i, line in enumerate(lines):
