@@ -787,7 +787,7 @@ def _check_path_overlap(ledger, initiative, paths, requested, team, team_paths):
                         or (requested is not None and not team_paths.overlap(lease.path_set, requested))):
                     continue
                 seen.add(key)
-                row = {"lane": lease.lane, "paths": list(lease.paths), "owner": lease.owner, "initiative": peer["id"],
+                row = {"lane": lease.lane, "paths": [str(path) for path in lease.paths], "owner": lease.owner, "initiative": peer["id"],
                        "assigned_to": assigned.get(lease.lane), "checkout": checkout, "expires_at": lease.expires_at}
                 mine = assigned.get(lease.lane) == identifier and key in visible_here
                 (own_overlaps if mine else conflicts).append(row)
