@@ -9,9 +9,20 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple, TypeVar
 from aegis_core import gitsafe
 from aegis_core.team_lease_branch_read import read_branch_ref
 
-__all__ = ["WorktreeRecord", "branch_evidence", "branch_tip", "read_lease", "worktree_records"]
+__all__ = ["WorktreeRecord", "branch_evidence", "branch_tip", "matches_observation", "read_lease", "worktree_records"]
 
 _Lease = TypeVar("_Lease")
+
+
+def matches_observation(outcome: Any, lane: str, ref: str, oid: str, lease_type: type, unreadable_type: type) -> bool:
+    """Match a result to a validated listing. A lease derives its ref from its lane."""
+    if type(outcome) is unreadable_type:
+        if type(outcome.ref) is not str or outcome.ref != ref or not isinstance(outcome.error, str):
+            return False
+    elif type(outcome) is not lease_type:
+        return False
+    return (type(outcome.lane) is str and outcome.lane == lane
+            and type(outcome.oid) is str and outcome.oid == oid)
 
 
 def read_lease(root: Path, lane: str, oid: str, read_one: Callable[[Path, str, str], _Lease]) -> Optional[_Lease]:
@@ -43,11 +54,19 @@ def _branch_present(root: Path, branch: str, *, limit: int) -> bool:
         return False
     if checked.returncode != 0 or checked.stdout:
         raise gitsafe.GitError("liveness_unknown", code="git_failed")
-    data = gitsafe.run_checked(["for-each-ref", "--format=%(refname)", branch], root).stdout
+    data = gitsafe.run_checked(["for-each-ref", "--count=1", "--format=%(refname)", branch], root).stdout
     if len(data) > 2 * limit:
         raise gitsafe.GitError("liveness_unknown", code="git_output_limit")
-    if branch.encode("utf-8") in data.splitlines():
+    ref = branch.encode("utf-8")
+    if data == ref + b"\n":
         return True  # One observation admits direct and symbolic refs without a type race.
+    if data:
+        row = data[:-1]
+        if (not data.endswith(b"\n") or not row.startswith(ref + b"/")
+                or re.search(rb"[\x00-\x20\x7f~^:?*\[\\]", row) or b".." in row or b"@{" in row
+                or row.endswith(b".") or any(not part or part.startswith(b".") or part.endswith(b".lock")
+                                             for part in row.split(b"/"))):
+            raise gitsafe.GitError("liveness_unknown", code="git_failed")
     symbolic = gitsafe.run(["symbolic-ref", "-q", branch], root)
     if symbolic.returncode not in (0, 1):
         raise gitsafe.GitError("liveness_unknown", code="git_failed")
