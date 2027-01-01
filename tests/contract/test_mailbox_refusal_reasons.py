@@ -19,7 +19,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from hashlib import sha256
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -387,6 +389,23 @@ OTHER_REVIEWED_HANDLERS = {
 }
 
 
+# A projection is still required at the sites that translate or recover.
+RAISE_ONLY = {
+    ("aegis_core/team_mailbox.py", "Mailbox.host_call"),
+    ("aegis_core/team_mailbox.py", "Mailbox.messages"),
+    ("aegis_core/team_mailbox_delivery.py", "MailboxDelivery.delivery_receipts"),
+    (PRIMITIVES, "strict_json"), (PRIMITIVES, "validation.call"),
+}
+RENDER_AND_RAISE = {
+    (REFUSALS, "manifest_field"), (REFUSALS, "refusal_boundary"),
+    ("aegis_core/team_mailbox_records.py", "Records.call"),
+    (STORE, "Store.entries"), (STORE, "Store.exists"),
+    (STORE, "Store.lock"), (STORE, "Store.publication_lock"),
+}
+# Only the mail server returns the codec's nested error envelope to tool callers.
+RECORD_ENVELOPE_SITE = ("aegis_mcp/mail_server.py", "_call")
+
+
 def catches_mailbox(handler, names):
     return handler.type is not None and any(
         isinstance(node, ast.Name) and node.id in names
@@ -417,6 +436,74 @@ def mailbox_tries(tree):
             yield scope, statement, indices
 
 
+def handler_nodes(body):
+    """Visit executable expressions in this handler, excluding other scopes and catches."""
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.ExceptHandler)):
+            continue
+        yield node
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def named_call(node, name):
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+
+def reviewed_raise(site, handler):
+    """Pin the fallthrough or conditional branch independently of any projection."""
+    argument = "refusal" if site == (REFUSALS, "manifest_field") else handler.name
+    source = f"raise rebuild_mailbox_refusal({argument}) from None"
+    if site == (REFUSALS, "refusal_boundary"):
+        expected = ast.parse(f"if translate is None: {source}").body[0]
+        return ast.dump(handler.body[0]) == ast.dump(expected)
+    if site in {(STORE, "Store.lock"), (STORE, "Store.publication_lock")}:
+        condition = "not completed"
+        if site == (STORE, "Store.publication_lock"):
+            condition += ' or not transaction["committed"]'
+        expected = ast.parse(f"""if isinstance({argument}, MailboxRefusal):
+    if {condition}:
+        {source}
+    render_mailbox_refusal({argument})
+elif {condition}:
+    raise
+""").body[0]
+        return ast.dump(handler.body[-1]) == ast.dump(expected)
+    return ast.dump(handler.body[-1]) == ast.dump(ast.parse(source).body[0])
+
+
+def reviewed_handler(site, handler):
+    if not handler.name or not handler.body:
+        return False
+    if site == ("aegis_cli/team_mail.py", "run_mail"):
+        expected = ast.parse(f"result, code = render_mailbox_refusal({handler.name}), 1").body[0]
+        return len(handler.body) == 1 and ast.dump(handler.body[0]) == ast.dump(expected)
+    renders = False
+    rebuilds = 0
+    for node in handler_nodes(handler.body):
+        if named_call(node, "render_mailbox_refusal"):
+            if (len(node.args) != 1 or not isinstance(node.args[0], ast.Name)
+                    or node.args[0].id != handler.name):
+                return False
+            if site == RECORD_ENVELOPE_SITE:
+                if (len(node.keywords) != 1 or node.keywords[0].arg != "record"
+                        or not isinstance(node.keywords[0].value, ast.Constant)
+                        or node.keywords[0].value.value is not True):
+                    return False
+            elif node.keywords:
+                return False
+            renders = True
+        if named_call(node, "rebuild_mailbox_refusal"):
+            rebuilds += 1
+    if site not in RAISE_ONLY and not renders:
+        return False
+    if site in RAISE_ONLY or site in RENDER_AND_RAISE:
+        return rebuilds == 1 and reviewed_raise(site, handler)
+    return rebuilds == 0
+
+
 def module_boundary_errors(filename, tree):
     """Any earlier exception family can overlap MailboxRefusal by inheritance."""
     ordered = {scope for module, scope in BOUNDARY_HANDLERS if module == filename}
@@ -441,8 +528,7 @@ def module_boundary_errors(filename, tree):
             effect = "re-raise" if reraises else "serialize or return"
             errors.append(f"{filename}:{earlier.lineno}: earlier handler can {effect} before mailbox rendering")
         handler = statement.handlers[index]
-        if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                   and node.func.id == "render_mailbox_refusal" for node in ast.walk(handler)):
+        if not reviewed_handler((filename, scope), handler):
             errors.append(f"{filename}:{handler.lineno}: mailbox boundary has no renderer")
     for scope, count in sorted(remaining.items()):
         if count:
@@ -486,6 +572,153 @@ def changed_boundary(trees, filename, scope):
 
 def test_mailbox_boundary_renderer_precedes_every_overlapping_handler(boundary_sources):
     assert boundary_order_errors(boundary_sources) == []
+
+
+def test_rebuild_inventory_and_renderer_signature():
+    paths = (path for package in (*BOUNDARY_PACKAGES, "aegis_sdk")
+             for path in (REPO / package).rglob("*.py"))
+    sites = Counter()
+    for filename, raw in source_bytes(paths, REPO, MAX_BOUNDARY_MODULES).items():
+        if b"reraise" not in raw and b"rebuild_mailbox_refusal" not in raw and filename != REFUSALS:
+            continue
+        tree = parse_source(filename, raw)
+        if filename == REFUSALS:
+            for name, args in (("render_mailbox_refusal", "error, *, record=False"),
+                               ("rebuild_mailbox_refusal", "error")):
+                expected = ast.parse(f"def f({args}): pass").body[0].args
+                assert ast.dump(service_call(tree, name).args) == ast.dump(expected)
+        for node in ast.walk(tree):
+            assert not isinstance(node, ast.keyword) or node.arg != "reraise", filename
+            if named_call(node, "rebuild_mailbox_refusal"):
+                sites[filename] += 1
+    assert sites == Counter(filename for filename, _ in RAISE_ONLY | RENDER_AND_RAISE)
+
+
+def hidden_renderers():
+    call = "render_mailbox_refusal(error)"
+    return (
+        f"def unused(): return {call}", f"async def unused(): return {call}",
+        f"class Unused: result = {call}", f"unused = lambda: {call}",
+        f"[{call} for x in ()]", f"{{{call} for x in ()}}",
+        f"{{x: {call} for x in ()}}", f"({call} for x in ())",
+        f"try: pass\nexcept ValueError as error: {call}",
+    )
+
+
+def test_only_local_renderer_assignment_counts_for_mail(boundary_sources):
+    filename = "aegis_cli/team_mail.py"
+    changed, _, handler = changed_boundary(boundary_sources, filename, "run_mail")
+    original = handler.body
+    for source in (
+        *hidden_renderers(),
+        "result, code = render_mailbox_refusal(error), 0", "result, code = render_mailbox_refusal(other), 1",
+        "result, code = render_mailbox_refusal(error, reraise=True), 1",
+        "result, code = render_mailbox_refusal(error, unknown=True), 1",
+        "rebuild_mailbox_refusal(error)", "raise rebuild_mailbox_refusal(error) from None",
+    ):
+        handler.body = ast.parse(source).body
+        assert module_boundary_errors(filename, changed) == [
+            f"{filename}:{handler.lineno}: mailbox boundary has no renderer"
+        ], source
+    handler.body = original
+    assert module_boundary_errors(filename, changed) == []
+    mcp = "aegis_mcp/mail_server.py"
+    assert module_boundary_errors(mcp, boundary_sources[mcp]) == []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(module_boundary_errors, filename, changed) for _ in range(2)]
+        assert [task.result(timeout=10) for task in pending] == [[], []]
+
+
+def test_every_rebuild_is_a_direct_guarded_raise(boundary_sources):
+    for filename, scope in sorted(RAISE_ONLY | RENDER_AND_RAISE):
+        changed, _, handler = changed_boundary(boundary_sources, filename, scope)
+        expected = [f"{filename}:{handler.lineno}: mailbox boundary has no renderer"]
+        original = handler.body
+        raises = [node for node in handler_nodes(handler.body) if isinstance(node, ast.Raise)
+                  and named_call(node.exc, "rebuild_mailbox_refusal")]
+        assert len(raises) == 1, scope
+        site, = raises
+        parent, = [node for node in ast.walk(handler)
+                   if isinstance(node, (ast.ExceptHandler, ast.If)) and site in node.body]
+        index = parent.body.index(site)
+        wrong = "error" if scope == "manifest_field" else "refusal"
+        for replacement in (ast.Expr(value=site.exc), ast.Raise(exc=site.exc, cause=None),
+                            ast.parse(f"raise rebuild_mailbox_refusal({wrong}) from None").body[0],
+                            ast.parse("raise rebuild_mailbox_refusal(error, record=True) from None").body[0]):
+            parent.body[index] = replacement
+            assert module_boundary_errors(filename, changed) == expected, scope
+        parent.body[index] = site
+        if scope in ("Store.lock", "Store.publication_lock"):
+            handler.body = [site, ast.parse("render_mailbox_refusal(error)").body[0]]
+            assert module_boundary_errors(filename, changed) == expected
+            handler.body = original
+        if (filename, scope) in RENDER_AND_RAISE:
+            render, = [node for node in handler_nodes(handler.body) if named_call(node, "render_mailbox_refusal")]
+            render.func.id = "other"
+            assert module_boundary_errors(filename, changed) == expected, scope
+            render.func.id = "render_mailbox_refusal"
+        assert module_boundary_errors(filename, changed) == []
+
+
+def test_render_only_adapter_requires_its_own_caught_error(boundary_sources):
+    filename = "aegis_mcp/mail_server.py"
+    changed, _, handler = changed_boundary(boundary_sources, filename, "_call")
+    original = handler.body
+    assert module_boundary_errors(filename, changed) == []
+    for source in (*hidden_renderers(),
+                   "def unused(): return render_mailbox_refusal(error, record=True)",
+                   "return render_mailbox_refusal(error, record=False)",
+                   "return render_mailbox_refusal(error, record=1)",
+                   "return render_mailbox_refusal(error, record=flag)",
+                   "return render_mailbox_refusal(error, record=not False)",
+                   "return render_mailbox_refusal(error)",
+                   "return render_mailbox_refusal(error, **options)",
+                   "return render_mailbox_refusal(error, record=True, extra=True)",
+                   "render_mailbox_refusal(error, record=True)\nreturn render_mailbox_refusal(error, record=False)",
+                   "render_mailbox_refusal(error, record=False)\nreturn render_mailbox_refusal(error, record=True)",
+                   "return render_mailbox_refusal(other, record=True)",
+                   "return render_mailbox_refusal(other)", "return render_mailbox_refusal(error, extra=True)",
+                   "return render_mailbox_refusal(error, reraise=True)", "return rebuild_mailbox_refusal(error)"):
+        handler.body = ast.parse(source).body
+        assert module_boundary_errors(filename, changed) == [
+            f"{filename}:{handler.lineno}: mailbox boundary has no renderer"
+        ], source
+    handler.body = original
+    assert module_boundary_errors(filename, changed) == []
+
+    filename = "aegis_cli/team_board.py"
+    changed, _, handler = changed_boundary(boundary_sources, filename, "run_board")
+    original = handler.body
+    assert module_boundary_errors(filename, changed) == []
+    for keyword in ("record=True", "record=False", "record=flag", "**options"):
+        handler.body = ast.parse(f"value, code = render_mailbox_refusal(error, {keyword}), 1").body
+        assert module_boundary_errors(filename, changed) == [
+            f"{filename}:{handler.lineno}: mailbox boundary has no renderer"
+        ], keyword
+    handler.body = original
+    assert module_boundary_errors(filename, changed) == []
+
+
+def test_mail_server_preserves_record_and_mailbox_refusals():
+    from aegis_core.message_codec import CodecError
+    from aegis_core.team_mailbox_refusals import MailboxRefusal, RecordRefusal
+    from aegis_mcp import mail_server
+
+    def refuse(arguments, render):
+        raise error
+
+    name = "mailbox_read_record"
+    connection = SimpleNamespace(tools={name: ((True, "Read a record", {}, ()), refuse)})
+    record = RecordRefusal(CodecError("E_FORMAT"), name)
+    plain = MailboxRefusal("missing")
+    assert record.record_error["error"]["code"] == "E_FORMAT"
+    for error, expected in ((record, record.record_error), (plain, plain.as_dict())):
+        for identifier in (1, 2):
+            result = mail_server._call(connection, identifier, {"name": name})["result"]
+            assert result["isError"] is True
+            content, = result["content"]
+            assert content["type"] == "text"
+            assert json.loads(content["text"]) == expected
 
 
 @pytest.mark.parametrize("package,import_line,exception", [

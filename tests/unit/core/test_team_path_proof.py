@@ -519,6 +519,14 @@ def test_windows_anchors_before_stat(monkeypatch):
 
 def test_fixed_refusals():
     actions = {
+        "owner_home_unavailable": "Restore owner profile lookup.",
+        "owner_home_invalid": "Correct the owner home path.",
+        "invalid_home_declaration": "Correct the host home declaration.",
+        "invalid_configured_home": "Set an absolute host home path without traversal.",
+        "private_identity_failed": "Restore access to private folder metadata.",
+        "private_identity_unavailable": "Use a file system with stable identities.",
+        "host_home_changed": "Restart the request with stable host home settings.",
+        "owner_policy_changed": "Restart the request with a stable owner policy.",
         "private_path": "Choose an input outside the private host folders of the owner.",
         "unsupported_anchor": "Use a path that starts with a drive letter.",
         "symlink_path": "Give the real path; links are not followed.",
@@ -541,6 +549,8 @@ def test_fixed_refusals():
     assert actions == proof._NEXT
     path = Path("sensitive-name")
     errors = {"private_path": proof.PrivatePathError(path),
+              "host_home_changed": proof.CapturedPolicyError("host_home_changed"),
+              "owner_policy_changed": proof.CapturedPolicyError("owner_policy_changed"),
               "link_proof_failed": proof.ProofPathError("link_proof_failed"),
               "unsupported_anchor": proof.PrivatePathError(path, "unsupported_anchor"),
               "symlink_path": proof.SymlinkPathError(path),
@@ -548,6 +558,7 @@ def test_fixed_refusals():
     for code, action in actions.items():
         error = errors.get(code, proof.PathRefusal(code))
         reason = "path refused: " + code.replace("_", " ")
+        assert error.args == (reason,)
         assert isinstance(error, ValueError) and str(error) == error.reason == reason
         assert repr(error) == f"{type(error).__name__}({reason!r})"
         assert error.as_dict() == dict(status="refused", reason=reason, code=code, next_action=action)

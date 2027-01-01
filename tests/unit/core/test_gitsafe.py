@@ -2115,6 +2115,8 @@ _RUN_ALLOWED_IN = {
     "aegis_core/approval_policy.py": {"remote"},
     # BL-16d: read-only worktree list; test_team.py pins the exact list argv.
     "aegis_core/team.py": {"worktree"},
+    # The fresh-clone check of a team run reads one fixed status query.
+    "aegis_core/team_run_child.py": {"status"},
 }
 
 

@@ -26,6 +26,14 @@ MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
 path_guard_context = ContextVar("hierarchy_path_guard", default=None)
 
 _NEXT = {
+    "owner_home_unavailable": "Restore owner profile lookup.",
+    "owner_home_invalid": "Correct the owner home path.",
+    "invalid_home_declaration": "Correct the host home declaration.",
+    "invalid_configured_home": "Set an absolute host home path without traversal.",
+    "private_identity_failed": "Restore access to private folder metadata.",
+    "private_identity_unavailable": "Use a file system with stable identities.",
+    "host_home_changed": "Restart the request with stable host home settings.",
+    "owner_policy_changed": "Restart the request with a stable owner policy.",
     "private_path": "Choose an input outside the private host folders of the owner.",
     "unsupported_anchor": "Use a path that starts with a drive letter.",
     "symlink_path": "Give the real path; links are not followed.",
