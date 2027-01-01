@@ -1,5 +1,6 @@
 """Public confined-file storage contract, including races and refusal cleanup."""
 import errno
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -1849,6 +1850,163 @@ def test_checked_read_validates_generation_closes_and_can_retry(tmp_path, monkey
         assert seen == [info] and info.st_ino == target.stat().st_ino and info.st_size == len(raw)
 
 
+def test_checked_read_buffers_and_requests(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    target = root / "file"
+    reads, opened = [], []
+
+    def read(fd, count):
+        chunk = os.read(fd, count)
+        reads.append((count, chunk))
+        return chunk
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(read=read))
+    with storage.confined_file(root, ("file",)) as handle:
+        for size, requests in [(0, [1]), (1, [2, 1]), (5, [6, 1]), (8191, [8192, 1]),
+                               (8192, [8192, 1]), (8193, [8192, 2, 1])]:
+            payload = b"x" * size
+            target.write_bytes(payload)
+            for load in (handle.read_checked, lambda *a, **kw: storage_confined.read_checked_file(
+                    root, ("file",), *a, **kw)):
+                reads.clear()
+                opened.clear()
+                raw, info = load(16384, policy=opened.append)
+                assert raw == payload and hashlib.sha256(raw).digest() == hashlib.sha256(payload).digest()
+                assert len(opened) == 1 and info is opened[0]
+                assert info.st_size == size and os.path.samestat(info, target.stat())
+                assert [count for count, _ in reads] == requests and reads[-1][1] == b""
+                if 0 < size < 8192:
+                    assert raw is reads[0][1]
+
+
+def test_checked_read_fragmented_and_changed_lengths(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    (root / "file").write_bytes(b"first")
+
+    def read(fd, count):
+        calls.append(count)
+        chunk = next(chunks)
+        assert len(chunk) <= count
+        return chunk
+
+    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(read=read))
+    for pieces, requests in [
+        ([b"f", b"ir", b"s", b"t", b""], [6, 5, 3, 2, 1]),
+        ([b""], [6]), ([b"fi", b""], [6, 4]), ([b"first!"], [6]),
+        ([b"first", b"!"], [6, 1]), ([b"fi", b"rst!"], [6, 4]),
+    ]:
+        chunks, calls = iter(pieces), []
+        if b"".join(pieces) == b"first":
+            assert storage_confined.read_checked_file(root, ("file",), 32)[0] == b"first"
+        else:
+            with pytest.raises(storage.ConfinedFileError) as refused:
+                storage_confined.read_checked_file(root, ("file",), 32)
+            assert refused.value.code == "CONFINED_CHANGED"
+        assert calls == requests
+
+
+def test_checked_read_rechecks_name_after_probe_and_retries(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    target, replacement = root / "file", root / "other"
+    target.write_bytes(b"first")
+    replacement.write_bytes(b"later")
+    reads, names = [], []
+
+    def read(fd, count):
+        data = os.read(fd, count)
+        reads.append(count)
+        if not data:
+            replacement.replace(target)
+        return data
+
+    def stat_at(*args, **kwargs):
+        names.append(len(reads))
+        return os.stat(*args, **kwargs)
+
+    def reject(info):
+        raise storage.ConfinedFileError("unsafe")
+
+    with storage.confined_file(root, ("file",)) as handle:
+        _, expected = handle.read_checked(32)
+        monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(read=read, stat=stat_at))
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            handle.read_checked(32, expected=expected)
+        assert caught.value.reason == "changed" and names[-1] == 2
+        with pytest.raises(storage.ConfinedFileError) as stale:
+            handle.read_checked(32, expected=expected)
+        assert stale.value.reason == "changed"
+        with pytest.raises(storage.ConfinedFileError) as denied:
+            handle.read_checked(32, policy=reject)
+        assert denied.value.reason == "unsafe" and reads == [6, 1]
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert handle.read_checked(32)[0] == b"later"
+
+
+def test_checked_read_probe_and_cleanup_precedence(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+    root = make_store(tmp_path)
+    target = root / "file"
+    target.write_bytes(b"first")
+
+    def open_at(name, *args, **kwargs):
+        fd = os.open(name, *args, **kwargs)
+        assert fd not in live
+        live[fd] = name
+        return fd
+
+    def read(fd, count):
+        if count == 1 and "probe" in faults:
+            raise OSError(errno.EIO, "private-value")
+        return os.read(fd, count)
+
+    def inspect(fd):
+        if live[fd] == target.name:
+            inspected.append(fd)
+            if len(inspected) == 2 and "drift" in faults:
+                os.utime(target, ns=(0, 0))
+        return os.fstat(fd)
+
+    def close(fd):
+        name = live.pop(fd)
+        os.close(fd)
+        if name in (target.name, root.name):
+            closed.append(name)
+            if name in faults:
+                raise OSError(errno.EIO, "private-value")
+
+    view = ModuleOS(open=open_at, read=read, fstat=inspect, close=close)
+    for faults in [("probe",), ("drift",), (target.name,), (root.name,),
+                   ("probe", target.name, root.name), ("probe", "drift", target.name, root.name)]:
+        target.write_bytes(b"first")
+        live, inspected, closed = {}, [], []
+        monkeypatch.setattr("aegis_core.storage_confined.os", view)
+        with pytest.raises(storage.ConfinedFileError) as caught:
+            storage_confined.read_checked_file(root, ("file",), 32)
+        expected = (("CONFINED_CHANGED", "confined file generation changed during read") if "drift" in faults
+                    else ("CONFINED_IO", "confined file I/O failed"))
+        assert (caught.value.code, str(caught.value)) == expected
+        assert not live and closed == [target.name, root.name] and len(inspected) == 2
+        monkeypatch.setattr("aegis_core.storage_confined.os", os)
+        assert storage_confined.read_checked_file(root, ("file",), 32)[0] == b"first"
+
+
+def test_checked_reads_consult_public_probe_before_io(tmp_path, monkeypatch):
+    from aegis_core import storage_confined
+
+    monkeypatch.setattr("aegis_core.storage_confined.checked_read_supported", lambda: False)
+    monkeypatch.setattr("aegis_core.storage_confined.os", ModuleOS(
+        open=lambda *a, **kw: pytest.fail("opened"), stat=lambda *a, **kw: pytest.fail("stat")))
+    with pytest.raises(storage.ConfinedFileError) as owned:
+        storage_confined.read_checked_file(Path(tmp_path.anchor), ("file",), 5)
+    assert owned.value.reason == "unsupported"
+    with pytest.raises(storage.ConfinedFileError) as held:
+        storage_confined.ConfinedFile(1, "file").read_checked(5)
+    assert held.value.reason == "unsupported"
+
+
 def test_checked_read_unsupported_name_probe_refuses_before_open(tmp_path, monkeypatch):
     from aegis_core import storage_confined
 
@@ -1862,6 +2020,9 @@ def test_checked_read_unsupported_name_probe_refuses_before_open(tmp_path, monke
 
     install_confined_os(monkeypatch, present=("open", "stat", "mkdir", "link", "rename", "unlink"),
                         follow=False, open_impl=open_at, close_impl=lambda fd: None)
+    with pytest.raises(storage.ConfinedFileError) as invalid:
+        storage_confined.read_checked_file(Path(tmp_path.anchor), ("file",), True)
+    assert invalid.value.reason == "invalid_limit"
     with pytest.raises(storage.ConfinedFileError) as owned:
         storage_confined.read_checked_file(Path(tmp_path.anchor), ("file",), 5)
     assert owned.value.code == "CONFINED_UNSUPPORTED" and opens == []
