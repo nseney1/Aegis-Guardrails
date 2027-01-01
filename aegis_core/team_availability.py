@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
-"""Assess a bounded host reading without consulting a clock or a reader."""
+"""Assess bounded reports for one host without consulting a clock or a reader."""
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple, Optional, Union
 
 from aegis_core.primitives import parse_utc, utc_stamp
 from aegis_core.team_capacity_policy import CAPACITY_DEFAULTS, capacity_thresholds, window_duration
 from aegis_core.team_profile import MAX_CAPACITY_WINDOWS
-from aegis_core.team_profile_schema import MAX_ROUTE_TIMESTAMP
+from aegis_core.team_profile_schema import MAX_ROUTE_TIERS, MAX_ROUTE_TIMESTAMP
 
 __all__ = ["assess", "bounded_reading"]
 
@@ -90,6 +91,13 @@ def _reset(text, observed, stamped, duration):
     return seconds
 
 
+class _Sample(NamedTuple):
+    value: Union[int, float]
+    reset: Optional[int]
+    observed: int
+    valid_time: bool
+
+
 def _windows(value, single, observed, stamped, gaps):
     rows = {None: value} if single else value
     if type(rows) is not dict or not 1 <= len(rows) <= MAX_CAPACITY_WINDOWS:
@@ -102,8 +110,6 @@ def _windows(value, single, observed, stamped, gaps):
             gaps["damaged"] = observed
             continue
         reset = _reset(row.get("resets_at"), observed, stamped, duration)
-        if reset is None:
-            gaps["uncertain"] = observed
         clean[label] = (row["used_pct"], reset)
     return clean
 
@@ -122,8 +128,22 @@ def _missing(capacity, rows, ended, observed, gaps):
     return sorted(missing)
 
 
-def _shape(rows, single):
-    return {"window": rows[None]} if single else {"windows": rows}
+def _shape(rows):
+    result = {"window": rows.pop(None)} if None in rows else {}
+    if rows:
+        result["windows"] = rows
+    return result
+
+
+def _gap(gaps, name, since):
+    gaps[name] = min(since, gaps.get(name, since))
+
+
+def _old(sample, fresh, now, gaps):
+    if now - sample.observed <= fresh:
+        return False
+    _gap(gaps, "old", sample.observed + fresh + 1)
+    return True
 
 
 def _answer(reason, gaps, observed=None, last=None, current=None, headroom=None, until=None,
@@ -134,15 +154,19 @@ def _answer(reason, gaps, observed=None, last=None, current=None, headroom=None,
             "missing": missing or [], "ended": ended or []}
 
 
-def _window_answer(capacity, rows, threshold, now, observed, gaps, counters, single):
-    ended = {label: reset for label, (_, reset) in rows.items() if reset is not None and reset <= now}
-    missing = [] if single else _missing(capacity, rows, ended, observed, gaps)
+def _window_answer(capacity, rows, threshold, now, gaps, counters, fresh):
+    observed = max(row.observed for row in rows.values())
+    named = {label: row for label, row in rows.items() if label is not None}
+    ended = {label: row.reset for label, row in rows.items() if row.reset is not None and row.reset <= now}
+    missing = []
+    if named:
+        missing = _missing(capacity, named, ended, max(row.observed for row in named.values()), gaps)
     if len(ended) == len(rows):
         gaps["ended"] = max(ended.values())
-        gaps.pop("old", None)
     last, current, room = {}, {}, {}
     blockers = []
-    for label, (share, reset) in rows.items():
+    for label, sample in rows.items():
+        share, reset = sample.value, sample.reset
         stamp = None if reset is None else utc_stamp(_EPOCH + timedelta(seconds=reset))
         last[label] = {"used_pct": share, "resets_at": stamp}
         if label in ended:
@@ -150,7 +174,10 @@ def _window_answer(capacity, rows, threshold, now, observed, gaps, counters, sin
         limit = capacity_thresholds(capacity, window=label)[threshold]
         if share >= limit:
             blockers.append(reset)
-        if reset is not None and "old" not in gaps:
+        old = _old(sample, fresh, now, gaps)
+        if reset is None:
+            _gap(gaps, "uncertain", sample.observed)
+        elif not old:
             current[label] = dict(last[label])
             room[label] = {"remaining_pct": max(limit - share, 0), "resets_at": stamp}
 
@@ -160,9 +187,9 @@ def _window_answer(capacity, rows, threshold, now, observed, gaps, counters, sin
         reason = "uncertain"
     elif blockers:
         reason, until = "limit", max(blockers)
-    return _answer(reason, gaps, observed, {**_shape(last, single), **counters},
-                   {**_shape(current, single), **counters} if current else None,
-                   _shape(room, single) if room else None, until, missing, [] if single else sorted(ended))
+    return _answer(reason, gaps, observed, {**_shape(last), **counters},
+                   {**_shape(current), **counters} if current else None,
+                   _shape(room) if room else None, until, missing, sorted(named.keys() & ended.keys()))
 
 
 def _default_reason(capacity, gaps):
@@ -171,29 +198,21 @@ def _default_reason(capacity, gaps):
     return "policy" if capacity.get("hold_unknown") else "unknown"
 
 
-def assess(capacity, readings, threshold, now):
-    """Return last evidence, usable measurements and the independent capacity decision."""
-    if (type(threshold) is not str or threshold not in CAPACITY_DEFAULTS
-            or type(readings) is not tuple or len(readings) > 1):
-        raise ValueError("invalid capacity request")
-    if type(now) is not int or not 0 <= now <= MAX_ROUTE_TIMESTAMP:
-        raise ValueError("invalid capacity clock")
-    reading = readings[0] if readings else None
-    source = capacity.get("usage_source", "none")
-    form = _form(reading, source)
-    if form is None:
-        held = source == "credits" or capacity.get("hold_unknown")
-        return _answer("policy" if held else "unknown", {"absent": now})
+def _winner(samples, now, paid):
+    # An invalid clock can contest the newest row, but cannot outrank it by time.
+    newest = max((s.observed for s in samples if s.valid_time), default=now)
 
-    supplied = reading.get("observed_at", now)
-    valid = type(supplied) is int and 0 <= supplied <= min(now + CLOCK_SKEW_S, MAX_ROUTE_TIMESTAMP)
-    observed = min(now, supplied) if valid else now
-    gaps = {}
-    if not valid or any(k not in (form, "tokens", "runs", "observed_at") for k in reading):
-        gaps["damaged"] = observed
-    fresh = capacity.get("fresh_s", DEFAULT_FRESH_S)
-    if now - observed > fresh:
-        gaps["old"] = observed + fresh + 1
+    def rank(sample):
+        time = sample.observed if sample.valid_time else newest
+        if paid:
+            return time, -sample.value, not sample.valid_time
+        active = sample.reset is None or sample.reset > now
+        return time, active, sample.value, sample.reset is None, sample.reset, sample.valid_time
+
+    return max(samples, key=rank)
+
+
+def _counters(reading, gaps, observed):
     counters = {}
     for key in ("runs", "tokens"):
         if key in reading:
@@ -202,19 +221,63 @@ def assess(capacity, readings, threshold, now):
                 counters[key] = value
             else:
                 gaps["damaged"] = observed
+    return counters
 
-    if form == "credits_left":
-        balance = reading[form]
-        last = {form: balance, **counters}
-        if not valid or "old" in gaps:
+
+def _collect(readings, source, now, gaps):
+    groups = {}
+    counters = None
+    for reading in readings:
+        form = _form(reading, source)
+        supplied = reading.get("observed_at", now) if form else now
+        valid = type(supplied) is int and 0 <= supplied <= min(now + CLOCK_SKEW_S, MAX_ROUTE_TIMESTAMP)
+        observed = min(now, supplied) if valid else now
+        damage = {}
+        counts = _counters(reading, damage, observed) if _header(reading) else {}
+        counters = counts if counters is None else {k: v for k, v in counters.items() if counts.get(k) == v}
+
+        rows = {}
+        if form == "credits_left":
+            rows = {None: (reading[form], None)}
+        elif form:
+            rows = _windows(reading[form], form == "window", observed, valid and "observed_at" in reading, damage)
+        if not rows:
+            if source == "subscription-window":
+                gaps["absent"] = now
+            continue
+        if damage or not valid or any(k not in (form, "tokens", "runs", "observed_at") for k in reading):
+            _gap(gaps, "damaged", observed)
+        for label, (value, reset) in rows.items():
+            groups.setdefault(label, []).append(_Sample(value, reset, observed, valid))
+    return groups, counters
+
+
+def assess(capacity, readings, threshold, now):
+    """Return last evidence, usable measurements and the independent capacity decision."""
+    if (type(threshold) is not str or threshold not in CAPACITY_DEFAULTS
+            or type(readings) is not tuple or len(readings) > MAX_ROUTE_TIERS):
+        raise ValueError("invalid capacity request")
+    if type(now) is not int or not 0 <= now <= MAX_ROUTE_TIMESTAMP:
+        raise ValueError("invalid capacity clock")
+    source = capacity.get("usage_source", "none")
+    gaps = {}
+    groups, counters = _collect(readings, source, now, gaps)
+    paid = source == "credits"
+    if not groups:
+        held = paid or capacity.get("hold_unknown")
+        return _answer("policy" if held else "unknown", {"absent": now})
+
+    fresh = capacity.get("fresh_s", DEFAULT_FRESH_S)
+    if paid:
+        sample = _winner(groups[None], now, paid)
+        balance = sample.value
+        last = {"credits_left": balance, **counters}
+        if not sample.valid_time or _old(sample, fresh, now, gaps):
             reason = "policy"
         else:
             reason = "credits" if balance == 0 else _default_reason(capacity, gaps)
-        return _answer(reason, gaps, observed, last, None if gaps else dict(last),
-                       None if gaps else {form: balance})
+        return _answer(reason, gaps, sample.observed, last, None if gaps else dict(last),
+                       None if gaps else {"credits_left": balance})
 
-    single = form == "window"
-    rows = _windows(reading[form], single, observed, valid and "observed_at" in reading, gaps)
-    if not rows:
-        return _answer("policy" if capacity.get("hold_unknown") else "unknown", {"absent": now})
-    return _window_answer(capacity, rows, threshold, now, observed, gaps, counters, single)
+    rows = {label: _winner(samples, now, paid) for label, samples in groups.items()}
+    return _window_answer(capacity, rows, threshold, now, gaps, counters, fresh)

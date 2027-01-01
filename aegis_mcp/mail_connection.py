@@ -15,6 +15,7 @@ from aegis_core.team_mailbox_records import Records, wait_for_lock
 from .mail_gate import Gate
 from .mail_schemas import MAIL_TOOLS, PUBLISH_PROPERTIES
 from .mail_server import launch_parser, run, tool_line
+from .mail_views import source_tools, workspace_tools
 
 __all__ = ["MailConnection", "main"]
 
@@ -46,7 +47,7 @@ class MailConnection:
         self.pager = InboxPager(clock=gate.clock, brief_dedupe_max_bytes=brief_dedupe_bytes,
                                 since_clock_skew_seconds=SINCE_CLOCK_SKEW_SECONDS, capacity_error=CURSOR_CAPACITY)
         self.returned = ()
-        self.tools = {}
+        self.tools, self.owned = {}, [self.mailbox]
         if "mailbox" in gate.entry["reads"]:
             self._offer(mailbox_inbox=self._inbox, mailbox_self=self._self)
         if "mailbox" in gate.entry["writes"]:
@@ -58,8 +59,14 @@ class MailConnection:
     def _offer(self, **handlers):
         self.tools.update((name, (MAIL_TOOLS[name], handler)) for name, handler in handlers.items())
 
+    def extend(self, tools, owned):
+        """Add read views of this role; ``owned`` closes with the connection."""
+        self.tools.update(tools)
+        self.owned.extend(owned)
+
     def close(self):
-        self.mailbox.close()
+        for item in reversed(self.owned):
+            item.close()
 
     def begin(self):
         """Drop what an undelivered response would have recorded."""
@@ -146,13 +153,23 @@ def main(argv=None):
     parser.add_argument("--records", action="store_true", help="Also offer the team record tools")
     parser.add_argument("--brief-dedupe-bytes", type=int, default=60000,
                         help="Repeat checkpoint briefs after a larger response (default 60000)")
+    parser.add_argument("--workspace-store", default=None, help="Absolute path of the workspace store")
+    parser.add_argument("--initiative", default=None, help="This connection's initiative in that store")
+    parser.add_argument("--source-repo", default=None, help="Repository whose committed files may be read")
 
     def connect(args, binding, **options):
         gate = Gate(*binding, delivery_dir=args.delivery_dir, **options)
+        connection = None
         try:
-            return MailConnection(gate, delivery_dir=args.delivery_dir, records=args.records,
-                                  brief_dedupe_bytes=args.brief_dedupe_bytes)
+            connection = MailConnection(gate, delivery_dir=args.delivery_dir, records=args.records,
+                                        brief_dedupe_bytes=args.brief_dedupe_bytes)
+            if args.workspace_store is not None or args.initiative is not None:
+                require(args.workspace_store is not None and args.initiative is not None)
+                connection.extend(*workspace_tools(gate, args.workspace_store, args.initiative))
+            if args.source_repo is not None:
+                connection.extend(source_tools(gate, args.source_repo), ())
+            return connection
         except BaseException:
-            gate.mailbox.close()
+            (gate.mailbox if connection is None else connection).close()
             raise
     return run(parser, connect, argv)
