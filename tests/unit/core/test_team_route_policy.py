@@ -133,21 +133,91 @@ def test_route_registry_refuses_invalid_combinations_at_load():
     assert refused.value.path == PREFIX + "tiers.0.effort"
 
 
-def test_exhausted_tier_keeps_other_measurements_independent():
-    resolved = team_profile.resolve(repo=document())
-    swift, steady = usage("5h", 85), usage("7d", 30)
-    result = advise(resolved, {"swift": swift, "steady": steady}, role="critique")
+def test_host_limit_applies_to_every_tier_and_only_winning_preferences_count():
+    doc = document()
+    data = {"swift": usage("5h", 85), "steady": usage("7d", 30)}
+    resolved = team_profile.resolve(repo=doc)
+    result = advise(resolved, data, role="critique")
     assert result["decision"] == "route" and result["role"] == ROLE
-    assert result["held_tiers"] == ["swift"]
+    assert result["held_tiers"] == ["swift", "steady"]
     binding = result["binding"]
     assert (binding["tier"], binding["host"], binding["model"], binding["effort"]) == (
-        "steady", "birch", "orchard-alpha", "medium")
-    assert (binding["window"], binding["weight"]) == ("7d", 0.75)
-    assert result["usage"] == steady
+        "spare", "maple", "orchard-beta", "medium")
+    assert (binding["window"], binding["weight"]) == ("7d", 1)
+    assert result["usage"] is None
+    assert result["availability"] == {"held": False, "reason": "unknown", "until": None, "since": NOW}
     assert result["provenance"]["alias"]["layer"] == "repo"
-    assert result["provenance"]["weight"]["path"] == ["model_settings", "route_policy", "tiers", "1", "weight"]
-    assert advise(resolved, {"swift": swift})["decision"] == "hold"
     assert advise(resolved, {"swift": usage("5h", 75)})["binding"]["tier"] == "swift"
+    doc["model_settings"]["route_policy"]["overrides"] = [
+        {"role": ROLE, "tier": "steady", "starts_at": NOW, "expires_at": NOW + 10}]
+    resolved = team_profile.resolve(repo=doc)
+    held = advise(resolved, data)
+    assert held["held_tiers"] == ["steady", "swift"] and held["binding"]["tier"] == "spare"
+    assert "override" not in held["provenance"]
+    data["swift"] = usage("5h", 20)
+    result = advise(resolved, data)
+    binding = result["binding"]
+    assert (binding["tier"], binding["model"], binding["effort"], binding["weight"]) == (
+        "steady", "orchard-alpha", "medium", 0.75)
+    assert result["usage"] == {"windows": {"5h": {"used_pct": 20, "resets_at": RESET},
+                                          "7d": {"used_pct": 30, "resets_at": RESET}}}
+    assert result["reason"] == "The configured route has current capacity."
+    assert result["provenance"]["weight"]["path"] == ["model_settings", "route_policy", "tiers", "1", "weight"]
+    assert result["provenance"]["override"]["layer"] == "repo"
+
+
+def test_allowed_hosts_never_replace_evidence():
+    resolved = team_profile.resolve(repo=document())
+    data = {"steady": usage("7d", 100)}
+    style = advise(resolved, data, role="style")
+    assert style["decision"] == "hold" and style["held_tiers"] == ["swift"]
+    assert style["availability"] == {"held": True, "reason": "limit", "until": NOW + 3600, "since": NOW}
+    assert style["usage"] is None
+
+    def choose(allowed, request=None):
+        return team_hosts.route_advice(resolved, ROLE, data, request or attempt(), now=NOW,
+                                       writer_family="codex", allowed_hosts=allowed)
+
+    assert choose(None) == advise(resolved, data)
+    for allowed in (frozenset(), frozenset({"cedar"})):
+        denied = choose(allowed)
+        assert denied["decision"] == "unavailable" and denied["held_tiers"] == []
+        assert denied["binding"] is denied["availability"] is None
+    only = choose(frozenset({"birch"}))
+    assert only["decision"] == "hold" and only["held_tiers"] == ["swift", "steady"]
+    peer = choose(frozenset({"maple"}))
+    assert peer["binding"]["host"] == "maple" and peer["held_tiers"] == []
+    for bad in ({"birch"}, frozenset({"missing"}), frozenset({1}), ["maple"]):
+        assert choose(bad)["decision"] == "refused"
+        assert choose(bad, attempt("settled"))["decision"] == "historical"
+    for bad in (None, [], {"swift": usage("5h", 10), "retired": {}}, dict.fromkeys(map(str, range(33)))):
+        result = advise(resolved, bad)
+        assert result["decision"] == "unavailable" and result["availability"] is None
+
+
+def test_joined_readings_are_never_truncated():
+    resolved = team_profile.resolve(repo=document())
+    rows = {str(i) + "h": {"used_pct": 10, "resets_at": RESET} for i in range(1, 9)}
+    data = {"swift": {"windows": rows}, "steady": usage("9h", 20)}
+    for extra in (data["steady"], {"window": rows["5h"]}, None):
+        result = advise(resolved, {"swift": data["swift"], "steady": extra})
+        assert result["binding"]["tier"] == "swift" and result["usage"] is None
+        assert result["reason"] == "The configured route is available; its current usage is unknown."
+    data["steady"] = usage("9h", 100)
+    assert advise(resolved, data)["held_tiers"] == ["swift", "steady"]
+
+
+def test_credit_tiers_share_a_balance():
+    doc = document()
+    settings = doc["model_settings"]
+    settings["capacity"]["birch"] = {"usage_source": "credits"}
+    for tier in settings["route_policy"]["tiers"][:2]:
+        del tier["window"]
+    resolved = team_profile.resolve(repo=doc)
+    for data in ({}, {"swift": {"credits_left": 10}, "steady": {"credits_left": 0}}):
+        assert advise(resolved, data)["held_tiers"] == ["swift", "steady"]
+    shared = advise(resolved, {"steady": {"credits_left": 10}})
+    assert shared["binding"]["tier"] == "swift" and shared["usage"] == {"credits_left": 10}
 
 
 def test_policy_refusal_and_unavailable_host_have_distinct_fixed_reasons():
@@ -156,7 +226,7 @@ def test_policy_refusal_and_unavailable_host_have_distinct_fixed_reasons():
     style = advise(resolved, eligible, role="style")
     named = advise(resolved, eligible, blind=True)
     forbidden = advise(resolved, {"swift": {"private": "private staff account"}}, role="style", blind=True)
-    unavailable = advise(resolved, {"swift": {"private": "private staff account"}})
+    unavailable = advise(resolved, {"retired": {"private": "private staff account"}, **eligible})
     same_family = advise(resolved, eligible, blind=True, family="claude")
     assert style["decision"] == "hold" and style["held_tiers"] == ["swift"]
     assert named["decision"] == "route" and named["binding"]["family"] == "claude"
@@ -164,8 +234,11 @@ def test_policy_refusal_and_unavailable_host_have_distinct_fixed_reasons():
     assert unavailable["decision"] == "unavailable"
     assert forbidden["reason"] != unavailable["reason"]
     assert "private staff account" not in repr((forbidden, unavailable))
-    assert advise(resolved, {"swift": usage("5h", 2, "2026-11-16T21:00:00Z")})["decision"] == "unavailable"
-    assert advise(resolved, {"swift": usage("7d", 2)})["decision"] == "unavailable"
+    for reading in (usage("5h", 2, "2026-11-16T21:00:00Z"), usage("7d", 2), {"private": "private staff account"}):
+        unknown = advise(resolved, {"swift": reading})
+        assert unknown["decision"] == "route" and unknown["binding"]["tier"] == "swift"
+        assert unknown["usage"] is None and "private staff account" not in repr(unknown)
+        assert unknown["reason"] == "The configured route is available; its current usage is unknown."
 
 
 def test_binding_provenance_requires_matching_resolved_value():
@@ -199,12 +272,13 @@ def test_closed_route_registry_refuses_malformed_inputs(patch):
     {"swift": {"credits_left": -1}},
     {"swift": {"windows": {f"{index + 1}h": {} for index in range(9)}}},
 ])
-def test_unavailable_preferred_observation_leaves_eligible_peer_usable(measurements):
+def test_damaged_observation_keeps_plan_with_unknown_usage(measurements):
     resolved = team_profile.resolve(repo=document())
     selected = advise(resolved, {**measurements, "steady": usage("7d", 20)})
-    assert selected["decision"] == "route" and selected["binding"]["tier"] == "steady"
+    assert selected["decision"] == "route" and selected["binding"]["tier"] == "swift"
     assert selected["held_tiers"] == []
-    assert advise(resolved, measurements)["decision"] == "unavailable"
+    assert selected["usage"] is None
+    assert advise(resolved, measurements)["binding"]["tier"] == "swift"
 
 
 def test_current_advice_replays_and_historical_attempts_have_no_route():
@@ -323,7 +397,7 @@ def test_role_band_qualifies_every_chain_entry(model_class, effort, mode):
     data = {"swift": usage("5h", 90 if mode == "fallback" else 20), "steady": usage("7d", 20)}
     advice = advise(resolved, data, role="critique")
     assert advice["decision"] == "route"
-    assert advice["binding"]["tier"] == ("swift" if mode == "load" else "steady")
+    assert advice["binding"]["tier"] == {"load": "swift", "override": "steady", "fallback": "spare"}[mode]
 
 
 @pytest.mark.parametrize("job,binding_role", [
