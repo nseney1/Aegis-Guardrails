@@ -38,8 +38,10 @@ ENGINE_ENV_KEYS = frozenset(("container", "HOSTNAME", "HOME", "TERM", "PWD"))
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ISOLATION_FIELDS = frozenset(("mode", "engine", "image", "cpus", "memory", "pids", "allow_unqualified"))
 # These built-in roots remain required even when an injected host table omits owner folders.
-_CLAUDE_OWNER_DIR = team_host_registry.entry(team_host_registry.CLAUDE)["home"]["owner_folder"]
-_CODEX_OWNER_DIR = team_host_registry.entry(team_host_registry.CODEX)["home"]["owner_folder"]
+_homes = team_host_registry.team_home_records()
+_CLAUDE_OWNER_DIR = _homes[team_host_registry.CLAUDE]["home"]["owner_folder"]
+_CODEX_OWNER_DIR = _homes[team_host_registry.CODEX]["home"]["owner_folder"]
+del _homes
 SECRET_NAMES = frozenset((".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".git-credentials",
                           ".codeium", ".copilot", ".cursor", ".gemini", ".grok", ".kiro",
                           _CLAUDE_OWNER_DIR, _CLAUDE_OWNER_DIR + ".json", _CODEX_OWNER_DIR))
@@ -365,8 +367,7 @@ def aliases_overlap(left, right, identities):
 
 def secret_names():
     """Default exclusions for standalone mount APIs that predate injected Teams policy."""
-    table = {kind: team_host_registry.entry(kind) for kind in team_host_registry.TEAM_HOSTS}
-    return host_policy(table).protected_names
+    return host_policy(team_host_registry.team_home_records()).protected_names
 
 
 def credential_names(protected_names=None):

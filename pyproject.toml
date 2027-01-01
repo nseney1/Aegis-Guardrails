@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,15 @@ dynamic = ["version"]
 description = "Project rules and team lanes for AI coding agents (Claude Code, Codex CLI, Antigravity): MCP server, AGENTS.md bootstrap, AST checks, pre-commit hook and CI gate"
 
 readme = "README.md"
-license = {text = "Apache-2.0 AND LicenseRef-Aegis-Source-Available-1.0"}
+license = "Apache-2.0 AND LicenseRef-Aegis-Source-Available-1.0"
+license-files = [
+    "LICENSE",
+    "NOTICE",
+    "LICENSES/Apache-2.0.txt",
+    "LICENSES/LicenseRef-Aegis-Source-Available-1.0.txt",
+    "docs/licensing.md",
+    "docs/CONTRIBUTOR-TERMS.md",
+]
 requires-python = ">=3.9"
 authors = [
     {name = "Aegis Contributors"}
@@ -59,15 +67,6 @@ Security = "https://github.com/nseney1/Aegis-Guardrails/blob/main/SECURITY.md"
 
 [tool.setuptools]
 include-package-data = true
-# Legacy metadata for the installed offline backend.
-license-files = [
-    "LICENSE",
-    "NOTICE",
-    "LICENSES/Apache-2.0.txt",
-    "LICENSES/LicenseRef-Aegis-Source-Available-1.0.txt",
-    "docs/licensing.md",
-    "docs/CONTRIBUTOR-TERMS.md",
-]
 # Listed, not found: package-dir below maps the repository's rules/ and skills/ into
 # aegis_core/_data/, so the wheel installs no top-level `rules` or `skills` package
 # (one would overwrite another distribution's, or be shadowed by a repository's own).
