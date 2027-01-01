@@ -202,6 +202,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_session_wake.py", "save_terminal_output"): "TA-2b: append only canonicalized/redacted bounded terminal text through a no-follow regular log descriptor.",
     ("aegis_core/team_session_wake.py", "start_turn"): "TA-2b: subprocess DEVNULL descriptor at the owner host boundary; stdout/stderr are already held private log descriptors.",
     ("aegis_core/team_supervisor_start.py", "_spawn"): "SUPERVISOR-START-1: subprocess DEVNULL descriptors for explicit owner component startup; no pipes or captured output; Popen closes setup descriptors, and failed identity registration kills/reaps the owned child.",
+    ("aegis_core/team_test_copy.py", "_from_worktree"): "Create only the two private Git directories in caller-owned work.",
     ("aegis_core/team_workspace_store.py", "WorkspaceStore.lock"): "TA-4c: exclusive private workspace lock and bounded lock record under a held root; closes descriptor and removes its own lock on exit.",
     ("aegis_core/team_workspace_store.py", "WorkspaceStore.publish"): "TA-4c: bounded temporary event, no-replace hard-link publication and rollback/temporary cleanup beneath a held events directory.",
     ("aegis_core/team_write_lock.py", "_start"): "subprocess.DEVNULL opens the null device read-write for stdin. The caller owns the unbuffered output file.",
