@@ -7,6 +7,8 @@ updates:
       interval: "weekly"
     target-branch: "develop"
   - package-ecosystem: "pip"
+    # A build lower-bound update needs matching verifier pins.
+    open-pull-requests-limit: 0
     directory: "/"
     schedule:
       interval: "weekly"
