@@ -313,6 +313,13 @@ archive-command follow-up. This version has no supported command to free history
 slots; do not hand-edit or reset the state file. Existing work can continue within
 the remaining queue limits.
 Compaction retains no removed item bodies.
+Company history belongs to the item ID and survives release, expiry, unclaim,
+reclaim, completion and compaction. The trusted owner reads it separately with
+`read_companies` using the current revision, or `expect=None` for a compacted ID.
+The returned `record` preserves original claims and rulings. `company_status`
+lists writers, active event IDs and whether the own-work rule is enabled.
+Neither a claim, a proposal nor a queue response authorizes a launch.
+
 Queue transition events remain in their existing event history. The entire proposed serialized state
 must also pass the bounded JSON reader before publication; `queue_size_limit`
 names the file/reader limit and leaves the previous queue intact. `queue_live_limit`
@@ -418,6 +425,51 @@ recording verb. Model inputs and editable files are untrusted. Owner-UID rewriti
 of owner-only state is outside v5.0's threat model. These records supply no OS
 authorization. CLI renew/gc preflight rules are described below; build-kit wrapper
 retirement remains separate follow-up work.
+
+### Company history for the execution owner
+
+These core operations require owner integration. For tracked work the owner passes
+`track_companies=True` on both `add` and `route` from team configuration regardless
+of file presence. Only a fresh tracked add establishes an empty history. For an
+existing ID with missing history, reconcile all earlier attempts, stops and rulings
+before calling `record_companies` once with the verified seed, `event=None` and
+`person=True`. Only the owner service may attest a verified human decision.
+Worker input, reports and actor labels cannot establish that authority.
+
+By default a company cannot review its own work, including pinned correctness
+and security reviews. A single-company team waits for a recorded team setting.
+TEAM-SETTINGS-DEFAULTS-1 must apply each switch automatically before use as a
+`policy` event with the person's attribution and a stable ID per item and change.
+Turning the rule off removes only the own-work veto. New personal exclusions,
+lifts and switches require the current revision of an unfinished item.
+
+TP-6b-d-WRITER-INTEGRATION must hold `storage.locked` while checking pending
+attempts, checking the live claim with `read_assignments`, reading company history,
+obtaining `companies` approval for writing with room for the event, persisting the
+pending attempt and dispatching, in that order. On confirmed start, record the
+actual writer with `record_companies` even if the proposal differed. Clear pending
+only after verifying persistence. A denied or proved unstarted attempt adds no
+writer. An uncertain start stays pending across restarts.
+
+On a verified safety end, writer integration and the part 5 review owner must
+record a typed `safety` event outside journal locks before further routing, even
+after a winning route. It covers both scopes and carries the proven family,
+service actor and screened reason. Never infer it from prose or `stop.type`.
+For starts and safety events use `person=False`, a stable execution event ID and
+the original claim even after exclusion or completion. Pending or disputed
+evidence blocks new execution, review, vote reuse and landing across claims,
+including after completion. Past landings stand.
+
+After uncertain publication read back under lock. Retry only an identical missing
+event with refreshed `expect`. Keep orphans for owner reconciliation. At
+`Limits().events`, reads and authorized replay remain available. Hold fresh
+proposals and use, keeping refused facts durably pending. Show the person
+`company_limit` and its action to raise a smaller budget within format bounds,
+or `queue_io_unavailable` for disk repair. Format exhaustion stays held.
+Copy the queue, `.aegis/state/.confined-team-companies` and pending evidence
+together under lock, preserving directory mode 0700 and file mode 0600.
+Reconcile before use. Older programs can read the queue but cannot enforce
+these checks and must never direct tracked work.
 
 ### Owner-bound MCP queue connection
 

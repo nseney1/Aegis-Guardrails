@@ -19,6 +19,8 @@ import time
 
 from aegis_core import events, gitsafe, primitives, storage, team, team_claims, team_hosts, team_paths, team_profile, team_writer_binding
 from aegis_core import team_install_receipts as receipts
+from aegis_core import team_item_companies, team_queue_companies
+from aegis_core.team_queue_json import serialized_size
 from aegis_core.atomicio import atomic_write_bytes
 from aegis_core.redaction import redact_command_secrets
 from aegis_core.storage import locked
@@ -30,7 +32,7 @@ from aegis_core.team_queue_holds import (
 )
 from aegis_core.team_queue_next import CLAIM_BRANCH_ACTIONS, CLAIM_DRIFT_ACTIONS, NEXT_ACTIONS as _NEXT
 from aegis_core.team_queue_references import (
-    ITEM_FIELDS as _REFERENCE_FIELDS, absorption_targets, audit_references, retain_reference_source, validate_references,
+    ITEM_FIELDS as _REFERENCE_FIELDS, absorption_targets, audit_references, retain_reference_source, validate_references, validate_strings,
 )
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
@@ -38,7 +40,7 @@ __all__ = [
     "MAX_BYTES", "MAX_ITEMS", "MAX_FIELDS", "MAX_TEXT", "MAX_COMPLETED", "QueueRefusal",
     "descriptor_supported", "valid_workspace_spelling", "valid_key", "valid_lane", "valid_revision",
     "check_capabilities", "normalize_branch", "parse_item", "list_argument_refusal", "refusal", "add", "list", "claim", "claim_next",
-    "release", "unclaim", "done", "audit", "compact", "route",
+    "release", "unclaim", "done", "audit", "compact", "route", "read_companies", "record_companies",
     "read_assignments", "install_recorder", "preview_migration",
 ]
 
@@ -130,20 +132,8 @@ def _text(value, limit=MAX_TEXT, empty=False):
 
 
 def _strings(value, *, paths=False):
-    _require(type(value) is array and len(value) <= MAX_FIELDS)
-    for entry in value:
-        if not paths:
-            _require(_key(entry))
-        _text(entry, 256)
-        if paths:
-            _require("\\" not in entry and ":" not in entry)
-    _require(len(set(value)) == len(value))
-    if paths and value:
-        try:
-            team_paths.claim_paths(value)
-        except team_paths.LeasePathError:
-            raise QueueRefusal("invalid_item") from None
-    return value
+    return validate_strings(value, require=_require, check_key=_key, check_text=_text,
+                            limit=MAX_FIELDS, paths=paths)
 
 
 def check_capabilities(value):
@@ -314,35 +304,11 @@ def _decode_state(raw):
         raise QueueRefusal("invalid_queue_state") from None
 
 
-def _serialized_size(value, remaining):
-    """Count ensure_ascii compact JSON bytes before allocating serialized output."""
-    if type(value) is str:
-        size = 2
-        for char in value:
-            code = ord(char)
-            size += (2 if char in '\\"\b\f\n\r\t' else 6 if code < 32 or 127 <= code <= 65535
-                     else 12 if code > 65535 else 1)
-            _require(size <= remaining, "queue_size_limit")
-    elif type(value) is dict:
-        size = 2 + max(0, len(value) - 1)
-        for key, entry in value.items():
-            size += _serialized_size(key, remaining - size) + 1
-            size += _serialized_size(entry, remaining - size)
-    elif type(value) is array:
-        size = 2 + max(0, len(value) - 1)
-        for entry in value:
-            size += _serialized_size(entry, remaining - size)
-    else:
-        size = len(str(value)) if type(value) in (int, float) else 4 if value is None or value is True else 5
-    _require(size <= remaining, "queue_size_limit")
-    return size
-
-
 def _publish(root, state, *, raw=None, before_publish=None):
     if raw is None:
         for row in (entry for entry in state["items"].values() if entry["state"] != "claimed"):
             row.pop("routes", None)
-        _serialized_size(state, MAX_BYTES)
+        serialized_size(state, MAX_BYTES, _require)
         raw = json.dumps(state, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     _require(len(raw) <= MAX_BYTES, "queue_size_limit")
     try:
@@ -599,6 +565,7 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
     if verb == "claim" and checked is None:
         checked = _check_claim(root, state, row, lanes, found, moment, queue_paths, comparisons, installs,
                                lane=arguments["lane"], capabilities=capabilities, branch=arguments["branch"])
+    tracked = arguments.pop("track_companies", False)
     row = _change(state, verb, moment, row, **arguments)
     warnings = []
     if verb == "claim":
@@ -607,7 +574,8 @@ def _mutate(root, state, verb, moment, caller, lanes, found, queue_paths, origin
         if warning is not None:
             warnings.append(warning)
     else:
-        _publish(root, state)
+        enroll = (lambda: _companies(root).enroll(row["item"]["id"], tracked)) if verb == "add" else None
+        _publish(root, state, before_publish=enroll)
     holder = row["lane"] or (previous["lane"] if previous else None)
     detail = {"queue": True, "action": verb, "caller": caller,
               "item_id": row["item"]["id"], "lane": holder,
@@ -789,6 +757,10 @@ def _arguments(verb, valid_clock, caller, arguments):
     view = arguments.pop("view", "full")
     _require(type(view) is str and len(view) <= 11 and view in ("full", {"list": "fingerprint", "audit": "findings"}.get(verb)),
              "invalid_arguments")
+    if verb in ("companies", "record-companies"):
+        team_queue_companies.validate_arguments(arguments, valid_key, _require)
+        return include_done, None, verb == "record-companies", caller, view
+    _require(type(arguments.get("track_companies", False)) is bool, "invalid_arguments")
     if verb == "add":
         arguments["item"] = _item(arguments["item"])
     if verb in ("claim", "preview", "release", "unclaim", "done", "route"):
@@ -862,6 +834,8 @@ def _run(root, verb, now=None, caller=None, **arguments):
             state, original = _state(root, with_bytes=True) if claiming else (_state(root), None)
             if "unclaim" in state:
                 raise team_claims.recovery_refusal(state["unclaim"], root=root)
+            if verb in ("companies", "record-companies"):
+                return _project({**payload, **_companies(root).operate(state, write, **arguments)})
             if verb == "compact":
                 return _project({**payload, **_compact(root, state, caller)})
             # Keep the claim preflight inputs in their existing observation order.
@@ -900,6 +874,7 @@ def _run(root, verb, now=None, caller=None, **arguments):
                 if decision is not None and attempt not in routes:
                     _require(_live(row, moment), "lease_expired")
                     _require(len(routes) < MAX_FIELDS, "queue_size_limit")
+                    _companies(root).check_route(arguments["identifier"], decision, arguments["track_companies"])
                     routes[attempt] = decision
                     _publish(root, state)
                 _require(decision is None or routes[attempt] == decision, "route_decision_conflict",
@@ -921,13 +896,27 @@ def _run(root, verb, now=None, caller=None, **arguments):
     return _project(payload, restoration_error)
 
 
-def add(root, item, *, now=None, caller=None):
-    return _run(root, "add", now, caller=caller, item=item)
+def _companies(root):
+    return team_queue_companies.History(root, MAX_BYTES, _json, _text, _shown, QueueRefusal, _require)
 
 
-def route(root, identifier, *, expect, attempt, decision=None, now=None):
+def read_companies(root, identifier, *, expect, now=None):
+    return _run(root, "companies", now, identifier=identifier, expect=expect)
+
+
+def record_companies(root, identifier, *, expect, event, person=False, seed=None, limits=team_item_companies.Limits(), now=None):
+    return _run(root, "record-companies", now, identifier=identifier, expect=expect,
+                event=event, person=person, seed=seed, limits=limits)
+
+
+def add(root, item, *, now=None, caller=None, track_companies=False):
+    return _run(root, "add", now, caller=caller, item=item, track_companies=track_companies)
+
+
+def route(root, identifier, *, expect, attempt, decision=None, now=None, track_companies=False):
     """Read a revision's attempt decision or publish the first immutable decision."""
-    return _run(root, "route", now, identifier=identifier, expect=expect, attempt=attempt, decision=decision)
+    return _run(root, "route", now, identifier=identifier, expect=expect, attempt=attempt, decision=decision,
+                track_companies=track_companies)
 
 
 def list(root, *, capabilities=None, include_done=False, view="full", now=None):
