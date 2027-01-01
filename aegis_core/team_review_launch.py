@@ -6,9 +6,12 @@ and no second way to stop a process group live here.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import os
 import re
+import signal
 import time
 import uuid
 from pathlib import Path
@@ -25,12 +28,16 @@ from aegis_core.team_session_wake import start_turn, stop_group
 process_identity = kernel_identity.process_identity
 scope = kernel_identity.scope
 
-__all__ = ["Result", "plain_result", "run_review"]
+__all__ = ["Result", "plain_result", "recover_review", "run_review"]
 
 STORE_TRIES = 8
 STORE_PAUSE_S = 1
+STARTER_GRACE_S = 120
 WINDOW_LINES = 1000
 _LIMIT = 262144
+_GROUP = 4  # PIDFD_SIGNAL_PROCESS_GROUP, since Linux 6.9
+# No such call or flag; when opening also a number that no process of its own has any more (a thread has it).
+_NO_HANDLE = (errno.ENOSYS, errno.EINVAL, errno.ENOENT)
 _MODEL = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _TREE = "0" * 40
 _ROUND = {"review_object": "1", "round_id": "1", "owner": "1", "number": 1, "expected_generation": 0}
@@ -450,3 +457,129 @@ def _complete(journal, attempt, command, reader, prompt, raw, cwd, clock, issued
         served = None
     body = _body(attempt, reservation, state, verdict, cause, proof, recorded, seen["boot_id"], finished, report, code, served)
     return _finish(journal, attempt, body, clock, issued["deadline"], True, failure)
+
+
+@contextmanager
+def _group_of(pid):
+    """Yield a sender for the group that this process leads now, also after its end.
+
+    None where the system has no handle for a group, or where the leader is already gone. Any other fault refuses:
+    a passing fault, such as a full table of open files, must not lead to a signal by number."""
+    handle = None
+    try:
+        handle = os.pidfd_open(pid)
+        signal.pidfd_send_signal(handle, 0, None, _GROUP)
+    except ProcessLookupError:
+        pass
+    except (AttributeError, OSError) as error:
+        if handle is not None:
+            os.close(handle)
+            handle = None
+        if isinstance(error, OSError) and error.errno not in _NO_HANDLE:
+            raise RunRefusal("stop_unconfirmed") from None
+    try:
+        yield None if handle is None else lambda number: signal.pidfd_send_signal(handle, number, None, _GROUP)
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
+class _Leader:
+    """The recorded leader, stopped through the one group stop."""
+
+    def __init__(self, process, send):
+        self.pid = process["pid"]
+        self.start_ticks = process["start_ticks"]
+        self.send = send
+
+    def signal_group(self, number):
+        """Signal by the handle; without one, by the number after a fresh look at whose number it is."""
+        if self.send is not None:
+            return self.send(number)
+        found = process_identity(self.pid)
+        if found is not None and found["start_ticks"] != self.start_ticks:
+            raise ProcessLookupError  # a number is given out again only when its old group has ended
+        return os.killpg(self.pid, number)
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return None
+
+
+def recover_review(journal, attempt, *, supersede=False, owner_confirms=False, clock=time.time):
+    """End one reserved review after its program is gone, or when the owner stops it.
+
+    The end has no verdict. The 120 seconds after the deadline cover a living starter
+    that may still store its own end. A clock set back keeps the time before the
+    deadline after the program was stopped, so the place stays taken and each call
+    answers deadline_not_reached; supersede frees it at once and allows no replacement.
+    A missing leader is treated as this review's own group. On a system without a
+    handle for a group (before Linux 6.9), and for a leader that has ended before
+    the call, the group is signalled by its number after a fresh look, and a change
+    of hands between that look and the signal is not seen. Any other fault while the
+    handle is opened keeps the stop unconfirmed. A starter that lives after
+    an interruption counts as living, and an unreaped child keeps the stop unconfirmed
+    until that process ends. An outdated journal cannot store this end; finish reviews
+    before the program is updated, because a running starter loaded the old code.
+    """
+    if type(supersede) is not bool or type(owner_confirms) is not bool:
+        raise RunRefusal("invalid_input")
+    runs = _again(journal.read)
+    now = max(int(clock()), runs.clock)
+    row = runs.attempt(attempt)
+    if row is None or not row.reservation:
+        raise RunRefusal("reservation_mismatch")
+    if row.end is not None:
+        if row.effect is None or not runs.current:
+            raise RunRefusal("journal_outdated")
+        return row.effect
+    _own, seen = _self()
+    proof = "never_started"
+    deadline = row.issued["deadline"]
+    start = row.start
+    if start is not None:
+        launcher = start["launcher"]
+        if launcher["boot_id"] != seen["boot_id"]:
+            proof = "other_boot"
+        elif launcher["pid_namespace"] != seen["pid_namespace"]:
+            if not owner_confirms:
+                raise RunRefusal("start_unknown")
+            proof = "owner_statement"
+        else:
+            if not supersede and now < deadline + STARTER_GRACE_S:
+                try:
+                    live = process_identity(launcher["pid"])
+                except kernel_identity.IdentityError:
+                    raise RunRefusal("stop_unconfirmed") from None
+                if type(live) is dict and live["start_ticks"] == launcher["start_ticks"]:
+                    raise RunRefusal("still_running")
+            if row.process is None:
+                if not owner_confirms:
+                    raise RunRefusal("start_unknown")
+                proof = "owner_statement"
+            else:
+                with _group_of(row.process["pid"]) as send:
+                    try:
+                        found = process_identity(row.process["pid"])
+                    except kernel_identity.IdentityError:
+                        raise RunRefusal("stop_unconfirmed") from None
+                    if found is None or found["start_ticks"] == row.process["start_ticks"]:
+                        _stop(_Leader(row.process, send))
+                proof = "group_gone"
+    if not runs.current:
+        raise RunRefusal("journal_outdated")
+    if not supersede and now < deadline:
+        raise RunRefusal("deadline_not_reached")
+    state, cause = ("superseded", "owner_stop") if supersede else ("stopped", "launcher_lost")
+    body = _body(
+        attempt, row.reservation, state, None, cause, proof, row.process, seen["boot_id"], now, None, None, None)
+    try:
+        return _end(journal, attempt, body, clock, deadline, False)
+    except RunRefusal as refused:
+        if refused.reason in ("end_unproven", "already_started", "process_mismatch"):
+            raise RunRefusal("still_running") from None
+        if refused.reason == "terminal_conflict":
+            raise
+        raise RunRefusal("end_not_stored") from None
