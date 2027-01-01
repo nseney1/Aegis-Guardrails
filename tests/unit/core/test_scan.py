@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -318,6 +319,42 @@ def test_with_equal_fitness_a_rule_naming_the_file_exactly_ranks_first(tmp_path:
     result = scan(tmp_path, ["src/a.py"], budget=1)
 
     assert _names(result) == ["z-exact"]
+
+
+def test_narrow_pattern_precedes_file_count(tmp_path: Path) -> None:
+    files = ["src/a.py"] + [f"src/b{i}.py" for i in range(10)]
+    for kind in ("trap", "gate"):
+        root = tmp_path / kind
+        _rule(root, "a-broad", kind, targets=("src/**",))
+        _rule(root, "z-narrow", kind, targets=("src/a*.py",))
+        for paths in (files, files[::-1]):
+            result = scan(root, paths, budget=1)
+            assert _names(result) == ["z-narrow"]
+            assert "width" not in result["relevant_rules"][0]
+            assert [r["name"] for r in result["omitted_mandatory"]] == (
+                ["a-broad"] if kind == "gate" else [])
+
+
+def test_fitness_and_exact_path_precede_width(tmp_path: Path) -> None:
+    files = ["x", "src/longer.py"]
+    _rule(tmp_path, "a-narrow", targets=("src/long*.py",))
+    _rule(tmp_path, "b-exact", targets=("x",))
+    _rule(tmp_path, "z-proven", targets=("**",))
+    assert _names(scan(tmp_path, files)) == ["b-exact", "a-narrow", "z-proven"]
+    ledger.append(tmp_path, [
+        {"rule": "z-proven", "outcome": "tp", "source": "ci", "key": f"k{i}"} for i in range(25)
+    ])
+    result = scan(tmp_path, files)
+    assert _names(result) == ["z-proven", "b-exact", "a-narrow"]
+    assert result["relevant_rules"][0]["fitness"] > 0
+
+
+def test_equal_width_uses_file_count_then_name(tmp_path: Path) -> None:
+    _rule(tmp_path, "a-one", targets=("src/a*",))
+    _rule(tmp_path, "z-both", targets=("src/*y",))
+    _rule(tmp_path, "b-both", targets=("src/*y",))
+    result = scan(tmp_path, ["src/a.py", "src/b.py"])
+    assert _names(result) == ["b-both", "z-both", "a-one"]
 
 
 def test_gates_outrank_invariants_outrank_self_declared_gates(tmp_path: Path) -> None:
@@ -658,9 +695,78 @@ def test_ledger_read_snapshot_survives_storage_changes(tmp_path, monkeypatch, co
         assert fits[1].contested == int(condition in ("missing", "oserror"))
 
 
+def test_narrow_draft_ranks_as_it_will_after_acceptance(tmp_path):
+    repo = _git_repo(tmp_path)
+    _write_rule(repo, "a-broad", "gate")
+    _write_rule(repo, "b-broad", "gate")
+    repo.write("src/a.py", "value = 1\n")
+    repo.commit("base")
+    _write_rule(repo, "z-draft", "gate", targets=("src/**", "src/a*.py"))
+    assert _names(scan(repo.root, ["src/a.py"])) == ["a-broad", "b-broad"]
+    assert _simulate(repo.root)["z-draft"] == "scan simulation: would be selected in all profiles at cold start"
+    repo.commit("accept draft")
+    assert _names(scan(repo.root, ["src/a.py"])) == ["z-draft", "a-broad"]
+
+
+def test_long_unclosed_patterns_behind_a_broad_one_do_not_stall_scan_or_simulation(tmp_path):
+    repo = _git_repo(tmp_path)
+    repo.write("src/a.py", "value = 1\n")
+    repo.commit("base")
+    _write_rule(repo, "draft", "gate", targets=("**", *("[" * (1900 + extra) for extra in range(20))))
+    before = time.process_time()
+    assert _simulate(repo.root)["draft"] == "scan simulation: would be selected in all profiles at cold start"
+    repo.commit("accept draft")
+    assert _names(scan(repo.root, ["src/a.py"])) == ["draft"]
+    assert time.process_time() - before < 5
+
+
+def test_cold_width_requires_a_pattern_matcher(tmp_path):
+    from aegis_core.rules import load_rules
+
+    _rule(tmp_path, "draft")
+    rule, = load_rules(tmp_path).rules
+    cold = simulation_service.ColdRule(rule.id, rule.path, rule.type, rule.meta, rule.body, rule.digest)
+    with pytest.raises(simulation_service.SimulationBudget):
+        cold.rank_width(("src/a.py",))
+
+
+def test_cold_width_charges_misses_and_cached_matches(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    repo = _git_repo(tmp_path)
+    repo.write("src/a.py", "value = 1\n")
+    repo.commit("base")
+    _write_rule(repo, "draft", "gate", targets=("src/**", "src/absent*.py"))
+    listing = SimpleNamespace(**{**vars(simulation_service.gitsafe), "list_files": lambda workspace: ["src/a.py"]})
+    monkeypatch.setattr(simulation_service, "gitsafe", listing)
+    matcher = scan_service.rule_match
+    overlap = Barrier(2, timeout=15)
+
+    def match(pattern, path):
+        if pattern == "src/absent*.py":
+            overlap.wait()  # Only width tries this pattern after the broad hit.
+        return matcher.matches(pattern, path)
+
+    # One sample step. Each of five profiles pays for one hit, two exact
+    # checks, then a narrower miss and a cached hit for width.
+    for limit, expected in [
+        (25, "not evaluated: simulation budget exceeded"),
+        (26, "scan simulation: would be selected in all profiles at cold start"),
+    ]:
+        monkeypatch.setattr(scan_service, "_COLD_MATCH_BUDGET", limit)
+        for _ in range(2):
+            assert _simulate(repo.root)["draft"] == expected
+        monkeypatch.setattr(scan_service, "rule_match", SimpleNamespace(**{**vars(matcher), "matches": match}))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = pool.map(lambda _: _simulate(repo.root)["draft"], range(2), timeout=30)
+            assert list(results) == [expected, expected]
+        monkeypatch.setattr(scan_service, "rule_match", matcher)
+
+
 def test_cold_simulation_ranks_installed_rules_that_match_only_its_sample(tmp_path):
     repo = _git_repo(tmp_path)
-    _write_rule(repo, "a-kept", "gate")
+    _write_rule(repo, "a-kept", "gate", targets=("src/a*.py", "src/changed.py"))
     _write_rule(repo, "z-sample-only", "gate", targets=("src/a*.py",))
     repo.write("src/a.py", "value = 1\n")
     repo.write("src/changed.py", "value = 1\n")
@@ -1042,7 +1148,7 @@ def test_cold_matching_budget_bounds_every_stage_and_recovers(tmp_path, monkeypa
         attempts.count = 0
         result = _simulate(repo.root)
         assert result["cold"] == "not evaluated: simulation budget exceeded"
-        assert attempts.count == (16384 if stage == "sampling" else 16378)
+        assert attempts.count == (16384 if stage == "sampling" else 16375)
         if stage == "selection":
             assert result["installed"] == "not evaluated: no changed files"
         return result
@@ -1126,12 +1232,12 @@ def test_cold_global_budget_counts_cached_steps_and_exact_ranking(tmp_path, monk
     assert charged_steps == 16385
     assert evaluations <= charged_steps
     assert len(matches) < 16384, "cache misses were confused with total evaluation steps"
-    assert calls == [("cold0",)] * (9 if pressure == "shared_rules" else 10)
+    assert calls == [("cold0",)] * (10 if pressure == "profiles" else 9)
     assert {result[f"installed{index:02d}"] for index in range(count)} == {
         "not evaluated: no changed files"}
 
 
-@pytest.mark.parametrize("budget,observed_steps", [(113, 113), (150, 151)])
+@pytest.mark.parametrize("budget,observed_steps", [(163, 163), (200, 201)])
 def test_cold_step_budget_is_shared_across_drafts_and_resets_per_run(tmp_path, monkeypatch, budget, observed_steps):
     repo = _git_repo(tmp_path)
     for index in range(10):

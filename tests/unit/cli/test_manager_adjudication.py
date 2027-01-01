@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 import pytest
 
 from aegis_cli import manager_adjudication as cli
@@ -27,6 +27,7 @@ if __name__ != "_aegis_adjudication_wheel_helper":
     from tests.conftest import REPO_ROOT, run
     from tests.helpers_humangate import Home, signing_ok
     from tests.helpers_manager import git, manager_root, prepare
+    from tests.unit.test_licensing_layers import check_builder_selection, minimum_setuptools, probe_setuptools
     from tests.unit.test_licensing_layers import LICENCE_FILES, assert_wheel_licences, copy_licences
 else:
     # This child deliberately runs with a shadowing tests package.
@@ -34,6 +35,8 @@ else:
     LICENCE_FILES = licences["LICENCE_FILES"]
     assert_wheel_licences = licences["assert_wheel_licences"]
     copy_licences = licences["copy_licences"]
+    minimum_setuptools = licences["minimum_setuptools"]
+    probe_setuptools = licences["probe_setuptools"]
 
 
 def command(*args, env=None):
@@ -102,8 +105,17 @@ def _run_adjudication_child(argv, *, cwd, env, timeout):
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+def test_adjudication_builder_selection(tmp_path):
+    check_builder_selection(
+        lambda candidates, runner: _adjudication_builder(tmp_path, {}, candidates, runner),
+        ("setuptools", "wheel", "ensurepip", "packaging.licenses"),
+        "documented adjudication needs setuptools>=77.0.3, wheel, ensurepip and packaging.licenses",
+    )
+
+
 def _skip_missing_wheel_backend():
-    pytest.skip("documented adjudication needs setuptools>=68, wheel and ensurepip for an offline wheel build")
+    pytest.skip(f"documented adjudication needs setuptools>={minimum_setuptools()}, wheel, ensurepip "
+                "and packaging.licenses")
 
 
 def _reviewed_package_dirs():
@@ -123,31 +135,20 @@ def _reviewed_wheel_sources(source):
             for path in (source / copied_dir).rglob("*") if path.is_file()}
 
 
+def _adjudication_builder(cwd, env, candidates=(sys.executable, getattr(sys, "_base_executable", sys.executable)),
+                          runner=_run_adjudication_child):
+    floor = Version(minimum_setuptools())
+    for builder in dict.fromkeys(candidates):
+        version = probe_setuptools(runner, builder, "setuptools, wheel, ensurepip, packaging.licenses",
+                                   cwd=cwd, env=env)
+        if version is not None and version >= floor:
+            return builder
+    _skip_missing_wheel_backend()
+
+
 def _assemble_adjudication_wheel(checkout, scratch, cwd):
     env = _adjudication_child_env(scratch)
-    for builder in dict.fromkeys((sys.executable, getattr(sys, "_base_executable", sys.executable))):
-        probe = _run_adjudication_child(
-            [builder, "-I", "-B", "-c",
-             "from importlib.util import find_spec\n"
-             "if any(find_spec(name) is None for name in ('setuptools', 'wheel', 'ensurepip')):\n"
-             "    print('unavailable')\n"
-             "else:\n"
-             "    import setuptools, wheel, ensurepip\n"
-             "    print(setuptools.__version__)"], cwd=cwd, env=env, timeout=30,
-        )
-        _require_success(probe, "Offline wheel backend probe")
-        if probe.stdout == "unavailable\n":
-            continue
-        if len(probe.stdout) > 257 or not probe.stdout.endswith("\n") or probe.stdout.count("\n") != 1:
-            pytest.fail("Offline wheel backend probe returned malformed metadata", pytrace=False)
-        try:
-            supported = Version(probe.stdout[:-1]) >= Version("68")
-        except InvalidVersion:
-            pytest.fail("Offline wheel backend probe returned an invalid setuptools version", pytrace=False)
-        if supported:
-            break
-    else:
-        _skip_missing_wheel_backend()
+    builder = _adjudication_builder(cwd, env)
 
     source = scratch / "source"
     source.mkdir()
