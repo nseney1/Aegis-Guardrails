@@ -4,11 +4,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
-from typing import Tuple
+from typing import Callable, Optional, Tuple
 
 from aegis_core import gitsafe, team, team_mailbox_primitives as mailbox, team_paths
 
-__all__ = ("Origin", "AttemptRefusal", "verify_origin")
+__all__ = ("Origin", "Attempt", "AttemptDecision", "AttemptRefusal", "verify_origin",
+           "prepare_attempt", "evaluate_attempt")
 R = Tuple[Tuple[str, object], ...]
 
 _STATE = "state_unavailable"
@@ -248,3 +249,216 @@ def verify_origin(governing: R, owner: R, receipt: R, current: R) -> Origin:
     reply = _saved(receipt, entry)
     _compare(current, repo, local, entry, reply)
     return Origin(governing, owner, receipt, current)
+
+
+_EVIDENCE = "evidence_unavailable"
+_SUBJECT = ("job_id", "attempt_id", "reservation_id", "charged_paths", "request_id",
+            "operation_id", "wake_id", "endpoint", "host", "session", "source_commit",
+            "start_generation", "ownership_generation", "binding_generation", "writer_claim_sha256")
+_GRANT = ("request_id", "initiative", "kind", "holder", "state", "granted_at")
+_OBSERVATION = ("governing", "owner", "receipt", "current", "custody", "expected",
+                "fence", "observed_fence", "observation_id", "authority", "holds", "effect", "prior",
+                "attachment", "binding", "probe", "members", "complete", "handback")
+_STOP_ADVICE = "Check separate authority for handback or reassignment."
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """Original evidence, reverified before each survey."""
+    origin: Origin
+    custody: R
+
+
+@dataclass(frozen=True)
+class AttemptDecision:
+    """Advice about a single survey. No decision authorizes an effect."""
+    state: str
+    reason: str
+    next_action: str
+
+
+def _same(value, original):
+    """Use the verified original to bound recursion and exclude equality across types."""
+    if type(value) is not type(original):
+        return False
+    if type(original) is tuple:
+        return len(value) == len(original) and all(_same(a, b) for a, b in zip(value, original))
+    return value == original
+
+
+def _match_subject(value, subject, code):
+    _require(_same(value, subject), code)
+    _checked(code, mailbox.bounded_tree, value)
+
+
+def _custody(origin, custody):
+    record = _row(custody, ("subject", "active", "grant", "intent"))
+    subject = record["subject"]
+    facts = _row(subject, _SUBJECT)
+    governing, owner = dict(origin.governing), dict(origin.owner)
+    for key in ("job_id", "attempt_id", "reservation_id", "request_id", "operation_id", "wake_id",
+                "host", "session"):
+        _require(_text(facts[key]))
+    for key in ("start_generation", "ownership_generation", "binding_generation"):
+        _require(type(facts[key]) is int and 1 <= facts[key] <= 2 ** 53)
+    _lane(facts["endpoint"], governing["initiative"])
+    _require(_oid(facts["source_commit"]) and _hex(facts["writer_claim_sha256"], 64))
+    _scope(facts["charged_paths"])
+    _checked(_STATE, mailbox.bounded_tree, subject)
+    active = record["active"]
+    _require(type(active) is tuple and len(active) == 1)
+    _match_subject(active[0], subject, _STATE)
+    _match_subject(record["intent"], subject, _STATE)
+    grant = _row(record["grant"], _GRANT)
+    _require(_text(grant["granted_at"], 64))
+    _checked(_STATE, mailbox.parse_time, grant["granted_at"])
+
+    _require(facts["endpoint"] == owner["endpoint"] and facts["charged_paths"] == owner["paths"]
+             and facts["source_commit"] == governing["source_commit"]
+             and facts["writer_claim_sha256"] == dict(owner["done"])["writer_claim_sha256"])
+    expected = (facts["request_id"], governing["initiative"], "writer", facts["endpoint"], "granted")
+    _require(_same(tuple(grant.values())[:-1], expected))
+    _checked(_STATE, mailbox.bounded_tree, custody)
+    return subject
+
+
+def prepare_attempt(origin: Origin, custody: R) -> Attempt:
+    """Join the original claim to a unique active charge, grant and launch intent."""
+    _require(type(origin) is Origin)
+    verify_origin(origin.governing, origin.owner, origin.receipt, origin.current)
+    _custody(origin, custody)
+    return Attempt(origin, custody)
+
+
+def _refresh(attempt, observation):
+    original = attempt.origin
+    fresh = verify_origin(observation["governing"], observation["owner"],
+                          observation["receipt"], observation["current"])
+    # The owner's pin covers the selected entry. Other valid lanes may have changed.
+    _require(_same(fresh.owner, original.owner) and _same(fresh.receipt, original.receipt))
+    _require(_same(fresh.current, original.current), _LEASE)
+    subject = _custody(fresh, observation["custody"])
+    _require(_same(observation["custody"], attempt.custody))
+    _match_subject(observation["expected"], subject, _STATE)
+    return subject
+
+
+def _authority(observation, subject):
+    fence = observation["fence"]
+    _require(_text(fence) and _same(observation["observed_fence"], fence), _EVIDENCE)
+    _require(_text(observation["observation_id"]), _EVIDENCE)
+    _match_subject(observation["authority"], subject, _EVIDENCE)
+    # An empty tuple is the only admissible collection. Never traverse rejected holds.
+    _require(_same(observation["holds"], ()), _EVIDENCE)
+
+
+def _ticks(value):
+    return type(value) is int and 0 <= value < 10 ** 20
+
+
+def _process(value):
+    _require(type(value) is tuple and len(value) == 4, _EVIDENCE)
+    boot, namespace, pid, ticks = value
+    _require(type(boot) is str and len(boot) == 36
+             and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot), _EVIDENCE)
+    _require(type(namespace) is str and len(namespace) <= 26
+             and re.fullmatch(r"pid:\[[0-9]{1,20}\]", namespace), _EVIDENCE)
+    _require(type(pid) is int and 1 <= pid <= 2147483647 and _ticks(ticks), _EVIDENCE)
+
+
+def _journal(observation, subject):
+    attachment = observation["attachment"]
+    _require(type(attachment) is tuple and len(attachment) == 2, _EVIDENCE)
+    _match_subject(attachment[0], subject, _EVIDENCE)
+    _process(attachment[1])
+    expected = (dict(subject)["operation_id"], attachment)
+    for key in ("effect", "prior"):
+        effect = observation[key]
+        if key == "prior" and effect is None:
+            continue
+        _require(_same(effect, expected), _EVIDENCE)
+        _checked(_EVIDENCE, mailbox.bounded_tree, effect[1][0])
+    return attachment[1]
+
+
+def _binding(origin, binding, attached):
+    _require(type(binding) is tuple and len(binding) == 4, _EVIDENCE)
+    _process(binding[3])
+    governing = dict(origin.governing)
+    lanes = dict(governing["writer_claims"])["lanes"]
+    entry = _select(lanes, governing["initiative"], dict(origin.owner)["endpoint"])
+    # Exact equality inherits the verified lane syntax, claim width and generation bounds.
+    _require(_same(binding[:3], (entry["lane"], entry["claim_id"], entry["gen"])), _LEASE)
+    _require(_same(binding[3], attached), _EVIDENCE)
+
+
+def _members(observation):
+    _require(observation["complete"] is True, _EVIDENCE)
+    members = observation["members"]
+    _require(type(members) is tuple and len(members) <= mailbox.MAX_RECORDS, _EVIDENCE)
+    seen = set()
+    for member in members:
+        _process(member)
+        _require(member not in seen, _EVIDENCE)
+        seen.add(member)
+    return seen
+
+
+def _probe(observation, binding):
+    probe = observation["probe"]
+    _require(type(probe) is tuple and len(probe) == 4 and _same(probe[:3], binding[3][:3]), _EVIDENCE)
+    ticks = probe[3]
+    if ticks is not None and not _ticks(ticks):
+        _require(_same(ticks, ("quiescent", observation["observation_id"], binding)), _EVIDENCE)
+    return ticks
+
+
+def _decide(observation, subject):
+    binding = observation["binding"]
+    process = binding[3]
+    members = _members(observation)
+    ticks = _probe(observation, binding)
+    handback = observation["handback"]
+    if handback is not None:
+        _require(type(handback) is tuple and len(handback) == 3 and _text(handback[0]), _EVIDENCE)
+        _match_subject(handback[1], subject, _EVIDENCE)
+        _require(_same(handback[2], binding) and not members and ticks != process[3], _EVIDENCE)
+        return AttemptDecision("stopped", "named_handback", _STOP_ADVICE)
+
+    if ticks == process[3] and process in members:
+        return AttemptDecision("live", "writer_live", "Recheck authority and expiry before renewal.")
+    _require(not members and ticks != process[3] and type(ticks) is not tuple, _EVIDENCE)
+    reason = "writer_absent" if ticks is None else "writer_replaced"
+    return AttemptDecision("stopped", reason, _STOP_ADVICE)
+
+
+def _unknown(refusal):
+    if refusal.code == _EVIDENCE:
+        return AttemptDecision("unknown", _EVIDENCE, "Retain the charge and reconcile the original attempt.")
+    return AttemptDecision("unknown", refusal.code, refusal.next_action)
+
+
+def evaluate_attempt(attempt: Optional[Attempt], read_current: Callable[[Attempt], R],
+                     *, chain: Tuple[R, ...] = ()) -> AttemptDecision:
+    """Evaluate one independently fenced observation under the caller's action lock."""
+    try:
+        _require(type(attempt) is Attempt)
+        prepare_attempt(attempt.origin, attempt.custody)
+    except AttemptRefusal as refusal:
+        return _unknown(refusal)
+
+    try:
+        current = read_current(attempt)
+    except OSError:
+        return _unknown(AttemptRefusal(_EVIDENCE))
+
+    try:
+        _require(type(chain) is tuple and not chain, _LEASE)
+        observation = _row(current, _OBSERVATION, _EVIDENCE)
+        subject = _refresh(attempt, observation)
+        _authority(observation, subject)
+        attached = _journal(observation, subject)
+        _binding(attempt.origin, observation["binding"], attached)
+        return _decide(observation, subject)
+    except AttemptRefusal as refusal:
+        return _unknown(refusal)

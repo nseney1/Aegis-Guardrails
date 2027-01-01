@@ -216,6 +216,8 @@ SELECTOR_SITE_TABLE = (
      "Construct pytest argv including the sys.executable -m pytest fallback."),
     ("aegis_core/verification/test_runner.py", "run_external_cmd", "reviewed-dynamic",
      "Launch normalized external test argv with forwarded Popen keyword options."),
+    ("aegis_mcp/mail_views.py", "<module>", "escape",
+     "Hand the core's lease reader and path rules to the workspace store's overlap check; no process is started here."),
     ("aegis_mcp/queue_owner.py", "<module>", "lexer-or-message",
      "Module documentation describes the owner-launched Python -m queue MCP command."),
     ("aegis_core/rule_lint.py", "_canonical_head", "lexer-or-message",
