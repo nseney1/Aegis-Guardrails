@@ -12,7 +12,10 @@ from aegis_core.skills.slots import SlotRegistry, SlotResolutionError
 def add_lint_parser(parser, common):
     """Create the rule action tree and its report-only lint leaf."""
     sub = parser.add_subparsers(dest="rule_action", metavar="ACTION")
-    lint = sub.add_parser("lint", parents=[common], help="Report rule lint findings without changing rules")
+    lint = sub.add_parser(
+        "lint", parents=[common], help="Report rule lint findings without changing rules",
+        description="Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated.",
+    )
     lint.add_argument("paths", nargs="*", default=[], metavar="PATH",
                       help="Rule files or directories below .aegis/rules (default: all rules)")
     return sub
@@ -53,6 +56,8 @@ def _report(args, results, warning=None):
             for finding in result.findings:
                 suggestion = " (use " + ", ".join(finding.suggestions) + ")" if finding.suggestions else ""
                 print(f"  {finding.severity} {finding.code}: {finding.message}{suggestion}")
+                if action := getattr(finding, "next_action", ""):
+                    print(f"    {action}")
         if not results:
             print("No rules found.")
         if warning:

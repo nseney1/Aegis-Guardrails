@@ -14,15 +14,24 @@ import json
 import os
 from pathlib import Path
 import re
+from typing import NamedTuple, Optional, Tuple
 
 from aegis_core import (
     gitsafe_policy, merge_queue, merge_queue_model, primitives, storage, team_git, team_landing, team_queue,
+    team_profile, team_qualify, team_review_runs,
 )
 from aegis_core.errors import AegisError
 from aegis_core.redaction import redact_command_secrets
+from aegis_core.team_mailbox_primitives import digest
 from aegis_core.workspace.layout import WorkspaceLayout
 
-__all__ = ["RunAttempt", "SlotObservation", "descriptor_supported", "observe_run", "recover", "run_order"]
+__all__ = ["Binding", "Observation", "RunAttempt", "SlotObservation", "Watch", "descriptor_supported",
+           "observe_run", "prefix_binding", "recover", "run_order"]
+
+_UNSET = object()
+_STACK_LIMIT = 8  # Stacked renderer format bound, independent of the queue's predecessor limit.
+_LOSSES = ("timeout", "crash", "lost", "partial")
+_EVENT_KINDS = ("queued", "running", "pass", "red", "withdrawn") + _LOSSES
 
 _RANK = {"landing": 0, "post_review": 1, "lane": 2}
 _STATES = ("queued", "running", "stopped", "merged")
@@ -59,6 +68,37 @@ class RunAttempt:
     @property
     def loss_count(self):
         return len(self.losses)
+
+
+Step = Tuple[str, str, str, str, str, str]
+
+
+class Binding(NamedTuple):
+    plan_id: str
+    index: int
+    run_id: str
+    run: RunAttempt
+    legs: Tuple[str, ...]
+    policy: str
+    entries: Tuple[Step, ...]
+    generation: str
+    target_ref: str
+
+
+class Watch(NamedTuple):
+    binding: Binding
+    start: int
+    now: int
+    prior: Optional[str] = None
+
+
+class Observation(NamedTuple):
+    current: Optional[Binding]
+    predecessor_red: bool
+    record: Binding
+    kind: str
+    target_oid: str
+    loss: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -172,24 +212,183 @@ def _marker_parts(path, attempt_id):
     return (*parts, attempt_id)
 
 
-def observe_run(landing, run, *, loss_id):
-    """Project a confirmed infrastructure loss, retaining attempt history and order.
+def _active_run(run):
+    _validate_run(run)
+    _require(run.state in ("queued", "running") and not run.requeue)
+    _require(len(run.target_oid) == len(run.head) == len(run.tree))
 
-    The authenticated loss ID is stable across repeated observations. The
-    caller persists the returned run with the same compare-and-swap as its
-    other run transitions.
+
+def _watch_policy(landing, run):
+    _active_run(run)
+    _, reliable = _policy(landing, run)
+    try:
+        legs, _ = merge_queue_model.required_tests(landing)
+    except merge_queue_model.QueueRefused as error:
+        raise _Refusal("state_unavailable" if error.code == "invalid_request" else error.code) from None
+    batch, wait = landing.get("batch_max"), landing.get("speculative_wait_s")
+    _require(type(batch) is int and 1 <= batch <= 1_000_000 and type(wait) is int and 0 <= wait <= 3600)
+    branch = landing.get("target_branch")
+    _require(type(branch) is str and 1 <= len(branch) <= 229)
+    target = "refs/heads/" + branch
+    _require(gitsafe_policy.ref_name(target))
+    try:
+        policy = digest(landing)
+    except ValueError:
+        raise _Refusal("state_unavailable") from None
+    return legs, target, policy, batch, wait, reliable
+
+
+def _manifest(entries, index, run, limit):
+    _require(type(entries) is tuple and 1 <= len(entries) <= min(limit, _STACK_LIMIT))
+    _require(type(index) is int and 1 <= index <= len(entries))
+    lanes, attempts = set(), set()
+    for step in entries:
+        _require(type(step) is tuple and len(step) == 6)
+        lane, head, attempt, tree, registry, selection = step
+        _require(merge_queue_model.valid_lane(lane) and team_queue.valid_lane(lane) and lane not in lanes)
+        _require(team_queue.valid_key(attempt) and attempt not in attempts)
+        _require(gitsafe_policy.full_oid(head) and gitsafe_policy.full_oid(tree)
+                 and len(head) == len(tree) == len(run.target_oid))
+        _require(team_queue.valid_revision(registry) and team_queue.valid_revision(selection))
+        lanes.add(lane)
+        attempts.add(attempt)
+    _require(entries[index - 1][1:4] == (run.head, run.attempt_id, run.tree))
+
+
+def _identity(entries, target, run, legs, generation, index):
+    plan_id = digest(["stack/v1", entries, target, run.target_oid, legs, generation])
+    run_id = digest(["prefix/v1", plan_id, index, run.attempt_id, run.kind, run.job_id, run.owner, run.tree])
+    return plan_id, run_id
+
+
+def prefix_binding(resolved, run, *, entries, index) -> dict:
+    """Bind a one-based execution to the owner's complete, ordered manifest."""
+    try:
+        generation = team_review_runs.profile_digest(resolved)
+        team_profile.validate_resolved(resolved)
+    except (team_review_runs.RunRefusal, team_profile.ProfileError):
+        return _result("refused", reason="profile_unavailable")
+    try:
+        landing = resolved["profile"]["policy"]["landing"]
+        legs, target, policy, batch, _, _ = _watch_policy(landing, run)
+        _manifest(entries, index, run, batch)
+        plan_id, run_id = _identity(entries, target, run, legs, generation, index)
+        binding = Binding(plan_id, index, run_id, run, legs, policy, entries, generation, target)
+        return _result("bound", binding=binding)
+    except _Refusal as error:
+        return _result("refused", reason=str(error))
+
+
+def _check_binding(binding, reason="state_unavailable"):
+    # The current owner may have a different policy. Check self-consistency
+    # before comparing identities, without imposing the old admission limits.
+    try:
+        _require(type(binding) is Binding)
+        _active_run(binding.run)
+        _manifest(binding.entries, binding.index, binding.run, _STACK_LIMIT)
+        _require(team_queue.valid_revision(binding.policy) and team_queue.valid_revision(binding.generation))
+        _require(gitsafe_policy.ref_name(binding.target_ref) and binding.target_ref.startswith("refs/heads/"))
+        legs = binding.legs
+        _require(type(legs) is tuple and 1 <= len(legs) <= team_qualify.MAX_LEGS)
+        for leg in legs:
+            team_qualify.qualification_ref(binding.run.tree, leg)
+        _require(len(set(legs)) == len(legs))
+    except (_Refusal, team_qualify.QualificationError):
+        raise _Refusal(reason) from None
+    _require(team_queue.valid_revision(binding.plan_id) and team_queue.valid_revision(binding.run_id)
+             and (binding.plan_id, binding.run_id) == _identity(
+                 binding.entries, binding.target_ref, binding.run, legs, binding.generation, binding.index),
+             "request_conflict")
+
+
+def _read_event(read, binding):
+    try:
+        event = read(binding)
+    except Exception:
+        raise _Refusal("observation_failed") from None
+    _require(type(event) is Observation and type(event.predecessor_red) is bool
+             and gitsafe_policy.full_oid(event.target_oid)
+             and len(event.target_oid) == len(binding.run.target_oid), "observation_failed")
+    if event.predecessor_red or event.target_oid != binding.run.target_oid:
+        return None
+
+    current = event.current
+    _check_binding(current, "observation_failed")
+    if (current.plan_id, current.index, current.run_id) != (binding.plan_id, binding.index, binding.run_id):
+        return None
+    expected = binding
+    if binding.run.state == "queued" and current.run.state == "running":
+        expected = binding._replace(run=replace(binding.run, state="running"))
+    _require(current == expected, "request_conflict")
+
+    kind = event.kind
+    _require(type(kind) is str and len(kind) <= 9 and kind in _EVENT_KINDS, "observation_failed")
+    _require(team_queue.valid_key(event.loss) if kind in _LOSSES else event.loss is None, "observation_failed")
+    _check_binding(event.record, "observation_failed")
+    _require(event.record == binding, "request_conflict")
+    if kind in ("queued", "running"):
+        _require(kind == current.run.state, "request_conflict")
+    return event
+
+
+def _project_loss(run, loss_id, reliable):
+    _require(run.state != "merged", "request_conflict")
+    if loss_id in run.losses:
+        return _result("replayed", run=run)
+    _require(len(run.losses) < _MAX_LOSSES, "landing_history_limit")
+    slot = reliable if not run.losses and run.run_class in ("landing", "post_review") else run.slot
+    queued = replace(run, state="queued", slot=slot, losses=(*run.losses, loss_id))
+    return _result("requeued", run=queued)
+
+
+def observe_run(landing, run, *, loss_id=_UNSET, watch=None, read=None, store=None) -> dict:
+    """Project a confirmed loss or classify a prefix from one owner snapshot.
+
+    The owner authenticates admission and prior ownership, preserves the start
+    clock across restarts and holds the plan and refs stable through the read.
+    An owned ID proposes a replacement. Only the owner can settle it.
     """
     try:
-        _argument_key(loss_id)
-        _validate_run(run)
-        _, reliable = _policy(landing, run)
-        _require(run.state != "merged", "request_conflict")
-        if loss_id in run.losses:
-            return _result("replayed", run=run)
-        _require(len(run.losses) < _MAX_LOSSES, "landing_history_limit")
-        slot = reliable if not run.losses and run.run_class in ("landing", "post_review") else run.slot
-        queued = replace(run, state="queued", slot=slot, losses=(*run.losses, loss_id))
-        return _result("requeued", run=queued)
+        if loss_id is not _UNSET:
+            _require(watch is None and read is None and store is None, "invalid_arguments")
+            _argument_key(loss_id)
+            _validate_run(run)
+            _, reliable = _policy(landing, run)
+            return _project_loss(run, loss_id, reliable)
+
+        _require(type(watch) is Watch and callable(read) and type(watch.start) is int
+                 and type(watch.now) is int and 0 <= watch.start <= watch.now < (1 << 63), "invalid_arguments")
+        binding = watch.binding
+        _check_binding(binding)
+        legs, target, policy, batch, wait, reliable = _watch_policy(landing, run)
+        _require(len(binding.entries) <= batch)
+        _require((run, legs, target, policy) == (binding.run, binding.legs, binding.target_ref, binding.policy),
+                 "request_conflict")
+        owned = digest(["owned/v1", binding.run_id])
+        if watch.prior is not None:
+            _require(team_queue.valid_revision(watch.prior) and watch.prior == owned, "request_conflict")
+
+        event = _read_event(read, binding)
+        if event is None:
+            return _result("invalidated", binding=binding)
+        if event.kind == "pass":
+            _require(team_qualify.qualified(store, run.tree, binding.legs, expected_run=binding.run_id),
+                     "not_qualified")
+            if watch.prior is not None:
+                return _result("late_duplicate", binding=binding)
+            return _result("pass", passed=binding)
+        if watch.prior is not None:
+            return _result("already_owned", binding=binding)
+
+        status = event.kind
+        if status in ("queued", "running"):
+            if watch.now - watch.start < wait:
+                return _result("live", binding=binding)
+            status = "deadline"
+        elif status in _LOSSES:
+            run = _project_loss(run, event.loss, reliable)["run"]
+            status = "timeout" if status == "timeout" else "lost"
+        return _result(status, binding=binding, owned=owned, run=run)
     except _Refusal as error:
         return _result("refused", reason=str(error))
 

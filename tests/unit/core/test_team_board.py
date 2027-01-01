@@ -1236,7 +1236,7 @@ def test_quota_refusal_keeps_replay_and_other_endpoints(tmp_path):
         assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("winner", ["publish", "disposition"])
+@pytest.mark.parametrize("winner", ["publish", "disposition", "two-keys"])
 def test_concurrent_publish_and_disposition_share_one_quota_slot(tmp_path, winner):
     """The second writer meets the held board lock with one slot left.
 
@@ -1267,7 +1267,7 @@ def test_concurrent_publish_and_disposition_share_one_quota_slot(tmp_path, winne
     def write():
         with core.Board(root, **OPTIONS) as board:
             board.writer_guard = guard
-            if winner == "publish":
+            if winner != "disposition":
                 return board.publish("a/lane/one", post("race-post"))
             return board.disposition("a/lane/one", {"post_id": identifier, "state": "resolved"})
 
@@ -1287,6 +1287,8 @@ def test_concurrent_publish_and_disposition_share_one_quota_slot(tmp_path, winne
                 with refused("rate_limited") as caught:
                     if winner == "publish":
                         board.disposition("a/lane/one", {"post_id": identifier, "state": "resolved"})
+                    elif winner == "two-keys":
+                        board.publish("a/lane/one", post("loser"))
                     else:
                         board.publish("a/lane/one", post("race-post"))
                 payload = rate_limited_payload(caught)
@@ -1301,7 +1303,7 @@ def test_concurrent_publish_and_disposition_share_one_quota_slot(tmp_path, winne
             release.set()
         assert 0 < timer.elapsed < 5.0
     outcome = committed[0][0]
-    if winner == "publish":
+    if winner != "disposition":
         assert outcome["replayed"] is False
         assert checked["posts"] == core.RATE_LIMIT_ACTIONS
     else:
@@ -1309,6 +1311,10 @@ def test_concurrent_publish_and_disposition_share_one_quota_slot(tmp_path, winne
         assert outcome["disposition"]["state"] == "resolved"
         assert checked["posts"] == core.RATE_LIMIT_ACTIONS - 1
     assert checked == {"ok": True, "events": baseline["events"] + 1, "posts": checked["posts"]}
+    if winner == "two-keys":
+        with core.Board(root, **{**OPTIONS, "clock": lambda: NOW.replace(minute=2)}) as board:
+            assert ("alpha", "a/lane/one", "loser") not in board.load().keys
+            assert board.publish("a/lane/one", post("loser"))["replayed"] is False
 
 
 @pytest.mark.parametrize("damage,reason", [("missing", "missing"), ("mode", "unsafe_path"),
@@ -2475,3 +2481,232 @@ def test_read_snapshot_replays_once_while_another_writer_appends(tmp_path, monke
         assert [p["post_id"] for p in page["posts"]] == [sent["post_id"]]
         monkeypatch.setattr(storage.Store, "read", read)
         assert len(board.read_channel("a/lane/one", {"channel": "alpha"}, legacy.cli_line)[0]["posts"]) == 2
+
+
+def body_reads(board, monkeypatch):
+    read = storage.Store.read
+    seen = []
+
+    def observe(store, path, **kwargs):
+        if store is board.store and path.parent == board.content:
+            seen.append(path.stem)
+        return read(store, path, **kwargs)
+
+    monkeypatch.setattr(storage.Store, "read", observe)
+    return seen
+
+
+def test_one_body_read_per_snapshot(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board:
+        seen = body_reads(board, monkeypatch)
+        live = []
+        for count in (0, 1, 5):
+            while len(live) < count:
+                sent = board.publish("a/lane/one", post("p%d" % len(live), kind="blocker"))
+                live.append(sent["post_id"])
+            if count == 5:
+                board.tombstone({"post_id": live.pop(1), "reason": "removed", "source": "owner"})
+            seen.clear()
+            state = board.load()
+            assert seen == live
+            for _ in range(2):
+                digest = core.digest_text(board, state, "alpha", NOW)
+                page = board.channel_page(state, "alpha", None, 2, legacy.cli_line)
+                assert len(page["posts"]) == min(count, 2)
+                assert digest.count("[removed by the owner]") == (2 if count == 5 else 0)
+                assert seen == live
+        for operation, request in ((board.read_channel, {"channel": "alpha", "limit": 1}),
+                                   (board.read_thread, {"post_id": live[0]})):
+            seen.clear()
+            operation("a/lane/one", request, legacy.cli_line)
+            assert seen == live
+        seen.clear()
+        board.disposition("a/lane/one", {"post_id": live[0], "state": "resolved"})
+        assert seen == live
+
+
+def test_snapshot_isolation_and_fresh_validation(tmp_path):
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board, core.Board(make_store(tmp_path, "other"), **OPTIONS) as other:
+        refs = [{"kind": "file", "value": "a.py"}]
+        sent = board.publish("a/lane/one", post(references=refs))
+        assert other.publish("a/lane/one", post(body="other"))["post_id"] == sent["post_id"]
+        second = board.publish("a/lane/one", post("second"))
+        board.configure("channel", {**CHANNEL, "channel": "beta"})
+        third = board.publish("a/orchestrator", post("third", channel="beta"))
+        state, peer = board.load(), other.load()
+
+        def first(service, loaded):
+            return service.channel_page(loaded, "alpha", None, 1, legacy.cli_line)["posts"][0]
+
+        returned = first(board, state)["references"]
+        returned[0]["value"] = "changed"
+        returned.clear()
+        assert first(board, state)["references"] == refs
+        assert first(other, peer)["body"] == "other"
+        for item in (second, third, sent):
+            path = board.content / (item["post_id"] + ".json")
+            saved = path.read_bytes()
+            path.write_bytes(b"{}")
+            assert first(board, state)["body"] == "hello"
+            with refused("invalid_record"):
+                board.read_channel("a/lane/one", {"channel": "alpha", "limit": 1}, legacy.cli_line)
+            path.write_bytes(saved)
+            assert first(board, board.load())["references"] == refs
+
+
+def test_orphan_replay_and_new_content_readback(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    with core.Board(root, **OPTIONS) as board:
+        seen = body_reads(board, monkeypatch)
+        request = post(references=[{"kind": "file", "value": "src/a.py"}])
+        orphan = board.content / "post-00000004.json"
+        orphan.write_bytes(b"{}")
+        before = snapshot(root)
+        with refused("exists"):
+            board.publish("a/lane/one", request)
+        assert snapshot(root) == before
+        orphan.write_bytes(core.encoded({"body": "hello", "references": request["references"]}))
+        for replayed in (False, True):
+            seen.clear()
+            result = board.publish("a/lane/one", request)
+            assert result["replayed"] is replayed and result["references"] == request["references"]
+            assert seen == [orphan.stem]
+        new = board.content / "post-00000005.json"
+        before = snapshot(root)
+        read = storage.Store.read
+
+        def damaged(store, path, **kwargs):
+            raw = read(store, path, **kwargs)
+            return b"{}" if store is board.store and path == new else raw
+
+        monkeypatch.setattr(storage.Store, "read", damaged)
+        with refused("invalid_record"):
+            board.publish("a/lane/one", post("fresh"))
+        monkeypatch.setattr(storage.Store, "read", read)
+        assert snapshot(root) == before
+        seen.clear()
+        assert board.publish("a/lane/one", post("fresh"))["replayed"] is False
+        assert seen == [orphan.stem, new.stem]
+
+
+def plant_posts(root, stop, *, stride=1, body="hello"):
+    """Build a linear-size replay fixture, with just the last thirty events in the window."""
+    previous = (root / "events" / "00000003.json").read_bytes()
+    content = core.encoded({"body": body, "references": []})
+    digest = hashlib.sha256(content).hexdigest()
+    blockers = []
+    for seq in range(4, stop + 1):
+        identifier = "post-%08d" % seq
+        kind = "note" if seq % stride else "blocker"
+        if kind == "blocker":
+            blockers.append(identifier)
+        at = "2026-11-16T12:00:00Z" if seq > stop - 30 else "2026-11-16T11:58:00Z"
+        data = {"channel": "alpha", "key": identifier, "from": "a/lane/one", "kind": kind,
+                "post_id": identifier, "content_sha256": digest}
+        event = {"schema": core.SCHEMA, "seq": seq, "at": at, "kind": "post", "data": data,
+                 "prev": hashlib.sha256(previous).hexdigest()}
+        event["digest"] = core.event_digest(event)
+        previous = core.encoded(event) + b"\n"
+        (root / "events" / ("%08d.json" % seq)).write_bytes(previous)
+        (root / "content" / (identifier + ".json")).write_bytes(content)
+    return blockers
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_grouped_digest_recovers_exact_suffix(tmp_path, stride):
+    root = make_store(tmp_path)
+    ids = plant_posts(root, core.MAX_RECORDS, stride=stride)
+    with core.Board(root, **OPTIONS) as board:
+        digest = core.digest_text(board, board.load(), "alpha", NOW)
+    assert len(digest.encode()) <= core.MAX_PAGE_BYTES
+    lines = digest.split("\n")
+    assert lines[1] == "Open blockers:" and lines[-1] == "Recent posts, newest first:"
+    details = [line.split()[0] for line in lines[2:-2]]
+    assert details and details == ids[:len(details)]
+    omitted = ids[len(details):]
+    prefix = "  Omitted %d open blockers (One ID per bracketed digit): " % len(omitted)
+    assert lines[-2].startswith(prefix)
+    expanded = []
+    for segment in lines[-2][len(prefix):].split(" "):
+        stem, digits = segment.split("[")
+        assert len(stem) == 12 and digits.endswith("]") and digits[:-1].isdigit()
+        expanded.extend(stem + digit for digit in digits[:-1])
+    assert expanded == omitted
+    assert lines[-2].endswith("post-0001000[0]")
+    # The next row has the same width. Drop its digit, or its whole singleton group.
+    first = lines[-2][len(prefix):].split(" ", 1)[0]
+    saved = len(first) + 1 if len(first) == 15 else 1
+    assert len(digest.encode()) + len(lines[2].encode()) + 1 - saved > core.MAX_PAGE_BYTES
+
+
+def test_quota_stops_at_limiting_match_after_full_replay(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    ids = plant_posts(root, 123, body="🪶" * 160)
+    parse = core.parse_time
+    parsed = []
+
+    def observe(value):
+        parsed.append(value)
+        return parse(value)
+
+    with core.Board(root, **OPTIONS) as board:
+        seen = body_reads(board, monkeypatch)
+        digest = core.digest_text(board, board.load(), "alpha", NOW)
+        print("digest reads", len(seen), "bytes", len(digest.encode()))
+        before = snapshot(root)
+        monkeypatch.setattr(core, "parse_time", observe)
+        for operation, request in ((board.publish, post("new")),
+                                   (board.disposition, {"post_id": ids[0], "state": "resolved"})):
+            parsed.clear()
+            with refused("rate_limited") as caught:
+                operation("a/lane/one", request)
+            rate_limited_payload(caught)
+            assert snapshot(root) == before
+            print("total parses", len(parsed), "quota parses", len(parsed[123:]))
+            assert len(parsed) == 153 and parsed[123:] == ["2026-11-16T12:00:00Z"] * 30
+        assert seen[:len(ids)] == ids and len(seen) == 3 * len(ids)
+        assert len(digest.encode()) <= core.MAX_PAGE_BYTES
+        parsed.clear()
+        replay = post(ids[0], kind="blocker", body="🪶" * 160)
+        assert board.publish("a/lane/one", replay)["replayed"] is True
+        assert len(parsed) == 123
+        with refused("invalid_record"):
+            board.publish("a/lane/one", {**replay, "body": "different"})
+        assert snapshot(root) == before
+        event = root / "events" / "00000004.json"
+        event.write_bytes(event.read_bytes().replace(b"11:58", b"31:58"))
+        with refused("invalid_record"):
+            board.publish("a/lane/one", post("new"))
+
+
+def test_quota_counts_reordered_mixed_activity(tmp_path):
+    from datetime import timedelta
+
+    root = make_store(tmp_path)
+    endpoint = "a/lane/one"
+    times = [60, -60, -90, 0, -120] + [0] * 26
+    now = [NOW]
+    with core.Board(root, **{**OPTIONS, "clock": lambda: now[0]}) as board:
+        for index, seconds in enumerate(times):
+            now[0] = NOW + timedelta(seconds=seconds)
+            if index == 0:
+                blocker = board.publish(endpoint, post(kind="blocker"))
+            elif index in (1, 3):
+                board.disposition(endpoint, {"post_id": blocker["post_id"],
+                                             "state": "resolved" if index == 1 else "reopened"})
+            else:
+                board.publish(endpoint, post("p%d" % index))
+        now[0] = NOW
+        assert sum(t >= -core.RATE_WINDOW_SECONDS for t in times) == core.RATE_LIMIT_ACTIONS - 1
+        board.publish("a/orchestrator", post("peer"))
+        assert not board.publish(endpoint, post("last"))["replayed"]
+        before = snapshot(root)
+        with refused("rate_limited") as caught:
+            board.publish(endpoint, post("over"))
+        rate_limited_payload(caught)
+        assert snapshot(root) == before
+        assert not board.publish("a/orchestrator", post("peer2"))["replayed"]
+        now[0] += timedelta(microseconds=1)
+        assert not board.publish(endpoint, post("over"))["replayed"]

@@ -2,14 +2,16 @@
 """Read directory witnesses under the caller's explicit path policy."""
 from contextlib import contextmanager
 import errno
+from functools import wraps
 import os
 from pathlib import Path
 import stat
 import threading
+import unicodedata
 
 from aegis_core.team_host_registry import describe
 from aegis_core.team_path_proof import (
-    CapturedPolicyError, path_guard_context,
+    CapturedPolicyError, PrivatePathError, path_guard_context,
     ABSENT, QUARANTINE, PathRefusal, ProofPathError, SymlinkPathError, close_owned,
     descriptor_capabilities, directory_mark, disposition, lexical_path, raise_global,
     reference_directory, reparse, same_mark, walk_error,
@@ -18,11 +20,12 @@ from aegis_core.team_path_proof import (
 __all__ = [
     "CapturedPathGuard", "operation_guard", "CapturedPolicyError",
     "reference_descriptors", "close_reference_directory", "reference_parent",
-    "reference_check",
+    "reference_check", "PrivatePathError", "lexical_path",
 ]
 
 _PROFILE_CAPACITY = 32768
 _CSIDL_PROFILE = 0x28
+_CASE_PROBE_LIMIT = 64
 
 
 def _account(uid):
@@ -156,6 +159,32 @@ class CapturedPathGuard:
                 self._identities = frozenset(found)
             return self._identities
 
+    def refuse(self, *paths):
+        """Reject literal private names throughout the batch before probing case."""
+        self.current()
+        paths = tuple(lexical_path(path) for path in paths)
+        roots = sorted(self.roots, key=lambda root: root.parts)
+        _reject_prefixes(paths, roots)
+        for path in paths:
+            for root in roots:
+                if _component_prefix(path, root, folded=True):
+                    differences = (i for i, part in enumerate(root.parts) if part != path.parts[i])
+                    if all(i == 0 or _unicode_forms(root.parts[i], path.parts[i])
+                           or _case_insensitive(type(root)(*root.parts[:i]), self) for i in differences):
+                        raise PrivatePathError(path)
+
+    def __call__(self, *paths):
+        self.refuse(*paths)
+
+    def check_identity(self, path, info):
+        """Refuse aliases before opening or descending into a private directory."""
+        if (info.st_dev, info.st_ino) in self.identities():
+            raise PrivatePathError(path)
+
+    def check(self, path, *, scope=False):
+        self.current()
+        return reference_check(path, guard=self, scope=scope)
+
     def verify(self):
         """Revalidate shared policy and run checks in registration order.
 
@@ -175,6 +204,160 @@ class CapturedPathGuard:
             except Exception as error:
                 raise_global(error, guard=self)
                 raise self.latch_global(CapturedPolicyError("owner_policy_changed")) from None
+
+
+def _component_prefix(path, root, *, folded=False):
+    parts = path.parts[:len(root.parts)]
+    if not folded:
+        return parts == root.parts
+    return len(parts) == len(root.parts) and all(
+        _name_key(left) == _name_key(right) for left, right in zip(parts, root.parts))
+
+
+def _name_key(part):
+    """Map every letter case and canonical Unicode form of one name to one text."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
+
+
+def _unicode_forms(left, right):
+    """Two forms of the same letters. A probe of letter case says nothing about them."""
+    return unicodedata.normalize("NFD", left) == unicodedata.normalize("NFD", right)
+
+
+def _same_entry(left, right):
+    return bool(left.st_ino) and (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _reject_prefixes(paths, roots, *, folded=False):
+    for path in paths:
+        if any(_component_prefix(path, root, folded=folded) for root in roots):
+            raise PrivatePathError(path)
+
+
+def _owner_controls(info, guard):
+    """Nobody but the owner or the system can add, remove or rename a name in this directory."""
+    return info.st_uid in (0, guard.uid) and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def _probe_entries(directory, listing, guard):
+    # Where others can exchange a sibling, no look at it proves how the volume treats letter case.
+    if not _owner_controls(os.fstat(listing), guard):
+        return True
+    with os.scandir(listing) as entries:
+        for _ in range(_CASE_PROBE_LIMIT):
+            entry = next(entries, None)
+            if entry is None:
+                break
+            name = entry.name
+            alternate = name.swapcase()
+            # Volumes agree on the two cases of ASCII letters only.
+            if not name.isascii() or name == alternate or any(
+                _component_prefix(directory / spelling, root, folded=True)
+                for spelling in (name, alternate) for root in guard.roots
+            ):
+                continue
+            before = os.fstat(listing)
+            original = os.stat(name, dir_fd=listing, follow_symlinks=False)
+            try:
+                changed = os.stat(alternate, dir_fd=listing, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise_global(exc, guard=guard)
+            else:
+                if not original.st_ino or not changed.st_ino or _same_entry(original, changed):
+                    return True
+            # The owner's own programs can still exchange the sibling between two looks.
+            again = os.stat(name, dir_fd=listing, follow_symlinks=False)
+            after = os.fstat(listing)
+            return (not _same_entry(original, again)
+                    or (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns))
+    return True
+
+
+def _case_insensitive(directory, guard):
+    """Only positive evidence of distinct spellings rules out a private match."""
+    if (not Path(directory).is_absolute() or ".." in directory.parts
+            or any(_component_prefix(directory, root, folded=True) for root in guard.roots)
+            or not reference_descriptors()):
+        return True
+    parent = listing = pending = None
+    try:
+        try:
+            parent, _ = reference_parent(directory, guard=guard)
+            listing = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                              dir_fd=parent)
+            return _probe_entries(directory, listing, guard)
+        except (ValueError, OSError, NotImplementedError) as exc:
+            pending = exc
+            raise_global(exc, guard=guard)
+            if isinstance(exc, ProofPathError) and getattr(exc.__cause__, "close_fault", False):
+                raise
+            return True
+    except BaseException as exc:
+        pending = exc
+        raise
+    finally:
+        try:
+            if listing is not None:
+                close_reference_directory(listing, guard=guard, error=pending)
+        except BaseException as exc:
+            pending = exc
+            raise
+        finally:
+            if parent is not None:
+                close_reference_directory(parent, guard=guard, error=pending)
+
+
+def _preflight_private_paths(*paths, guard=None):
+    """Leave malformed arguments to the caller, without probing their suffix."""
+    if guard is None:
+        guard = path_guard_context.get()
+    if guard is not None:
+        guard.current()
+    paths = tuple(lexical_path(path) for path in paths)
+    if guard is None:
+        guard = operation_guard()
+    split = next((i for i, path in enumerate(paths)
+                  if not path.is_absolute() or ".." in path.parts), len(paths))
+    _reject_prefixes(paths, guard.roots)
+    _reject_prefixes(paths[split:], guard.roots, folded=True)
+    prefix = paths[:split]
+    for path in prefix:
+        guard.refuse(path)
+    for path in prefix:
+        guard.check(path)
+
+
+def _preflight_paths(*paths, guard=None):
+    try:
+        _preflight_private_paths(*paths, guard=guard)
+    except PrivatePathError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _request_context(function):
+    """Bind nested calls to one policy and notify only its own operation."""
+    @wraps(function)
+    def requested(*args, **kwargs):
+        operation = kwargs.get("_operation")
+        if operation is None and args:
+            operation = getattr(args[0], "operation", None)
+        guard = path_guard_context.get()
+        if guard is None and operation is not None:
+            guard = operation.path_guard
+        if guard is None:
+            guard = operation_guard()
+        with guard.active():
+            try:
+                guard.current()
+                result = function(*args, **kwargs)
+                guard.current()
+                return result
+            except (ValueError, OSError, UnicodeError, RecursionError) as exc:
+                if operation is not None and operation.path_guard is not guard:
+                    operation = None
+                raise_global(exc, operation=operation, guard=guard)
+                raise
+    return requested
 
 
 def reference_descriptors():
