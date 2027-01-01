@@ -593,17 +593,17 @@ def test_guard_boundary(handles):
     source = Path(reader.__file__).read_bytes()
     tree = ast.parse(source)
     imports = {
-        "pathlib": {"Path"}, "contextlib": {"contextmanager"},
+        "pathlib": {"Path"}, "contextlib": {"contextmanager"}, "functools": {"wraps"},
         "aegis_core.team_host_registry": {"describe"},
         "aegis_core.team_path_proof": {
-            "ABSENT", "QUARANTINE", "PathRefusal", "ProofPathError", "SymlinkPathError", "close_owned",
+            "ABSENT", "QUARANTINE", "PathRefusal", "PrivatePathError", "ProofPathError", "SymlinkPathError", "close_owned",
             "descriptor_capabilities", "directory_mark", "disposition", "lexical_path", "raise_global",
             "reference_directory", "reparse", "same_mark", "walk_error", "CapturedPolicyError", "path_guard_context",
         },
     }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            assert all(name.name in {"errno", "os", "stat", "threading", "pwd", "ctypes"} for name in node.names)
+            assert all(name.name in {"errno", "os", "stat", "threading", "unicodedata", "pwd", "ctypes"} for name in node.names)
         if isinstance(node, ast.ImportFrom):
             assert not node.level and node.module in imports
             allowed = imports[node.module]
@@ -614,7 +614,7 @@ def test_guard_boundary(handles):
             assert node.attr not in {"__import__", "import_module", "__globals__", "__dict__"}
     assert reader.CapturedPolicyError is proof.CapturedPolicyError
     assert set(reader.__all__) == {"CapturedPathGuard", "operation_guard", "CapturedPolicyError",
-                                  "reference_parent", "reference_check",
+                                  "reference_parent", "reference_check", "PrivatePathError", "lexical_path",
                                   "close_reference_directory", "reference_descriptors"}
     with pytest.raises(proof.PrivatePathError) as caught:
         reader.reference_check(handles.root / "sensitive-name", guard=Policy(handles.root))
