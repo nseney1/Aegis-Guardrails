@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_core import team, team_paths
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_workspace_store as workspace
 from aegis_core import team_workspace_display as display
@@ -3346,3 +3347,48 @@ def test_grant_capacity_keeps_bounded_detail_without_overflow_field(tmp_path):
         ledger = store.load()
         assert result["capacity"] == legacy.capacity_view(ledger)
         assert workspace.report(ledger)["capacity"] == {**result["capacity"], "queue_total": 101}
+
+
+def _future_lease(lane, paths):
+    return team.Lease(lane=lane, role="implementer", owner="holder", claim_id="ab" * 8, gen=1, branch="lane",
+                      paths=(), ts=4_000_000_000, ttl_s=3600, oid="c" * 40, parsed=team_paths.claim_paths(paths))
+
+@pytest.mark.parametrize("kind", ["none", "disjoint", "other", "own", "unreadable"])
+def test_live_lease_overlap_is_a_conflict_that_names_the_lane(tmp_path, monkeypatch, kind):
+    checkout = tmp_path / "clone"
+    checkout.mkdir()
+    ledger = workspace.Ledger()
+    ledger.apply(event(1, "init", LIMITS))
+    ledger.apply(event(2, "register", {**INITIATIVE, "checkouts": [checkout.as_posix()],
+                                       "lanes": ["mine"] if kind == "own" else []}))
+    if kind == "unreadable":
+        found = team.LeaseSet(unreadable=(team.Unreadable("other", "refs/aegis/lanes/other", "d" * 40, "secret\nlease"),))
+    elif kind == "none":
+        found = team.LeaseSet()
+    else:
+        path = "docs/note.py" if kind == "disjoint" else "src/owned.py"
+        found = team.LeaseSet(leases=(_future_lease("mine" if kind == "own" else "other", [path]),))
+    monkeypatch.setattr(team, "read_leases", lambda root, observe=None: found)
+    ports, request = (None, team, team_paths), ["src/owned.py"]
+    before = ledger_state(ledger)
+    code, answer = workspace.check_paths(ledger, "alpha", request, lease_ports=ports)
+    if kind == "other":
+        row = answer["conflicts"][0]
+        assert code == 3 and answer["conflict"] is True and row["lane"] == "other"
+        assert all(type(item) is str for item in row["paths"])
+        assert (code, answer) == legacy.check_paths(ledger, "alpha", request)
+        assert workspace.check_paths(ledger, "alpha", request, lease_ports=ports) == (code, answer)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            paired = list(pool.map(lambda _n: workspace.check_paths(ledger, "alpha", request, lease_ports=ports), (0, 1)))
+        assert paired == [(code, answer), (code, answer)]
+    elif kind == "own":
+        row = answer["own_overlaps"][0]
+        assert code == 0 and answer["conflict"] is False and answer["conflicts"] == [] and row["lane"] == "mine"
+        assert all(type(item) is str for item in row["paths"])
+        assert (code, answer) == legacy.check_paths(ledger, "alpha", request)
+    elif kind == "unreadable":
+        assert code == 3 and answer["conflict"] is True and "secret" not in json.dumps(answer)
+        assert "\n" not in answer["conflicts"][0]["unreadable"]
+    else:
+        assert (code, answer["conflict"], answer["conflicts"], answer["own_overlaps"]) == (0, False, [], [])
+    assert ledger_state(ledger) == before
