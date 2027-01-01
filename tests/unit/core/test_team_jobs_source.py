@@ -169,6 +169,7 @@ def test_path_refusal_and_retry(source, repo, service):
     with refused(source, "path_outside_commit") as failure:
         api.refuse_paths_outside_commit(repo.path, repo.commit, [".", "missing::private-selection"])
     assert failure.value.path_index == 1
+    assert failure.value.path is None
     assert failure.value.as_dict() == {
         "status": "refused", "code": 1, "reason": "path_outside_commit",
         "next_action": "Choose a recipe path present in the pinned commit.",
@@ -600,8 +601,14 @@ def test_symlink_escape_refusal_and_internal_link_parity(source, repo, service):
     with pytest.raises(ValueError, match=r"^the commit has a symlink that leaves it"):
         legacy.export_commit(repo.path, commit, tree, old_target)
     assert old_target.is_dir()
-    with refused(source, "unsafe_link"):
+    with refused(source, "unsafe_link") as failure:
         api.export_commit(repo.path, commit, tree, target)
+    assert failure.value.path == b"link"
+    assert failure.value.path_index is None
+    assert failure.value.as_dict() == {
+        "status": "refused", "reason": "unsafe_link", "code": 1,
+        "next_action": "Choose a commit whose exported symlinks stay within the export.",
+    }
     assert not target.exists()
     link.unlink()
     symlink_or_skip("dir/file", link)

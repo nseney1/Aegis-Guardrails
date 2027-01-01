@@ -179,7 +179,7 @@ JSON_SCHEMA = {
     **_object({
         "version": {"type": "integer", "enum": [1], "invalid_refusal": "unsupported profile version; upgrade aegis"},
         "preset": {"type": "string", "enum": list(PRESET_DATA["presets"])},
-        "policy": _object({
+        "policy": _object({"owner_waiver": team_profile_schema.OWNER_WAIVER,
             "write_boundary": _object({"unproven_writers": _array(_HOST["properties"]["kind"])}),
             "review": _object({"require_cross_family": _BOOL, "cap": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000},
                                "vote_deadline_s": {"type": "integer", "minimum": 1, "maximum": 86400},
