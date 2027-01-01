@@ -68,8 +68,10 @@ registry using a fixed resource name.
 
 ### Offline build and readback
 
-Use a build environment with `build`, `setuptools>=68.0` and `wheel` already
-installed, including their own dependencies. Use Python with `venv` and `pip`
+Use a build environment with `build`, `setuptools>=77.0.3` and `wheel` already
+installed, including their own dependencies. For licence strings, a separately
+installed `packaging>=24.2` must also satisfy the chosen setuptools version's
+`core` extra. Use Python with `venv` and `pip`
 available for the install check. The project has zero runtime dependencies.
 From the source root, set `TMPDIR` to the absolute path of a writable directory
 outside the checkout and run this POSIX shell recipe. It first reads the

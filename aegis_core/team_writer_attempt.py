@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
-"""Join independent projections of a writer's initial lease claim."""
+"""Join a writer's original charge to independently confirmed lease history."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -330,13 +330,74 @@ def prepare_attempt(origin: Origin, custody: R) -> Attempt:
     return Attempt(origin, custody)
 
 
-def _refresh(attempt, observation):
+_RENEWAL = ("subject", "transaction_id", "action", "outcome", "previous", "previous_gen",
+            "now", "oid", "blob", "binding")
+
+
+def _successor(link, previous, subject, transactions):
+    item = _row(link, _RENEWAL, _LEASE)
+    _match_subject(item["subject"], subject, _LEASE)
+    transaction = item["transaction_id"]
+    _require(_text(transaction) and transaction not in transactions, _LEASE)
+    _require(_same(item["action"], "renewed") and _same(item["outcome"], "committed"), _LEASE)
+    _require(_same(item["previous"], previous.oid) and _same(item["previous_gen"], previous.gen), _LEASE)
+    now, oid, blob = item["now"], item["oid"], item["blob"]
+    _require(type(now) is int and 0 <= now <= 253402300799 - team.MAX_TTL_S
+             and not previous.expired(now), _LEASE)
+    _require(_hex(oid, len(previous.oid)) and oid != previous.oid, _LEASE)
+    _require(type(blob) is bytes and 1 <= len(blob) <= team.MAX_LEASE_BYTES, _LEASE)
+    binding = item["binding"]
+    _require(type(binding) is tuple and len(binding) == 4, _LEASE)
+    _require(_same(binding[:3], (previous.lane, previous.claim_id, previous.gen + 1)), _LEASE)
+    _checked(_LEASE, _process, binding[3])
+    # The subject has its own budget. The raw lease and wide process ticks are not JSON metadata.
+    _checked(_LEASE, mailbox.bounded_tree, link[1:8] + (("binding", binding[:3]),))
+    _require(_checked(_LEASE, gitsafe.blob_id, blob, len(oid)) == oid, _LEASE)
+    lease = _checked(_LEASE, team.parse_lease, blob, previous.lane, oid)
+    _require(lease.ts == now and lease.gen == previous.gen + 1 and lease.claim_id == previous.claim_id
+             and lease.owner == previous.owner and lease.role == previous.role
+             and lease.branch == previous.branch and lease.paths == previous.paths, _LEASE)
+    transactions.add(transaction)
+    return lease, binding
+
+
+def _follow(history, initial, subject):
+    previous, process = initial, None
+    transactions = set()
+    for link in history:
+        previous, binding = _successor(link, previous, subject, transactions)
+        _require(process is None or _same(binding[3], process), _LEASE)
+        process = binding[3]
+
+
+def _confirmed(attempt, current, chain):
+    _require(type(current) is tuple and current and _pair(current[-1]) and current[-1][0] == "renewals", _LEASE)
+    confirmed = current[-1][1]
+    _require(type(confirmed) is tuple and len(confirmed) == len(chain), _LEASE)
+    stored = dict(attempt.origin.current)
+    lane = dict(dict(attempt.origin.owner)["done"])["lease"]
+    initial = _checked(_LEASE, team.parse_lease, stored["blob"], lane, stored["oid"])
+    subject = dict(attempt.custody)["subject"]
+    _follow(chain, initial, subject)
+    _follow(confirmed, initial, subject)
+    _require(_same(chain, confirmed), _LEASE)
+    return dict(chain[-1])
+
+
+def _refresh(attempt, observation, final=None):
     original = attempt.origin
     fresh = verify_origin(observation["governing"], observation["owner"],
-                          observation["receipt"], observation["current"])
+                          observation["receipt"], original.current if final else observation["current"])
     # The owner's pin covers the selected entry. Other valid lanes may have changed.
     _require(_same(fresh.owner, original.owner) and _same(fresh.receipt, original.receipt))
-    _require(_same(fresh.current, original.current), _LEASE)
+    if final:
+        repo = dict(dict(original.current)["repository"])
+        current = observation["current"]
+        snapshot = _snapshot(current, repo, final["binding"][0])
+        _require(_same(current[:4], original.current[:4]) and _same(snapshot["oid"], final["oid"])
+                 and _same(snapshot["blob"], final["blob"]), _LEASE)
+    else:
+        _require(_same(fresh.current, original.current), _LEASE)
     subject = _custody(fresh, observation["custody"])
     _require(_same(observation["custody"], attempt.custody))
     _match_subject(observation["expected"], subject, _STATE)
@@ -453,12 +514,21 @@ def evaluate_attempt(attempt: Optional[Attempt], read_current: Callable[[Attempt
         return _unknown(AttemptRefusal(_EVIDENCE))
 
     try:
-        _require(type(chain) is tuple and not chain, _LEASE)
+        _require(type(chain) is tuple and len(chain) <= mailbox.MAX_RECORDS, _LEASE)
+        final = None
+        if chain:
+            final = _confirmed(attempt, current, chain)
+            _require(len(current) == len(_OBSERVATION) + 1, _EVIDENCE)
+            current = current[:-1]
         observation = _row(current, _OBSERVATION, _EVIDENCE)
-        subject = _refresh(attempt, observation)
+        subject = _refresh(attempt, observation, final)
         _authority(observation, subject)
         attached = _journal(observation, subject)
-        _binding(attempt.origin, observation["binding"], attached)
+        if final:
+            _require(_same(attached, final["binding"][3])
+                     and _same(observation["binding"], final["binding"]), _LEASE)
+        else:
+            _binding(attempt.origin, observation["binding"], attached)
         return _decide(observation, subject)
     except AttemptRefusal as refusal:
         return _unknown(refusal)

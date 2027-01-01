@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 import os
 import re
+from typing import Optional
 
 from aegis_core import approval_shape
 from aegis_core.gitsafe_policy import full_oid, ref_name
@@ -17,7 +18,8 @@ from aegis_core.team_git_snapshot import GitRefusal, index_records, parse_commit
 from aegis_core.workspace.git_objects import object_id
 
 __all__ = ["LandingGit", "LandingProof", "RegistryRow", "StackEntry", "authenticate_delivery",
-           "build_candidate", "build_stacked_candidate", "descriptor_supported", "merge_tree_result", "recompute_proof"]
+           "build_candidate", "build_stacked_candidate", "descriptor_supported", "merge_tree_result",
+           "preview_registry", "recompute_proof"]
 
 _RENDERER = "registry-v1"
 _MAX_REGISTRIES = 32
@@ -524,6 +526,34 @@ def _bounded_view(mode, prefix, rows, suffix):
     return mode, prefix, rows, suffix
 
 
+def _encode_table(prefix, rows, suffix, separator):
+    return prefix + b"".join(key + separator + rows[key] + b"\n" for key in sorted(rows)) + suffix
+
+
+def preview_registry(landing: dict, path: str, raw: Optional[bytes],
+                     rows: tuple[RegistryRow, ...]) -> Optional[bytes]:
+    """Render one reviewed edit against its original blob, before any target merge.
+
+    None denotes an absent whole file. A present file stays present even when
+    all its rows are removed.
+    """
+    _, tables = _tables(landing)
+    key = _path(path, "invalid_registry_row")
+    if key not in tables:
+        raise GitRefusal("invalid_registry_row")
+    table = tables[key]
+    declarations = _declarations(rows, {key: table}).get(key, {})
+    if raw is not None and (type(raw) is not bytes or len(raw) > _MAX_BLOB_BYTES):
+        raise GitRefusal("invalid_registry_row")
+    prefix, body, suffix = _split_table(b"" if raw is None else raw, table)
+    base = _parse_rows(body, table.separator)
+    result = _reviewed_rows(base, declarations)
+    _bounded_view(None, prefix, result, suffix)
+    if raw is None and not result:
+        return None
+    return _encode_table(prefix, result, suffix, table.separator)
+
+
 def _registry_mode(tip_mode, reviewed_mode, rows):
     return (tip_mode or reviewed_mode) if rows else tip_mode
 
@@ -577,7 +607,7 @@ def _render_tree(trees, tables, parents, rendered, *, withdrawn=()):
             entries.append((path, None, None, None))
         else:
             separator = tables[path].separator
-            data = prefix + b"".join(key + separator + rows[key] + b"\n" for key in sorted(rows)) + suffix
+            data = _encode_table(prefix, rows, suffix, separator)
             oid = object_id(data, trees.oid_length)
             if existing == (mode, oid):
                 continue
