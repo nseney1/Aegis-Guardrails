@@ -2832,6 +2832,74 @@ def admitted(writer_recheck):
     return call, key, base / "handoffs/second.md", _writer_store(root) / team_lane_journal.STATE_FILE
 
 
+def test_checked_writer_prose(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    control = journal.with_name(".lane-writer-control.json")
+    published = _observe_publications(monkeypatch)
+    path.write_bytes(b"{}")
+    _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_ENCODE)
+    assert not published
+    prose = '  "café"\nsecond\\line\n'
+    raw = team_lane_journal.encode_handoff(key, 2, prose)
+    assert raw == (
+        '{"receipt":{"attempt_key":"' + key + '","writer_round":2,"completed_phase":"writer",'
+        '"next_phase":"qualification"},"text":"  \\"café\\"\\nsecond\\\\line\\n"}'
+    ).encode()
+    path.write_bytes(raw)
+    done = call()
+    saved = journal.read_bytes(), control.read_bytes(), raw
+    recovered = call("recover")
+    assert recovered == done and recovered["phase_receipt"] == _receipt(key)
+    assert team_lane_journal.checked_handoff_text(
+        raw, writer=recovered, attempt_key=key, writer_round=2) == prose
+    assert len(published) == 1
+    assert (journal.read_bytes(), control.read_bytes(), path.read_bytes()) == saved
+
+
+def test_declarations_require_current_claim(admitted, writer_recheck):
+    from aegis_core import team_delivery_handoff as codec
+
+    call, key, path, journal = admitted
+    root, base, args, authorize = writer_recheck
+    landing = {"registries": []}
+    record = dict(version=1, prose="", requested_tests=["checks/a"], host_reruns=[],
+                  registry_proposals=[], message_paragraphs=[])
+    raw = codec.encode_declarations(key, args["writer_round"], record, landing=landing)
+    path.write_bytes(raw)
+    done = call()
+    saved = journal.read_bytes()
+
+    def read(current, number):
+        before = _aegis_bytes(root), _refs(root), journal.read_bytes()
+        recovered = call("recover")
+        assert recovered == done and recovered["outcome"] == "done"
+        inputs = dict(writer=recovered, attempt_key=current, writer_round=number, landing=landing)
+        if current == key:
+            assert codec.read_declarations(raw, **inputs).requested_tests == ("checks/a",)
+        else:
+            with pytest.raises(team_lane_journal.JournalRefusal) as caught:
+                codec.read_declarations(raw, **inputs)
+            assert str(caught.value) == caught.value.reason == "handoff_mismatch"
+            assert caught.value.next_action == "Recover the completed writer attempt."
+        assert (_aegis_bytes(root), _refs(root), journal.read_bytes()) == before
+        assert path.read_bytes() == raw
+
+    read(key, args["writer_round"])
+    released = team_queue.release(root, "WORK-1", expect=args["claim_revision"], lane="south", now=102)
+    assert released["refused"] is False, released
+    read(None, args["writer_round"])
+    assert journal.read_bytes() == saved
+    claimed = _claim(root, "WORK-1", released["item"]["revision"], "south", now=103)
+    assert claimed["refused"] is False, claimed
+    revision = claimed["item"]["revision"]
+    digest = authorize(claim_revision=revision, number=3, handoff="handoffs/later.md")
+    later = _writer_input(root, base, revision, digest, number=3, now=103)
+    _writer_control(root, "south", later)
+    grant = team_lane.writer(root, "south", **later)
+    assert grant["launch"] and grant["attempt_key"] != key
+    read(grant["attempt_key"], later["writer_round"])
+
+
 def _bad_handoffs(key):
     receipt = _receipt(key)
     data = {"receipt": receipt, "text": ""}

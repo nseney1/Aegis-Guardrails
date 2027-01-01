@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
+from typing import Optional
 
 from aegis_core import kernel_identity, pathlookup_fence, primitives, storage, team_profile, team_queue
 from aegis_core.storage_confined import ConfinedFile, open_directory
@@ -14,6 +15,7 @@ from aegis_core.team_lane_label import MAX_FIELD, path_parts, stable_lane
 __all__ = [
     "JournalRefusal",
     "STATE_FILE",
+    "checked_handoff_text",
     "conflict",
     "encode_handoff",
     "finish",
@@ -87,7 +89,34 @@ def _checked_receipt(raw, key, number, *, completing):
         data["text"].encode("utf-8")
     except UnicodeError:
         raise refusal from None
-    return expected
+    return expected, data["text"]
+
+
+def checked_handoff_text(raw: bytes, *, writer: dict,
+                         attempt_key: Optional[str], writer_round: int) -> str:
+    """Bind complete bytes to a fresh recovery and the owner's current admission.
+
+    Recheck lane, claim revision, authority and applicable lease before every
+    read and later effect. Supply the admitted key (None after release or if
+    unknown) and owner round independently. Recovery alone can be historical.
+    """
+    mismatch = JournalRefusal("handoff_mismatch", next_action="Recover the completed writer attempt.")
+    if not (type(raw) is bytes and 0 < len(raw) <= team_profile.MAX_BYTES
+            and team_queue.valid_revision(attempt_key) and type(writer_round) is int
+            and 1 <= writer_round <= 1000000 and type(writer) is dict and writer.get("refused") is False
+            and writer.get("status") == "done" and writer.get("outcome") == "done"):
+        raise mismatch
+    phase = writer.get("phase_receipt")
+    digest = writer.get("handoff_sha256")
+    if not (type(phase) is dict and type(phase.get("writer_round")) is int
+            and team_queue.valid_revision(phase.get("attempt_key")) and phase == _receipt(attempt_key, writer_round)
+            and team_queue.valid_revision(digest) and sha256(raw).hexdigest() == digest):
+        raise mismatch
+    try:
+        _, text = _checked_receipt(raw, attempt_key, writer_round, completing=False)
+    except JournalRefusal:
+        raise mismatch from None
+    return text
 
 
 def _next_brief(key, number):
@@ -180,7 +209,7 @@ def finish(root, base, owner, journal, records, key, transition, fence):
     completing = transition == "success" and result == "pending"
     if not completing and "next_brief" not in row:
         return fields
-    receipt = _checked_receipt(raw, key, row["round"], completing=completing)
+    receipt, _ = _checked_receipt(raw, key, row["round"], completing=completing)
     if completing:
         _require(read_control(journal)["rounds"].get(row["lane"]) == key, "round_mismatch")
         row = {**row, "result": "done", "digest": digest, "next_brief": _next_brief(key, row["round"])}
