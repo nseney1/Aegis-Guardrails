@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 
-from aegis_core import team_host_events
+from aegis_core import hosts, team_host_events
 from aegis_core.storage import confined_descriptor_supported as storage_descriptor_supported
 from aegis_core.team_mailbox_primitives import MAX_BYTES, MAX_RECORDS, MailboxRefusal, render_mailbox_refusal
 
@@ -35,6 +35,7 @@ __all__ = [
     "CODEX_SESSION_VARIABLE", "CODEX_SESSION_MARKERS", "CLAUDE_USAGE_KEYS", "CODEX_USAGE_KEYS",
     "CLAUDE_INIT_KEYS", "CLAUDE_AUTH_KEYS", "CLAUDE_AUTH_TYPES", "READER_SCOPE", "TEAM_HOSTS",
     "NODE_ARITIES", "CODEX_STOP_OPTIONS", "CLAUDE_STOP_FLAGS", "CLAUDE_STOP_VALUES", "entry", "describe",
+    "team_home_records",
     "child_environment", "family", "entrypoints", "matches_entrypoint", "session_verdict", "names_session",
     "matches_session", "descendant_verdict", "selects_other_session", "qualify", "billing_set",
     "descriptor_supported", "transcripts", "claude_events", "claude_init", "claude_usage", "codex_usage",
@@ -182,43 +183,24 @@ SESSION_UUID_OCCURRENCE = re.compile(r"(?:(?<![0-9a-fA-F])|(?<=-[A-Za-z]))" + SE
 CODEX_TRANSCRIPTS = ("sessions/**/rollout-*{session}.jsonl", "archived_sessions/**/rollout-*{session}.jsonl")
 
 
-# Retained v1 projection of the host environment catalog. Omit common Aegis
-# markers, auth overrides and prefix-covered names; parity tests preserve it.
-_CLAUDE_ENVIRONMENT = {
-    "billing_variables": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                          "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"),
-    "session_variable": {"name": "CLAUDE_CODE_SESSION_ID", "verified_for_mcp": False},
-    "session_markers": {"names": ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT"), "prefixes": ("CLAUDE_CODE_",)}}
-_CODEX_ENVIRONMENT = {
-    "billing_variables": ("OPENAI_API_KEY", "CODEX_API_KEY"),
-    "session_variable": {"name": "CODEX_THREAD_ID", "verified_for_mcp": False},
-    "session_markers": {"names": ("CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS", "CODEX_CI",
-                                  "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_SESSION_ID", "CODEX_THREAD_ID",
-                                  "CODEX_TOOL_CALL_ID", "CODEX_VERSION"), "prefixes": ()}}
-_GEMINI_ENVIRONMENT = {
-    "billing_variables": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "session_variable": {"name": "", "verified_for_mcp": False},
-    "session_markers": {"names": (), "prefixes": ()}}
-_EMPTY_ENVIRONMENT = {
-    "billing_variables": (), "session_variable": {"name": "", "verified_for_mcp": False},
-    "session_markers": {"names": (), "prefixes": ()}}
-HOST_ENVIRONMENT = {
-    CODEX: _CODEX_ENVIRONMENT,
-    CLAUDE: _CLAUDE_ENVIRONMENT,
-    "claude-desktop": _CLAUDE_ENVIRONMENT,
-    "antigravity": _GEMINI_ENVIRONMENT,
-    "gemini-cli": _GEMINI_ENVIRONMENT,
-    "kiro": _EMPTY_ENVIRONMENT,
-    "cursor": _EMPTY_ENVIRONMENT,
-    "copilot": _EMPTY_ENVIRONMENT,
-    "windsurf": _EMPTY_ENVIRONMENT,
-    NATIVE: _CODEX_ENVIRONMENT,
-}
-# Retained public aliases use the same projection as the legacy registry.
-CODEX_BILLING = _CODEX_ENVIRONMENT["billing_variables"]
-CLAUDE_SESSION_VARIABLE = _CLAUDE_ENVIRONMENT["session_variable"]
-CODEX_SESSION_VARIABLE = _CODEX_ENVIRONMENT["session_variable"]
-CODEX_SESSION_MARKERS = _CODEX_ENVIRONMENT["session_markers"]
+# The v1 environment omits shared Teams markers, prefix-covered names and auth overrides.
+def _environment_row(spec):
+    prefixes = spec.session_marker_prefixes
+    names = tuple(name for name in spec.session_markers
+                  if name not in hosts.TEAM_SESSION_MARKERS and not name.startswith(prefixes))
+    return {
+        "billing_variables": spec.billing_variables,
+        "session_variable": {"name": spec.session_variable, "verified_for_mcp": False},
+        "session_markers": {"names": names, "prefixes": prefixes},
+    }
+
+
+HOST_ENVIRONMENT = {spec.id: _environment_row(spec) for spec in hosts.all_hosts()}
+HOST_ENVIRONMENT[NATIVE] = HOST_ENVIRONMENT[hosts.resolve(NATIVE)]
+CODEX_BILLING = HOST_ENVIRONMENT[CODEX]["billing_variables"]
+CLAUDE_SESSION_VARIABLE = HOST_ENVIRONMENT[CLAUDE]["session_variable"]
+CODEX_SESSION_VARIABLE = HOST_ENVIRONMENT[CODEX]["session_variable"]
+CODEX_SESSION_MARKERS = HOST_ENVIRONMENT[CODEX]["session_markers"]
 CLAUDE_USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 CODEX_USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 CLAUDE_INIT_KEYS = (("session_id", "session_id"), ("tools", "tools"), ("model", "model"),
@@ -271,6 +253,7 @@ CLAUDE_STOP_VALUES = ("--mcp-config", "--permission-mode", "--permission-prompts
                       "--allowedTools", "--input-format", "--system-prompt", "--append-system-prompt", "--agent",
                       "--plugin-dir")
 
+_CODEX_HOME = {"variable": "CODEX_HOME", "run_folder": "codex-home", "owner_folder": ".codex"}
 _HOSTS = {
     CLAUDE: {
         "family": "claude",
@@ -292,9 +275,9 @@ _HOSTS = {
                               "prompt_options": ("-p", "--print")},
         "team_start": "print",
         "home": {"variable": "CLAUDE_CONFIG_DIR", "run_folder": "claude-home", "owner_folder": ".claude"},
-        "billing_variables": _CLAUDE_ENVIRONMENT["billing_variables"],
+        "billing_variables": HOST_ENVIRONMENT[CLAUDE]["billing_variables"],
         "session_variable": CLAUDE_SESSION_VARIABLE,
-        "session_markers": _CLAUDE_ENVIRONMENT["session_markers"],
+        "session_markers": HOST_ENVIRONMENT[CLAUDE]["session_markers"],
         "transcripts": ("projects/*/{session}.jsonl",),
         "usage": "claude-stream-json-result",
         "write_scope": {"boundary": "permission rules, not OS-enforced", "mechanism": "claude --restricted",
@@ -314,7 +297,7 @@ _HOSTS = {
                                                 "--output-last-message", "-o", "--output-schema"),
                               "prompt_options": ()},
         "team_start": "exec",
-        "home": {"variable": "CODEX_HOME", "run_folder": "codex-home", "owner_folder": ".codex"},
+        "home": _CODEX_HOME,
         "billing_variables": CODEX_BILLING,
         "session_variable": CODEX_SESSION_VARIABLE,
         "session_markers": CODEX_SESSION_MARKERS,
@@ -334,7 +317,7 @@ _HOSTS = {
         "session_selectors": {"options": (), "commands": (), "value_options": (), "prompt_options": (),
                               "conflicting_flags": ()},
         "team_start": None,
-        "home": {"variable": "CODEX_HOME", "run_folder": None, "owner_folder": ".codex"},
+        "home": {**_CODEX_HOME, "run_folder": None},
         "billing_variables": CODEX_BILLING,
         "session_variable": CODEX_SESSION_VARIABLE,
         "session_markers": CODEX_SESSION_MARKERS,
@@ -361,6 +344,16 @@ def entry(kind):
 @guarded
 def describe():
     return {"schema": SCHEMA, "hosts": {kind: entry(kind) for kind in HOST_KINDS}}
+
+
+@guarded
+def team_home_records():
+    """Return fresh isolation records without copying unrelated host metadata."""
+    records = {}
+    for kind in TEAM_HOSTS:
+        home = _host(kind)["home"]
+        records[kind] = {"home": {key: home[key] for key in ("variable", "run_folder", "owner_folder")}}
+    return records
 
 
 @guarded
@@ -760,7 +753,17 @@ def _open_home(home):
         raise
 
 
-def _transcript_walk(fd, path, kind, session, depth, budget, found):
+def _directory_patterns(patterns, name):
+    tails = []
+    for pattern in patterns:
+        if len(pattern) == 2 and pattern[0] == "**":
+            tails.append(pattern)  # Still matches the leaf at every deeper level.
+        elif len(pattern) > 1 and pattern[0] in ("*", name):
+            tails.append(pattern[1:])
+    return tails
+
+
+def _transcript_walk(fd, path, patterns, depth, budget, found):
     require(depth <= MAX_TRANSCRIPT_DEPTH, reason="too_large")
     with os.scandir(fd) as entries:
         for item in entries:
@@ -769,31 +772,28 @@ def _transcript_walk(fd, path, kind, session, depth, budget, found):
             if item.is_symlink():
                 continue
             if item.is_dir(follow_symlinks=False):
-                # Claude's pattern has exactly two directory levels; Codex's ** is recursive.
-                if (depth == 0 and item.name not in (
-                        ("projects",) if kind == CLAUDE else ("sessions", "archived_sessions"))):
-                    continue
-                if kind == CLAUDE and depth >= 2:
+                tails = _directory_patterns(patterns, item.name)
+                if not tails:
                     continue
                 require(depth < MAX_TRANSCRIPT_DEPTH, reason="too_large")
                 child = os.open(item.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
                                 getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
                 try:
-                    _transcript_walk(child, path / item.name, kind, session, depth + 1, budget, found)
+                    _transcript_walk(child, path / item.name, tails, depth + 1, budget, found)
                 finally:
                     os.close(child)
             elif item.is_file(follow_symlinks=False):
-                matches = (depth == 2 and item.name == session + ".jsonl") if kind == CLAUDE else (
-                    depth >= 1 and fnmatchcase(item.name, "rollout-*" + session + ".jsonl"))
-                if matches:
+                if any(fnmatchcase(item.name, pattern[-1]) for pattern in patterns
+                       if len(pattern) == 1 or (len(pattern) == 2 and pattern[0] == "**")):
                     found.add(path / item.name)
 
 
 @guarded
 def transcripts(kind, home, session):
-    _host(kind)
+    templates = _host(kind)["transcripts"]
     require(isinstance(session, str) and SESSION.fullmatch(session) is not None, reason="invalid_session")
     require(descriptor_supported(), reason="unsupported_platform")
+    patterns = [template.replace("{session}", session).split("/") for template in templates]
     found = set()
     try:
         path, fd = _open_home(home)
@@ -802,7 +802,7 @@ def transcripts(kind, home, session):
     except (NotADirectoryError,):
         raise HostRefusal("unsafe_path") from None
     try:
-        _transcript_walk(fd, path, kind, session, 0, [MAX_TRANSCRIPT_ENTRIES], found)
+        _transcript_walk(fd, path, patterns, 0, [MAX_TRANSCRIPT_ENTRIES], found)
     finally:
         os.close(fd)
     return sorted(found)
