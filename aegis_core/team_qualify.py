@@ -28,6 +28,7 @@ MAX_RECORD_BYTES = 2048
 MAX_RECORD_COMMIT_BYTES = 4096
 MAX_COMMIT_BYTES = 128 * 1024
 MAX_LEGS = 32
+_ANY_RUN = object()
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _APPROVE = re.compile(r"^Aegis-Approve: ([0-9a-f]{64})$", re.M)
@@ -150,13 +151,15 @@ def _record(store, oid, tree, leg, *, validated_sources=None):
     return item
 
 
-def qualified(store, tree, legs):
+def qualified(store, tree, legs, *, expected_run=_ANY_RUN) -> bool:
     """True only when every explicit required leg has a valid exact-tree PASS.
 
+    If expected_run is supplied, every current record must name that run.
     Empty, duplicate, invalid or oversized selections and all read failures return
     False. This function never writes records or repairs malformed evidence.
     """
-    if (not isinstance(store, team_git.GitStore) or not _oid(tree)
+    if ((expected_run is not _ANY_RUN and not _identifier(expected_run))
+            or not isinstance(store, team_git.GitStore) or not _oid(tree)
             or type(legs) not in (tuple, list) or not 1 <= len(legs) <= MAX_LEGS):
         return False
     try:
@@ -169,7 +172,9 @@ def qualified(store, tree, legs):
             oid = _ref(store, ref)
             if oid is None:
                 return False
-            _record(store, oid, tree, leg, validated_sources=validated_sources)
+            item = _record(store, oid, tree, leg, validated_sources=validated_sources)
+            if expected_run is not _ANY_RUN and item.run_id != expected_run:
+                return False
         return True
     except (QualificationError, gitsafe.GitError, OSError, ValueError, UnicodeError, RecursionError):
         return False
