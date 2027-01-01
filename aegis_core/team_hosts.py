@@ -39,6 +39,7 @@ __all__ = [
     "WRITER_UNPROVEN",
     "writer_refusal",
     "normalize_usage",
+    "route_usage",
     "threshold_key",
     "route_advice",
     "queued_route",
@@ -204,25 +205,29 @@ def threshold_key(kind, voting):
     return "hold_pct" if kind == "writer" else ("route_pct" if voting else "flex_route_pct")
 
 
-def _tier_usage(capacity, tier, measured, observed_at, threshold):
-    window = tier.get("window")
-    source = capacity.get("usage_source", "none")
-    if source == "none":
-        return None, False
+def route_usage(answer):
+    """Expose a complete current assessment only when it fits the queue's strict snapshot format."""
+    current = answer["current"]
+    if answer["gaps"] or current is None:
+        return None
     try:
-        usage = normalize_usage(measured, source)
+        return normalize_usage(current, "credits" if "credits_left" in current else "subscription-window")
     except ValueError:
-        return None, False
-    if source == "credits":
-        return usage, usage["credits_left"] == 0
-    readings = {name: reading for name, reading in
-                team_capacity_policy.matching_windows(usage.get("windows", {}), window)
-                if reading["resets_at"] > observed_at}
-    if not readings:
-        return None, False
-    thresholds = team_profile.capacity_thresholds(capacity, window=window)
-    usage["windows"] = readings
-    return usage, any(reading["used_pct"] >= thresholds[threshold] for reading in readings.values())
+        # Joining separate reports can produce both window forms or too many labels.
+        return None
+
+
+def _host_readings(tiers, capacity):
+    from aegis_core import team_route_policy
+
+    if (type(capacity) is not dict or len(capacity) > MAX_ROUTE_TIERS or
+            not all(team_route_policy.identifier(name) and name in tiers for name in capacity)):
+        return None
+    grouped = {}
+    for name, tier in tiers.items():
+        if name in capacity:
+            grouped.setdefault(tier["host"], []).append(team_availability.bounded_reading(capacity[name]))
+    return grouped
 
 
 def _family(kind):
@@ -243,7 +248,7 @@ def _writer_families(profile):
 _ROUTE_REASONS = {
     "historical": "The attempt is settled or expired.",
     "refused": "Route policy refuses the request.",
-    "unavailable": "No usable capacity observation for an eligible route.",
+    "unavailable": "No eligible route is available.",
     "hold": "A configured tier has reached its capacity limit.",
     "route": "The configured route has current capacity.",
 }
@@ -252,22 +257,20 @@ _ROUTE_REASONS = {
 def _advice(decision, *, attempt=None, disposition=None, role=None, held=(), reason=None, **selected):
     return {"decision": decision, "reason": reason or _ROUTE_REASONS[decision], "attempt": attempt,
             "disposition": disposition, "role": role, "held_tiers": list(held),
-            **{"binding": None, "usage": None, "provenance": {}, **selected}}
+            **{"binding": None, "usage": None, "availability": None, "provenance": {}, **selected}}
 
 
-def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
+def _tier_decision(resolved, registry, job, capacity, now, excluded_families, allowed_hosts):
     from aegis_core import team_route_policy
 
     settings = resolved["profile"]["model_settings"]
     role = job["kind"]
     ordered, overridden = team_route_policy.tier_order(registry, role, job["pinned"], now)
     threshold = threshold_key(role, job["voting"])
-    instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=now)
-    observed_at = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
-    held, eligible, held_usage = [], False, None
+    readings = _host_readings(registry["tiers"], capacity)
+    answers = {}
+    held, eligible, first_hold = [], False, None
     unproven = False
-    measurements_ok = (type(capacity) is dict and len(capacity) <= MAX_ROUTE_TIERS
-                       and all(team_route_policy.identifier(name) and name in registry["tiers"] for name in capacity))
     for name in ordered:
         tier = registry["tiers"][name]
         host = tier["host"]
@@ -276,36 +279,39 @@ def _tier_decision(resolved, registry, job, capacity, now, excluded_families):
         if family in excluded_families:
             continue
         eligible = True
+        if allowed_hosts is not None and host not in allowed_hosts:
+            continue
         if role == "writer" and writer_refusal(resolved["profile"], host):
             held.append(name)
             unproven = True
-            if name == ordered[0]:
-                overridden = False
             continue
-        if not measurements_ok:
+        if readings is None:
             continue
-        usage, blocked = _tier_usage(settings["capacity"].get(host, {}), tier, capacity.get(name),
-                                     observed_at, threshold)
-        if blocked:
+        if host not in answers:
+            answers[host] = team_availability.assess(
+                settings["capacity"].get(host, {}), tuple(readings.get(host, ())), threshold, now)
+        answer = answers[host]
+        if answer["held"]:
             held.append(name)
-            if held_usage is None:
-                held_usage = usage
-        elif usage is not None:
-            return "route", held, team_route_policy.binding(registry, name, kind, family), usage, overridden, None
+            if first_hold is None:
+                first_hold = answer
+            continue
+        binding = team_route_policy.binding(registry, name, kind, family)
+        return "route", held, binding, answer, overridden and name == ordered[0], None
     decision = "hold" if held else ("unavailable" if eligible else "refused")
     reason = None
     if unproven:
-        reason = (_ROUTE_REASONS["hold"] + " " if held_usage is not None else "") + WRITER_UNPROVEN
-    return decision, held, None, held_usage, False, reason
+        reason = (_ROUTE_REASONS["hold"] + " " if first_hold is not None else "") + WRITER_UNPROVEN
+    return decision, held, None, first_hold, False, reason
 
 
-def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, blind=False):
+def route_advice(resolved, role, capacity, attempt, *, now, writer_family=None, blind=False, allowed_hosts=None):
     """Resolve a route from validated profile policy and caller-owned attempt and usage snapshots."""
     return _route_advice(resolved, role, capacity, attempt, now=now, writer_family=writer_family, blind=blind,
-                         include_held_usage=False)
+                         include_held_usage=False, allowed_hosts=allowed_hosts)
 
 
-def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blind, include_held_usage):
+def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blind, include_held_usage, allowed_hosts=None):
     from aegis_core import team_route_policy
 
     disposition = team_route_policy.attempt_disposition(attempt, now, max_timestamp=MAX_ROUTE_TIMESTAMP)
@@ -326,6 +332,11 @@ def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blin
         job = team_profile.plan(profile, registry.get("aliases", {}).get(role, role))
     except team_profile.ProfileError:
         return _advice("refused", **context)
+    hosts = profile["model_settings"]["hosts"]
+    if allowed_hosts is not None and (
+            type(allowed_hosts) is not frozenset or len(allowed_hosts) > len(hosts) or
+            not all(team_route_policy.identifier(host) and host in hosts for host in allowed_hosts)):
+        return _advice("refused", **context)
     kind = job["kind"]
     independent = blind or (job["voting"] and profile["policy"]["review"]["require_cross_family"]
                             and not (kind == "reviewer.security" and job["pinned"]))
@@ -333,14 +344,20 @@ def _route_advice(resolved, role, capacity, attempt, *, now, writer_family, blin
     if (kind not in registry["chains"] or (blind and not job["voting"])
             or (independent and writer_family not in excluded_families)):
         return _advice("refused", role=kind, **context)
-    decision, held, chosen, usage, overridden, reason = _tier_decision(
-        resolved, team_route_policy.indexed_registry(registry), job, capacity, now, excluded_families)
-    if chosen is None and not include_held_usage:
-        usage = None
+    decision, held, chosen, answer, overridden, reason = _tier_decision(
+        resolved, team_route_policy.indexed_registry(registry), job, capacity, now, excluded_families, allowed_hosts)
+    availability = usage = None
+    if answer is not None:
+        availability = {key: answer[key] for key in ("held", "reason", "until", "since")}
+        if chosen is not None or include_held_usage:
+            usage = route_usage(answer)
+    if chosen is not None and usage is None:
+        reason = "The configured route is available; its current usage is unknown."
     evidence = (team_route_policy.provenance(resolved, kind, role if role != kind else None,
                                             chosen, overridden)
                 if chosen is not None else {})
-    return _advice(decision, role=kind, held=held, reason=reason, binding=chosen, usage=usage, provenance=evidence, **context)
+    return _advice(decision, role=kind, held=held, reason=reason, binding=chosen, usage=usage,
+                   availability=availability, provenance=evidence, **context)
 
 
 _RESERVATIONS = {"reserved": "hold", "published": "hold", "acknowledged": "hold",
@@ -405,8 +422,6 @@ def valid_queued_route(attempt, record):
             if type(measurement) is not dict or decision not in ("route", "hold") or reservation is not None:
                 return False
             normalize_usage(measurement, "credits" if "credits_left" in measurement else "subscription-window")
-        elif decision == "route":
-            return False
     except ValueError:
         return False
     return True
