@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
 """Reader contracts and release precedence at the public path boundaries."""
 import ast
+from concurrent.futures import Future, ThreadPoolExecutor
 import errno
 import os
 from pathlib import Path, PureWindowsPath
 import stat
 import sys
+import threading
+import traceback
 from types import SimpleNamespace
 
 import pytest
 
 from aegis_core import team_path_guard as reader, team_path_proof as proof
+from aegis_core.team_host_registry import HostRefusal
 from tests.conftest import symlink_or_skip
 from tools import hierarchy_fresh_brief as legacy
 import hierarchy_router as router
@@ -588,18 +592,29 @@ def test_latched_during_unwind(native):
 def test_guard_boundary(handles):
     source = Path(reader.__file__).read_bytes()
     tree = ast.parse(source)
+    imports = {
+        "pathlib": {"Path"}, "contextlib": {"contextmanager"},
+        "aegis_core.team_host_registry": {"describe"},
+        "aegis_core.team_path_proof": {
+            "ABSENT", "QUARANTINE", "PathRefusal", "ProofPathError", "SymlinkPathError", "close_owned",
+            "descriptor_capabilities", "directory_mark", "disposition", "lexical_path", "raise_global",
+            "reference_directory", "reparse", "same_mark", "walk_error", "CapturedPolicyError", "path_guard_context",
+        },
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            assert all(name.name in {"errno", "os", "stat"} for name in node.names)
+            assert all(name.name in {"errno", "os", "stat", "threading", "pwd", "ctypes"} for name in node.names)
         if isinstance(node, ast.ImportFrom):
-            assert not node.level and node.module in {"pathlib", "aegis_core.team_path_proof"}
-            allowed = {"Path"} if node.module == "pathlib" else set(proof.__all__)
+            assert not node.level and node.module in imports
+            allowed = imports[node.module]
             assert all(name.name in allowed for name in node.names)
         if isinstance(node, ast.Name):
             assert node.id not in {"__import__", "__builtins__", "exec", "eval", "importlib"}
         if isinstance(node, ast.Attribute):
             assert node.attr not in {"__import__", "import_module", "__globals__", "__dict__"}
-    assert set(reader.__all__) == {"reference_parent", "reference_check",
+    assert reader.CapturedPolicyError is proof.CapturedPolicyError
+    assert set(reader.__all__) == {"CapturedPathGuard", "operation_guard", "CapturedPolicyError",
+                                  "reference_parent", "reference_check",
                                   "close_reference_directory", "reference_descriptors"}
     with pytest.raises(proof.PrivatePathError) as caught:
         reader.reference_check(handles.root / "sensitive-name", guard=Policy(handles.root))
@@ -608,3 +623,378 @@ def test_guard_boundary(handles):
     assert repr(error) == "PrivatePathError('path refused: private path')"
     assert error.as_dict() == {"reason": str(error), "code": "private_path", "status": "refused",
                                "next_action": "Choose an input outside the private host folders of the owner."}
+
+
+def host(variable="SELECTED", folder="hidden"):
+    return {"home": {"variable": variable, "owner_folder": folder}}
+
+
+@pytest.fixture
+def policy(tmp_path, monkeypatch):
+    def lookup(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def account(uid):
+        state.lookups.append(uid)
+        return SimpleNamespace(pw_dir=lookup(state.home))
+
+    local = SimpleNamespace(name="posix", getuid=lambda: lookup(state.uid), stat=pytest.fail,
+                            environ={"HOME": "spoof", "USERPROFILE": "spoof"})
+    state = SimpleNamespace(os=local, uid=47, home=tmp_path, hosts={"one": host()}, lookups=[])
+    monkeypatch.setattr(reader, "os", local)
+    monkeypatch.setattr(reader, "_account", account)
+    monkeypatch.setattr(reader, "describe", lambda: {"hosts": lookup(state.hosts)})
+    return state
+
+
+def refused(call, code, kind=proof.PathRefusal):
+    with pytest.raises(kind) as caught:
+        call()
+    error = caught.value
+    reason = "path refused: " + code.replace("_", " ")
+    assert type(error) is kind and error.args == (reason,) and str(error) == reason
+    assert repr(error) == f"{kind.__name__}({reason!r})"
+    assert error.as_dict() == proof.PathRefusal(code).as_dict()
+    assert error.__cause__ is None
+    return error
+
+
+def test_active_binding(policy):
+    binding = []
+    token = proof.path_guard_context.set(binding)
+    try:
+        assert reader.operation_guard() is binding
+    finally:
+        proof.path_guard_context.reset(token)
+
+
+def test_owner_lookup(policy, tmp_path):
+    if os.name == "posix":
+        policy.home = "/" + str(tmp_path)
+    guard = reader.operation_guard()
+    assert guard.roots == frozenset({tmp_path / "hidden"}) and policy.lookups == [47]
+    assert guard.verify() is None and policy.lookups == [47, 47]
+    for policy.home in ("relative", tmp_path / "..", ""):
+        refused(reader.operation_guard, "owner_home_invalid")
+    for policy.home in (KeyError("missing"), OSError("sensitive")):
+        refused(reader.operation_guard, "owner_home_unavailable")
+    policy.home = tmp_path
+    policy.os.getuid = iter((47, 48)).__next__
+    refused(reader.operation_guard, "host_home_changed", proof.CapturedPolicyError)
+    assert policy.lookups[-1] == 47
+    del policy.os.getuid
+    refused(reader.operation_guard, "owner_home_unavailable")
+    policy.os.name = "unsupported"
+    refused(reader.operation_guard, "owner_home_unavailable")
+
+
+def test_profile_api(policy, monkeypatch, tmp_path):
+    policy.os.name = "nt"
+    del policy.os.getuid
+    api, calls = SimpleNamespace(), []
+    monkeypatch.setattr(reader, "_profile_api", lambda: api)
+    refused(reader.operation_guard, "owner_home_unavailable")
+
+    def lookup(window, profile_id, token, flags, buffer):
+        calls.append((window, profile_id, token, flags, len(buffer)))
+        if isinstance(value, Exception):
+            raise value
+        buffer.value = value
+        return status
+
+    api.SHGetFolderPathW = lookup
+    value, status = str(tmp_path / "ü"), 0
+    guard = reader.operation_guard()
+    assert guard.uid is None and guard.roots == {Path(value) / "hidden"}
+    assert calls == [(None, 0x28, None, 0, 32768)] and not policy.lookups
+    for value, status in ((value, 1), ("", 0), (OSError("sensitive"), 0)):
+        refused(reader.operation_guard, "owner_home_unavailable")
+    for prefix in (r"\\?\C:", r"\\.\C:", r"\\server\share", r"\\?\UNC\server\share", ""):
+        value = prefix + r"\folder\input"
+        path = PureWindowsPath(value)
+        assert refused(lambda: proof.lexical_path(path), "unsupported_anchor", proof.PrivatePathError).path == Path(path)
+        if os.name == "nt":
+            assert refused(reader.operation_guard, "unsupported_anchor", proof.PrivatePathError).path == path
+            refused(guard.verify, "owner_policy_changed", proof.CapturedPolicyError)
+    assert proof.lexical_path(PureWindowsPath("C:/input")) == PureWindowsPath("C:/input")
+
+
+def test_declarations(policy, tmp_path):
+    policy.hosts.update(two=host(), three=host("OTHER"), four=host(folder="hidden/sub"),
+                        five=host("UNSET", "extra"), six={}, seven={"home": None})
+    moved = str(tmp_path / "elsewhere")
+    policy.os.environ.update(SELECTED=moved, OTHER=moved)
+    guard = reader.operation_guard()
+    assert guard.declarations == (("OTHER", "hidden"), ("SELECTED", "hidden"),
+                                  ("SELECTED", "hidden/sub"), ("UNSET", "extra"))
+    assert guard.environment == (("OTHER", moved), ("SELECTED", moved), ("UNSET", None))
+    assert isinstance(guard.roots, frozenset)
+    assert guard.roots == {tmp_path / s for s in ("hidden", "hidden/sub", "extra", "elsewhere")}
+    policy.os.environ["unrelated"] = ""
+    policy.hosts = dict(reversed(list(policy.hosts.items())))
+    assert guard.verify() is None
+    for value in ("", "relative", str(tmp_path / "..")):
+        policy.os.environ["SELECTED"] = value
+        refused(reader.operation_guard, "invalid_configured_home")
+    for bad in (None, [], {"home": 0}, {"home": {}}, {"home": {"variable": "X"}}, host(3), host(folder=[])):
+        policy.hosts = {"invalid": bad}
+        refused(reader.operation_guard, "invalid_home_declaration")
+    policy.hosts = HostRefusal("invalid_record")
+    refused(reader.operation_guard, "invalid_home_declaration")
+
+
+def persistent(guard, error):
+    assert guard.global_failure is error and error.path_failure
+    for method in (guard.current, guard.identities, guard.verify):
+        depths = set()
+        for _ in range(10):
+            with pytest.raises(type(error)) as caught:
+                method()
+            assert caught.value is error
+            depths.add(len(traceback.extract_tb(error.__traceback__)))
+        assert len(depths) == 1
+
+
+def test_policy_drift(policy, tmp_path):
+    for change in (dict(uid=48), dict(uid=AttributeError()), dict(uid=OSError()), dict(unset=True), dict(set=True),
+                   dict(home=tmp_path / "changed"), dict(home=OSError("sensitive")),
+                   dict(hosts={"one": host(folder="changed")}), dict(hosts=HostRefusal("invalid_record"))):
+        original = {"SELECTED": str(tmp_path)} if "set" in change else {}
+        policy.os.environ = original
+        guard, called = reader.operation_guard(), []
+        guard.callbacks.append(called.append)
+        policy.uid, policy.home = change.get("uid", 47), change.get("home", tmp_path)
+        policy.hosts = change.get("hosts", policy.hosts)
+        if "set" in change or "unset" in change:
+            policy.os.environ = {"SELECTED": ""}
+        shared = "home" in change or "hosts" in change
+        error = refused(guard.verify if shared else guard.current,
+                        "owner_policy_changed" if shared else "host_home_changed", proof.CapturedPolicyError)
+        policy.uid, policy.home, policy.hosts, policy.os.environ = 47, tmp_path, {"one": host()}, original
+        persistent(guard, error)
+        assert not called
+    other = reader.operation_guard()
+    other.identity_error = proof.PathRefusal("private_identity_failed")
+    with pytest.raises(proof.PathRefusal) as caught:
+        other.current()
+    assert caught.value is other.identity_error
+    persistent(other, caught.value)
+
+
+def test_linked_roots(policy, tmp_path):
+    real, linked, moved, alias = (tmp_path / n for n in ("real", "linked", "moved", "alias"))
+    (real / "hidden").mkdir(parents=True)
+    moved.mkdir()
+    symlink_or_skip(real, linked, target_is_directory=True)
+    symlink_or_skip(moved, alias, target_is_directory=True)
+    policy.home, policy.os.environ["SELECTED"] = linked, str(alias)
+    guard = reader.operation_guard()
+    assert guard.roots == {linked / "hidden", alias}
+    policy.os.stat = os.stat
+    assert guard.identities() == {identity((real / "hidden").stat()), identity(moved.stat())}
+
+
+def test_metadata(policy, tmp_path):
+    policy.os.environ["SELECTED"] = str(tmp_path / "second")
+    info = SimpleNamespace(st_dev=1, st_ino=2)
+    for fault in ("missing", "denied", "zero", "absent", "change", "earlier"):
+        calls, guard = [], reader.operation_guard()
+        winner = proof.CapturedPolicyError("failure_chain_limit")
+
+        def probe(path):
+            calls.append(path)
+            if fault == "missing":
+                raise FileNotFoundError if len(calls) == 1 else NotADirectoryError
+            if len(calls) == 1:
+                return info
+            if fault == "change":
+                policy.os.environ.clear()
+                return info
+            if fault == "earlier":
+                guard.latch_global(winner)
+            if fault in ("denied", "earlier"):
+                raise PermissionError(errno.EACCES, "sensitive", str(path))
+            return SimpleNamespace(st_ino=0) if fault == "zero" else SimpleNamespace()
+
+        policy.os.stat = probe
+        if fault in ("missing", "change"):
+            if fault == "missing":
+                result = guard.identities()
+                assert isinstance(result, frozenset) and not result and guard.identities() is result
+                policy.os.environ.clear()
+            refused(guard.identities, "host_home_changed", proof.CapturedPolicyError)
+        else:
+            if fault == "earlier":
+                assert refused(guard.identities, "failure_chain_limit", proof.CapturedPolicyError) is winner
+                assert guard.identity_error.code == "private_identity_failed"
+            else:
+                code = "private_identity_failed" if fault == "denied" else "private_identity_unavailable"
+                assert refused(guard.identities, code) is guard.identity_error
+            policy.os.stat = pytest.fail
+            persistent(guard, guard.global_failure)
+        assert len(calls) == 2 and set(calls) == guard.roots
+        policy.os.environ["SELECTED"] = str(tmp_path / "second")
+
+
+def test_overlapping_captures(policy):
+    for denied in (False, True):
+        for ambient in (False, True):
+            overlap(policy, denied, ambient)
+
+
+def overlap(policy, denied, ambient):
+    shared = reader.operation_guard()
+    shared.host_plan_witnesses["bound"] = True
+    with shared.active():
+        captures = [reader.operation_guard(), reader.operation_guard()]
+    assert captures[0] is captures[1] is shared
+    barrier, entered, second = threading.Barrier(2), threading.Event(), threading.Event()
+    calls, workers, mutex = [], set(), threading.Lock()
+
+    def probe(path):
+        guard = reader.operation_guard()
+        with mutex:
+            calls.append((guard, path))
+            first = len(calls) == 1
+        if guard is shared:
+            if first:
+                entered.set()
+                second.wait(1)
+            else:
+                second.set()
+            if denied:
+                raise PermissionError("sensitive")
+        return SimpleNamespace(st_dev=1, st_ino=2)
+
+    def worker(capture=None):
+        with mutex:
+            workers.add(threading.get_ident())
+        guard = reader.operation_guard() if capture is None else capture
+        with guard.active():
+            assert reader.operation_guard() is guard
+            if capture is not None:
+                barrier.wait(timeout=5)
+            try:
+                if ambient:
+                    try:
+                        raise proof.CapturedPolicyError("failure_chain_limit")
+                    except proof.CapturedPolicyError:
+                        return guard, guard.identities()
+                return guard, guard.identities()
+            except proof.PathRefusal as error:
+                return guard, error
+
+    policy.os.stat = probe
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pair = [pool.submit(worker, capture) for capture in captures]
+        try:
+            assert entered.wait(5)
+            fresh, result = pool.submit(worker).result(timeout=5)
+            assert result == {(1, 2)} and fresh is not shared and not fresh.host_plan_witnesses
+            assert not any(task.done() for task in pair)
+            left, right = (task.result(timeout=5)[1] for task in pair)
+        finally:
+            second.set()
+    assert len(workers) == 3 and left is right
+    assert calls == [(guard, path) for guard in (shared, fresh) for path in guard.roots]
+    if denied:
+        assert left is shared.identity_error and left.code == "private_identity_failed"
+        persistent(shared, left)
+    else:
+        assert isinstance(left, frozenset) and left == result and left is shared.identities()
+    assert fresh.identities() is result
+
+
+def test_active_scope(policy):
+    outer, inner = reader.operation_guard(), reader.operation_guard()
+    assert outer is not inner and proof.path_guard_context.get() is None
+    assert outer.snapshot_lock is not inner.snapshot_lock and outer.row_planned is None
+    outer.host_plan_witnesses["a"] = 1
+    outer.callbacks.append(pytest.fail)
+    assert inner.host_plan_witnesses == {} and inner.callbacks == []
+    with outer.active():
+        with inner.active():
+            assert reader.operation_guard() is inner
+        assert reader.operation_guard() is outer
+        with pytest.raises(proof.PrivatePathError), inner.active():
+            raise proof.PrivatePathError("sensitive")
+        assert reader.operation_guard() is outer and inner.current() is None
+        fatal = proof.CapturedPolicyError("failure_chain_limit")
+        fatal.__cause__ = ValueError()
+        wrapped = ValueError()
+        wrapped.__cause__ = fatal
+        with pytest.raises(proof.CapturedPolicyError) as caught:
+            proof.raise_global(wrapped)
+        assert caught.value is fatal is outer.latch_global(proof.CapturedPolicyError("host_home_changed"))
+    assert proof.path_guard_context.get() is None
+    persistent(outer, fatal)
+    assert type(fatal.__cause__) is ValueError and inner.verify() is None
+
+
+def test_callback_order(policy):
+    guard, log, done = reader.operation_guard(), [], Future()
+    policy.os.stat = lambda path: SimpleNamespace(st_dev=1, st_ino=2)
+
+    def first(active):
+        assert active is guard and active.current() is None and active.identities() == {(1, 2)}
+        log.append("A")
+        active.callbacks.append(lambda g: log.append("B"))
+        if len(log) == 1:
+            entered.set()
+            assert release.wait(5)
+
+    def run():
+        try:
+            done.set_result(guard.verify())
+        except BaseException as error:
+            done.set_exception(error)
+
+    entered, release = threading.Event(), threading.Event()
+    guard.callbacks.append(first)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert not guard.snapshot_lock.acquire(blocking=False)
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert done.result(timeout=1) is None and log == ["A"]
+    assert guard.verify() is None and log == ["A", "A", "B"]
+
+
+def test_callback_failures(policy):
+    for fault in ("plain", "cause", "latched", "drift", "control", "recursion"):
+        guard, stopped = reader.operation_guard(), []
+        fatal = proof.CapturedPolicyError("failure_chain_limit")
+
+        def fail(active):
+            if fault == "cause":
+                raise ValueError("sensitive") from fatal
+            if fault == "latched":
+                active.latch_global(fatal)
+            if fault == "control":
+                raise KeyboardInterrupt
+            if fault == "drift":
+                policy.os.environ["SELECTED"] = ""
+                return
+            if fault == "recursion":
+                active.verify()
+            raise ValueError("sensitive")
+
+        guard.callbacks.extend([fail, stopped.append])
+        if fault == "control":
+            with pytest.raises(KeyboardInterrupt):
+                guard.verify()
+            assert guard.global_failure is None
+            continue
+        code = {"cause": "failure_chain_limit", "latched": "failure_chain_limit",
+                "drift": "host_home_changed"}.get(fault, "owner_policy_changed")
+        error = refused(guard.verify, code, proof.CapturedPolicyError)
+        assert not stopped
+        assert (error is fatal) == (code == "failure_chain_limit")
+        guard.callbacks.clear()
+        policy.os.environ.clear()
+        persistent(guard, error)
