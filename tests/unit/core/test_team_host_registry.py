@@ -1,5 +1,6 @@
 """Host-registry parity and bounded, fixed refusals (TA-4a round 1b)."""
 from contextlib import contextmanager
+import errno
 import io
 import json
 import os
@@ -58,10 +59,49 @@ def test_non_iterable_stream_refuses_with_fixed_envelope_and_retry(value):
     assert list(core.claude_events("{}")) == [{}]
 
 
+def test_public_event_readers_match_registry():
+    from aegis_core import team_host_events as readers
+
+    assert list(readers.claude_events(core, "{}")) == list(core.claude_events("{}")) == [{}]
+    assert readers.claude_init(core, "") is core.claude_init("") is None
+    assert readers.claude_usage(core, "") is core.claude_usage("") is None
+    assert readers.claude_turn_items(core, "") == core.claude_turn_items("") == []
+    assert readers.codex_usage(core, {}) is core.codex_usage({}) is None
+    assert readers.claude_auth_check(core, 0, [], "") == core.claude_auth_check(0, [], "") == (
+        None, ["claude auth status printed no JSON object"])
+
+
+def test_late_stream_errors_discard_init_and_allow_retry(monkeypatch):
+    from aegis_core import team_host_events as readers
+
+    first = '{"type":"system","subtype":"init","session_id":"first"}\n'
+    class FailedTail(io.StringIO):
+        def readline(self, size=-1):
+            if self.tell():
+                raise OSError(errno.ELOOP, "untrusted-marker")
+            return super().readline(size)
+
+    monkeypatch.setattr(core, "MAX_EVENT_BYTES", len(first))
+    for read in (core.claude_init, lambda lines: readers.claude_init(core, lines)):
+        for stream, reason, advice in (
+                (FailedTail(first), "io", "Restore storage availability and retry the read."),
+                (io.StringIO(first + first.rstrip() + "  "), "too_large",
+                 "Reduce the input to the documented byte, node or entry limit.")):
+            with stream:
+                with pytest.raises(core.HostRefusal) as caught:
+                    read(stream)
+                assert not stream.closed
+            assert_refusal(caught, reason)
+            assert caught.value.next_action == advice
+            assert read(first)["session_id"] == "first"
+
+
 def test_sequence_only_stream_protocol_keeps_legacy_values():
     class SequenceLines:
         def __getitem__(self, index):
             return ('{}', '{"type":"result"}')[index]
+    assert core.iterable_shape(SequenceLines())
+    assert list(core.input_items(SequenceLines())) == ['{}', '{"type":"result"}']
     assert list(core.claude_events(SequenceLines())) == list(legacy.claude_events(SequenceLines()))
 
 
@@ -72,6 +112,10 @@ def test_disabled_iteration_refuses_without_reading_sequence():
         def __getitem__(self, index):
             reads.append(index)
             return "{}"
+    assert not core.iterable_shape(DisabledLines())
+    with pytest.raises(core.HostRefusal) as caught:
+        list(core.input_items(DisabledLines()))
+    assert_refusal(caught, "invalid_record")
     with pytest.raises(core.HostRefusal) as caught:
         list(core.claude_events(DisabledLines()))
     assert_refusal(caught, "invalid_record")
@@ -266,21 +310,27 @@ def test_events_usage_and_turn_values_match_legacy(tmp_path):
 def test_oversized_event_refuses_before_parsing_and_valid_retry(monkeypatch):
     calls = []
     original = core.json.loads
+    retry = core.claude_events("{}")
     def parsed(value):
-        calls.append(len(value))
+        calls.append(value)
         return original(value)
     monkeypatch.setattr(core, "json", SimpleNamespace(loads=parsed))
     with pytest.raises(core.HostRefusal) as caught:
         list(core.claude_events(" " * (core.MAX_BYTES + 1)))
     assert_refusal(caught, "too_large")
     assert calls == []
+    assert list(retry) == [{}]
+    assert calls == ["{}"]
+    calls.clear()
     assert list(core.claude_events("{}")) == [{}]
+    assert calls == ["{}"]
 
 
 def test_auth_diagnostics_never_echo_untrusted_fields(tmp_path):
     _, problems = core.claude_auth_check("untrusted-marker", {
         "authMethod": "untrusted-marker", "apiProvider": "untrusted-marker"}, tmp_path)
     assert problems
+    assert "api provider is not firstParty" in problems
     assert "untrusted-marker" not in json.dumps(problems)
 
 
@@ -322,9 +372,10 @@ def test_discovery_descriptors_close_on_directory_open_failure(tmp_path, monkeyp
     root = make_store(tmp_path)
     (root / "projects").mkdir()
     opened, closed = [], []
+    target, failure = "projects", PermissionError("untrusted-marker")
     def opened_fd(path, flags, **options):
-        if path == "projects":
-            raise PermissionError("untrusted-marker")
+        if path == target:
+            raise failure
         fd = os.open(path, flags, **options)
         opened.append(fd)
         return fd
@@ -335,6 +386,19 @@ def test_discovery_descriptors_close_on_directory_open_failure(tmp_path, monkeyp
     with pytest.raises(core.HostRefusal) as caught:
         core.transcripts(core.CLAUDE, root, SESSION)
     assert_refusal(caught, "io")
+    assert sorted(opened) == sorted(closed)
+    for target in (root.name, "projects"):
+        opened.clear()
+        closed.clear()
+        failure = OSError(errno.ELOOP, "untrusted-marker")
+        with pytest.raises(core.HostRefusal) as caught:
+            core.transcripts(core.CLAUDE, root, SESSION)
+        assert_refusal(caught, "unsafe_path")
+        assert caught.value.next_action == "Use regular files and directories below the trusted absolute root."
+        assert opened and sorted(opened) == sorted(closed)
+    target = None
+    assert core.transcripts(core.CLAUDE, root / "missing", SESSION) == []
+    assert core.transcripts(core.CLAUDE, root, SESSION) == []
     assert sorted(opened) == sorted(closed)
 
 

@@ -37,6 +37,7 @@ __all__ = [
     'event_fields',
     'initial_channel',
     'initial_process',
+    'optional_path_check',
     'policy_field',
     'require',
     'shape',
@@ -85,6 +86,10 @@ def require(condition, message=''):
         )
         error.next_action = CONTINUATION_ADVICE.get(error.continuation_reason, error.next_action)
         raise error
+
+
+def optional_path_check(value):
+    require(value is None or callable(value))
 
 
 MAX_STATE_BYTES = 64 * 1024 * 1024

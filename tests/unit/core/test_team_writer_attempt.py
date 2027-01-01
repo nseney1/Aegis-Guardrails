@@ -301,7 +301,8 @@ def precedence(base):
 def test_verify_origin(tmp_path):
     from aegis_core import team_writer_attempt as attempt
 
-    assert attempt.__all__ == ("Origin", "AttemptRefusal", "verify_origin")
+    assert attempt.__all__ == ("Origin", "Attempt", "AttemptDecision", "AttemptRefusal", "verify_origin",
+                               "prepare_attempt", "evaluate_attempt")
     names = ("governing", "owner", "receipt", "current")
     assert tuple(f.name for f in fields(attempt.Origin)) == names
     assert issubclass(attempt.AttemptRefusal, ValueError)
@@ -333,3 +334,313 @@ def test_verify_origin(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(check, (original, base.inputs(), original), (None, LEASE, None)))
     check(original)
+
+
+EVIDENCE = "evidence_unavailable"
+LIVE = "writer_live"
+ABSENT = "writer_absent"
+REPLACED = "writer_replaced"
+HAND = "named_handback"
+STOP = "Check separate authority for handback or reassignment."
+ANSWERS = {
+    STATE: ("unknown", STATE, ADVICE[STATE]),
+    LEASE: ("unknown", LEASE, ADVICE[LEASE]),
+    EVIDENCE: ("unknown", EVIDENCE, "Retain the charge and reconcile the original attempt."),
+    LIVE: ("live", LIVE, "Recheck authority and expiry before renewal."),
+    ABSENT: ("stopped", ABSENT, STOP),
+    REPLACED: ("stopped", REPLACED, STOP),
+    HAND: ("stopped", HAND, STOP),
+}
+PROCESS = ("01234567-89ab-cdef-0123-456789abcdef", "pid:[7]", 23, 2 ** 64)
+CHILD = PROCESS[:2] + (24, 19)
+
+
+def revise(record, **changes):
+    return rows(dict(record, **changes))
+
+
+def custody(subject, grant):
+    return rows(dict(subject=subject, active=(subject,), grant=grant, intent=subject))
+
+
+def survey(case, process=PROCESS, **changes):
+    from aegis_core import team_writer_attempt as api
+
+    origin = api.verify_origin(*case.inputs())
+    subject = rows(dict(job_id="j", attempt_id="a", reservation_id="r", charged_paths=case.owner["paths"],
+                        request_id="req", operation_id="op", wake_id="wake", endpoint=ENDPOINT,
+                        host="h", session="s", source_commit=case.governing["source_commit"],
+                        start_generation=2, ownership_generation=3, binding_generation=4,
+                        writer_claim_sha256=case.owner["done"]["writer_claim_sha256"]))
+    subject = revise(subject, **changes)
+    grant = rows(dict(request_id="req", initiative="demo", kind="writer", holder=ENDPOINT,
+                      state="granted", granted_at="2026-12-31T00:00:00Z"))
+    charge = custody(subject, grant)
+    attachment = (subject, process)
+    binding = (LANE, "e" * 16, 1, process)
+    record = dict(governing=origin.governing, owner=origin.owner, receipt=origin.receipt,
+                  current=origin.current, custody=charge, expected=subject, fence="f", observed_fence="f",
+                  observation_id="n", authority=subject, holds=(), effect=("op", attachment),
+                  prior=None, attachment=attachment, binding=binding, probe=process, members=(process,),
+                  complete=True, handback=None)
+    return api.prepare_attempt(origin, charge), record
+
+
+def decision(attempt, observation, reason, *, chain=(), reads=1):
+    from aegis_core import team_writer_attempt as api
+
+    supplied = rows(observation)
+    before = deepcopy(attempt)
+    calls = []
+
+    def read(arg):
+        calls.append(arg)
+        if isinstance(supplied, Exception):
+            raise supplied
+        return supplied
+
+    result = api.evaluate_attempt(attempt, read, chain=chain)
+    assert len(calls) == reads and all(arg is attempt for arg in calls)
+    assert type(result) is api.AttemptDecision
+    assert (result.state, result.reason, result.next_action) == ANSWERS[reason]
+    assert before == attempt
+    return result
+
+
+def preparation(attempt, record):
+    from aegis_core import team_writer_attempt as api
+
+    def refused(origin, charge, code=STATE):
+        with pytest.raises(api.AttemptRefusal) as caught:
+            api.prepare_attempt(origin, charge)
+        exc = caught.value
+        assert type(exc) is api.AttemptRefusal
+        assert exc.code == exc.reason == str(exc) == code
+        assert exc.args == (code,) and exc.next_action == ADVICE[code]
+        assert exc.__cause__ is None and (exc.__context__ is None or exc.__suppress_context__)
+
+    origin, charge = attempt.origin, attempt.custody
+    s, grant = record["expected"], dict(charge)["grant"]
+    assert charge is record["custody"]
+    assert api.prepare_attempt(origin=origin, custody=charge) == api.Attempt(origin, charge)
+    refused(None, charge)
+    for bad in (None, list(charge), charge[:-1], revise(charge, active=(s, s)), revise(charge, active=()),
+                revise(charge, active=(revise(s, ownership_generation=2),)),
+                revise(charge, intent=revise(s, binding_generation=3)), revise(charge, grant=grant[:4])):
+        refused(origin, bad)
+    for change in (dict(request_id="other"), dict(initiative="else"), dict(holder="demo/lane/teams"),
+                   dict(kind="reader"), dict(state="pending"), dict(granted_at="2026-02-31T00:00:00Z"),
+                   dict(granted_at="2026-12-31T00:00:00Z\n")):
+        refused(origin, custody(s, revise(grant, **change)))
+    for change in (dict(reservation_id=" "), dict(attempt_id="x\ny"), dict(endpoint="demo/lane/teams"),
+                   dict(charged_paths=("doc", "src/**")), dict(charged_paths=("src/**", "./doc")),
+                   dict(charged_paths=NoIteration(("src/**", "doc"))), dict(charged_paths=["src/**", "doc"]),
+                   dict(start_generation=True), dict(ownership_generation=0), dict(binding_generation=2 ** 53 + 1),
+                   dict(source_commit="b" * 40), dict(writer_claim_sha256="f" * 64),
+                   dict(session=team_paths.LeaseGlob("s")), dict(job_id="é" * mailbox.MAX_BYTES)):
+        refused(origin, custody(revise(s, **change), grant))
+    large = revise(s, host="a" * (mailbox.MAX_BYTES // 2))
+    mailbox.bounded_tree(large)
+    refused(origin, custody(large, grant))
+    broken = api.Origin(origin.governing, origin.owner, origin.receipt, ())
+    refused(broken, None, LEASE)
+    for bad, reason in ((None, STATE), (origin, STATE), (api.Attempt(None, charge), STATE),
+                        (api.Attempt(origin, ()), STATE), (api.Attempt(broken, charge), LEASE)):
+        decision(bad, None, reason, reads=0, chain=None)
+
+
+class NoIteration(tuple):
+    def __iter__(self):
+        raise AssertionError("unexpected traversal")
+
+
+def read_boundary(attempt, record):
+    from aegis_core import team_writer_attempt as api
+
+    link = rows(dict(subject=record["expected"], transaction_id="tx", action="renewed", outcome="committed",
+                     previous="a" * 40, previous_gen=1, now=2, oid="b" * 40, blob=b"x",
+                     binding=record["binding"]))
+    for chain in ((link,), (link, revise(link, transaction_id="tx2")), [], None, NoIteration()):
+        decision(attempt, record, LEASE, chain=chain)
+        decision(attempt, None, LEASE, chain=chain)
+    decision(attempt, None, EVIDENCE)
+    for error in (OSError, FileNotFoundError, PermissionError, TimeoutError):
+        for chain in ((), None):
+            decision(attempt, error("private detail"), EVIDENCE, chain=chain)
+    for error in (KeyError, ValueError, TypeError, RuntimeError, api.AttemptRefusal):
+        exc = error(STATE)
+        calls = []
+
+        def fail(arg):
+            calls.append(arg)
+            raise exc
+
+        with pytest.raises(error) as caught:
+            api.evaluate_attempt(attempt, fail, chain=None)
+        assert caught.value is exc and len(calls) == 1 and calls[0] is attempt
+    obs = rows(record)
+    for bad in (obs[:-1], obs + obs[:1], obs[:1] + obs[:1] + obs[2:], obs[::-1], list(obs),
+                NoIteration(obs), (NoIteration(obs[0]),) + obs[1:], (list(obs[0]),) + obs[1:],
+                ((team_paths.LeaseGlob("governing"), obs[0][1]),) + obs[1:]):
+        decision(attempt, bad, EVIDENCE)
+
+
+def fresh_origin(base, attempt, record):
+    case = deepcopy(base)
+    lanes = case.claims["lanes"]
+    lanes["demo/lane/teams"] = dict(case.entry, lane="demo-teams")
+    decision(attempt, dict(record, governing=rows(case.governing)), LIVE)
+    neighbor, with_two = survey(case)
+    lanes["demo/lane/teams"]["gen"] = 5
+    decision(neighbor, dict(with_two, governing=rows(case.governing)), LIVE)
+    decision(neighbor, record, LIVE)
+    lanes["demo/lane/teams"]["gen"] = False
+    decision(neighbor, dict(with_two, governing=rows(case.governing)), STATE)
+    ancestor = next((0, i) for i in range(3) if (0, i) not in base.walk)
+    walk = (ancestor, base.walk[-1])
+    decision(attempt, dict(record, current=revise(record["current"], walk=walk)), LEASE)
+    case = deepcopy(base)
+    case.save(case.receipt["raw"].rstrip())
+    _, repinned = survey(case)
+    decision(attempt, repinned, STATE)
+    decision(attempt, dict(record, current=(), members=None), LEASE)
+    decision(attempt, dict(record, owner=None, current=()), STATE)
+    decision(attempt, dict(record, current=revise(record["current"], blob=b"")), LEASE)
+    decision(attempt, record, LIVE)
+
+
+def journal(base, attempt, record):
+    s, p, binding = record["expected"], record["probe"], record["binding"]
+    grant = dict(attempt.custody)["grant"]
+    other = revise(s, operation_id="other")
+    for index, prior in enumerate((("wrong", (s, p)), ("op", (s, CHILD)), ("op", (other, p)))):
+        first, fresh = survey(base, job_id=f"new-{index}")
+        prior_subject = revise(prior[1][0], job_id=f"new-{index}")
+        decision(first, dict(fresh, prior=(prior[0], (prior_subject, prior[1][1]))), EVIDENCE)
+        decision(first, fresh, LIVE)
+    decision(attempt, dict(record, prior=record["effect"]), LIVE)
+    decision(attempt, record, LIVE)
+    for key in ("ownership_generation", "host", "session", "job_id", "reservation_id", "wake_id"):
+        subject = revise(s, **{key: 5 if key == "ownership_generation" else "changed"})
+        decision(attempt, dict(record, custody=custody(subject, grant), binding=None), STATE)
+    changed = revise(grant, granted_at="2026-12-31T00:00:00.0Z")
+    decision(attempt, dict(record, custody=custody(s, changed)), STATE)
+    decision(attempt, dict(record, custody=revise(attempt.custody, active=(s, s))), STATE)
+    decision(attempt, dict(record, expected=other, binding=None), STATE)
+    for changes in (dict(fence=" ", observed_fence=" "), dict(observed_fence="old"), dict(observation_id=""),
+                    dict(holds=("pending",)), dict(holds=[]), dict(holds=(NoIteration(),) * (mailbox.MAX_RECORDS + 1)),
+                    dict(authority=None), dict(authority=other), dict(effect=None), dict(effect=("pending", (s, p))),
+                    dict(effect=("op", (s, CHILD))), dict(attachment=(other, p)), dict(attachment=None),
+                    dict(attachment=(s, CHILD), effect=("op", (s, CHILD))), dict(binding=binding[:-1]),
+                    dict(binding=binding[:2] + (False, ())), dict(binding=binding[:3] + (CHILD,))):
+        decision(attempt, dict(record, **changes), EVIDENCE)
+    for triple in ((LANE, "e" * 16, True), (LANE, "e" * 16, 2), (LANE, "f" * 16, 1),
+                   ("demo-teams", "e" * 16, 1), (team_paths.LeaseGlob(LANE), "e" * 16, 1)):
+        decision(attempt, dict(record, binding=triple + (p,)), LEASE)
+        decision(attempt, dict(record, binding=triple + (CHILD,)), LEASE)
+    decision(attempt, record, LIVE)
+
+
+def coverage(base, attempt, record):
+    p = record["probe"]
+    decision(attempt, dict(record, members=(CHILD, p)), LIVE)
+    decision(*survey(base, start_generation=2 ** 53, binding_generation=2 ** 53), LIVE)
+    decision(*survey(base, job_id="same", attempt_id="same", reservation_id="same"), LIVE)
+    for changes in (dict(complete=False), dict(complete=1), dict(members=()), dict(members=(p, p)),
+                    dict(members=(CHILD,)), dict(members=[p]), dict(members=(p, ())), dict(probe=None),
+                    dict(probe=("terminal",)), dict(probe=p[:3] + ("unknown",)),
+                    dict(probe=("0" * 8 + p[0][8:],) + p[1:]), dict(probe=(p[0], "pid:[8]") + p[2:]),
+                    dict(probe=p[:2] + (24, p[3]))):
+        decision(attempt, dict(record, **changes), EVIDENCE)
+    members = tuple(p[:2] + (i, p[3]) for i in range(1, mailbox.MAX_RECORDS + 2))
+    decision(attempt, dict(record, members=members[:-1]), LIVE)
+    decision(attempt, dict(record, members=members), EVIDENCE)
+    for ticks in (0, 2 ** 64, 10 ** 20 - 1):
+        valid = p[:3] + (ticks,)
+        decision(*survey(base, valid), LIVE)
+    for bad in (p[:3] + (10 ** 20,), p[:3] + (-1,), p[:3] + (True,), p[:2] + (True, 0),
+                p[:2] + (2 ** 31, 0), (p[0].upper(),) + p[1:], (p[0], "pid:[٧]", 1, 0)):
+        decision(*survey(base, bad), EVIDENCE)
+        decision(attempt, dict(record, probe=bad, members=()), EVIDENCE)
+    one, small = survey(base, p[:2] + (1, 0), start_generation=1)
+    subject = small["expected"]
+    bad_subject = revise(subject, start_generation=True)
+    invalid = small["probe"][:3] + (False,)
+    for key, reason in (("authority", EVIDENCE), ("expected", STATE)):
+        decision(one, dict(small, **{key: bad_subject}), reason)
+    for key in ("effect", "prior"):
+        decision(one, dict(small, **{key: ("op", (subject, invalid))}), EVIDENCE)
+    decision(one, dict(small, probe=p[:2] + (True, 0)), EVIDENCE)
+
+
+def termination(attempt, record):
+    p, s, b = record["probe"], record["expected"], record["binding"]
+    hand = ("actor", s, b)
+    proof = ("quiescent", "n", b)
+    wrong = b[:2] + (True, p)
+    for ticks, reason in ((None, ABSENT), (0, REPLACED), (proof, EVIDENCE)):
+        stopped = dict(record, probe=p[:3] + (ticks,), members=())
+        decision(attempt, stopped, reason)
+        decision(attempt, dict(stopped, handback=hand), HAND)
+        for actor in (hand, None):
+            decision(attempt, dict(stopped, handback=actor, members=(CHILD,)), EVIDENCE)
+        for bad in (True, (" ", s, b), ("actor", revise(s, reservation_id="foreign"), b),
+                    ("actor", s, wrong), ("actor", s, b[:3] + (CHILD,))):
+            decision(attempt, dict(stopped, handback=bad), EVIDENCE)
+    for ticks in (p[3], ("quiescent", "old", b), ("quiescent", "n", wrong), ("ack", "n", b)):
+        decision(attempt, dict(record, handback=hand, members=(), probe=p[:3] + (ticks,)), EVIDENCE)
+    decision(attempt, dict(record, handback=hand), EVIDENCE)
+    decision(attempt, record, LIVE)
+
+
+def expiry_and_isolation(base, attempt, record):
+    case = deepcopy(base)
+    lease = team.parse_lease(case.current["blob"], LANE, case.current["oid"])
+    assert lease.expired(1800000000)
+    case.reply["lease"]["expired"] = True
+    case.data["paths"] = ["other/**"]
+    case.owner["paths"] = ("other/**",)
+    case.reply["lease"]["paths"] = case.data["paths"]
+    case.rehash(json.dumps(case.data).encode())
+    separate, live = survey(case, CHILD, reservation_id="separate", job_id="other", attempt_id="b")
+    decision(separate, live, LIVE)
+    unknown = dict(record, complete=False)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(decision, (attempt, separate, attempt, attempt), (unknown, live, record, unknown),
+                      (EVIDENCE, LIVE, LIVE, EVIDENCE)))
+    decision(separate, live, LIVE)
+
+
+def test_writer_attempt(tmp_path):
+    from aegis_core import team_writer_attempt as api
+
+    for name in ("project", "private", "common"):
+        (tmp_path / name).mkdir()
+    base = Evidence(tmp_path, 40, True, False)
+    attempt, record = survey(base)
+    original = deepcopy(record)
+    assert type(attempt) is api.Attempt
+    result = decision(attempt, record, LIVE)
+    assert tuple(f.name for f in fields(attempt)) == ("origin", "custody")
+    assert tuple(f.name for f in fields(result)) == ("state", "reason", "next_action")
+    with pytest.raises(FrozenInstanceError):
+        attempt.origin = None
+    with pytest.raises(FrozenInstanceError):
+        result.state = None
+    for function, keys in ((api.prepare_attempt, ("origin", "custody")),
+                           (api.evaluate_attempt, ("attempt", "read_current", "chain"))):
+        parameters = signature(function).parameters
+        assert tuple(parameters) == keys
+        for key, param in parameters.items():
+            if key == "chain":
+                assert param.kind == Parameter.KEYWORD_ONLY and type(param.default) is tuple and not param.default
+            else:
+                assert param.kind == Parameter.POSITIONAL_OR_KEYWORD and param.default is Parameter.empty
+    preparation(attempt, record)
+    read_boundary(attempt, record)
+    fresh_origin(base, attempt, record)
+    journal(base, attempt, record)
+    coverage(base, attempt, record)
+    termination(attempt, record)
+    expiry_and_isolation(base, attempt, record)
+    assert original == record
