@@ -519,18 +519,22 @@ def _read_one(root: Any, lane: str, oid: str, *, reader=None) -> Lease:
 
 
 def read_leases(root: Any, *, observe=None) -> LeaseSet:
-    """Every lease, sorted by lane; refs whose name is no lane, or whose blob is missing,
-    too large or no v1 lease of that lane, are ``unreadable``. Reads only. Raises
-    GitError when git cannot list refs. ``observe`` may supply a lease outcome for a listed ref."""
+    """Classify refs in listing order. Listing GitError propagates. For valid pairs,
+    only None from ``observe`` requests an object read. Invalid outcomes are unreadable."""
     leases: List[Lease] = []
     unreadable: List[Unreadable] = []
     for ref, oid in gitsafe.list_refs(root, LANES_REF):
-        lane = ref[len(LANES_REF) + 1:]
-        if not valid_lane(lane):
-            unreadable.append(Unreadable(lane, ref, oid, "not a lane name"))
-            continue
+        lane = ref[len(LANES_REF) + 1:] if type(ref) is str else ""
         try:
-            outcome = (observe(root, lane, oid) if observe is not None else None) or _read_one(root, lane, oid)
+            if not valid_lane(lane) or ref != lane_ref(lane):
+                raise ValueError("not a lane name")
+            if type(oid) is not str or not _OID.fullmatch(oid):
+                raise ValueError("invalid object id")
+            outcome = observe(root, lane, oid) if observe is not None else None
+            if outcome is None:
+                outcome = _read_one(root, lane, oid)
+            if not team_lease_liveness.matches_observation(outcome, lane, ref, oid, Lease, Unreadable):
+                raise ValueError("observation mismatch")
         except (gitsafe.GitError, LeaseFormatError, ValueError) as exc:
             outcome = Unreadable(lane, ref, oid, str(exc))
         (unreadable if isinstance(outcome, Unreadable) else leases).append(outcome)

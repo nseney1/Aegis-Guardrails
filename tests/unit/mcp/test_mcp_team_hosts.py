@@ -307,16 +307,25 @@ def test_writer_tier_mixed_hold():
     assert result["decision"] == "hold" and result["held_tiers"] == ["swift", "spare"]
     assert result["reason"].count(capacity.WRITER_UNPROVEN) == 1
     assert result["reason"].count("A configured tier has reached its capacity limit.") == 1
+    del evidence["swift"]["windows"]["5h"]["resets_at"]
+    result = advise(team_profile.resolve(repo=repo), evidence, role="writer")
+    assert result["reason"] == "A configured tier has reached its capacity limit. " + capacity.WRITER_UNPROVEN
+    assert result["availability"] == {"held": True, "reason": "uncertain", "until": None, "since": NOW}
+    assert result["usage"] is None
 
 
 def test_writer_tier_hold_needs_no_measurement():
     repo = writer_routes()
     repo["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
     resolved = team_profile.resolve(repo=repo)
-    for evidence in (None, {}):
-        result = advise(resolved, evidence, role="writer")
-        assert (result["decision"], result["held_tiers"], result["reason"]) == (
-            "hold", ["spare"], capacity.WRITER_UNPROVEN)
+    result = advise(resolved, None, role="writer")
+    assert (result["decision"], result["held_tiers"], result["reason"]) == (
+        "hold", ["spare"], capacity.WRITER_UNPROVEN)
+    assert result["availability"] is None
+    empty = advise(resolved, {}, role="writer")
+    assert empty["binding"]["tier"] == "swift" and empty["usage"] is None
+    denied = capacity.route_advice(resolved, "writer", None, attempt(), now=NOW, allowed_hosts=frozenset())
+    assert denied["decision"] == "unavailable" and denied["held_tiers"] == []
 
 
 def test_writer_override_requires_permission(repository, monkeypatch):
@@ -348,7 +357,7 @@ def test_writer_override_requires_permission(repository, monkeypatch):
 def test_projection_role_tier(repository, monkeypatch):
     for mode, seconds, expected in (
         ("available", NOW, "spare"), ("available", NOW + 10, "swift"),
-        ("unknown", NOW + 10, "spare"), ("pinned", NOW + 10, None),
+        ("unknown", NOW + 10, "swift"), ("pinned", NOW + 10, None),
     ):
         repo = orchard(mode)
         write_profile(repository, repo)
@@ -369,7 +378,7 @@ def test_projection_role_tier(repository, monkeypatch):
         ]
         if mode == "unknown":
             assert role_at(result)["selected_host"] == "birch"
-            assert tier["binding"]["host"] == "maple"
+            assert tier["binding"]["host"] == "birch" and tier["usage"] is None
             assert "private adapter diagnostic" not in json.dumps(result)
 
 
@@ -406,7 +415,8 @@ def test_projection_window_expiry(repository, monkeypatch):
                 assert row["usage"] == reading and "stale_usage" not in row
                 assert check["decision"] == "go" and check["headroom"] is None
                 assert check["exit_code"] == 0 and "next_action_parts" not in check
-                assert tier_at(result)["binding"]["host"] == "maple"
+                assert tier_at(result)["binding"]["tier"] == "swift"
+                assert tier_at(result)["usage"] is None
 
     write_profile(repository, orchard("available"))
     reader = capacity.FakeUsageAdapter({
@@ -418,7 +428,32 @@ def test_projection_window_expiry(repository, monkeypatch):
     assert result["effective_overrides"][0]["tier"] == "spare"
     assert check["decision"] == "fallback:maple" and check["override"]["applied"] is True
     assert set(check["headroom"]["windows"]) == {"5h"} and "next_action_parts" in check
-    assert tier_at(result)["binding"]["tier"] == "swift"
+    assert tier_at(result)["binding"]["tier"] == "spare"
+    assert tier_at(result)["usage"] == {"windows": {"5h": fresh}}
+    assert tier_at(result)["override_applied"] is True
+
+
+def test_projection_uses_all_windows_before_unknown_fallback(repository, monkeypatch):
+    repo = orchard("available")
+    repo["model_settings"]["route_policy"]["overrides"] = []
+    write_profile(repository, repo)
+    birch = {"windows": {"5h": {"used_pct": 12, "resets_at": RESET}, "7d": {"used_pct": 100, "resets_at": RESET}}}
+    reader = capacity.FakeUsageAdapter({"birch": birch, "maple": OSError("private adapter diagnostic")})
+    monkeypatch.setattr(capacity, "usage_adapter", lambda kind: reader)
+    result = project_hosts(repository, {}, now=instant(NOW))
+    tier = tier_at(result)
+    assert tier == {"role": ROLE, "decision": "route", "usage": None, "held_tiers": ["swift", "steady"],
+                    "override_applied": False,
+                    "binding": {"tier": "spare", "host": "maple", "host_kind": "claude-code", "family": "claude",
+                                "class": "coding", "model": "orchard-beta", "effort": "medium", "intent": "standard",
+                                "effort_encoding": "flag", "window": "7d", "weight": 1}}
+    advice = advise(team_profile.resolve(repo=repo), {"swift": birch})
+    for key in ("decision", "binding", "usage", "held_tiers"):
+        assert tier[key] == advice[key]
+    assert "private adapter diagnostic" not in json.dumps(result)
+    assert sorted(reader.calls) == [
+        ("birch", "subscription-window"), ("cedar", "credits"), ("maple", "subscription-window"),
+    ]
 
 
 @pytest.fixture
