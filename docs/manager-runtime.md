@@ -8,7 +8,11 @@ paths. Keep the roots and their ancestors under owner custody from build
 through host use.
 
 Provision a separate offline build environment with setuptools, wheel,
-packaging, and pip. Use the same base CPython installation for it and the
+packaging, and pip. Meet the reviewed checkout's `[build-system]` requirements,
+including `setuptools>=77.0.3`. For licence strings, a separately installed
+`packaging>=24.2` must also satisfy the chosen setuptools version's `core`
+extra. A failed build returns `build_failed`.
+Use the same base CPython installation for it and the
 verifier. The builder may be the base executable or an external virtual
 environment with a copied or symlinked executable. An alias to a builder
 preserves its package policy. System package directories are added only for
@@ -20,7 +24,10 @@ against its running executable. The base executable's physical location
 must agree with both reported prefixes and the versioned executable name.
 Keep that base, its standard library, native dependencies, selected builder packages, verifier
 installation, and their ancestors under owner custody outside all three
-roots. Keep the verifier and builder environments separate. The verifier
+roots. Keep the verifier and builder environments separate. Before Python
+3.11, make the verifier environment with symlinks, the default of `venv` on
+Linux. A copied one names its own executable as the base, so `build` refuses
+it with `invalid_input` and `verify` with `install_mismatch`. The verifier
 requires a physical installed prefix with matching prefix and exec-prefix
 and a determinable `lib` or `lib64` startup layout. It checks both
 configuration positions, alternate startup landmarks, the standard library
