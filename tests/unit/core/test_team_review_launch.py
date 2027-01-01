@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
-"""One reserved review: the starter that saw the end is the only writer of it."""
+"""One reserved review, and recovery when its starter is gone."""
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -225,7 +226,7 @@ def test_plain_result_names_no_company():
     result = launch.plain_result(ACCEPT, 9)
     assert type(result) is launch.Result and result.report == ACCEPT
     assert result.served is None and result.cause is None
-    assert launch.__all__ == ["Result", "plain_result", "run_review"]
+    assert launch.__all__ == ["Result", "plain_result", "recover_review", "run_review"]
 
 
 @pytest.mark.parametrize("output,final,expire,fn,state,verdict,cause,proof,retry,counted", [
@@ -764,7 +765,7 @@ def test_unsupported_platform_writes_nothing(monkeypatch, mode):
                 reservation="a" * 64, start=None, end=None, process=None, effect=None,
                 issued={"host": "birch", "family": "claude", "role": "reviewer.correctness",
                         "issued_at": 10, "deadline": 17})
-            return SimpleNamespace(current=True, resolved={"profile": {}}, attempt=lambda name: row if name == "one" else None)
+            return SimpleNamespace(current=True, clock=10, resolved={"profile": {}}, attempt=lambda name: row if name == "one" else None)
 
         def record(self, kind, data, *, now):
             records.append(kind)
@@ -784,6 +785,7 @@ def test_unsupported_platform_writes_nothing(monkeypatch, mode):
         monkeypatch.setattr(launch, "process_identity", lambda pid: None)
     deny("unsupported_platform", launch.run_review, Memory(), "one", commands(), readers()[0], "please review",
          Path("/none"), clock=clock_at(12))
+    deny("unsupported_platform", launch.recover_review, Memory(), "one", clock=clock_at(12))
     assert records == []
 
 
@@ -1290,3 +1292,791 @@ def test_output_look_refused(owner, monkeypatch, shape, kind):
     if shape == "open":
         assert output_path(book).read_bytes() == b"open-bytes\n"
     _no_further_start(monkeypatch, book, prompt, commands(), book.directory)
+
+
+def face(pid, ticks, boot=None, namespace=None):
+    seen = launch.scope()
+    return {"pid": pid, "start_ticks": ticks, "boot_id": seen["boot_id"] if boot is None else boot,
+            "pid_namespace": seen["pid_namespace"] if namespace is None else namespace}
+
+
+def plant(book, stage, boot=None, namespace=None):
+    if stage == "none":
+        return None, None
+    row = book.read().attempt("one")
+    launcher = face(2147483001, 11, boot, namespace)
+    book.record("start", {"attempt": "one", "reservation": row.reservation, "start_id": "a" * 32,
+                          "launcher": launcher, "command_sha256": "c" * 64, "prompt_sha256": "d" * 64}, now=10)
+    process = None
+    if stage == "running":
+        process = dict(launcher, pid=2147483002, start_ticks=22)
+        book.record("running", {"attempt": "one", "reservation": row.reservation, "process": process}, now=10)
+    return launcher, process
+
+
+def scripted(monkeypatch, answers, stop=True):
+    real = launch.process_identity
+    signals = []
+
+    def identity(pid):
+        if pid in answers:
+            found = answers[pid]
+            if isinstance(found, BaseException):
+                raise found
+            return found
+        return real(pid)
+
+    monkeypatch.setattr(launch, "process_identity", identity)
+    if stop:
+        def stop_group(process):
+            assert process.poll() is None and process.wait(timeout=1) is None
+            signals.append(process.pid)
+
+        monkeypatch.setattr(launch, "stop_group", stop_group)
+    return signals
+
+
+def prepare(owner, monkeypatch, stage, program="same", boot=None, namespace=None, name="book",
+            starter="dead", stop=True):
+    book = reserved(owner, name)
+    launcher, process = plant(book, stage, boot, namespace)
+    answers = {}
+    if launcher is not None:
+        if starter == "live":
+            answers[launcher["pid"]] = launcher
+        elif starter == "unread":
+            answers[launcher["pid"]] = kernel_identity.IdentityError("unavailable")
+        else:
+            answers[launcher["pid"]] = None
+    if process is not None:
+        if program == "same":
+            answers[process["pid"]] = process
+        elif program == "gone":
+            answers[process["pid"]] = None
+        elif program == "other":
+            answers[process["pid"]] = dict(process, start_ticks=process["start_ticks"] + 1)
+        elif program == "unread":
+            answers[process["pid"]] = kernel_identity.IdentityError("unavailable")
+    signals = scripted(monkeypatch, answers, stop=stop)
+    deadline = book.read().attempt("one").issued["deadline"]
+    return book, signals, deadline, launcher, process
+
+
+def expect_written(book, effect, state, proof, process, clock):
+    end = end_of(book)
+    cause = "owner_stop" if state == "superseded" else "launcher_lost"
+    assert (end["state"], end["cause"], end["proof"], end["process"], end["finished_at"]) == (
+        state, cause, proof, process, clock)
+    assert [end[key] for key in ("verdict", "served", "returncode", "report_sha256", "report_bytes", "checkpoint")] == [None] * 6
+    assert type(end["finished_at"]) is int and end["boot_id"] == launch.scope()["boot_id"]
+    retry = state == "stopped"
+    assert effect.settlement.retry_allowed is retry and effect.settlement.verdict == "incomplete"
+    assert effect.next_action == ("request_replacement_vote" if retry else "")
+    assert effect.settlement.terminal.verdict is None and effect.settlement.terminal.evidence is None
+    assert effect == book.read().attempt("one").effect
+    return end
+
+
+def retire(book):
+    events = book.read().events
+    events[0]["effect"] = "c" * 64
+    rewrite(Path(book.directory) / book.name, events, rebind=True)
+    assert book.read().current is False
+
+
+def between(book, mode, deadline):
+    state = {"done": False, "effect": None}
+
+    class Between:
+        directory, name = book.directory, book.name
+
+        def read(self):
+            return book.read()
+
+        def record(self, kind, data, *, now):
+            if kind == "end" and not state["done"]:
+                state["done"] = True
+                row = book.read().attempt("one")
+                issued = row.issued["issued_at"]
+                if mode == "start":
+                    book.record("start", {"attempt": "one", "reservation": row.reservation, "start_id": "b" * 32,
+                                          "launcher": face(2147483011, 15), "command_sha256": "c" * 64,
+                                          "prompt_sha256": "d" * 64}, now=issued)
+                elif mode == "running":
+                    book.record("running", {"attempt": "one", "reservation": row.reservation,
+                                            "process": dict(row.start["launcher"], pid=2147483012, start_ticks=16)},
+                                now=issued)
+                else:
+                    state["effect"] = _finish(
+                        book, deadline, proof="group_gone", process=row.process, cause="verdict",
+                        state="completed", verdict="accept", served=SAME)
+            return book.record(kind, data, now=now)
+
+    return Between(), state
+
+
+@pytest.mark.parametrize("stage,program,confirm,when,reason,state,proof", [
+    ("none", "same", False, "before", "deadline_not_reached", None, None),
+    ("none", "same", False, "deadline", None, "stopped", "never_started"),
+    ("none", "same", False, "supersede", None, "superseded", "never_started"),
+    ("start", "same", False, "before", "start_unknown", None, None),
+    ("start", "same", False, "deadline", "start_unknown", None, None),
+    ("start", "same", False, "supersede", "start_unknown", None, None),
+    ("start", "same", True, "before", "deadline_not_reached", None, None),
+    ("start", "same", True, "deadline", None, "stopped", "owner_statement"),
+    ("start", "same", True, "supersede", None, "superseded", "owner_statement"),
+    ("running", "same", False, "before", "deadline_not_reached", None, None),
+    ("running", "same", False, "deadline", None, "stopped", "group_gone"),
+    ("running", "same", False, "supersede", None, "superseded", "group_gone"),
+    ("running", "gone", False, "before", "deadline_not_reached", None, None),
+    ("running", "gone", False, "deadline", None, "stopped", "group_gone"),
+    ("running", "gone", False, "supersede", None, "superseded", "group_gone"),
+    ("running", "same", True, "deadline", None, "stopped", "group_gone"),
+])
+def test_dead_starter(owner, monkeypatch, stage, program, confirm, when, reason, state, proof):
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, stage, program=program)
+    clock = deadline if when == "deadline" else deadline - 1
+    options = {"supersede": when == "supersede", "owner_confirms": confirm}
+    before = frozen(owner / book.name)
+
+    def call():
+        return launch.recover_review(book, "one", clock=clock_at(clock), **options)
+
+    if reason:
+        deny(reason, call)
+        deny(reason, call)
+        assert frozen(owner / book.name) == before
+        assert (set(signals) == {process["pid"]}) if stage == "running" else signals == []
+        return
+    effect = call()
+    expected = [process["pid"]] if stage == "running" else []
+    assert signals == expected
+    expect_written(book, effect, state, proof, process, clock)
+    assert call() == effect and signals == expected
+
+
+def test_reused_pid_gets_no_signal(owner, monkeypatch):
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", program="other")
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    assert signals == []
+    assert launch.recover_review(book, "one", clock=clock_at(deadline)) == effect and signals == []
+
+
+def test_living_starter_waits_out_the_grace(owner, monkeypatch):
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", starter="live")
+    for moment in (deadline - 1, deadline, deadline + 119):
+        deny("still_running", launch.recover_review, book, "one", clock=clock_at(moment))
+    assert signals == [] and end_of(book) is None
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline + 120))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline + 120)
+    assert signals == [process["pid"]]
+    body = dict(end_of(book), cause="killed")
+    deny("terminal_conflict", book.record, "end", body, now=deadline + 120)
+    assert [event["kind"] for event in book.read().events].count("end") == 1
+    assert launch.recover_review(book, "one", clock=clock_at(deadline + 120)) == effect
+    assert signals == [process["pid"]]
+
+
+def test_owner_stops_a_real_run(tmp_path, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip("requires a Linux process group")
+    code = "import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n"
+    command = {"birch": [sys.executable, "-c", code]}
+    box = {}
+
+    def starter(book, folder):
+        try:
+            box["starter"] = launch.run_review(book, "one", command, readers()[0], "please review", folder)
+        except BaseException as error:
+            box["error"] = error
+
+    with real_programs(tmp_path, monkeypatch, "owner-stop", 45) as (book, folder, procs):
+        worker = Thread(target=starter, args=(book, folder))
+        worker.start()
+        found = False
+        for _ in range(200):
+            try:
+                row = book.read().attempt("one")
+            except RunRefusal:
+                row = None
+            if row is not None and row.process is not None:
+                found = True
+                break
+            time.sleep(0.05)
+        assert found
+        try:
+            box["owner"] = launch.recover_review(book, "one", supersede=True)
+        finally:
+            worker.join(30)
+        assert procs and procs[0].poll() is not None
+    assert box.get("error") is None and box["starter"] == box["owner"]
+    end = end_of(book)
+    assert end["state"] == "superseded" and end["cause"] in ("owner_stop", "killed")
+    assert end["verdict"] is None and end["served"] is None
+    assert box["owner"].settlement.retry_allowed is False
+    assert [event["kind"] for event in book.read().events].count("end") == 1
+
+
+def test_group_that_stays_keeps_its_place(owner, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    monkeypatch.setattr(launch, "os", SimpleNamespace(**{**vars(os), "killpg": lambda pid, sig: None}))
+    monkeypatch.setattr(wake, "STOP_GRACE_SECONDS", 0)
+    deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline))
+    row = book.read().attempt("one")
+    assert row.end is None and row.reservation and row.process == process
+
+    def gone(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(launch, "os", SimpleNamespace(**{**vars(os), "killpg": gone}))
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+
+
+def test_clock_set_back_and_a_fraction(owner, monkeypatch):
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", name="behind")
+    early = deadline - 1
+    deny("deadline_not_reached", launch.recover_review, book, "one", clock=clock_at(early))
+    deny("deadline_not_reached", launch.recover_review, book, "one", clock=clock_at(early))
+    assert process["pid"] in signals and end_of(book) is None
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", name="free")
+    early = deadline - 1
+    effect = launch.recover_review(book, "one", supersede=True, clock=clock_at(early))
+    expect_written(book, effect, "superseded", "group_gone", process, early)
+    assert signals == [process["pid"]] and effect.settlement.retry_allowed is False
+    moved = reserved(owner, "moved-r")
+    moved.record("finding", FINDING, now=30)
+    effect = launch.recover_review(moved, "one", clock=clock_at(10))
+    end = end_of(moved)
+    assert (end["state"], end["proof"], end["verdict"]) == ("stopped", "never_started", None)
+    assert end["finished_at"] >= 30 and effect.settlement.retry_allowed is True
+    fraction = reserved(owner, "fraction-r")
+    deadline = fraction.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(fraction, "one", clock=lambda: deadline + 0.5)
+    end = end_of(fraction)
+    assert end["finished_at"] == deadline and type(end["finished_at"]) is int and effect.status == "settled"
+
+
+def test_recovery_after_a_lost_end(owner, monkeypatch):
+    lost = reserved(owner, "lost-end")
+    gate = Gate(lost, {"end": launch.STORE_TRIES})
+    deploy(monkeypatch)
+    deny("end_not_stored", launch.run_review, gate, "one", commands(), readers()[0], "please review",
+         lost.directory, clock=clock_at(12))
+    assert end_of(lost) is None and lost.read().attempt("one").process is not None
+    kept = reserved(owner, "kept-end")
+    gate = Gate(kept, {"end": launch.STORE_TRIES}, after=True)
+    deploy(monkeypatch)
+    deny("end_not_stored", launch.run_review, gate, "one", commands(), readers()[0], "please review",
+         kept.directory, clock=clock_at(12))
+    stored = kept.read().attempt("one").end
+    assert stored is not None and stored["verdict"] == "accept"
+    cut = reserved(owner, "cut-end")
+    deploy(monkeypatch, hook=lambda process: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        launch.run_review(cut, "one", commands(), readers()[0], "please review", cut.directory, clock=clock_at(12))
+    assert end_of(cut) is None and cut.read().attempt("one").process is not None
+    scope = launch.scope()
+    monkeypatch.setattr(launch, "_self", lambda: ({"pid": 1, "start_ticks": 1}, scope))
+    monkeypatch.setattr(launch, "process_identity", lambda pid: None)
+    stopped = []
+    monkeypatch.setattr(launch, "stop_group", lambda process: stopped.append(process.pid))
+    deadline = lost.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(lost, "one", clock=clock_at(deadline))
+    end = end_of(lost)
+    assert (end["state"], end["cause"], end["proof"], end["verdict"]) == ("stopped", "launcher_lost", "group_gone", None)
+    assert end["report_sha256"] is None and end["returncode"] is None and end["served"] is None
+    assert effect.settlement.retry_allowed is True and stopped
+    effect = launch.recover_review(kept, "one", clock=clock_at(12))
+    assert effect.settlement.verdict == "accept" and kept.read().attempt("one").end == stored
+    assert [event["kind"] for event in kept.read().events].count("end") == 1
+    stopped.clear()
+    deadline = cut.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(cut, "one", supersede=True, clock=clock_at(deadline))
+    end = end_of(cut)
+    assert (end["state"], end["cause"], end["proof"], end["verdict"]) == ("superseded", "owner_stop", "group_gone", None)
+    assert effect.settlement.retry_allowed is False and stopped
+    assert [event["kind"] for event in cut.read().events].count("end") == 1
+
+
+def test_outdated_journal_stops_then_refuses(owner, monkeypatch):
+    book, signals, deadline, _launcher, process = prepare(owner, monkeypatch, "running", name="old-run")
+    retire(book)
+    before = frozen(owner / book.name)
+    deny("journal_outdated", launch.recover_review, book, "one", clock=clock_at(deadline - 1))
+    assert signals == [process["pid"]] and frozen(owner / book.name) == before
+    for through, name in (("reserve", "old-none"), ("end", "old-end")):
+        aged = _aged(owner, through, name)
+        signals = scripted(monkeypatch, {})
+        before = frozen(owner / name)
+        deny("journal_outdated", launch.recover_review, aged, "one", clock=clock_at(12))
+        assert signals == [] and frozen(owner / name) == before
+
+
+def test_unknown_and_waiting_do_not_change(owner, monkeypatch):
+    book = reserved(owner, "known")
+    before = frozen(owner / "known")
+    deny("reservation_mismatch", launch.recover_review, book, "missing", clock=clock_at(12))
+    assert frozen(owner / "known") == before
+    waiting = setup_run(owner, "queue", "waiting-r", doc=profile())
+    before = frozen(owner / "waiting-r")
+    deny("reservation_mismatch", launch.recover_review, waiting, "one", clock=clock_at(12))
+    assert frozen(owner / "waiting-r") == before
+    old = _aged(owner, "queue", "old-queue")
+    before = frozen(owner / "old-queue")
+    deny("reservation_mismatch", launch.recover_review, old, "one", clock=clock_at(12))
+    deny("reservation_mismatch", launch.recover_review, old, "missing", clock=clock_at(12))
+    assert frozen(owner / "old-queue") == before
+    aged = _aged(owner, "reserve", "old-miss")
+    before = frozen(owner / "old-miss")
+    deny("reservation_mismatch", launch.recover_review, aged, "missing", clock=clock_at(12))
+    assert frozen(owner / "old-miss") == before
+
+
+def test_other_boot_and_namespace_signal_nothing(owner, monkeypatch):
+    other = "12345678-1234-1234-1234-123456789abc"
+    for stage in ("start", "running"):
+        book, signals, deadline, _launcher, process = prepare(
+            owner, monkeypatch, stage, boot=other, name="boot-" + stage)
+        effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+        expect_written(book, effect, "stopped", "other_boot", process, deadline)
+        assert launch.recover_review(book, "one", clock=clock_at(deadline)) == effect and signals == []
+    book, signals, deadline, _launcher, process = prepare(
+        owner, monkeypatch, "running", namespace="pid:[99]", name="ns-run")
+    before = frozen(owner / book.name)
+    deny("start_unknown", launch.recover_review, book, "one", clock=clock_at(deadline))
+    assert signals == [] and frozen(owner / book.name) == before
+    book, signals, deadline, _launcher, process = prepare(
+        owner, monkeypatch, "running", namespace="pid:[99]", name="ns-own")
+    effect = launch.recover_review(book, "one", owner_confirms=True, clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "owner_statement", process, deadline)
+    assert signals == []
+    book, signals, deadline, _launcher, _process = prepare(
+        owner, monkeypatch, "start", namespace="pid:[99]", name="ns-early")
+    early = deadline - 1
+    effect = launch.recover_review(book, "one", supersede=True, owner_confirms=True, clock=clock_at(early))
+    expect_written(book, effect, "superseded", "owner_statement", None, early)
+    assert signals == []
+
+
+def test_refusal_hides_the_path_and_the_output(owner, monkeypatch):
+    token = "MARKER" + "9" * 24
+    book, _signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "running", name="hidden")
+
+    def explode(process):
+        raise OSError(2, token, str(Path(book.directory) / token))
+
+    monkeypatch.setattr(launch, "stop_group", explode)
+    refused = deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline))
+    assert refused.__cause__ is None and token not in str(refused) and str(book.directory) not in str(refused)
+    assert end_of(book) is None and token.encode("ascii") not in b"".join(frozen(owner / book.name).values())
+    book, _signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "none", name="quiet")
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    end = end_of(book)
+    assert token not in str(end) and token not in str(effect)
+    assert str(book.directory) not in str(end) and str(book.directory) not in str(effect)
+
+
+def test_another_program_acts_between_the_read_and_the_end(owner, monkeypatch):
+    book, signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "none", name="gap-start")
+    gate, _state = between(book, "start", deadline)
+    deny("still_running", launch.recover_review, gate, "one", supersede=True, clock=clock_at(deadline))
+    assert end_of(book) is None and book.read().attempt("one").start is not None and signals == []
+    deny("start_unknown", launch.recover_review, book, "one", supersede=True, clock=clock_at(deadline))
+    book, signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "start", name="gap-run")
+    gate, _state = between(book, "running", deadline)
+    deny("still_running", launch.recover_review, gate, "one", owner_confirms=True, clock=clock_at(deadline))
+    assert end_of(book) is None and book.read().attempt("one").process is not None and signals == []
+    recorded = book.read().attempt("one").process
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", recorded, deadline)
+    book, _signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "running", name="gap-end")
+    gate, state = between(book, "end", deadline)
+    effect = launch.recover_review(gate, "one", clock=clock_at(deadline))
+    assert effect == state["effect"] and end_of(book)["verdict"] == "accept"
+    assert [event["kind"] for event in book.read().events].count("end") == 1
+    assert launch.recover_review(book, "one", clock=clock_at(deadline)) == effect
+
+
+def test_unreadable_identity_signals_nothing(owner, monkeypatch):
+    book, signals, deadline, _launcher, _process = prepare(owner, monkeypatch, "running", program="unread")
+    before = frozen(owner / book.name)
+    deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline))
+    assert signals == [] and frozen(owner / book.name) == before and end_of(book) is None
+    book, signals, deadline, _launcher, _process = prepare(
+        owner, monkeypatch, "running", starter="unread", name="start-id")
+    before = frozen(owner / book.name)
+    deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline - 1))
+    assert signals == [] and frozen(owner / book.name) == before and end_of(book) is None
+
+
+def test_journal_is_retried(owner, monkeypatch):
+    book = reserved(owner, "read-busy")
+    gate = Gate(book, {"read": 3}, "busy")
+    gate.opened = True
+    deadline = book.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(gate, "one", clock=clock_at(deadline))
+    assert gate.calls.count("read") == 4 and effect.settlement.retry_allowed is True
+    assert end_of(book)["proof"] == "never_started"
+    book = reserved(owner, "end-busy")
+    gate = Gate(book, {"end": 3}, "busy")
+    deadline = book.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(gate, "one", clock=clock_at(deadline))
+    assert gate.calls.count("end") == 4 and effect.status == "settled"
+    assert [event["kind"] for event in book.read().events].count("end") == 1
+    book = reserved(owner, "end-after")
+    gate = Gate(book, {"end": 1}, "journal_unavailable", after=True)
+    deadline = book.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(gate, "one", clock=clock_at(deadline))
+    assert effect.settlement.retry_allowed is True
+    assert [event["kind"] for event in book.read().events].count("end") == 1
+    book = reserved(owner, "end-never")
+    gate = Gate(book, {"end": launch.STORE_TRIES}, "journal_unavailable")
+    deadline = book.read().attempt("one").issued["deadline"]
+    deny("end_not_stored", launch.recover_review, gate, "one", clock=clock_at(deadline))
+    assert gate.calls.count("end") == launch.STORE_TRIES and end_of(book) is None
+    book = reserved(owner, "read-stuck")
+    gate = Gate(book, {"read": launch.STORE_TRIES}, "busy")
+    gate.opened = True
+    deny("busy", launch.recover_review, gate, "one", clock=clock_at(deadline))
+    assert gate.calls.count("read") == launch.STORE_TRIES and end_of(book) is None
+    book = reserved(owner, "end-other")
+    gate = Gate(book, {"end": 5}, "invalid_input")
+    deadline = book.read().attempt("one").issued["deadline"]
+    deny("end_not_stored", launch.recover_review, gate, "one", clock=clock_at(deadline))
+    assert gate.calls.count("end") == 1 and end_of(book) is None
+
+
+class Closed:
+    """A journal whose read must not run when the flags are refused."""
+
+    def read(self):
+        raise AssertionError("read")
+
+
+@pytest.mark.parametrize("flag", ["supersede", "owner_confirms"])
+@pytest.mark.parametrize("value", ["false", "", 0, 1, None, []])
+def test_only_an_exact_bool_speaks_for_the_owner(flag, value):
+    deny("invalid_input", launch.recover_review, Closed(), "one", **{flag: value})
+
+
+@pytest.mark.parametrize("flag", ["supersede", "owner_confirms"])
+@pytest.mark.parametrize("value", [True, False])
+def test_exact_bool_flags_still_recover(owner, flag, value):
+    book = reserved(owner, "flags")
+    deadline = book.read().attempt("one").issued["deadline"]
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline), **{flag: value})
+    state = "superseded" if flag == "supersede" and value is True else "stopped"
+    expect_written(book, effect, state, "never_started", None, deadline)
+
+
+class Kernel:
+    """One stand-in for the group handle, the group flag, and the process number."""
+
+    HANDLE = 17
+
+    def __init__(self, channel, situation, moment, process, launcher, gate=None, fault=None):
+        self.channel = channel
+        self.fault = fault
+        self.situation = situation
+        self.moment = moment
+        self.process = process
+        self.launcher = launcher
+        self.gate = gate
+        self.real = None
+        self.closes = []
+        self.by_handle = []
+        self.by_number = []
+        self.open = False
+        self.probed = False
+        self.gated = False
+        self.step = 0
+        self.phase = None
+
+    def fail(self):
+        """The code None stands for a Python without the function."""
+        raise AttributeError("no such function") if self.fault[1] is None else OSError(self.fault[1], "handle")
+
+    def pidfd_open(self, pid):
+        if self.fault is not None and self.fault[0] == "open":
+            self.fail()
+        if self.channel == "absent" or self.gate == "ended":
+            raise OSError(errno.ENOSYS, "pidfd") if self.channel == "absent" else ProcessLookupError
+        self.open = True
+        return self.HANDLE
+
+    def close(self, fd):
+        if fd != self.HANDLE:
+            raise AssertionError("unexpected descriptor")
+        self.closes.append(fd)
+        self.open = False
+
+    def pidfd_send_signal(self, handle, number, info, flag):
+        if handle != self.HANDLE or flag != 4:
+            raise OSError(errno.EINVAL, "flag")
+        if not self.probed:
+            self.probed = True
+            if self.fault is not None:
+                self.fail()
+            if self.channel == "einval":
+                raise OSError(errno.EINVAL, "flag")
+            return None
+        if self._kind(self._begin()) == "ended":
+            raise ProcessLookupError
+        self.by_handle.append(number)
+        return None
+
+    def killpg(self, pid, number):
+        kind = self._kind(self.phase)
+        self.by_number.append((kind, number))
+        if kind == "ended":
+            raise ProcessLookupError
+        return None
+
+    def identity(self, pid):
+        if self.launcher is not None and pid == self.launcher["pid"]:
+            return None
+        if pid != self.process["pid"]:
+            return self.real(pid)
+        if not self.gated:
+            self.gated = True
+            if self.gate == "stranger":
+                return dict(self.process, start_ticks=self.process["start_ticks"] + 1)
+            if self.gate == "unread":
+                raise kernel_identity.IdentityError("unavailable")
+            if self.gate == "ended":
+                return None
+            return self.process
+        kind = self._kind(self._begin())
+        if kind == "unread":
+            raise kernel_identity.IdentityError("unavailable")
+        if kind == "ended":
+            return None
+        if kind == "stranger":
+            return dict(self.process, start_ticks=self.process["start_ticks"] + 1)
+        return self.process
+
+    def _begin(self):
+        self.phase = ("first", "question", "second", "question")[self.step]
+        self.step += 1
+        return self.phase
+
+    def _kind(self, phase):
+        if self.situation == "same" or phase != self.moment:
+            return "recorded"
+        return self.situation
+
+
+def bind_kernel(monkeypatch, kernel):
+    clock = {"now": 0}
+
+    def monotonic():
+        return clock["now"]
+
+    def sleep(seconds):
+        clock["now"] += 1
+
+    kernel.real = launch.process_identity
+    monkeypatch.setattr(launch, "os", SimpleNamespace(**{
+        **vars(os), "pidfd_open": kernel.pidfd_open, "killpg": kernel.killpg, "close": kernel.close}))
+    monkeypatch.setattr(launch, "signal", SimpleNamespace(**{
+        **vars(signal), "pidfd_send_signal": kernel.pidfd_send_signal}))
+    monkeypatch.setattr(launch, "process_identity", kernel.identity)
+    monkeypatch.setattr(wake, "STOP_GRACE_SECONDS", 1)
+    monkeypatch.setattr(wake, "time", SimpleNamespace(**{**vars(time), "monotonic": monotonic, "sleep": sleep}))
+
+
+def _route(number_path, situation, moment):
+    """One question sits between the two signals. A handle ignores a reused number."""
+    term, kill = signal.SIGTERM, signal.SIGKILL
+    order = (("first", term), ("question", 0), ("second", kill), ("question", 0))
+    handle, number, outcome = [], [], None
+
+    def kind(phase):
+        return "recorded" if situation == "same" or phase != moment else situation
+
+    for phase, value in order:
+        seen = kind(phase)
+        if number_path:
+            if seen == "unread":
+                outcome = "refuse"
+                break
+            if seen == "stranger":
+                outcome = "gone"
+                break
+            number.append((seen, value))
+            if seen == "ended":
+                outcome = "gone"
+                break
+        elif seen == "ended":
+            outcome = "gone"
+            break
+        else:
+            handle.append(value)
+    else:
+        outcome = "refuse"
+    return outcome, handle, number
+
+
+@pytest.mark.parametrize("channel", ["flag", "einval", "absent"])
+@pytest.mark.parametrize("situation", ["same", "ended", "stranger", "unread"])
+@pytest.mark.parametrize("moment", ["first", "question", "second"])
+def test_recorded_group_follows_the_handle_or_a_fresh_look(owner, monkeypatch, channel, situation, moment):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel(channel, situation, moment, process, launcher)
+    bind_kernel(monkeypatch, kernel)
+    before = frozen(owner / book.name)
+    outcome, handle, number = _route(channel != "flag", situation, moment)
+    if outcome == "refuse":
+        deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline))
+        assert end_of(book) is None and frozen(owner / book.name) == before
+    else:
+        effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+        expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    assert kernel.by_handle == handle and kernel.by_number == number
+    assert kernel.closes == ([] if channel == "absent" else [Kernel.HANDLE])
+    assert kernel.open is False
+
+
+@pytest.mark.parametrize("supersede", [False, True])
+@pytest.mark.parametrize("where, code", [
+    ("open", errno.EMFILE), ("open", errno.ENFILE), ("open", errno.ENOMEM), ("open", errno.EPERM),
+    ("probe", errno.EPERM), ("probe", errno.ENOMEM), ("probe", errno.EBADF)])
+def test_a_passing_fault_of_the_handle_sends_no_signal(owner, monkeypatch, where, code, supersede):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel("flag", "same", "first", process, launcher, fault=(where, code))
+    bind_kernel(monkeypatch, kernel)
+    before = frozen(owner / book.name)
+    deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline), supersede=supersede)
+    assert end_of(book) is None and frozen(owner / book.name) == before
+    assert kernel.by_handle == [] and kernel.by_number == []
+    assert kernel.closes == ([Kernel.HANDLE] if where == "probe" else []) and kernel.open is False
+
+
+@pytest.mark.parametrize("where, code", [
+    ("open", None), ("open", errno.ENOSYS), ("open", errno.EINVAL), ("open", errno.ENOENT), ("open", errno.ESRCH),
+    ("probe", None), ("probe", errno.ENOSYS), ("probe", errno.EINVAL)])
+def test_a_missing_handle_leads_to_the_number(owner, monkeypatch, where, code):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel("flag", "ended", "question", process, launcher, fault=(where, code))
+    bind_kernel(monkeypatch, kernel)
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    assert kernel.by_handle == [] and kernel.by_number == [("recorded", signal.SIGTERM), ("ended", 0)]
+    assert kernel.closes == ([Kernel.HANDLE] if where == "probe" else []) and kernel.open is False
+
+
+def test_unreadable_identity_closes_one_handle_and_signals_nothing(owner, monkeypatch):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel("flag", "same", "first", process, launcher, gate="unread")
+    bind_kernel(monkeypatch, kernel)
+    before = frozen(owner / book.name)
+    deny("stop_unconfirmed", launch.recover_review, book, "one", clock=clock_at(deadline))
+    assert end_of(book) is None and frozen(owner / book.name) == before
+    assert kernel.by_handle == [] and kernel.by_number == []
+    assert kernel.closes == [Kernel.HANDLE] and kernel.open is False
+
+
+@pytest.mark.parametrize("channel", ["flag", "einval", "absent"])
+def test_reused_pid_closes_the_handle_and_signals_nothing(owner, monkeypatch, channel):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel(channel, "same", "first", process, launcher, gate="stranger")
+    bind_kernel(monkeypatch, kernel)
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    assert kernel.by_handle == [] and kernel.by_number == []
+    assert kernel.closes == ([] if channel == "absent" else [Kernel.HANDLE])
+    assert kernel.open is False
+
+
+def test_leader_that_ended_before_the_call_is_signalled_by_its_number(owner, monkeypatch):
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        pytest.skip("POSIX process groups required")
+    book, _signals, deadline, launcher, process = prepare(owner, monkeypatch, "running", stop=False)
+    kernel = Kernel("flag", "ended", "first", process, launcher, gate="ended")
+    bind_kernel(monkeypatch, kernel)
+    effect = launch.recover_review(book, "one", clock=clock_at(deadline))
+    expect_written(book, effect, "stopped", "group_gone", process, deadline)
+    assert kernel.by_handle == [] and kernel.by_number == [("ended", signal.SIGTERM)]
+    assert kernel.closes == [] and kernel.open is False
+
+
+def test_reaped_leader_group_is_named_by_its_handle():
+    if sys.platform != "linux":
+        pytest.skip("requires a Linux process group")
+    code = (
+        "import os, sys, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    time.sleep(60)\n"
+        "    os._exit(0)\n"
+        "os.write(1, b'%d\\n' % pid)\n"
+        "sys.stdin.buffer.read()\n"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+    child = None
+    try:
+        line = []
+
+        def read_child():
+            line.append(leader.stdout.readline())
+
+        reader = Thread(target=read_child)
+        reader.start()
+        reader.join(5)
+        assert not reader.is_alive() and line and line[0]
+        child = int(line[0])
+        with launch._group_of(leader.pid) as send:
+            if send is None:
+                pytest.skip("without the group flag")
+            leader.kill()
+            assert leader.wait(timeout=5) is not None
+            send(0)
+            send(signal.SIGKILL)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("child still running")
+            with pytest.raises(ProcessLookupError):
+                send(0)
+    finally:
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except OSError:
+                pass
+        if leader.poll() is None:
+            try:
+                leader.kill()
+            except OSError:
+                pass
+        try:
+            leader.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(leader.pid, signal.SIGKILL)
+        except OSError:
+            pass
