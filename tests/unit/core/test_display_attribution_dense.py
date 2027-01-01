@@ -4012,9 +4012,12 @@ def _collect_real_originals(directory, allowed, replacements, limit, fixture_lab
         plugins.append(_PostYieldLayoutLabel())
     if collection_plugin is not None:
         plugins.append(collection_plugin)
+    # The outer run's write census stays active; starting a second one would
+    # recompile every test module already loaded in this worker.
     argv = ["--collect-only", "-q", "-n", "0", "-o", "addopts=",
             "--import-mode=importlib", "-p", "no:cacheprovider",
-            "--basetemp", str(directory / "run"), module_path]
+            "--basetemp", str(directory / "run"), "--no-write-census",
+            module_path]
     saved_path = list(sys.path)
     try:
         try:
@@ -4301,6 +4304,37 @@ def test_original_node_collection_refuses_limit_and_import_failure_then_retries(
     assert error is None
     assert node_id_errors(restored, (row,)) == ()
     assert collect_original_node_ids(tmp_path / "bad-limit", (function,), limit=False) == (None, ("limit",))
+    _assert_no_collection_text(capsys)
+
+
+def test_original_collection_runs_without_a_second_write_census(tmp_path, capsys):
+    functions, bind_error = bound_original_functions()
+    assert bind_error is None
+    functions = functions[:1]
+    baseline = PRE686_NODE_BASELINE[:1]
+
+    def census_sessions():
+        observer = getattr(sys, "_aegis_write_census", None)
+        return tuple(observer.sessions) if observer is not None else ()
+
+    before_sessions = census_sessions()
+    before = len(before_sessions)
+    observed = []
+    seen_sessions = []
+
+    class ObserveCensus:
+        def pytest_collection_modifyitems(self, config):
+            active = census_sessions()
+            observed.append((config.getoption("--no-write-census"), len(active)))
+            seen_sessions.append(active)
+
+    collected, error = collect_original_node_ids(
+        tmp_path / "probe", functions, collection_plugin=ObserveCensus())
+    assert error is None
+    assert node_id_errors(collected, baseline) == ()
+    assert observed == [(True, before)]
+    assert seen_sessions == [before_sessions]
+    assert census_sessions() == before_sessions
     _assert_no_collection_text(capsys)
 
 
