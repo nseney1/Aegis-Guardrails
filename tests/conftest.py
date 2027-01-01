@@ -338,6 +338,18 @@ def _patch_guard_enabled(config):
     return config._patch_guard_enabled
 
 
+def _write_census_reporter():
+    try:
+        from aegis_cli import sanitize_display
+        from aegis_core.redaction import redact_command_secrets
+    except Exception:
+        # Module initialization can fail with an arbitrary exception.
+        raise pytest.UsageError("write census unavailable") from None
+    if not callable(sanitize_display) or not callable(redact_command_secrets):
+        raise pytest.UsageError("write census unavailable") from None
+    return sanitize_display, redact_command_secrets
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     # Initial conftests are loaded before this hook; test-module collection and
@@ -366,6 +378,7 @@ def pytest_configure(config):
     # checkout. There are no local product frames to census in those fixtures.
     if not config.getoption("--no-write-census") and any(
             os.path.isdir(os.path.join(REPO_ROOT, name)) for name in _CENSUS_PACKAGES):
+        _write_census_reporter()
         # conftest can also be imported as tests.conftest. Audit hooks cannot be
         # removed, so keep one callable per interpreter, including pytest.main
         # re-entry. A disabled benchmark process installs no hook at all.
@@ -4289,13 +4302,15 @@ def pytest_unconfigure(config):
 def pytest_terminal_summary(terminalreporter):
     census = getattr(terminalreporter.config, "_write_census", None)
     if census is not None and census.violations:
-        from aegis_cli import sanitize_display
-        from aegis_core.redaction import redact_command_secrets
+        sanitize_display, redact_command_secrets = _write_census_reporter()
 
         terminalreporter.section("unregistered storage writer", red=True)
         for row in sorted(census.violations):
-            fields = [redact_command_secrets(sanitize_display(value, max_len=None))[:512]
-                      for value in row]
+            try:
+                fields = [redact_command_secrets(sanitize_display(value, max_len=None))[:512]
+                          for value in row]
+            except (ImportError, SyntaxError, OSError):
+                raise pytest.UsageError("write census unavailable") from None
             terminalreporter.write_line("%s:%s %s (first line %s)" %
                                        (fields[0], fields[1], fields[3], fields[2]), red=True)
 

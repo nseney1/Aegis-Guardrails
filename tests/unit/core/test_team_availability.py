@@ -54,7 +54,7 @@ def test_absent_and_invalid_requests():
         assert answer["last"] == {} and answer["observed_at"] is answer["current"] is None
     assert assess({}, (), FLEX, NOW)["reason"] == "unknown"
     assert check(single, policy=PAID)["reason"] == "policy"
-    for readings, key in (([], FLEX), ((single, single), FLEX), ((), "bad"), ((), [])):
+    for readings, key in (([], FLEX), ((single,) * 33, FLEX), ((), "bad"), ((), [])):
         with pytest.raises(ValueError, match="^invalid capacity request$"):
             assess(PLAN, readings, key, NOW)
     for clock in (-1, False, 1.0, MAX_ROUTE_TIMESTAMP + 1):
@@ -164,3 +164,163 @@ def test_answers_are_independent_and_clean():
     for key in ("current", "last", "headroom"):
         answer[key]["windows"]["5h"].clear()
     assert value == before and check(value) == expected
+
+
+def pair(first, second, threshold=WRITER, *, policy=PLAN, now=NOW):
+    from aegis_core.team_availability import assess
+
+    answer = assess(policy, (first, second), threshold, now)
+    assert answer == assess(policy, (second, first), threshold, now)
+    return answer
+
+
+def report(name, share, observed=NOW, offset=60):
+    return {"windows": {name: row(share, offset)}, "observed_at": observed}
+
+
+def test_report_bounds_and_retry():
+    from aegis_core.team_availability import assess
+
+    for policy, value in ((PLAN, report("5h", 100)), (PAID, {"credits_left": 0}), ({}, {})):
+        for role in (WRITER, VOTE, FLEX):
+            with pytest.raises(ValueError, match="^invalid capacity request$"):
+                assess(policy, (value,) * 33, role, False)
+            assert assess(policy, (), role, NOW) == check(None, role, policy=policy)
+            for size in (2, 32):
+                assert assess(policy, (value,) * size, role, NOW) == check(value, role, policy=policy)
+
+
+def test_independent_labels_and_replacement():
+    short = report("5h", 100, NOW - 1)
+    week = report("7d", 10, offset=120)
+    answer = pair(short, week, VOTE)
+    assert answer["reason"] == "limit" and answer["until"] == NOW + 60
+    assert answer["observed_at"] == NOW and answer["current"] == answer["last"] == {
+        "windows": {"5h": row(100), "7d": row(10, 120)}}
+    low = report("5h", 10)
+    assert pair(short, low, VOTE) == check(low, VOTE)
+    policy = {**PLAN, "window_thresholds": {"5h": {VOTE: 75}}}
+    answer = pair(report("5h", 75, NOW - 1), report("300m", 10), VOTE, policy=policy)
+    assert answer["reason"] == "limit" and set(answer["last"]["windows"]) == {"5h", "300m"}
+    assert answer["headroom"]["windows"]["300m"]["remaining_pct"] == 65
+
+
+def test_whole_row_ties():
+    ended, active, full = row(100, 0), row(99, 90), row(100, 30)
+    uncertain = {"used_pct": 99}
+    for winner, loser in ((active, ended), (full, active), (active, row(99, 30)),
+                          (uncertain, active), (uncertain, ended), (full, uncertain)):
+        value = {"window": winner}
+        answer = pair(value, {"window": loser})
+        assert answer == check(value)
+        if winner is uncertain:
+            assert answer["until"] is answer["current"] is None and answer["reason"] == "uncertain"
+        if winner is full:
+            assert answer["until"] == NOW + 30
+
+
+def test_independent_ages_and_damaged_clocks():
+    policy = {**PLAN, "fresh_s": 10}
+    week = report("7d", 10, NOW + 11)
+    for share in (1, 100):
+        for strict in (False, True):
+            answer = pair(report("5h", share), week, now=NOW + 11, policy={**policy, "hold_unknown": strict})
+            assert answer["reason"] == ("limit" if share == 100 else "policy" if strict else "unknown")
+            assert answer["until"] == (NOW + 60 if share == 100 else None)
+            assert answer["since"] == NOW + 11 and answer["gaps"] == ["old"]
+            assert answer["current"] == {"windows": week["windows"]}
+            assert set(answer["headroom"]["windows"]) == {"7d"}
+    low = report("5h", 1)
+    for old in (report("5h", 100, NOW - 11), {"windows": {"5h": {"used_pct": 100}}, "observed_at": NOW - 1}):
+        assert pair(old, low, policy=policy) == check(low, policy=policy)
+    for bad, good in ((1, 100), (100, 1)):
+        answer = pair(report("5h", bad, NOW + 61), report("5h", good, NOW - 1))
+        assert answer["reason"] == "limit" and answer["gaps"] == ["damaged"]
+        assert answer["observed_at"] == (NOW if bad == 100 else NOW - 1)
+    answer = pair(report("5h", 1, NOW - 2, 18059), report("7d", 10))
+    assert answer["gaps"] == ["uncertain"] and answer["since"] == NOW - 2
+
+
+def test_combined_evidence_and_isolation():
+    eight = {"windows": {f"{i}h": row(1) for i in range(1, 9)}}
+    week = report("7d", 100)
+    before = deepcopy((eight, week))
+    answer = pair(eight, week)
+    assert len(answer["last"]["windows"]) == 9 and answer["reason"] == "limit"
+    expected = deepcopy(answer)
+    for key in ("last", "current", "headroom"):
+        answer[key]["windows"]["7d"].clear()
+    assert (eight, week) == before and pair(eight, week) == expected
+    legacy = {"window": row(100)}
+    named = {"windows": {"5h": row(10)}}
+    mixed = pair(legacy, named)
+    assert mixed["last"] == mixed["current"] == {**legacy, **named}
+    assert set(mixed["headroom"]) == {"window", "windows"} and mixed["reason"] == "limit"
+    ended = pair({"window": row(100, -2)}, {"windows": {"5h": row(100, -1)}})
+    assert ended["ended"] == ["5h"] and ended["gaps"] == ["ended"] and not ended["held"]
+    policy = {**PLAN, "window_thresholds": {"300m": {}, "7d": {}}}
+    assert pair(named, week, policy=policy)["gaps"] == []
+    answer = pair(legacy, report("5h", 1, NOW - 5), policy=policy)
+    assert answer["missing"] == ["7d"] and answer["since"] == NOW - 5
+    for missing in (None, {"windows": {"private": row(100)}}, {"windows": {**eight["windows"], "7d": row(1)}}):
+        answer = pair(week, missing)
+        assert answer["gaps"] == ["absent"] and answer["since"] == NOW and answer["reason"] == "limit"
+        assert "private" not in repr(answer)
+    damaged = {"windows": {"private": row(0), "5h": row(10)}, "observed_at": NOW - 5}
+    answer = pair(damaged, week)
+    assert answer["gaps"] == ["damaged"] and answer["since"] == NOW - 5
+    assert "private" not in repr(answer) and answer["current"]["windows"]["5h"] == row(10)
+
+
+def test_consensus_counters_and_paid_winner():
+    positive, zero = {"credits_left": 2}, {"credits_left": 0}
+    for policy, value in ((PLAN, report("5h", 10)), (PAID, positive)):
+        first = {**value, "runs": 1, "tokens": 3}
+        for fields in ({"tokens": 4}, {}, {"tokens": True}):
+            answer = pair(first, {**value, "runs": 1, **fields}, policy=policy)
+            assert answer["last"]["runs"] == 1 and "tokens" not in answer["last"]
+            assert answer["gaps"] == (["damaged"] if fields.get("tokens") is True else [])
+    assert pair(positive, {**zero, "observed_at": NOW - 1}, policy=PAID) == check(positive, policy=PAID)
+    assert pair(positive, zero, policy=PAID) == check(zero, policy=PAID)
+    assert pair(positive, {}, policy=PAID) == check(positive, policy=PAID)
+    assert pair(None, {"credits_left": False}, policy=PAID) == check(None, policy=PAID)
+    invalid = {"credits_left": 1, "observed_at": -1}
+    assert pair(invalid, {**positive, "observed_at": NOW - 1}, policy=PAID) == check(invalid, policy=PAID)
+    assert pair(invalid, {"credits_left": 1}, policy=PAID)["reason"] == "policy"
+    for strict in (False, True):
+        policy = {**PAID, "fresh_s": 10, "hold_unknown": strict}
+        old = pair({**positive, "observed_at": NOW}, {**zero, "observed_at": NOW - 1}, policy=policy, now=NOW + 11)
+        assert old["reason"] == "policy" and old["current"] is None and old["last"] == positive
+        value = {"credits_left": 4}
+        answer = pair(value, {**value, "tokens": -1}, policy=policy)
+        assert answer["reason"] == ("policy" if strict else "unknown") and answer["held"] is strict
+        assert answer["gaps"] == ["damaged"] and answer["current"] is None
+        bad = {**zero, "observed_at": NOW - 5, "private": 1}
+        answer = pair(bad, positive, policy=policy)
+        assert answer["since"] == NOW - 5 and answer["current"] is None and "private" not in repr(answer)
+
+
+def test_concurrent_assessments_share_one_sample():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from aegis_core import team_hosts, team_profile
+    from tests.unit.core.test_team_route_policy import document
+
+    usage = {"windows": {"5h": row(20), "7d": row(100)}}
+    adapter = team_hosts.FakeUsageAdapter({"birch": usage})
+    service = team_hosts.HostCapacity(team_profile.resolve(repo=document()), adapter=adapter,
+                                      now=datetime.fromtimestamp(NOW, timezone.utc))
+    barrier = Barrier(2, timeout=10)
+
+    def read():
+        barrier.wait()
+        return service.assessment("birch", VOTE)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(read) for _ in range(2)]
+        first, second = [call.result(timeout=15) for call in calls]
+    assert first == second and first["reason"] == "limit"
+    first["last"].clear()
+    assert second["last"] == usage and service.assessment("birch", VOTE) == second
+    assert adapter.calls == [("birch", "subscription-window")]

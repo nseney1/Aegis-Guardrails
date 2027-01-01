@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 import uuid
 
+from aegis_core.team_mailbox_refusals import rebuild_mailbox_refusal
 from aegis_core.team_mailbox_primitives import (
-    render_mailbox_refusal,
     DELIVERY_MEANING, DELIVERY_RECEIPT, MAX_BYTES, MAX_DELIVERY_IDS, MAX_HISTORY_BYTES,
     MAX_RECORDS, SLUG, WAKE_STATES, MailboxRefusal, bounded_tree, encoded, fields, integer, matching,
     parse_time, record_types, require, safe_path, strict_json, strings, text,
@@ -91,7 +91,7 @@ class MailboxDelivery:
         try:
             return self._receipts(folder, entries, kind, endpoint, self.bindings(endpoint), records)
         except MailboxRefusal as error:
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
         except (ValueError, KeyError, UnicodeError):
             raise MailboxRefusal("invalid_record") from None
 

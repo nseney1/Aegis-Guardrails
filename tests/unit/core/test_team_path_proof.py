@@ -399,8 +399,12 @@ def test_stable_close_fails_on_returned_descriptor(walk):
         raise OSError(errno.EIO, "close")
 
     stable = proof._stable_link
+    local = SimpleNamespace(**{**vars(os), "close": close})
+    release = proof.close_owned
+    copied = FunctionType(release.__code__, {**release.__globals__, "os": local})
+    copied.__kwdefaults__ = release.__kwdefaults__
     failing = FunctionType(stable.__code__, {**stable.__globals__, "_proof_parent": parent,
-                                             "os": SimpleNamespace(**{**vars(os), "close": close})})
+                                             "os": local, "close_owned": copied})
     with pytest.raises(OSError) as caught:
         failing(Guard(), (link, proof.reference_mark(info), chain))
     assert caught.value.errno == errno.EIO and closed == returned and len(closed) == 1
@@ -515,6 +519,14 @@ def test_windows_anchors_before_stat(monkeypatch):
 
 def test_fixed_refusals():
     actions = {
+        "owner_home_unavailable": "Restore owner profile lookup.",
+        "owner_home_invalid": "Correct the owner home path.",
+        "invalid_home_declaration": "Correct the host home declaration.",
+        "invalid_configured_home": "Set an absolute host home path without traversal.",
+        "private_identity_failed": "Restore access to private folder metadata.",
+        "private_identity_unavailable": "Use a file system with stable identities.",
+        "host_home_changed": "Restart the request with stable host home settings.",
+        "owner_policy_changed": "Restart the request with a stable owner policy.",
         "private_path": "Choose an input outside the private host folders of the owner.",
         "unsupported_anchor": "Use a path that starts with a drive letter.",
         "symlink_path": "Give the real path; links are not followed.",
@@ -537,6 +549,8 @@ def test_fixed_refusals():
     assert actions == proof._NEXT
     path = Path("sensitive-name")
     errors = {"private_path": proof.PrivatePathError(path),
+              "host_home_changed": proof.CapturedPolicyError("host_home_changed"),
+              "owner_policy_changed": proof.CapturedPolicyError("owner_policy_changed"),
               "link_proof_failed": proof.ProofPathError("link_proof_failed"),
               "unsupported_anchor": proof.PrivatePathError(path, "unsupported_anchor"),
               "symlink_path": proof.SymlinkPathError(path),
@@ -544,6 +558,7 @@ def test_fixed_refusals():
     for code, action in actions.items():
         error = errors.get(code, proof.PathRefusal(code))
         reason = "path refused: " + code.replace("_", " ")
+        assert error.args == (reason,)
         assert isinstance(error, ValueError) and str(error) == error.reason == reason
         assert repr(error) == f"{type(error).__name__}({reason!r})"
         assert error.as_dict() == dict(status="refused", reason=reason, code=code, next_action=action)
@@ -588,6 +603,7 @@ ATTRIBUTES = {
     "EBADF", "ELOOP", "ENOENT", "ancestors", "current", "directory", "errno", "error", "filename", "fsdecode",
     "fspath", "guard", "identities", "kind", "leaf", "leaf_outcome", "leaf_refusal", "link_proof", "links",
     "observations", "original", "pop", "proof", "proved", "stage", "strerror", "through", "valid", "value",
+    "close_fault",
 }
 # The syntax that the module uses. Another form can read a name without the nodes that unlisted_names looks at.
 SYNTAX = {
@@ -674,6 +690,7 @@ def test_layer_and_exception_boundaries():
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     allowed = [
+        ("close_owned", "OSError"),
         ("_symlink_reader", "(ImportError, AttributeError)"), ("disposition", "PrivatePathError"),
         ("_proof_operation", "Exception"), ("_proof_operation", "Exception"),
         ("_final_leaf_lookup", "Exception"), ("_final_leaf_lookup", "OSError"),

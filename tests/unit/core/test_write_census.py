@@ -1,5 +1,6 @@
 """Exercise the census through isolated pytest sessions, never a fake hook."""
 import ast
+from importlib.util import resolve_name
 import os
 import socket
 from pathlib import Path
@@ -24,6 +25,68 @@ def _registry_table(name):
     raise AssertionError('missing registry table: ' + name)
 
 
+def _reporter_source(root, path):
+    try:
+        source = (root / path).resolve(strict=True)
+        source.relative_to(root)
+        return source.read_text(encoding="utf-8")
+    except (OSError, RuntimeError, ValueError):
+        raise pytest.UsageError("write census unavailable") from None
+
+
+def _reporter_sources(root, plugin):
+    """Follow only the reporter's static imports, including deferred ones."""
+    seen = set()
+    pending = []
+
+    def include(path):
+        name = path.as_posix()
+        if name not in seen:
+            seen.add(name)
+            pending.append((ast.parse(_reporter_source(root, path)), ".".join(path.parent.parts)))
+
+    def follow(name, *, required=True):
+        parts = name.split(".")
+        if parts[0] not in packages:
+            return
+        path = Path(*parts)
+        for parent in reversed(path.parents):
+            if parent.parts and (root / parent / "__init__.py").is_file():
+                include(parent / "__init__.py")
+        if (root / path / "__init__.py").is_file():
+            include(path / "__init__.py")
+        elif (root / path.with_suffix(".py")).is_file():
+            include(path.with_suffix(".py"))
+        elif required and not (root / path).is_dir():
+            raise pytest.UsageError("write census unavailable")
+
+    try:
+        root = root.resolve()
+        tree = ast.parse(plugin)
+        packages = next(ast.literal_eval(node.value) for node in tree.body
+                        if isinstance(node, ast.Assign) and any(
+                            isinstance(t, ast.Name) and t.id == "_CENSUS_PACKAGES"
+                            for t in node.targets))
+        loader = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_write_census_reporter")
+        pending.append((loader, "tests"))
+        while pending:
+            tree, package = pending.pop()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        follow(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    base = resolve_name("." * node.level + (node.module or ""), package)
+                    follow(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            follow(base + "." + alias.name, required=False)
+    except (ImportError, OSError, StopIteration, SyntaxError, ValueError):
+        raise pytest.UsageError("write census unavailable") from None
+    return sorted(seen)
+
+
 def _session(tmp_path, body, *, registry="", descriptors="{}", forwarders="{}",
              forwarded="{}", callbacks="{}", extra=None, test_body=None,
              options=(), legacy_scopes=False, check_bytecode_restore=False,
@@ -43,6 +106,7 @@ def _session(tmp_path, body, *, registry="", descriptors="{}", forwarders="{}",
         'AUDIT_FORWARDER_OPERATIONS = ' + forwarded + '\n'
         'CALLBACK_EXCEPTIONS = ' + callbacks + '\n', encoding="utf-8")
     plugin = (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    reporter_sources = _reporter_sources(ROOT, plugin) if body is not None else ()
     if legacy_scopes:
         assert 'getattr(code, "co_qualname", None)' in plugin
         plugin = plugin.replace('getattr(code, "co_qualname", None)', 'None')
@@ -112,18 +176,23 @@ if _original_configure_node is not None:
 '''
     plugin += '\n' + textwrap.dedent(initial_conftest)
     (tests / "conftest.py").write_text(plugin, encoding="utf-8")
-    package = suite / "aegis_core"
-    package.mkdir()
-    (package / "__init__.py").write_text("", encoding="utf-8")
-    (package / "subject.py").write_text(textwrap.dedent(body), encoding="utf-8")
-    for name in ("aegis_cli/__init__.py", "aegis_core/_version.py",
-                 "aegis_core/primitives.py", "aegis_core/redaction.py",
-                 "aegis_core/redaction_patterns.py"):
-        target = suite / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text((ROOT / name).read_text(encoding="utf-8"), encoding="utf-8")
+    if body is not None:
+        package = suite / "aegis_core"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "subject.py").write_text(textwrap.dedent(body), encoding="utf-8")
+        for name in reporter_sources:
+            if name == "aegis_core/__init__.py":
+                continue
+            target = suite / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("x", encoding="utf-8") as stream:
+                stream.write(_reporter_source(ROOT, name))
     for name, source in (extra or {}).items():
         target = suite / name
+        if source is None:
+            target.unlink()
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(textwrap.dedent(source), encoding="utf-8")
     (tests / "test_subject.py").write_text(textwrap.dedent(test_body or '''
@@ -154,6 +223,151 @@ if _original_configure_node is not None:
         cwd=suite, env=env, capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=60,
     )
+
+
+def _assert_unavailable(result):
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert "ERROR: write census unavailable" in result.stderr.splitlines(), output
+    assert "Traceback" not in output
+    assert "private_reporter" not in output
+    assert "redaction_patterns" not in output
+
+
+@pytest.mark.parametrize("launcher", [False, True], ids=["module", "launcher"])
+@pytest.mark.parametrize("subject", ["clean", "approved", "unregistered"])
+@pytest.mark.parametrize("broken", [True, False], ids=["missing", "intact"])
+def test_reporter_required_before_collection(tmp_path, launcher, subject, broken):
+    statement = "pass" if subject == "clean" else "src.replace(dst)"
+    reviewed = "{('aegis_core/subject.py', 'write'): 'reviewed rename'}"
+    result = _session(tmp_path, "def write(src, dst): " + statement,
+                      launcher=launcher, registry=reviewed if subject == "approved" else "{}",
+                      extra={"aegis_core/redaction_patterns.py": None} if broken else {},
+                      initial_conftest="""
+        def pytest_collection(session):
+            Path("collected").touch()
+    """)
+    marker = tmp_path / "suite" / "collected"
+    if broken:
+        _assert_unavailable(result)
+        assert not marker.exists()
+        return
+    assert marker.exists()
+    assert "1 passed" in result.stdout, result.stdout + result.stderr
+    if subject == "unregistered":
+        assert result.returncode == pytest.ExitCode.TESTS_FAILED
+        assert "unregistered storage writer" in result.stdout
+        assert "aegis_core/subject.py:write os.rename " in result.stdout
+    else:
+        assert result.returncode == pytest.ExitCode.OK
+        assert "unregistered storage writer" not in result.stdout
+
+
+@pytest.mark.parametrize("module,source", [
+    ("aegis_core/redaction.py", "raise RuntimeError('private_reporter')"),
+    ("aegis_core/redaction.py", "raise OSError('private_reporter')"),
+    ("aegis_core/redaction.py", "private_reporter ="),
+    ("aegis_core/redaction.py", "private_reporter = None"),
+    ("aegis_core/redaction.py", "redact_command_secrets = 'private_reporter'"),
+    ("aegis_cli/__init__.py", "sanitize_display = 'private_reporter'"),
+], ids=["init", "oserror", "syntax", "missing", "redactor", "sanitizer"])
+def test_unusable_reporter_refuses_clean_session(tmp_path, module, source):
+    result = _session(tmp_path, "def write(src, dst): pass", extra={module: source},
+                      test_body="""
+        from pathlib import Path
+        Path("collected").touch()
+        def test_body(): pass
+    """)
+    _assert_unavailable(result)
+    assert not (tmp_path / "suite" / "collected").exists()
+
+
+def test_reporter_sources_follow_static_local_imports(tmp_path):
+    sources = {
+        "aegis_cli/__init__.py": "import aegis_core.pkg.bridge as alias",
+        "aegis_core/__init__.py": "raise RuntimeError('never execute')",
+        "aegis_core/redaction.py": "from .pkg import child as renamed",
+        "aegis_core/pkg/__init__.py": "from . import init_only",
+        "aegis_core/pkg/init_only.py": "from .star import *",
+        "aegis_core/pkg/star.py": "import aegis_cli",
+        "aegis_core/pkg/bridge.py": "def lazy():\n    from ..new.leaf import value as other",
+        "aegis_core/pkg/child.py": "from .. import redaction",
+        "aegis_core/new/__init__.py": "",
+        "aegis_core/new/leaf.py": "value = 1",
+    }
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    (tmp_path / "aegis_core/unrelated.py").write_text("invalid source!", encoding="utf-8")
+    plugin = (ROOT / "tests/conftest.py").read_text(encoding="utf-8")
+    assert _reporter_sources(tmp_path, plugin) == sorted(sources)
+    for required in ("aegis_core/pkg/bridge.py", "aegis_core/new/leaf.py"):
+        path = tmp_path / required
+        path.unlink()
+        with pytest.raises(pytest.UsageError, match="^write census unavailable$"):
+            _reporter_sources(tmp_path, plugin)
+        path.write_bytes(b"\xff")
+        with pytest.raises(pytest.UsageError, match="^write census unavailable$"):
+            _reporter_sources(tmp_path, plugin)
+        path.write_text(sources[required], encoding="utf-8")
+        assert _reporter_sources(tmp_path, plugin) == sorted(sources)
+
+
+def test_reporter_sources_stay_under_source_root(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "aegis_cli").mkdir()
+    (root / "aegis_cli/__init__.py").write_text("", encoding="utf-8")
+    (root / "aegis_core").mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("", encoding="utf-8")
+    symlink_or_skip(outside, root / "aegis_core/redaction.py")
+    plugin = (ROOT / "tests/conftest.py").read_text(encoding="utf-8")
+    with pytest.raises(pytest.UsageError, match="^write census unavailable$"):
+        _reporter_sources(root, plugin)
+
+
+def test_lazy_reporter_dependency_is_local(tmp_path):
+    result = _session(tmp_path, "", test_body="""
+        from pathlib import Path
+        def test_origin():
+            from aegis_core import display_attribution
+            expected = Path(__file__).resolve().parents[1] / "aegis_core/display_attribution.py"
+            assert Path(display_attribution.__file__).resolve() == expected
+    """)
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+
+def test_deferred_reporter_import_refuses_during_rendering(tmp_path):
+    result = _session(tmp_path, "def write(src, dst): src.replace(dst)", extra={
+        "aegis_core/redaction.py": """
+            def redact_command_secrets(value):
+                from pathlib import Path
+                Path("rendered").touch()
+                import private_reporter_dependency
+        """,
+    })
+    _assert_unavailable(result)
+    assert (tmp_path / "suite" / "rendered").exists()
+
+
+@pytest.mark.parametrize("launcher", [False, True], ids=["module", "launcher"])
+@pytest.mark.parametrize("source_free", [False, True], ids=["disabled", "source_free"])
+def test_inactive_census_needs_no_reporter(tmp_path, launcher, source_free):
+    extra = ({"aegis_cli.py": "raise RuntimeError('private_reporter')"} if source_free
+             else {"aegis_core/redaction_patterns.py": None})
+    result = _session(tmp_path, None if source_free else "", launcher=launcher, extra=extra,
+                      options=() if source_free else ("--no-write-census",), test_body="""
+        import sys
+        def test_inactive(request):
+            assert not hasattr(request.config, "_write_census")
+            assert not hasattr(sys, "_aegis_write_census")
+            assert "aegis_cli" not in sys.modules
+    """)
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
 
 
 FORMS = [
