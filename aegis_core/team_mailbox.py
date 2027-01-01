@@ -16,8 +16,8 @@ import re
 from threading import local
 from types import MappingProxyType
 
+from aegis_core.team_mailbox_refusals import rebuild_mailbox_refusal
 from aegis_core.team_mailbox_primitives import (
-    render_mailbox_refusal,
     MAX_BYTES, MAX_RECORDS, MAX_HISTORY_BYTES, MAX_DIRTY_ENTRIES, MAX_DELIVERY_IDS,
     MAX_RECENT_ACKNOWLEDGMENTS, MESSAGE_TYPES, STAGES, TERMINAL_JOB_STATES,
     VERIFICATION, SHA256, GIT_ID, SLUG,
@@ -35,21 +35,27 @@ __all__ = ["Mailbox", "MailboxRefusal", "initialize"]
 
 
 class Mailbox(MailboxDelivery):
+    _owns_store = True
+
     def __init__(self, root, *, clock, roles, hosts, caller_role, host=None, delivery_roots=()):
         require(isinstance(roles, RoleTables))
         require(callable(clock) and type(hosts) is dict and bool(hosts))
-        self.store = Store(root, delivery_roots=delivery_roots)
-        self.delivery_roots = self.store.delivery_roots
-        self.root = self.store.root
+        store = Store(root, delivery_roots=delivery_roots)
+        try:
+            self._use_store(store, clock=clock, roles=roles, hosts=hosts, caller_role=caller_role, host=host)
+        except BaseException:
+            store.close()
+            raise
+
+    def _use_store(self, store, *, clock, roles, hosts, caller_role, host=None):
+        """Initialize a reader over an open store. Its creator retains responsibility for closing it."""
+        self.store, self.root, self.delivery_roots = store, store.root, store.delivery_roots
         self.roles, self.clock, self.caller_role = roles, clock, caller_role
         self.hosts = MappingProxyType(dict(hosts))
         self.calls = local()
-        self.host = host if host is not None else next(iter(hosts)) if len(hosts) == 1 else None
-        try:
-            self.manifest = self.roles.validate_manifest(self.store.read_json(self.root / "manifest.json"))
-        except BaseException:
-            self.store.close()
-            raise
+        self.host = host if host is not None else next(iter(self.hosts)) if len(self.hosts) == 1 else None
+        # An override of refresh may rely on a pin set after construction.
+        self.manifest = self.roles.validate_manifest(store.read_json(self.root / "manifest.json"))
 
     def refresh(self):
         self.manifest = self.roles.validate_manifest(self.store.read_json(self.root / "manifest.json"))
@@ -62,7 +68,8 @@ class Mailbox(MailboxDelivery):
         self.close()
 
     def close(self):
-        self.store.close()
+        if self._owns_store:
+            self.store.close()
 
     def now(self):
         moment = self.clock()
@@ -84,7 +91,7 @@ class Mailbox(MailboxDelivery):
         try:
             return port(*args)
         except MailboxRefusal as error:
-            render_mailbox_refusal(error, reraise=True)
+            raise rebuild_mailbox_refusal(error) from None
         except (OSError, TimeoutError, ValueError):
             raise MailboxRefusal("host_unavailable") from None
 
@@ -248,6 +255,10 @@ class Mailbox(MailboxDelivery):
         require(ack == {key: binding[key] for key in ack}, "handoff acknowledgment does not match binding")
         return True
 
+    def _latest(self, history):
+        """Include readiness from the history validated by this operation."""
+        return {**history[-1], "ready": self._ready(history[-1], history)} if history else None
+
     @operation(write=False)
     def fence(self, sender, *, ready=True):
         """The check every write makes: the configured sender is its endpoint's current binding and, unless the
@@ -255,13 +266,16 @@ class Mailbox(MailboxDelivery):
 
         Callers hold self.store.lock(root), so a rebinding cannot land between this check and the write. The sender is
         configuration, so this refuses a stale or unacknowledged session; it does not authenticate one."""
+        return self._fenced(sender, ready)[0]
+
+    def _fenced(self, sender, ready):
         require(type(sender) is dict)
         binding, history = self._current_binding(sender["from"])
         expected = {"host": binding["host"], "session": binding["session"], "binding_generation": binding["generation"]}
         require(all(type(sender.get(key)) is type(value) and sender.get(key) == value for key, value in expected.items()),
                 reason="binding")
         require(not ready or self._ready(binding, history), reason="binding")
-        return binding
+        return binding, history
 
     @operation(write=False)
     def current_binding(self, endpoint):
@@ -358,7 +372,7 @@ class Mailbox(MailboxDelivery):
                     require(message["message_id"] not in records, "duplicate message_id in history")
                     records[message["message_id"]] = {"path": str(path), "message": message}
                 except MailboxRefusal as error:
-                    render_mailbox_refusal(error, reraise=True)
+                    raise rebuild_mailbox_refusal(error) from None
                 except (ValueError, KeyError):
                     raise MailboxRefusal("invalid_record") from None
         for record in records.values():
@@ -566,7 +580,7 @@ class Mailbox(MailboxDelivery):
                 sources.append(self.source_witness(readiness["worktree"]))
         pending.extend(job["message_id"] for job in jobs)
         if "delivery_dir" in request:
-            delivery, _ = self.endpoint_delivery(request["delivery_dir"], endpoint, records)
+            delivery, _ = self._endpoint_delivery(request["delivery_dir"], endpoint, records, history)
             # The status summary is capped for display. A handoff must retain every unread obligation.
             unread = [identifier for identifier, row in delivery.items() if row["state"] != "read"]
             pending.extend(identifier for identifier in unread if identifier not in pending)
@@ -698,10 +712,7 @@ class Mailbox(MailboxDelivery):
     @operation(write=False, envelope=True)
     def status(self):
         records = self.messages()
-        bindings = {}
-        for endpoint in self.manifest["endpoints"]:
-            history = self.bindings(endpoint)
-            bindings[endpoint] = {**history[-1], "ready": self._ready(history[-1], history)} if history else None
+        bindings = {endpoint: self._latest(self.bindings(endpoint)) for endpoint in self.manifest["endpoints"]}
         counts = {"by_host": {}, "by_endpoint": {}}
         for record in records.values():
             message = record["message"]
@@ -737,8 +748,7 @@ class Mailbox(MailboxDelivery):
                 brief = record["message"].get("brief")
                 if brief is not None:
                     record["brief_text"] = self.brief(brief).decode("utf-8")
-        history = self.bindings(endpoint)
-        binding = {**history[-1], "ready": self._ready(history[-1], history)} if history else None
+        binding = self._latest(self.bindings(endpoint))
         checkpoint_briefs = []
         if include_briefs and binding is not None and binding["checkpoint"] is not None:
             for brief in binding["checkpoint"]["briefs"]:
@@ -757,8 +767,7 @@ class Mailbox(MailboxDelivery):
         """
         self.endpoint(endpoint)
         total = sum(1 for record in self.messages().values() if record["message"]["to"] == endpoint)
-        history = self.bindings(endpoint)
-        binding = {**history[-1], "ready": self._ready(history[-1], history)} if history else None
+        binding = self._latest(self.bindings(endpoint))
         briefs = []
         for brief in binding["checkpoint"]["briefs"] if binding is not None and binding["checkpoint"] is not None else ():
             try:

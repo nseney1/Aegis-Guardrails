@@ -34,8 +34,10 @@ __all__ = [
     'UINT64',
     'ZERO',
     'actor_for',
+    'event_fields',
     'initial_channel',
     'initial_process',
+    'optional_path_check',
     'policy_field',
     'require',
     'shape',
@@ -84,6 +86,10 @@ def require(condition, message=''):
         )
         error.next_action = CONTINUATION_ADVICE.get(error.continuation_reason, error.next_action)
         raise error
+
+
+def optional_path_check(value):
+    require(value is None or callable(value))
 
 
 MAX_STATE_BYTES = 64 * 1024 * 1024
@@ -335,6 +341,34 @@ def _actor_for(policy, state, envelope):
     if kind != 'succeed':
         require(state['current'].get(actor['role']) == cid)
     return (cid, actor, event)
+
+
+def event_fields(event, kind):
+    common = {'type', 'request_id', 'request_sha256'}
+    extra = {
+        'decision': {'decision', 'reason'},
+        'read': set(),
+        'route': {'to'},
+        'admit': {'source', 'gates'},
+        'wait': {'reason'},
+        'intent': {'intent_id'},
+        'start': {'intent_id'},
+        'terminal': {'result'},
+        'review': {'result_sha256', 'source', 'verdict', 'evidence'},
+        'delivery': {'evidence'},
+        'disposition': {'status', 'resolution'},
+        'resolve': {'blocker_sha256', 'resolution'},
+        'associate': {'association'},
+        'observe': {'intent_id', 'association_sha256', 'observation'},
+        'cancel_attempt': {'intent_id', 'association_sha256', 'reason'},
+        'delegated_decision': {'delegation_id', 'delegation_sha256', 'commit', 'review', 'decision', 'reason'},
+        'small_change_plan': {'proposal', 'participants'},
+        'small_change_decision': {'plan_sha256', 'decision', 'reason'},
+        'small_change_admit': {'plan_sha256', 'decision_sha256', 'source', 'participants', 'checks', 'gates'},
+    }
+    # An authorized actor can still submit malformed payloads. Validate the
+    # event's closed field set before dereferencing any payload fields.
+    fields(event, common | extra[kind])
 
 
 CONTINUATION_REASONS = _CONTINUATION_REASONS

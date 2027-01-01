@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from dataclasses import replace as replace  # Compatibility re-export for the 4.3.3 public-name pin.
+import hashlib
+import json
 import os
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
@@ -35,6 +37,7 @@ __all__ = [
     "exact_revision",
     "policy_view",
     "resolve_base",
+    "ruleset_revision",
     "weakenings",
 ]
 
@@ -677,6 +680,30 @@ def effective(workspace: Any, cache: Optional[RuleCache] = None) -> Effective:
 
 def effective_ruleset(workspace: Any, cache: Optional[RuleCache] = None) -> RuleSet:
     return effective(workspace, cache).ruleset
+
+
+def ruleset_revision(ruleset: RuleSet) -> str:
+    """sha256 of the served rules, in id order.
+
+    The canonical JSON holds id, type, digest, the sorted unique target_paths, the
+    frontmatter forbid_ast and the enforcement property. A composed rule keeps the
+    reviewed file's digest, so those other fields are what make a stricter copy differ.
+    No machine path, rule path, time, host, slot or budget is included. An empty set
+    still has a revision. Digests already ignore CRLF, and this hash uses them as they are.
+    """
+    rows = [
+        {
+            "id": rule.id,
+            "type": rule.type,
+            "digest": rule.digest,
+            "target_paths": sorted(set(rule.target_paths)),
+            "forbid_ast": rule.meta.get("forbid_ast"),
+            "enforcement": rule.enforcement,
+        }
+        for rule in sorted(ruleset.served, key=lambda rule: rule.id)
+    ]
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True)

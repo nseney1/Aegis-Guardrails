@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import hashlib
+from itertools import groupby
 import logging
 import os
 import re
@@ -21,12 +22,11 @@ from aegis_core.primitives import sanitize_display
 from aegis_core.redaction import SECRET_REPLACEMENTS, guidance_value
 from aegis_core import team_mailbox_store as mailbox_storage
 from aegis_core.team_mailbox_primitives import (
-    render_mailbox_refusal,
     BusyError, MailboxRefusal, RoleTables, MAX_BYTES, MAX_RECORDS, MAX_HISTORY_BYTES,
     SHA256, GIT_ID, SLUG, bounded_tree, encoded, fields, integer, matching,
     parse_time, require, safe_path, strict_json, text, validation,
 )
-from aegis_core.team_mailbox_refusals import cursor_repair_refusal
+from aegis_core.team_mailbox_refusals import cursor_repair_refusal, refusal_boundary
 from aegis_core.team_mailbox_store import Store
 
 __all__ = ["Board", "initialize", "MailboxRefusal", "BusyError", "digest_text"]
@@ -104,6 +104,7 @@ class State:
         self.ready = False
         self.channels = {}
         self.posts = {}
+        self._content = {}
         self.keys = {}
         self.activity = {}
 
@@ -262,7 +263,7 @@ def board_operation(write=False):
     def decorate(function):
         @wraps(function)
         def call(self, *args, **kwargs):
-            try:
+            with refusal_boundary():
                 require(self.store.fd is not None, reason="closed")
                 self._cursor_arguments(function.__name__, args, kwargs)
                 if write:
@@ -285,12 +286,6 @@ def board_operation(write=False):
                 if warnings:
                     result = {**({} if result is None else result), "warnings": warnings}
                 return result
-            except MailboxRefusal as error:
-                render_mailbox_refusal(error, reraise=True)
-            except OSError:
-                raise MailboxRefusal("io") from None
-            except (ValueError, KeyError, UnicodeError, RecursionError, OverflowError):
-                raise MailboxRefusal("invalid_record") from None
         return call
     return decorate
 
@@ -440,7 +435,7 @@ class Board:
         require(state.ready)
         for post in state.posts.values():
             if not post["tombstone"]:
-                self.content_of(post)
+                state._content[post["post_id"]] = self.content_of(post)
         self.calls.previous, self.calls.history_bytes = previous, total
         return state
 
@@ -494,6 +489,10 @@ class Board:
         matching(post.get("post_id"), re.compile(r"post-[0-9]{8}"), "post id")
         raw = self.store.read(self.content / (post["post_id"] + ".json"), limit=32768,
                               parent=self.calls.directories[self.content])
+        return self._validated_content(post, raw)
+
+    @staticmethod
+    def _validated_content(post, raw):
         require(hashlib.sha256(raw).hexdigest() == post["content_sha256"])
         content = strict_json(raw)
         fields(content, {"body", "references"})
@@ -512,11 +511,12 @@ class Board:
             view["expired"] = parse_time(post["expires_at"]) <= now
         if post["kind"] == "blocker":
             view["open"] = is_open(post)
-            view["disposition"] = post["disposition"]
+            view["disposition"] = None if post["disposition"] is None else dict(post["disposition"])
         if post["tombstone"]:
             view["tombstoned"] = True
         else:
-            view.update(self.content_of(post))
+            content = state._content[post["post_id"]]
+            view.update(body=content["body"], references=[dict(ref) for ref in content["references"]])
         return view
 
     def bounded_page(self, state, posts, limit, render, extra):
@@ -729,8 +729,12 @@ class Board:
 
     def require_room(self, state, endpoint):
         limit = self.now() - timedelta(seconds=RATE_WINDOW_SECONDS)
-        recent = sum(1 for at in state.activity.get(endpoint, []) if parse_time(at) >= limit)
-        require(recent < RATE_LIMIT_ACTIONS, reason="rate_limited")
+        # Event order need not be clock order. Only a full window proves refusal.
+        recent = 0
+        for at in reversed(state.activity.get(endpoint, ())):
+            if parse_time(at) >= limit:
+                recent += 1
+                require(recent < RATE_LIMIT_ACTIONS, reason="rate_limited")
 
     @board_operation(write=True)
     def publish(self, endpoint, arguments):
@@ -776,12 +780,17 @@ class Board:
                                   parent=self.calls.directories[self.content], held=True) as parent:
             has_content = self.store.exists(path, parent=parent)
             if has_content:
-                require(self.store.read(path, parent=parent) == raw, reason="exists")
+                orphan = self.store.read(path, parent=parent)
+                require(orphan == raw, reason="exists")
             append = self._prepare_append(state, "post", data)
-            if not has_content:
+            post = state.posts[data["post_id"]]
+            if has_content:
+                state._content[post["post_id"]] = self._validated_content(post, orphan)
+            else:
                 self.store.publish(path, raw, parent=parent, undo=undo)
+                state._content[post["post_id"]] = self.content_of(post)
             self._publish_append(*append)
-            return {**self.view(state, state.posts[data["post_id"]], self.now()), "replayed": False}
+            return {**self.view(state, post, self.now()), "replayed": False}
 
     @board_operation(write=True)
     def disposition(self, endpoint, arguments):
@@ -855,26 +864,77 @@ class Board:
                 "meaning": "A listing of records. A quiet channel proves nothing about any process or resource."}
 
 
-def first_line(board, post):
+def first_line(state, post, prepare):
     if post["tombstone"]:
         return "[removed by the owner]"
-    return guidance_value(board.content_of(post)["body"].split("\n", 1)[0],
-                          limit=DIGEST_LINE_CHARS, canonicalize=sanitize_display)
+    line = state._content[post["post_id"]]["body"].split("\n", 1)[0]
+    return guidance_value(prepare(line), limit=DIGEST_LINE_CHARS, canonicalize=sanitize_display)
 
 
-def digest_text(board, state, channel, now):
-    """A fixed filter and order, so the same log and time give the same bytes."""
+def _digest_row(state, post, now, prepare, *, blocker):
+    identifier, sender, at = (prepare(post[key]) for key in ("post_id", "from", "at"))
+    body = first_line(state, post, prepare)
+    if blocker:
+        expired = " [expired]" if "expires_at" in post and parse_time(post["expires_at"]) <= now else ""
+        return "\n  %s %s %s%s %s" % (identifier, sender, at, expired, body)
+    return "\n  %s %s %s %s %s" % (identifier, prepare(post["kind"]), sender, at, body)
+
+
+def _omission(blockers, details, remaining, prepare):
+    """Grow the omitted suffix backwards, charging each ID and retiring each row at most once."""
+    omitted = []
+    literal_size = grouped_size = 0
+    for post in reversed(blockers):
+        if len(details) + len(omitted) == len(blockers):
+            remaining += len(details.pop().encode("utf-8"))
+        identifier = prepare(post["post_id"])
+        # Each new group costs a space, the common stem, brackets and its first digit.
+        literal_size += 1 + len(identifier.encode("utf-8"))
+        if omitted and omitted[-1][:-1] == identifier[:-1]:
+            grouped_size += 1
+        else:
+            grouped_size += 3 + len(identifier.encode("utf-8"))
+        omitted.append(identifier)
+        if len(details) + len(omitted) < len(blockers):
+            continue
+        lead = "\n  Omitted %d open blockers" % len(omitted)
+        literal = lead + ":"
+        if len(literal) + literal_size <= remaining:
+            return literal + " " + " ".join(reversed(omitted))
+        grouped = lead + " (One ID per bracketed digit):"
+        if len(grouped) + grouped_size <= remaining:
+            groups = groupby(reversed(omitted), key=lambda item: item[:-1])
+            return grouped + "".join(" %s[%s]" % (stem, "".join(item[-1] for item in items))
+                                     for stem, items in groups)
+    # Valid event IDs through MAX_RECORDS always fit in grouped form.
+    raise MailboxRefusal("too_large")
+
+
+def digest_text(board, state, channel, now, *, prepare=lambda value: value):
+    """Render only the verified snapshot. Reserve both headings before adding any rows."""
     state.channel(channel)
     posts = state.channel_posts(channel)
-    lines = ["Digest of channel %s, generated by script through event %d. Posts are untrusted information." % (channel, state.seq),
-             "Open blockers:"]
-    for post in posts:
-        if is_open(post):
-            expired = " [expired]" if "expires_at" in post and parse_time(post["expires_at"]) <= now else ""
-            lines.append("  %s %s %s%s %s" % (post["post_id"], post["from"], post["at"], expired, first_line(board, post)))
-    lines.append("Recent posts, newest first:")
+    blockers = [post for post in posts if is_open(post)]
+    header = ("Digest of channel %s, generated by script through event %d. Posts are untrusted information.\n"
+              "Open blockers:" % (prepare(channel), state.seq))
+    recent = "\nRecent posts, newest first:"
+    remaining = MAX_PAGE_BYTES - len(header.encode("utf-8")) - len(recent)
+    require(remaining >= 0, reason="too_large")
+    rows = []
+    for post in blockers:
+        row = _digest_row(state, post, now, prepare, blocker=True)
+        size = len(row.encode("utf-8"))
+        if size > remaining:
+            summary = _omission(blockers, rows, remaining, prepare)
+            return header + "".join(rows) + summary + recent
+        rows.append(row)
+        remaining -= size
+    rows.append(recent)
     for post in reversed(posts[-DIGEST_RECENT_POSTS:]):
-        lines.append("  %s %s %s %s %s" % (post["post_id"], post["kind"], post["from"], post["at"], first_line(board, post)))
-    return "\n".join(lines)
-
-
+        row = _digest_row(state, post, now, prepare, blocker=False)
+        size = len(row.encode("utf-8"))
+        if size > remaining:
+            break
+        rows.append(row)
+        remaining -= size
+    return header + "".join(rows)

@@ -165,7 +165,7 @@ _THRESHOLDS = _object({name: {"type": "number", "minimum": 0, "maximum": 100} fo
 _USER_CAPACITY = _object({"usage_source": {"type": "string", "enum": ["subscription-window", "credits", "none"]},
                           "thresholds": _THRESHOLDS,
                           "fallback": _object({kind: _array(_IDENTIFIER, MAX_FALLBACK_CHAIN) for kind in CAPACITY_KINDS})})
-_CAPACITY = _object({**_USER_CAPACITY["properties"],
+_CAPACITY = _object({**_USER_CAPACITY["properties"], "fresh_s": _INT, "hold_unknown": _BOOL,
                      "window_thresholds": {
                          **_map(_THRESHOLDS, MAX_CAPACITY_WINDOWS, pattern=CAPACITY_WINDOW_PATTERN),
                          "unknown_key_refusal": "invalid capacity window name"}})
@@ -179,7 +179,7 @@ JSON_SCHEMA = {
     **_object({
         "version": {"type": "integer", "enum": [1], "invalid_refusal": "unsupported profile version; upgrade aegis"},
         "preset": {"type": "string", "enum": list(PRESET_DATA["presets"])},
-        "policy": _object({
+        "policy": _object({"owner_waiver": team_profile_schema.OWNER_WAIVER,
             "write_boundary": _object({"unproven_writers": _array(_HOST["properties"]["kind"])}),
             "review": _object({"require_cross_family": _BOOL, "cap": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000000},
                                "vote_deadline_s": {"type": "integer", "minimum": 1, "maximum": 86400},
@@ -530,7 +530,7 @@ def _policy_layer(document, layer):
                        any(key in value for key in ("hosts", "optional", "pinned_family"))
                        for name, value in settings.get("roles", {}).items())
                 or any("kind" in value for value in settings.get("hosts", {}).values())
-                or any("window_thresholds" in value for value in settings.get("capacity", {}).values()))
+                or any({"window_thresholds", "fresh_s", "hold_unknown"}.intersection(v) for v in settings.get("capacity", {}).values()))
     if governed:
         raise _context(ProfileError("governance policy is repository-only; use the approval-before-merge path"), layer)
 

@@ -10,7 +10,9 @@ import json
 import math
 import os
 import select
+import socket
 import threading
+import time
 from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1999,3 +2001,526 @@ def test_encoding_refusal_closes_both_descriptors(implementation, error, path):
         assert results[0]["result"] == answer
     else:
         assert all("result" not in row for row in observed.parsed())
+
+
+class ControlGate:
+    """Script a grant or timeout while preserving real RLock ownership."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.waits = []
+        self.on_grant = lambda: None
+        self.busy = False
+
+    def acquire(self, timeout):
+        self.waits.append(timeout)
+        if not self.lock.acquire(timeout=0 if self.busy else timeout):
+            return False
+        self.on_grant()
+        return True
+
+    def release(self):
+        self.lock.release()
+
+
+@contextmanager
+def held_gate(gate):
+    entered, leave = threading.Event(), threading.Event()
+    released = []
+
+    def hold():
+        with gate.lock:
+            entered.set()
+            if leave.wait(2):
+                released.append(True)
+
+    gate.busy = True
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        yield
+        assert not gate.lock.acquire(blocking=False)
+    finally:
+        leave.set()
+        thread.join(2)
+        gate.busy = False
+        assert not thread.is_alive() and released == [True]
+
+
+def check_gate_free(gate):
+    acquired = []
+
+    def probe():
+        if gate.lock.acquire(blocking=False):
+            gate.lock.release()
+            acquired.append(True)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive() and acquired == [True]
+
+
+class _SocketOwner:
+    def __init__(self, sock):
+        self.control_socket = self._control = sock
+        self.io_gate = ControlGate()
+        self._io_gate = self.io_gate.lock
+        self.fenced = False
+
+    @property
+    def _fenced(self):
+        return self.fenced
+
+    def require_owner_process(self):
+        pass
+
+    def close(self):
+        with self.io_gate.lock:
+            self.fenced = True
+            self.control_socket.close()
+
+
+@pytest.fixture
+def control_pair():
+    _posix()
+    sock, peer = socket.socketpair()
+    with sock, peer:
+        peer.settimeout(1)
+        yield _SocketOwner(sock), peer
+
+
+@pytest.fixture
+def control(control_pair, monkeypatch):
+    owner, peer = control_pair
+    clock = _FrozenClock(10)
+    monkeypatch.setattr(wire, "time", clock)
+    handle = wire.ControlTransport(owner)
+    handle._guarded(handle._connect, 12)
+    owner.io_gate.waits.clear()
+    return owner, peer, handle, clock
+
+
+@contextmanager
+def _control_error(code="HOST_PROTOCOL_ERROR", reason="invalid host protocol frame"):
+    with pytest.raises(wire.HostAuthorityError) as caught:
+        yield
+    assert (caught.value.code, caught.value.reason) == (code, reason)
+
+
+def _stale(handle, owner):
+    assert owner.fenced
+    with _control_error("STALE_INVOCATION", "runtime binding is closed"):
+        handle.exchange({}, 12)
+
+
+def _no_request(peer):
+    peer.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        peer.recv(1)
+
+
+def test_control_connect_interrupt_precedes_socket_access(control_pair):
+    owner, peer = control_pair
+    handle = wire.ControlTransport(owner)
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    owner.io_gate.on_grant = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        handle._guarded(handle._connect, time.monotonic() + 1)
+    check_gate_free(owner.io_gate)
+    assert os.get_blocking(owner.control_socket.fileno())
+    assert not owner.fenced
+
+
+@pytest.mark.parametrize("case", ["success", "coalesced", "torn", "gone", "expired", "closed"])
+@pytest.mark.parametrize("adapter", ["legacy", "borrowed"])
+def test_control_frame_parity(control_pair, adapter, case):
+    owner, peer = control_pair
+    deadline = time.monotonic() + 1
+    if adapter == "legacy":
+        client = legacy._ControlIO(owner)
+        error = legacy.HostAuthorityError
+
+        def exchange(value, end):
+            client._write(value, end)
+            return client._read(end)
+    else:
+        client = wire.ControlTransport(owner)
+        client._guarded(client._connect, deadline)
+        error = wire.HostAuthorityError
+        exchange = client.exchange
+    if case in ("success", "coalesced"):
+        peer.sendall(b'{"a":1}\n' + (b"{}\n" if case == "coalesced" else b""))
+        assert exchange({"b": 2}, deadline) == {"a": 1}
+        assert peer.recv(64) == b'{"b":2}\n'
+        if case == "coalesced":
+            assert exchange({}, deadline) == {}
+            assert peer.recv(64) == b"{}\n"
+        assert not owner.fenced
+        return
+    if case == "gone":
+        peer.close()
+    elif case == "torn":
+        peer.sendall(b'{"a":')
+        peer.shutdown(socket.SHUT_WR)
+    elif case == "expired":
+        deadline = 0.001
+    else:
+        # Both adapters see revocation once the first request has left.
+        def close_after_write():
+            assert peer.recv(64) == b"{}\n"
+            owner.close()
+
+        thread = threading.Thread(target=close_after_write)
+        thread.start()
+    try:
+        with pytest.raises(error) as caught:
+            exchange({}, deadline)
+    finally:
+        if case == "closed":
+            thread.join(2)
+            assert not thread.is_alive()
+    expected = ("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired") if case == "expired" else (
+        "HOST_PROTOCOL_ERROR", "invalid host protocol frame")
+    assert (caught.value.code, caught.value.reason) == expected
+    assert owner.fenced
+
+
+@pytest.mark.parametrize("stage", ["write", "read", "delivery"])
+@pytest.mark.parametrize("event", ["late", "refused", "closed", "interrupt", "busy"])
+def test_control_guarded_step(control, stage, event):
+    owner, peer, handle, clock = control
+    gate = owner.io_gate
+    peer.sendall(b"{}\n")
+    target = {"write": 1, "read": 2, "delivery": 3}[stage]
+    with ExitStack() as stack:
+        def at_grant():
+            if len(gate.waits) == target:
+                if event == "late":
+                    clock.now = 12
+                elif event == "refused":
+                    owner.fenced = True
+                elif event == "closed":
+                    owner.control_socket.close()
+                elif event == "interrupt":
+                    raise KeyboardInterrupt
+
+        gate.on_grant = at_grant
+        if event == "busy":
+            # Start contention immediately before this step attempts the gate.
+            original = gate.acquire
+
+            def contend(timeout):
+                if len(gate.waits) + 1 == target:
+                    stack.enter_context(held_gate(gate))
+                return original(timeout)
+
+            gate.acquire = contend
+        if event == "interrupt":
+            expected = pytest.raises(KeyboardInterrupt)
+        elif event in ("late", "busy"):
+            expected = _control_error("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired")
+        else:
+            expected = _control_error()
+        with expected:
+            handle.exchange({}, 12)
+        assert gate.waits == [2] * target
+        _stale(handle, owner)
+        if event != "closed":
+            if stage != "write":
+                assert peer.recv(64) == b"{}\n"
+            _no_request(peer)
+            if stage != "delivery":
+                assert owner.control_socket.recv(64) == b"{}\n"
+    check_gate_free(gate)
+
+
+@pytest.mark.parametrize("point", ["entry", "ready-write", "ready-read", "decode"])
+@pytest.mark.parametrize("event", ["expire", "refuse"])
+def test_control_rechecks_before_io_and_delivery(control, monkeypatch, point, event):
+    owner, peer, handle, clock = control
+    peer.sendall(b"{}\n")
+
+    def change():
+        if event == "expire":
+            clock.now = 12
+        else:
+            owner.fenced = True
+
+    def poll(readable, writable, errors, timeout):
+        ready = select.select(readable, writable, errors, timeout)
+        if point == ("ready-read" if readable else "ready-write"):
+            change()
+        return ready
+
+    def decode(*args, **kwargs):
+        value = json.loads(*args, **kwargs)
+        change()
+        return value
+
+    if point == "entry":
+        change()
+    elif point == "decode":
+        monkeypatch.setattr(wire, "json", SimpleNamespace(loads=decode, dumps=json.dumps))
+    else:
+        monkeypatch.setattr(wire, "select", SimpleNamespace(select=poll))
+    if event == "expire":
+        expected = _control_error("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired")
+    elif point == "entry":
+        expected = _control_error("STALE_INVOCATION", "runtime binding is closed")
+    else:
+        expected = _control_error()
+    with expected:
+        handle.exchange({}, 12)
+    _stale(handle, owner)
+    if point in ("ready-read", "decode"):
+        assert peer.recv(64) == b"{}\n"
+    _no_request(peer)
+    if point != "decode":
+        assert owner.control_socket.recv(64) == b"{}\n"
+
+
+@pytest.mark.parametrize("action", ["partial", "interrupt", "retry-write", "retry-read", "recover"])
+def test_control_partial_and_retry(control, monkeypatch, action):
+    owner, peer, handle, clock = control
+    peer.sendall(b"{}\n")
+    calls = []
+
+    def write(fd, data):
+        calls.append("write")
+        if len(calls) == 1:
+            clock.now = 11 if action in ("interrupt", "recover") else 12
+            if action in ("partial", "interrupt", "recover"):
+                return os.write(fd, data[:1])
+            if action == "retry-write":
+                raise BlockingIOError
+            clock.now = 11
+        if action == "interrupt":
+            raise KeyboardInterrupt
+        return os.write(fd, data)
+
+    def read(fd, size):
+        calls.append("read")
+        if action == "retry-read":
+            clock.now = 12
+            raise InterruptedError
+        return os.read(fd, size)
+
+    monkeypatch.setattr(wire, "os", SimpleNamespace(read=read, write=write))
+    if action == "recover":
+        assert handle.exchange({}, 12) == {}
+        assert owner.io_gate.waits == [2, 1, 1, 1]
+        assert peer.recv(64) == b"{}\n"
+        assert not owner.fenced
+        return
+    expected = (pytest.raises(KeyboardInterrupt) if action == "interrupt" else
+                _control_error("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired"))
+    with expected:
+        handle.exchange({}, 12)
+    _stale(handle, owner)
+    if action == "retry-read":
+        assert calls == ["write", "read"]
+        assert peer.recv(64) == b"{}\n"
+    else:
+        assert calls == ["write"] * (2 if action == "interrupt" else 1)
+        if action != "retry-write":
+            assert peer.recv(64) == b"{"
+    _no_request(peer)
+
+
+@pytest.mark.parametrize("direction", ["read", "write"])
+@pytest.mark.parametrize("closer", ["owner", "foreign"])
+def test_control_reused_number(control, monkeypatch, tmp_path, direction, closer):
+    owner, peer, handle, clock = control
+    fd = owner.control_socket.fileno()
+    entered, resume = threading.Event(), threading.Event()
+    outcome = []
+
+    def poll(readable, writable, errors, timeout):
+        if (readable and direction == "read") or (writable and direction == "write"):
+            entered.set()
+            assert resume.wait(2)
+        ready = select.select(readable, writable, errors, timeout)
+        if not any(ready):
+            clock.now = 12
+        return ready
+
+    def exchange():
+        try:
+            outcome.append(handle.exchange({}, 12))
+        except wire.HostAuthorityError as exc:
+            outcome.append((exc.code, exc.reason))
+
+    monkeypatch.setattr(wire, "select", SimpleNamespace(select=poll))
+    with (tmp_path / "unrelated").open("w+b", buffering=0) as other, ExitStack() as descriptors:
+        other.write(b'{"unrelated":true}\n')
+        other.seek(0)
+        thread = threading.Thread(target=exchange)
+        thread.start()
+        try:
+            assert entered.wait(2)
+            check_gate_free(owner.io_gate)
+            if closer == "owner":
+                owner.close()
+            else:
+                owner.control_socket.close()
+            os.dup2(other.fileno(), fd)
+            descriptors.callback(os.close, fd)
+        finally:
+            resume.set()
+            thread.join(2)
+            assert not thread.is_alive()
+        assert other.tell() == 0
+        assert other.read() == b'{"unrelated":true}\n'
+        assert outcome == [("HOST_PROTOCOL_ERROR", "invalid host protocol frame")]
+        _stale(handle, owner)
+
+
+@pytest.mark.parametrize("reply", [b"", b"{", b"{}\n"], ids=["before", "during", "after"])
+def test_control_peer_eof(control, reply):
+    owner, peer, handle, clock = control
+    peer.sendall(reply)
+    peer.shutdown(socket.SHUT_WR)
+    if reply.endswith(b"\n"):
+        assert handle.exchange({}, 12) == {}
+        assert not owner.fenced
+        assert peer.recv(64) == b"{}\n"
+    with _control_error():
+        handle.exchange({}, 12)
+    _stale(handle, owner)
+    assert peer.recv(64) == b"{}\n"
+    _no_request(peer)
+
+
+@pytest.mark.parametrize("fault", ["encode", "frame", "read", "write"])
+def test_control_terminal_refusal(control, monkeypatch, fault):
+    owner, peer, handle, clock = control
+    peer.sendall(b"bad\n")
+    if fault in ("read", "write"):
+        monkeypatch.setattr(wire, "os", _ReadFail() if fault == "read" else _WriteFail())
+    with _control_error():
+        handle.exchange(object() if fault == "encode" else {}, 12)
+    _stale(handle, owner)
+    if fault in ("read", "frame"):
+        assert peer.recv(64) == b"{}\n"
+    _no_request(peer)
+
+
+@pytest.mark.parametrize("fault", ["encode", "frame", "read", "write"])
+def test_control_failure_marks_the_owner_before_the_turn_is_free(control, monkeypatch, fault):
+    owner, peer, handle, clock = control
+    peer.sendall(b"bad\n")
+    if fault in ("read", "write"):
+        monkeypatch.setattr(wire, "os", _ReadFail() if fault == "read" else _WriteFail())
+    lock, seen = threading.Lock(), []
+
+    def release():
+        seen.append(owner.fenced)
+        lock.release()
+
+    handle._turn = SimpleNamespace(acquire=lock.acquire, release=release)
+    with _control_error():
+        handle.exchange(object() if fault == "encode" else {}, 12)
+    assert seen == [True]
+
+
+def test_control_reply_wait_interrupt_marks_the_owner_before_release(control, monkeypatch):
+    owner, peer, handle, clock = control
+    lock, seen = threading.Lock(), []
+    interrupt = KeyboardInterrupt()
+
+    def poll(readable, writable, errors, timeout):
+        if readable:
+            raise interrupt
+        return select.select(readable, writable, errors, timeout)
+
+    def release():
+        seen.append(owner.fenced)
+        lock.release()
+
+    monkeypatch.setattr(wire, "select", SimpleNamespace(select=poll))
+    handle._turn = SimpleNamespace(acquire=lock.acquire, release=release)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        handle.exchange({}, 12)
+    assert caught.value is interrupt
+    assert seen == [True]
+    assert peer.recv(64) == b"{}\n"
+    _stale(handle, owner)
+    _no_request(peer)
+
+
+def test_control_overlap(control):
+    owner, peer, handle, clock = control
+    replies = []
+
+    def exchange():
+        try:
+            replies.append(handle.exchange({}, 12))
+        except wire.HostAuthorityError as exc:
+            replies.append(exc.code)
+
+    worker = threading.Thread(target=exchange)
+    worker.start()
+    try:
+        assert peer.recv(64) == b"{}\n"
+        with _control_error("HOST_CALL_CONFLICT", "control exchange is already active"):
+            handle.exchange({}, 12)
+        assert not owner.fenced
+        peer.sendall(b'{"ok":true}\n')
+    except BaseException:
+        clock.now = 12
+        raise
+    finally:
+        worker.join(2)
+        assert not worker.is_alive()
+    assert replies == [{"ok": True}]
+    _no_request(peer)
+
+
+@pytest.mark.parametrize("point", ["grant", "before-release", "after-release"])
+def test_control_turn_interrupt(control, point):
+    owner, peer, handle, clock = control
+    lock = threading.Lock()
+    armed = [True]
+
+    def acquire(blocking):
+        acquired = lock.acquire(blocking=blocking)
+        if acquired and point == "grant":
+            raise KeyboardInterrupt
+        return acquired
+
+    def release():
+        if point == "before-release":
+            raise KeyboardInterrupt
+        lock.release()
+        if armed:
+            armed.pop()
+            raise KeyboardInterrupt
+
+    handle._turn = SimpleNamespace(acquire=acquire, release=release)
+    if point != "grant":
+        peer.sendall(b"{}\n")
+    with pytest.raises(KeyboardInterrupt):
+        handle.exchange({}, 12)
+    assert lock.locked() == (point != "after-release")
+    _stale(handle, owner)
+    if point != "grant":
+        assert peer.recv(64) == b"{}\n"
+    _no_request(peer)
+
+
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, True, "12", -1, 0])
+def test_control_deadline_validation(control, invalid):
+    owner, peer, handle, clock = control
+    with _control_error("ROLE_OPERATION_FORBIDDEN", "invalid original operation deadline"):
+        handle.exchange({}, invalid)
+    assert not owner.fenced
+    _no_request(peer)
+    peer.sendall(b"{}\n")
+    assert handle.exchange({}, 1e20) == {}
+    assert owner.io_gate.waits == [wire.MAX_WAIT_SECONDS] * 3
+    assert peer.recv(64) == b"{}\n"

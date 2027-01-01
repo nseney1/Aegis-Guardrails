@@ -645,8 +645,20 @@ Optional `.aegis/team.json` declares shared paths and per-lane paths:
 }
 ```
 
-Unknown keys, invalid globs and invalid lane names fail with exit 2. A shared
-pattern applies to every lane. A bare `CHANGELOG.md` pattern also allows
+Unknown keys, invalid globs and invalid lane names fail with exit 2.
+Aegis also refuses a lane name with `team.json: opaque_label` if it contains
+20 or more consecutive hexadecimal digits, even when separated by `.`, `_`
+or `-`, or an unbroken run of 20 or more letters and digits. Repeating a
+single letter from `g` to `z` is allowed. Until you rename the lane, queue
+claims and lane checks cannot use the policy for any lane.
+
+Before committing the policy, run `aegis check --lane docs --paths 'docs/**'`.
+It reads the working tree's policy and exits with code 2 and
+`team.json: opaque_label` for such a name. The check resolves the base first,
+so run it in a Git checkout with a resolvable base branch or supply `--base REF`.
+Otherwise it stops before reading the policy.
+
+A shared pattern applies to every lane. A bare `CHANGELOG.md` pattern also allows
 `docs/CHANGELOG.md`, so choose shared patterns with the matcher's semantics in mind.
 
 By default, allowed paths come from the live lease or `--paths`, plus `shared`
@@ -736,8 +748,12 @@ in `next_action`. See [Absorption](teams-absorption.md) for the remaining templa
 ### Session wakes
 
 `aegis_core.team_session_wake.wake` validates the profile binding before
-attempting a turn for unread mail. A mismatch yields `binding_mismatch`. With
-a valid profile, an empty inbox returns `nothing_unread` and a dry run with
+attempting a turn for unread mail. A mismatch yields `binding_mismatch`.
+The caller supplies the adapter table and a passing wake test for the bound
+host and mode. A missing adapter yields `wake_adapter_missing`. Without a
+passing test for that exact adapter and mode, every wake returns
+`wake_test_missing`, even with an empty inbox or in a dry run.
+After these checks, an empty inbox returns `nothing_unread` and a dry run with
 unread mail returns `dry_run`. An actual wake with unread mail on a supported
 platform refuses with `busy` if the endpoint is already claimed. See
 [Security](../SECURITY.md#repository-trust).

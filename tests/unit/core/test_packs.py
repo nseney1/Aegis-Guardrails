@@ -113,7 +113,7 @@ def test_a_path_is_a_type_directory_and_an_id(directory, rule_type):
     ("C:/x.md", "a backslash, a colon or a control character"),
     ("traps/x\x00.md", "a backslash, a colon or a control character"),
     ("traps/x\n.md", "a backslash, a colon or a control character"),
-    ("walls/x.md", "unknown type directory 'walls'"),
+    ("unknowns/x.md", "unknown type directory 'unknowns'"),
     ("Traps/x.md", "unknown type directory 'Traps'"),
     (".archive/x.md", "unknown type directory '.archive'"),
     ("traps/x.MD", "must end in lowercase .md"),
@@ -404,11 +404,11 @@ def test_the_same_id_in_two_type_directories_is_refused():
 
 
 def test_every_bad_path_is_reported_and_the_whole_pack_is_refused():
-    pack = _pack(_entry("../x.md", "a"), _entry("traps/ok.md", _text("ok")), _entry("walls/y.md", "b"))
+    pack = _pack(_entry("../x.md", "a"), _entry("traps/ok.md", _text("ok")), _entry("unknowns/y.md", "b"))
     problems = _refusal(_wire(pack)).splitlines()
     assert len(problems) == 2
     assert problems[0].startswith("rules[0] ('../x.md'): the path must be exactly <type dir>/<id>.md")
-    assert problems[1].startswith("rules[2] ('walls/y.md'): unknown type directory 'walls'")
+    assert problems[1].startswith("rules[2] ('unknowns/y.md'): unknown type directory 'unknowns'")
 
 
 # ── import ───────────────────────────────────────────────────────────────────

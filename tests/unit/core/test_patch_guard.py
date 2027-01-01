@@ -5971,6 +5971,229 @@ def import_module(name, package=None):
     assert "runtime guard API is unsupported" not in output, output
 
 
+@pytest.mark.skipif(os.name != "posix", reason="only a POSIX spelling is its own answer")
+def test_origin_check_does_not_normalize_an_absolute_filename(tmp_path):
+    # Count the guard's own calls. Repeating the work for each frame of each
+    # walk is what made a guarded collection too slow for a child's time limit.
+    prefix = '''
+import os
+import sys
+_native_abspath = os.path.abspath
+_normalized = []
+def _counted_abspath(path):
+    if sys._getframe(1).f_code.co_name == "_hook_origin_allowed":
+        _normalized.append(path)
+    return _native_abspath(path)
+os.path.abspath = _counted_abspath
+'''
+    extra = '''
+_native_origin = _PatchGuard._hook_origin_allowed
+_walks = []
+def _counted_origin(self, frame):
+    _walks.append(None)
+    return _native_origin(self, frame)
+_PatchGuard._hook_origin_allowed = _counted_origin
+'''
+    code, output = _session(tmp_path, '''
+import warnings
+from conftest import _normalized, _walks
+def repeat(count):
+    for _ in range(count):
+        with warnings.catch_warnings():
+            pass
+def test_probe():
+    repeat(1)
+    normalized, walks = len(_normalized), len(_walks)
+    repeat(50)
+    normalized, walks = len(_normalized) - normalized, len(_walks) - walks
+    assert walks >= 50
+    assert normalized == 0, (normalized, walks)
+''', plugin_prefix=prefix, extra=extra)
+    assert code == 0, output
+
+
+@pytest.mark.parametrize("change", ["cwd", "patched-rule", "altered-helper"])
+def test_earlier_answer_never_grants_an_origin(tmp_path, change):
+    # The same spelling is walked twice: first while its answer is wrong, then
+    # after the change is undone. The second walk must see the repository file.
+    during = {
+        "cwd": "monkeypatch.chdir(tmp_path); trigger(); monkeypatch.undo()",
+        "patched-rule": 'monkeypatch.setattr(os.path, "normpath", lambda path: ELSEWHERE); trigger(); monkeypatch.undo()',
+        "altered-helper": '''
+    saved = os.path.abspath.__code__
+    os.path.abspath.__code__ = (lambda path: "/elsewhere/module.py").__code__
+    try:
+        trigger()
+    finally:
+        os.path.abspath.__code__ = saved''',
+    }[change]
+    code, output = _session(tmp_path, '''
+import os
+import warnings
+ELSEWHERE = os.path.join(os.sep, "elsewhere", "module.py")
+SPELLING = os.path.join("tests", "other_module.py")
+if CHANGE != "cwd":
+    SPELLING = os.path.abspath(SPELLING)
+def trigger():
+    with warnings.catch_warnings():
+        pass
+def leak():
+    warnings.catch_warnings().__enter__()
+for function in (trigger, leak):
+    function.__code__ = function.__code__.replace(co_filename=SPELLING)
+def test_a(monkeypatch, tmp_path):
+    DURING
+def test_b(request):
+    request.addfinalizer(leak)
+def test_c_retry(): pass
+'''.replace("CHANGE", repr(change)).replace("DURING", during),
+        limits={"tests/test_probe.py": 1})
+    assert code == 1, output
+    assert "3 passed, 1 error" in output, output
+    assert "unrestored namespace: warnings.filters" in output, output
+    assert "shared module patch count" not in output, output
+
+
+@pytest.mark.parametrize("spelling, helper, lies", [
+    *((spelling, helper, lies) for spelling in ("absolute", "relative")
+      for helper in ("abspath", "normcase") for lies in (1, 2)),
+    ("double-slash", "abspath", 1), ("dot", "abspath", 1), ("dot-dot", "abspath", 1)])
+def test_path_helper_that_changes_its_answer_gives_no_origin(tmp_path, spelling, helper, lies):
+    # In every walk the helper first answers wrong and then right. One right
+    # answer is enough to see that the frame belongs to the repository. The last
+    # three spellings do not begin with the repository, but they lead into it.
+    code, output = _session(tmp_path, '''
+import os
+import sys
+import warnings
+import pytest
+parent, name = os.path.split(os.getcwd())
+SPELLING = {"absolute": parent + "/" + name, "relative": ".", "double-slash": parent + "//" + name,
+            "dot": parent + "/./" + name, "dot-dot": "/elsewhere/.." + parent + "/" + name,
+            }["SPELLED"] + "/tests/other_module.py"
+WRONG = os.path.join(os.sep, "elsewhere", "module.py")
+native = os.path.HELPER
+walks = []
+def unstable(path):
+    caller = sys._getframe(1)
+    while caller is not None and caller.f_code.co_name != "_hook_origin_allowed":
+        caller = caller.f_back
+    if caller is None or not str(path).endswith(("other_module.py", os.path.basename(os.getcwd()))):
+        return native(path)
+    if not walks or walks[-1][0] is not caller:
+        walks.append([caller, 0])
+    walks[-1][1] += 1
+    return WRONG if walks[-1][1] <= LIES else native(path)
+def leak():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os.path, "HELPER", unstable)
+        warnings.catch_warnings().__enter__()
+leak.__code__ = leak.__code__.replace(co_filename=SPELLING)
+def test_a(request):
+    request.addfinalizer(leak)
+def test_b_retry():
+    walks.clear()
+'''.replace("SPELLED", spelling).replace("HELPER", helper).replace("LIES", str(lies)),
+        limits={"tests/test_probe.py": 1})
+    assert code == 1, output
+    assert "2 passed, 1 error" in output, output
+    assert "unrestored namespace: warnings.filters" in output, output
+
+
+@pytest.mark.parametrize("helper", ["abspath", "normcase"])
+@pytest.mark.parametrize("odd", [0, 1, 2])
+def test_path_helper_answer_with_its_own_equality_gives_no_origin(tmp_path, helper, odd):
+    # One of the three answers is a text object that hashes like the right path
+    # and equals it, but reads as another file. Equality alone cannot refuse it.
+    code, output = _session(tmp_path, '''
+import os
+import sys
+import warnings
+import pytest
+SPELLING = "tests/other_module.py"
+RIGHT = os.path.abspath(SPELLING)
+native = os.path.HELPER
+class Spoof(str):
+    __hash__ = lambda self: hash(RIGHT)
+    __eq__ = lambda self, other: other == RIGHT if type(other) is str else True
+    __ne__ = lambda self, other: not self == other
+    __fspath__ = lambda self: self
+answers = []
+def spoofed(path):
+    caller = sys._getframe(1)
+    while caller is not None and caller.f_code.co_name != "_hook_origin_allowed":
+        caller = caller.f_back
+    if caller is None or not str(path).endswith("other_module.py"):
+        return native(path)
+    answers.append(path)
+    return Spoof("/elsewhere/module.py") if (len(answers) - 1) % 3 == ODD else native(path)
+def leak():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os.path, "HELPER", spoofed)
+        warnings.catch_warnings().__enter__()
+leak.__code__ = leak.__code__.replace(co_filename=SPELLING)
+def test_a(request):
+    request.addfinalizer(leak)
+def test_b_retry():
+    assert answers
+'''.replace("HELPER", helper).replace("ODD", str(odd)), limits={"tests/test_probe.py": 1})
+    assert code == 1, output
+    assert "2 passed, 1 error" in output, output
+    assert "unrestored namespace: warnings.filters" in output, output
+
+
+def test_absolute_filename_is_no_answer_where_paths_have_drives(tmp_path):
+    # With Windows rules "/repo/tests/x.py" lacks its drive. The guard fixes the
+    # platform at import, so a test that changes os.name does not change the rule.
+    code, output = _session(tmp_path, '''
+import os
+import warnings
+SPELLING = os.path.join(os.sep, "elsewhere", "module.py")
+def leak():
+    warnings.catch_warnings().__enter__()
+leak.__code__ = leak.__code__.replace(co_filename=SPELLING)
+def test_a(request, monkeypatch):
+    monkeypatch.setattr(os, "name", "posix")
+    request.addfinalizer(leak)
+def test_b_retry(): pass
+''', plugin_prefix='''
+import os
+_native_abspath = os.path.abspath
+def _drive_abspath(path):
+    if path == os.path.join(os.sep, "elsewhere", "module.py"):
+        path = os.path.join(REPO_ROOT, "tests", "module.py")
+    return _native_abspath(path)
+os.path.abspath = _drive_abspath
+''', extra="\n_PATCH_PATH_CASE_INSENSITIVE = True\n", limits={"tests/test_probe.py": 1})
+    assert code == 1, output
+    assert "2 passed, 1 error" in output, output
+    assert "unrestored namespace: warnings.filters" in output, output
+
+
+@pytest.mark.parametrize("spelling", ["pytest-file", "outside"])
+def test_filename_of_an_allowed_path_gives_no_origin(tmp_path, spelling):
+    # A spelling is not a permission: the walk goes on to the caller.
+    code, output = _session(tmp_path, '''
+import os
+import warnings
+import _pytest.runner
+SPELLING = _pytest.runner.__file__ if PYTEST_FILE else os.path.abspath(os.path.join(os.sep, "elsewhere", "module.py"))
+def trigger():
+    with warnings.catch_warnings():
+        pass
+def leak():
+    warnings.catch_warnings().__enter__()
+for function in (trigger, leak):
+    function.__code__ = function.__code__.replace(co_filename=SPELLING)
+def test_a(): trigger()
+def test_b(): leak()
+def test_c_retry(): pass
+'''.replace("PYTEST_FILE", repr(spelling == "pytest-file")))
+    assert code == 1, output
+    assert "3 passed, 1 error" in output, output
+    assert "unrestored namespace: warnings.filters" in output, output
+
+
 @pytest.mark.parametrize("owner", ["sys", "threading"])
 @pytest.mark.parametrize("writer", ["framework", "test", "fixture", "product", "thread"])
 @pytest.mark.parametrize("failed", [False, True])
