@@ -1,0 +1,734 @@
+# SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
+"""Exercise channel ownership through real pipes and the protected protocol."""
+import hashlib
+import inspect
+import json
+import os
+import socket
+import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from aegis_core import team_install_files, team_native_authority as authority
+from aegis_core import team_native_binding as binding
+from aegis_core.team_native_keys import NATIVE_IDENTITIES
+from aegis_core.team_native_wire import MAX_CALLS
+from tests.integration.test_hierarchy_host_authority import api, owned_runtime_boundary
+from tests.unit.core.test_team_install_files import write_install
+from tests.unit.core.test_team_native_authority import refusal
+from tests.unit.core.test_team_native_wire import check_gate_free, control, control_pair
+from tools import hierarchy_host_authority as legacy
+
+
+def test_constructor(monkeypatch):
+    factory = binding.OwnedHostBinding
+    with pytest.raises(TypeError, match="^use OwnedHostBinding.from_owned_channels$"):
+        factory()
+
+    class Other(factory):
+        pass
+
+    closed = []
+    streams = [SimpleNamespace(close=lambda i=i: closed.append(i)) for i in range(3)]
+    with refusal("ROLE_OPERATION_FORBIDDEN", "invalid binding factory"):
+        Other.from_owned_channels(*streams, None)
+    assert closed == []
+    monkeypatch.setattr(binding, "descriptor_supported", lambda: False)
+    with refusal("UNSUPPORTED_HOST", "protected control requires Linux"):
+        factory.from_owned_channels(*streams, None)
+    assert sorted(closed) == [0, 1, 2]
+
+
+def test_cleanup_during_transfer(monkeypatch):
+    closed = []
+
+    def broken_close():
+        closed.append("reader")
+        raise OSError("secondary")
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(binding, "descriptor_supported", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        binding.OwnedHostBinding.from_owned_channels(
+            object(), SimpleNamespace(close=broken_close),
+            SimpleNamespace(close=lambda: closed.append("writer")), None)
+    assert sorted(closed) == ["reader", "writer"]
+
+
+UNPROTECTED = ("UNPROTECTED_DEPLOYMENT", "unprotected host deployment")
+MALFORMED = ("HOST_PROTOCOL_ERROR", "invalid protected control frame")
+CLOSED = ("STALE_INVOCATION", "runtime binding is closed")
+TIMEOUT = ("HOST_PROTOCOL_TIMEOUT", "protected control deadline expired")
+FORBIDDEN = "ROLE_OPERATION_FORBIDDEN"
+UNKNOWN = "PROVIDER_OUTCOME_UNKNOWN"
+MARKER = "untrusted-message"
+MODULES = ("authority", "binding", "keys", "wire")
+
+
+def reference(path):
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def pipes(stack):
+    read, write = os.pipe()
+    pending = [read, write]
+    try:
+        for fd, mode in ((read, "rb"), (write, "wb")):
+            stream = os.fdopen(fd, mode, buffering=0)
+            pending.remove(fd)
+            stack.enter_context(stream)
+            yield stream
+    finally:
+        for fd in pending:
+            os.close(fd)
+
+
+class Control(socket.socket):
+    def getpeername(self):
+        return self.endpoint
+
+    def getsockopt(self, level, option, *args):
+        if option == socket.SO_PEERCRED:
+            return struct.pack("3i", self.pid, self.uid, 0)
+        return super().getsockopt(level, option, *args)
+
+
+def connection(stack, endpoint, pid, uid):
+    local, remote = socket.socketpair()
+    stack.enter_context(remote)
+    with local:
+        control = stack.enter_context(Control(fileno=local.fileno()))
+        local.detach()
+    control.endpoint, control.pid, control.uid = endpoint, pid, uid
+    remote.settimeout(8)
+    return control, stack.enter_context(remote.makefile("rwb", buffering=0))
+
+
+class Peer:
+    def __init__(self, root, stack):
+        self.root, self.stack, self.uid = root, stack, os.geteuid()
+        self.pid = os.getpid() + 1
+        self.process = {"pid": self.pid, "start_ticks": 1, "pid_namespace": 3, "boot_id": "fixture"}
+        self.path, self.endpoint = root / "deployment", str(root / "endpoint")
+        self.control, self.wire = connection(stack, self.endpoint, self.pid, self.uid)
+        self.reader, self.stdout = pipes(stack)
+        self.stdin, self.writer = pipes(stack)
+        self.files = {f"aegis_core/team_native_{name}.py": name.encode() for name in MODULES}
+        write_install(root, files=self.files)
+        self.origins = {name: (str(root / name), str(root / name)) for name in self.files}
+        self.exe, self.ceiling = root / "program", root / "ceiling"
+        self.exe.write_bytes(b"image")
+        self.ceiling.write_bytes(b"roles")
+        self.sources = [reference(root / name) for name in sorted(self.files)]
+        self.data = dict(schema="aegis.protected-host-deployment/v1", runtime_uid=self.uid,
+                         host_uid=self.uid, model_uid=self.uid + 1, runtime_executable=reference(self.exe),
+                         host_source_closure=self.sources, canonical_root=str(root),
+                         runtime_control_endpoint=self.endpoint, role_ceiling_ref=reference(self.ceiling))
+        self.save()
+        self.requests, self.observed, self.owners, self.reads = [], [], [], []
+        self.reply = lambda request, reply: reply
+        self.host_ticks, self.local_pid = 1, os.getpid()
+        self.mailbox = object()
+
+    def save(self):
+        self.path.write_text(json.dumps(self.data))
+
+    def identity(self, pid):
+        return self.process if pid == self.pid else {"pid": pid, "start_ticks": self.host_ticks}
+
+    def facts(self, pid):
+        assert pid == self.pid
+        return ([str(self.uid)] * 4, 1, 1, str(self.exe),
+                *(f"pipe:[{os.fstat(s.fileno()).st_ino}]" for s in (self.stdin, self.stdout)))
+
+    def protection(self, path, owners, model_uid, **options):
+        assert str(path) in (str(self.root), self.endpoint)
+        return self.root.stat()
+
+    def read(self, path, owners, model_uid, maximum=1024 * 1024):
+        assert Path(path).is_relative_to(self.root) and Path(path).stat().st_size <= maximum
+        self.reads.append((str(path), model_uid, maximum))
+        return Path(path).read_bytes()
+
+    def borrow(self, owner):
+        with refusal(FORBIDDEN, "authority requires owned runtime"):
+            authority.HostAuthority(owner)
+        self.owners.append(owner)
+        return authority.ControlIO(owner)
+
+    def serve(self):
+        for line in self.wire:
+            request = json.loads(line)
+            self.requests.append(request)
+            self.observed.append(NATIVE_IDENTITIES.owns_binding(self.owners[0]))
+            reply = {k: request[k] for k in ("schema", "nonce", "id")}
+            reply.update(epoch=17, result={})
+            if request["method"] == "describe":
+                reply["result"]["channel_witness"] = dict(
+                    schema="aegis.host-channel-witness/v1", epoch=17,
+                    runtime_instance=self.process, appserver_instance=self.process,
+                    control_peer_instance=self.process, deployment_sha256=reference(self.path)["sha256"],
+                    runtime_executable_sha256=reference(self.exe)["sha256"],
+                    host_source_closure_sha256=authority.digest(self.sources),
+                    role_ceiling_sha256=reference(self.ceiling)["sha256"],
+                    read_pipe_inode=os.fstat(self.stdout.fileno()).st_ino,
+                    write_pipe_inode=os.fstat(self.stdin.fileno()).st_ino)
+            result = self.reply(request, reply)
+            if result is None:
+                return
+            self.wire.write(result if isinstance(result, bytes) else encode(result))
+
+    def open(self):
+        pool = self.stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        self.stack.callback(pool.submit(self.serve).result, 9)
+        self.stack.callback(self.control.close)
+        owner = binding.OwnedHostBinding.from_owned_channels(
+            self.control, self.reader, self.writer, self.path, mailbox=self.mailbox)
+        self.stack.callback(owner.close)
+        return owner
+
+    def released(self):
+        assert self.control.fileno() == -1 and self.reader.closed and self.writer.closed
+        assert all(owner.closed and not NATIVE_IDENTITIES.owns_binding(owner) for owner in self.owners)
+
+
+def encode(value):
+    return (json.dumps(value) + "\n").encode()
+
+
+@pytest.fixture
+def boundary(tmp_path, monkeypatch):
+    if not authority.descriptor_supported():
+        pytest.skip("Linux descriptor support required")
+    with ExitStack() as stack:
+        runtime = Peer(tmp_path, stack)
+        monkeypatch.setattr(binding, "getpid", lambda: runtime.local_pid)
+        monkeypatch.setattr(binding, "process_identity", runtime.identity)
+        monkeypatch.setattr(binding, "_peer_facts", runtime.facts)
+        monkeypatch.setattr(binding, "protected_path", runtime.protection)
+        monkeypatch.setattr(binding, "protected_bytes", runtime.read)
+        monkeypatch.setattr(binding, "ControlIO", runtime.borrow)
+        yield runtime
+
+
+@pytest.fixture
+def peer(boundary, monkeypatch):
+    def measure():
+        return team_install_files.measure(boundary.root), boundary.origins
+    monkeypatch.setattr(binding, "_installation", measure)
+    return boundary
+
+
+def check_describe(owner, requests):
+    assert owner.owned_runtime is owner.authority.owned_runtime is owner
+    witness = owner.channel_witness
+    witness["runtime_instance"].clear()
+    assert owner.channel_witness["runtime_instance"]["pid"] > 0
+    assert len(requests) == 1 and len(requests[0]["nonce"]) == 64
+    assert requests == [dict(schema=authority.CONTROL_SCHEMA, nonce=requests[0]["nonce"],
+                             epoch=0, id=1, method="describe", params={})]
+
+
+def test_describe(peer):
+    owner = peer.open()
+    check_describe(owner, peer.requests)
+    assert peer.observed == [False] and peer.owners == [owner]
+    # The deployment names the model's user, so only its own first read excludes nobody; the limit always holds.
+    assert peer.reads[0] == (str(peer.path), -1, authority.MAX_FRAME_BYTES)
+    assert {(user, size > 0) for _, user, size in peer.reads[1:]} == {(peer.uid + 1, True)}
+    assert owner.mailbox is peer.mailbox and owner.canonical_root == peer.root
+    assert owner.epoch == 17 and owner.nonce == peer.requests[0]["nonce"]
+    assert (owner.control_socket, owner.reader, owner.writer) == (peer.control, peer.reader, peer.writer)
+    owner.prove_current()
+    with refusal("HOST_CALL_CONFLICT", "control socket is already borrowed"):
+        authority.ControlIO(owner)
+    with refusal(FORBIDDEN, "guard requires owned runtime"):
+        owner.authority.bootstrap_fence(owner, {}, ())
+    owner.close()
+    peer.released()
+
+
+# Register the context manager's generator as a yield fixture. Pytest owns
+# injection and teardown of the legacy boundary, including its patch scope.
+legacy_channels = pytest.fixture(inspect.unwrap(owned_runtime_boundary))
+
+
+def test_legacy_describe(legacy_channels):
+    with closing(legacy.OwnedHostBinding.from_owned_channels(*legacy_channels[:4])) as owner:
+        check_describe(owner, legacy_channels[-1])
+
+
+@pytest.mark.parametrize("fault", ["missing", "type", "uid", "model", "swap", "duplicate",
+                                   "peer", "endpoint", "exe", "witness", "bool"])
+def test_transfer(peer, fault):
+    expected, sent = UNPROTECTED, 0
+    if fault == "missing":
+        peer.path = peer.root / "absent"
+    elif fault == "type":
+        peer.path = object()
+        expected = ("UNPROTECTED_DEPLOYMENT", "deployment path must be text or Path")
+    elif fault in ("uid", "model"):
+        peer.data["runtime_uid" if fault == "uid" else "model_uid"] = (
+            float(peer.uid) if fault == "uid" else peer.uid)
+        peer.save()
+    elif fault == "swap":
+        peer.reader, peer.writer = peer.writer, peer.reader
+    elif fault == "duplicate":
+        peer.writer = peer.reader
+    elif fault == "peer":
+        peer.control.uid += 1
+    elif fault == "endpoint":
+        peer.control.endpoint += "x"
+    elif fault == "exe":
+        peer.exe.write_bytes(b"changed")
+    else:
+        def corrupt(request, reply):
+            witness = reply["result"]["channel_witness"]
+            if fault == "bool":
+                witness["epoch"] = True
+                reply["epoch"] = 1
+            else:
+                witness["read_pipe_inode"] += 1
+            return reply
+        peer.reply, sent = corrupt, 1
+        expected = ("CANONICAL_CORRELATION_MISMATCH", "host witness conflicts with readback")
+    with refusal(*expected):
+        peer.open()
+    peer.released()
+    assert len(peer.requests) == sent and not any(peer.observed)
+
+
+@pytest.mark.parametrize("fault", ["reversed", "duplicate", "missing", "changed", "outside",
+                                   "zip", "editable", "other-role", "rehash"])
+def test_installation(peer, fault):
+    name = next(iter(peer.files))
+    if fault == "reversed":
+        peer.sources.reverse()
+    elif fault == "duplicate":
+        peer.sources.append(peer.sources[-1])
+    elif fault in ("missing", "other-role"):
+        removed = peer.sources.pop(0)
+        if fault == "other-role":
+            peer.data["role_ceiling_ref"] = removed
+    elif fault == "changed":
+        (peer.root / name).write_bytes(b"other")
+        peer.sources[0] = reference(peer.root / name)
+    elif fault in ("outside", "zip"):
+        peer.origins[name] = (str(peer.root / "outside" / name), str(peer.root / name)) if (
+            fault == "outside") else (str(peer.root / name), str(peer.root / "a.zip" / name))
+    elif fault == "editable":
+        (peer.root / "ne-1.0.dist-info" / "RECORD").rename(peer.root / "ignored")
+    else:
+        extra = peer.root / "extra"
+        extra.write_bytes(b"x")
+        peer.sources.append(reference(extra))
+        peer.save()
+        owner = peer.open()
+        extra.write_bytes(b"y")
+        with refusal(*UNPROTECTED):
+            owner.prove_current()
+        return
+    peer.save()
+    with refusal(*UNPROTECTED):
+        peer.open()
+    peer.released()
+    assert not peer.requests
+
+
+@pytest.mark.parametrize("fault", ["peer-uid", "direction"])
+def test_descriptor_facts(peer, monkeypatch, fault):
+    # The readback of the peer agrees with each fault, so only the descriptor check can refuse.
+    if fault == "peer-uid":
+        peer.control.uid += 1
+        uids, *rest = peer.facts(peer.pid)
+        monkeypatch.setattr(binding, "_peer_facts", lambda pid: ([str(peer.uid + 1)] * 4, *rest))
+    else:
+        both = os.fdopen(os.open(f"/proc/self/fd/{peer.reader.fileno()}", os.O_RDWR), "r+b", buffering=0)
+        peer.stack.enter_context(both)
+        peer.reader.close()
+        peer.reader = both
+    with refusal(*UNPROTECTED):
+        peer.open()
+    peer.released()
+    assert not peer.requests
+
+
+@pytest.mark.parametrize("fault", ["uid", "namespace", "program", "stdin", "stdout", "inheritable"])
+def test_readback(peer, monkeypatch, fault):
+    owner = peer.open()
+    facts = list(peer.facts(peer.pid))
+    if fault == "inheritable":
+        os.set_inheritable(peer.reader.fileno(), True)
+    else:
+        index = ("uid", "namespace", "host", "program", "stdin", "stdout").index(fault)
+        facts[index] = facts[0][:3] + ["0"] if fault == "uid" else "other"
+    monkeypatch.setattr(binding, "_peer_facts", lambda pid: facts)
+    with refusal(*UNPROTECTED):
+        owner.prove_current()
+    assert not owner.closed and len(peer.requests) == 1
+
+
+def test_peer_facts():
+    if not authority.descriptor_supported():
+        pytest.skip("Linux descriptor support required")
+    namespace = os.stat("/proc/self/ns/time").st_ino
+    uids, *facts = binding._peer_facts(os.getpid())
+    assert uids[:3] == [str(value) for value in os.getresuid()] and len(uids) == 4
+    assert facts == [namespace, namespace, *(os.readlink(f"/proc/self/{name}") for name in ("exe", "fd/0", "fd/1"))]
+    with pytest.raises(ValueError):
+        binding._peer_facts(2 ** 31 - 1)
+
+
+def test_checkout(boundary):
+    with refusal(*UNPROTECTED):
+        boundary.open()
+    boundary.released()
+    assert not boundary.requests
+
+
+def test_local_failure(peer, monkeypatch):
+    owner = peer.open()
+
+    def unavailable(pid):
+        raise OSError(MARKER)
+
+    monkeypatch.setattr(binding, "_peer_facts", unavailable)
+    with refusal("HOST_PROFILE_UNQUALIFIED", "host preflight is unavailable"):
+        owner.exchange("pending_call", {})
+    assert not owner.closed and len(peer.requests) == 1
+
+
+def test_malformed_wire(peer):
+    peer.reply = lambda request, reply: b"{!\n"
+    with refusal("HOST_PROTOCOL_ERROR", "invalid host protocol frame"):
+        peer.open()
+    peer.released()
+
+
+def test_preflight(peer, locks):
+    owner = peer.open()
+    for guard in locks:
+        guard.requested.clear()
+    peer.local_pid += 1
+    try:
+        for operation in (owner.close, owner.prove_current, lambda: owner.exchange("pending_call", {})):
+            with refusal("STALE_INVOCATION", "runtime binding belongs to another host process"):
+                operation()
+    finally:
+        peer.local_pid -= 1
+    assert not any(guard.requested.is_set() for guard in locks)
+    owner.active_guard = object()
+    with refusal(FORBIDDEN, "control IPC is forbidden inside a host fence"):
+        owner.exchange("pending_call", {})
+    owner.active_guard = None
+    peer.host_ticks += 1
+    with refusal("STALE_INVOCATION", "host process incarnation changed"):
+        owner.exchange("start_initial", {})
+    peer.host_ticks -= 1
+    for method in ("start_initial", "bind_initial", "enroll_live", "describe", [], "pending_call"):
+        with refusal(FORBIDDEN, "control method requires its owning operation"):
+            owner.exchange(method, {}, schema=authority.CONTROL_SCHEMA if method == "pending_call"
+                           else authority.LIVE_SCHEMA)
+    assert not owner.closed and len(peer.requests) == 1
+
+
+def scripts(live):
+    for change in ({"id": True}, {"epoch": 18 if live else False}, {"nonce": MARKER},
+                   {"schema": MARKER}, {"error": {}}, {"extra": MARKER}):
+        yield change, MALFORMED
+    roster = authority.LIVE_ERRORS if live else authority.CONTROL_ERRORS
+    for code in [*sorted(roster), MARKER, []]:
+        for effect in ("none", "possible", [MARKER]):
+            expected = MALFORMED
+            possible_only = live and code in ("START_UNKNOWN", "PUBLICATION_PENDING")
+            if type(code) is str and code in roster and effect in ("none", "possible"):
+                if effect == "possible" or not possible_only:
+                    mapped = authority.LIVE_ERRORS[code] if live else "HOST_PROFILE_UNQUALIFIED"
+                    expected = (UNKNOWN if effect == "possible" else mapped,
+                                "protected runtime refused operation")
+            yield {"error": {"code": code, "effect": effect}}, expected
+
+
+def modified(reply, change):
+    if change.get("error"):
+        del reply["result"]
+    return {**reply, **change}
+
+
+@pytest.mark.parametrize("live, change, expected", [
+    (live, change, expected) for live in (False, True) for change, expected in scripts(live)])
+def test_replies(peer, live, change, expected):
+    if live:
+        owner = peer.open()
+    peer.reply = lambda request, reply: modified(reply, change)
+    with refusal(*expected) as caught:
+        owner.exchange("pending_call", {}) if live else peer.open()
+    assert MARKER not in str(caught.value)
+    peer.released()
+
+
+@pytest.mark.parametrize("change, expected", list(scripts(False)))
+def test_legacy_replies(legacy_channels, change, expected):
+    sock, reader, writer, path = legacy_channels[:4]
+    with ExitStack() as stack:
+        # Relay the real fixture reply through a second stream, changing only peer bytes.
+        local, remote = socket.socketpair()
+        stack.enter_context(remote)
+        stack.enter_context(local)
+        source = stack.enter_context(sock.makefile("rwb", buffering=0))
+        relay = stack.enter_context(remote.makefile("rwb", buffering=0))
+
+        class Proxy(socket.socket):
+            def getpeername(self):
+                return sock.getpeername()
+
+        control = stack.enter_context(Proxy(fileno=local.fileno()))
+        local.detach()
+
+        def forward():
+            source.write(relay.readline())
+            relay.write(encode(modified(json.loads(source.readline()), change)))
+
+        remote.settimeout(6)
+        sock.settimeout(6)
+        work = stack.enter_context(ThreadPoolExecutor(max_workers=1)).submit(forward)
+        with pytest.raises(legacy.HostAuthorityError) as caught:
+            legacy.OwnedHostBinding.from_owned_channels(control, reader, writer, path)
+        work.result(7)
+        assert (caught.value.code, caught.value.reason) == expected
+
+
+def test_capacity(peer):
+    owner = peer.open()
+    for _ in range(MAX_CALLS - 1):
+        owner.exchange("retire_call", {})
+    with refusal("STALE_INVOCATION", "protected control is unavailable"):
+        owner.exchange("pending_call", {})
+    assert len(peer.requests) == MAX_CALLS
+    peer.released()
+
+
+class Lock:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.requested = threading.Event()
+        self.retiring = threading.Event()
+        self.grant = lambda: None
+        self.before = lambda: None
+
+    def __enter__(self):
+        self.retiring.set()
+        self.requested.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *args):
+        return self.lock.__exit__(*args)
+
+    def acquire(self, **options):
+        self.requested.set()
+        self.before()
+        if self.lock.acquire(**options):
+            self.grant()
+            return True
+        return False
+
+    def release(self):
+        self.lock.release()
+
+
+@pytest.fixture
+def locks(monkeypatch):
+    gate, lock = Lock(), Lock()
+    available = iter((gate, lock))
+    monkeypatch.setattr(binding, "RLock", lambda: next(available))
+    return gate, lock
+
+
+def test_fence_at_gate(peer, locks):
+    owner = peer.open()
+    gate, lock = locks
+    with ThreadPoolExecutor(1) as pool:
+        with gate.lock:
+            gate.requested.clear()
+            closing_owner = pool.submit(owner.close)
+            assert gate.requested.wait(2) and not owner.closed
+        closing_owner.result(3)
+    peer.released()
+
+
+def test_complete_reply_late(peer, locks, control, monkeypatch):
+    clock = control[-1]
+    monkeypatch.setattr(binding, "monotonic", clock.monotonic)
+    grants = []
+
+    def advance():
+        grants.append(True)
+        if len(grants) == 4:  # connect, send, receive, deliver
+            clock.now += 10
+
+    locks[0].grant = advance
+    with refusal("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired"):
+        peer.open()
+    assert len(peer.requests) == 1
+    peer.released()
+
+
+@pytest.mark.parametrize("point", ["handle", "post-proof", "expired"])
+def test_deadline(peer, monkeypatch, locks, point):
+    now = time.monotonic()
+    if point == "post-proof":
+        monkeypatch.setattr(binding, "monotonic", lambda: now + (10 if peer.requests else 0))
+    if point == "handle":
+        def revoke():
+            peer.owners[0].fenced = True
+            return os.getpid()
+        locks[1].grant = lambda: monkeypatch.setattr(binding, "getpid", revoke)
+    expected = CLOSED if point == "handle" else TIMEOUT
+    if point == "expired":
+        owner = peer.open()
+        expected = ("HOST_PROTOCOL_TIMEOUT", "host protocol deadline expired")
+    with refusal(*expected):
+        owner.exchange("pending_call", {}, 1) if point == "expired" else peer.open()
+    peer.released()
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_serial(peer, locks, revoke):
+    gate, lock = locks
+    entered, resume = threading.Event(), threading.Event()
+
+    def hold(request, reply):
+        if request["id"] == 2:
+            entered.set()
+            assert resume.wait(5)
+            if revoke:
+                return None
+        return reply
+
+    owner = peer.open()
+    peer.reply = hold
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(owner.exchange, "pending_call", {})
+        try:
+            assert entered.wait(3)
+            lock.requested.clear()
+            if revoke:
+                owner.close()
+                with refusal("HOST_PROTOCOL_ERROR", "invalid host protocol frame"):
+                    first.result(3)
+                with refusal(*CLOSED):
+                    owner.exchange("retire_call", {})
+                peer.released()
+                return
+            second = pool.submit(owner.exchange, "retire_call", {})
+            assert lock.requested.wait(2) and len(peer.requests) == 2
+        finally:
+            resume.set()
+        assert first.result(2) == second.result(2) == {}
+        assert [request["id"] for request in peer.requests] == [1, 2, 3]
+
+
+def test_queued_timeout(peer, locks):
+    gate, lock = locks
+    writer = peer.writer
+
+    def fail_once():
+        if not writer.closed:
+            writer.close()
+            raise OSError(MARKER)
+
+    peer.writer = SimpleNamespace(fileno=writer.fileno, close=fail_once)
+    owner = peer.open()
+    lock.requested.clear()
+    with ThreadPoolExecutor(1) as pool:
+        with lock.lock:
+            job = pool.submit(owner.exchange, "pending_call", {}, 1)
+            assert lock.retiring.wait(2)
+            assert owner.closed and not job.done() and peer.reader.closed and writer.closed
+            assert peer.control.fileno() == -1 and NATIVE_IDENTITIES.owns_binding(owner)
+        with refusal(*TIMEOUT):
+            job.result(3)
+    assert not NATIVE_IDENTITIES.owns_binding(owner)
+
+
+@pytest.mark.parametrize("point", ["gate", "turn", "owner"])
+def test_interrupt(peer, locks, monkeypatch, point):
+    gate, lock = locks
+    signal = KeyboardInterrupt()
+
+    def interrupt():
+        raise signal
+
+    if point == "gate":
+        gate.grant = interrupt
+    if point == "owner":
+        checks = [True]
+
+        def check():
+            if checks:
+                checks.pop()
+                interrupt()
+            return os.getpid()
+
+        lock.grant = lambda: monkeypatch.setattr(binding, "getpid", check)
+    if point == "turn":
+        owner = peer.open()
+        gate.before = interrupt
+    with pytest.raises(KeyboardInterrupt) as caught:
+        owner.exchange("pending_call", {}) if point == "turn" else peer.open()
+    assert caught.value is signal
+    peer.released()
+    check_gate_free(gate)
+    check_gate_free(lock)
+
+
+@pytest.mark.parametrize("fenced", [True, False])
+def test_retirement(peer, fenced):
+    calls, stream = [], peer.writer
+
+    def fail():
+        stream.close()
+        if not calls:
+            raise OSError(MARKER)
+
+    peer.writer = SimpleNamespace(fileno=stream.fileno, close=fail)
+    owner = peer.open()
+    if fenced:
+        owner.fenced = True
+
+    def first():
+        calls.append("first")
+        owner.live_sessions.pop(1)
+        raise KeyboardInterrupt
+
+    def second():
+        owner.live_sessions.pop(2)
+        calls.append("second")
+
+    owner.live_sessions.update({1: SimpleNamespace(invalidate=first),
+                                2: SimpleNamespace(invalidate=second),
+                                3: SimpleNamespace(invalidate=lambda: calls.append("third"))})
+    with pytest.raises(KeyboardInterrupt):
+        owner.close()
+    assert stream.closed and peer.reader.closed and peer.control.fileno() == -1
+    assert not NATIVE_IDENTITIES.owns_binding(owner)
+    owner.close()
+    owner.close()
+    assert calls == ["first", "second", "third"]
+
+
+def test_history(peer):
+    owner = peer.open()
+    for _ in range(2):
+        with refusal(UNKNOWN, "canonical decision outcome is unresolved"):
+            owner.decision_history_unknown()
+        peer.released()
+    assert len(peer.requests) == 1

@@ -66,7 +66,7 @@ def test_root_option_privacy(capsys):
     assert parser.parse_args(["--workspace=team", "status"]).workspace == "team"
 
     for option, expected in (
-        ("--help", "559072a0a51bb8c250e2126097f495babc2f99897f9bdf496afab537aff5f52a"),
+        ("--help", "4ac2b3f9be8944560f65fe1183383cd539f1caa2375145a1067c8ce44507e34a"),
         ("--version", "de04e75008609206d6b39691832398bdef169900d75d10e895a774b813702bf6"),
     ):
         with pytest.raises(SystemExit) as caught:
