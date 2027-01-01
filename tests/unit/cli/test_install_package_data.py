@@ -25,9 +25,11 @@ import tarfile
 import zipfile
 
 import pytest
+from packaging.version import Version
 
 from tests.conftest import symlink_or_skip
 from tests.unit.test_licensing_layers import (
+    check_builder_selection, minimum_setuptools, probe_setuptools,
     RECORD_FILES, check_package_licences, check_licence_record, assert_wheel_licences, copy_licences,
 )
 
@@ -254,16 +256,22 @@ def test_recipe_refuses_an_unsupported_source_walk(tmp_path):
         walk(tmp_path, (), None, str, supports=lambda: False)
 
 
-def _wheel_builder():
+def test_wheel_builder_selection():
+    check_builder_selection(_wheel_builder, ("setuptools", "wheel", "packaging.licenses"),
+                            "wheel build needs setuptools>=77.0.3, wheel and packaging.licenses")
+
+
+def _wheel_builder(candidates=(sys.executable, getattr(sys, "_base_executable", sys.executable)),
+                   runner=subprocess.run):
     # Build dependencies are already declared in pyproject.toml. Use an available
     # installed backend, never install into or modify the CI environment.
-    for executable in dict.fromkeys((sys.executable, getattr(sys, "_base_executable", sys.executable))):
-        probe = subprocess.run([executable, "-I", "-c", "import setuptools, wheel; "
-                                "assert int(setuptools.__version__.split('.')[0]) >= 68"],
-                               capture_output=True, timeout=30)
-        if probe.returncode == 0:
+    floor = Version(minimum_setuptools())
+    for executable in dict.fromkeys(candidates):
+        version = probe_setuptools(runner, executable, "setuptools, wheel, packaging.licenses",
+                                   capture_output=True, encoding="utf-8", errors="replace")
+        if version is not None and version >= floor:
             return executable
-    pytest.skip("wheel build needs the declared setuptools>=68 and wheel build dependencies")
+    pytest.skip(f"wheel build needs setuptools>={floor}, wheel and packaging.licenses")
 
 
 def _ignore_build_cache(directory, names):

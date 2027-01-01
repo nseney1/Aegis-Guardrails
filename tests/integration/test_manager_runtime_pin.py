@@ -13,11 +13,13 @@ from zipfile import ZipFile
 import zlib
 
 import pytest
+from packaging.version import Version
 
 from aegis_core import manager_runtime
 from conftest import symlink_or_skip
 from tests.helpers_manager import active, git, prepare
 from tests.helpers_manager import manager_root as manager_root
+from tests.unit.test_licensing_layers import check_builder_selection, minimum_setuptools, probe_setuptools
 from tests.unit.test_licensing_layers import assert_wheel_licences, copy_licences
 
 REPO = Path(__file__).resolve().parents[2]
@@ -70,16 +72,28 @@ def reviewed_source(source, *, oversized_smoke=False, without_verifier=False, st
     return git(source, "rev-parse", "HEAD")
 
 
+def test_runtime_builder_selection():
+    check_builder_selection(
+        _runtime_builder, ("setuptools.build_meta", "pip", "wheel", "packaging", "packaging.licenses"),
+        "isolated offline builder needs setuptools>=77.0.3, pip, wheel, packaging and packaging.licenses",
+    )
+
+
+def _runtime_builder(candidates=(sys.executable, getattr(sys, "_base_executable", sys.executable)),
+                     runner=subprocess.run):
+    floor = Version(minimum_setuptools())
+    for builder in dict.fromkeys(candidates):
+        version = probe_setuptools(runner, builder, "setuptools.build_meta, pip, wheel, packaging, packaging.licenses",
+                                   capture_output=True, encoding="utf-8", errors="replace")
+        if version is not None and version >= floor:
+            return builder
+    pytest.skip(f"isolated offline builder needs setuptools>={floor}, pip, wheel, packaging and packaging.licenses")
+
+
 @pytest.fixture(scope="module")
 def pin(tmp_path_factory):
     root = make_store(tmp_path_factory.mktemp("manager-runtime").resolve() / "private")
-    for builder in dict.fromkeys((sys.executable, getattr(sys, "_base_executable", sys.executable))):
-        probe = subprocess.run([builder, "-I", "-c", "import pip, setuptools.build_meta, wheel, packaging"],
-                               capture_output=True, timeout=30)
-        if probe.returncode == 0:
-            break
-    else:
-        pytest.skip("isolated offline builder needs pip, setuptools, wheel and packaging")
+    builder = _runtime_builder()
     source = root / "source"
     commit = reviewed_source(source)
     artifacts = make_store(root / "artifacts")
@@ -323,8 +337,14 @@ def test_source_is_authenticated_again_after_build_and_verify(pin):
     assert result(cli("verify", previous_args)) == built
 
 
-def install_with_previous_profile(builder, wheel, runtime):
-    subprocess.run([builder, "-I", "-B", "-m", "venv", "--copies", "--without-pip", str(runtime)],
+def base_python(builder):
+    """The interpreter below the builder. Before Python 3.11 a venv made by a venv names the outer one as its home."""
+    prefix = subprocess.check_output([builder, "-I", "-c", "import sys; print(sys.base_prefix)"], text=True, timeout=30)
+    return Path(prefix.rstrip("\n"), "bin", f"python{sys.version_info.major}.{sys.version_info.minor}")
+
+
+def install_with_previous_profile(builder, wheel, runtime, *, mode="--copies"):
+    subprocess.run([base_python(builder), "-I", "-B", "-m", "venv", mode, "--without-pip", str(runtime)],
                    check=True, capture_output=True, timeout=30)
     python = runtime / "bin" / "python"
     subprocess.run([builder, "-I", "-B", "-m", "pip", "--python", str(python), "install", "--isolated",
@@ -508,7 +528,7 @@ def test_external_builder_alias_retains_isolated_packages(pin, copies):
     root, _, artifacts, _, args, built, builder = pin
     tools = root / f"offline-tools-{copies}"
     mode = "--copies" if copies else "--symlinks"
-    subprocess.run([builder, "-I", "-B", "-m", "venv", mode, "--without-pip", str(tools)],
+    subprocess.run([base_python(builder), "-I", "-B", "-m", "venv", mode, "--without-pip", str(tools)],
                    check=True, capture_output=True, timeout=30)
     target = next((tools / "lib").glob("python*/site-packages"))
     provision_build_packages(builder, target)
@@ -518,7 +538,8 @@ def test_external_builder_alias_retains_isolated_packages(pin, copies):
     options = (*args[:-1], output)
     isolated = result(cli("build", (*options, "--build-python", alias)))
     assert isolated["source"] == built["source"]
-    (target / "wheel").rename(root / f"unused-wheel-{copies}")
+    # Newer setuptools carries its own copy of wheel, so only setuptools itself is really gone.
+    (target / "setuptools").rename(root / f"unused-setuptools-{copies}")
     result(cli("build", (*options, "--build-python", alias)), "build_backend_unavailable")
     assert result(cli("verify", options)) == isolated
     assert (artifacts / built["artifacts"]["wheel"]["path"]).is_file()
@@ -665,7 +686,10 @@ def test_documented_commands_use_the_installed_verifier_and_isolated_host(pin, t
     if relocated:
         builder = relocated_builder(root, builder)
     verifier = root / "trusted-verifier"
-    python = install_with_previous_profile(builder, artifacts / built["artifacts"]["wheel"]["path"], verifier)
+    # Before Python 3.11 a copied environment names its own python as the base, so the verifier refuses to run there.
+    mode = "--copies" if sys.version_info >= (3, 11) else "--symlinks"
+    python = install_with_previous_profile(
+        builder, artifacts / built["artifacts"]["wheel"]["path"], verifier, mode=mode)
     assert b"include-system-site-packages = false" in (verifier / "pyvenv.cfg").read_bytes()
     source = root / "documented-source"
     commit = reviewed_source(source, without_verifier=True)
@@ -732,7 +756,7 @@ def test_failed_replacement_and_concurrent_verification_preserve_pin(pin):
     root, _source, artifacts, output, args, built, builder = pin
     before = (output / "pin.json").read_bytes()
     no_tools = root / "unprovisioned"
-    subprocess.run([builder, "-I", "-m", "venv", "--without-pip", "--copies", str(no_tools)],
+    subprocess.run([base_python(builder), "-I", "-m", "venv", "--without-pip", "--copies", str(no_tools)],
                    check=True, capture_output=True, timeout=30)
     previous = (sorted(artifacts.iterdir()), sorted(output.iterdir()))
     with ThreadPoolExecutor(max_workers=2) as workers:

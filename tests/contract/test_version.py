@@ -81,9 +81,9 @@ def test_no_version_file_is_left_to_drift():
 def test_the_build_takes_its_version_from_the_module():
     """setuptools resolves pyproject's dynamic version by reading the attribute statically."""
     pyprojecttoml = pytest.importorskip("setuptools.config.pyprojecttoml")
-    config = pyprojecttoml.read_configuration(str(REPO / "pyproject.toml"), expand=False)
+    config = pyprojecttoml.load_file(REPO / "pyproject.toml")
     assert "version" not in config["project"]
     assert config["project"]["dynamic"] == ["version"]
     assert config["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "aegis_core._version.__version__"}
-    expanded = pyprojecttoml.read_configuration(str(REPO / "pyproject.toml"), expand=True)
+    expanded = pyprojecttoml.expand_configuration(config, root_dir=str(REPO))
     assert expanded["project"]["version"] == _version.__version__
