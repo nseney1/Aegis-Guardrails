@@ -2035,6 +2035,277 @@ def test_empty_lane_shape_refuses_and_retry_succeeds(core):
     assert core.small_change_participants(p, state, row, plan, participants) is None
 
 
+def test_initial_and_targeted_dispatch_ownership(core):
+    from aegis_core import team_lifecycle_initial as initial
+
+    assert initial.__all__ == ["reduce_initial"]
+    assert core._reduce_initial is initial.reduce_initial
+    assert "event_fields" in schema_module.__all__
+    assert core._event_fields is schema_module.event_fields
+    assert set(core.__all__) == set("""
+        INITIAL_ENVELOPE JOURNAL LifecycleRefusal MAX_BYTES MAX_EVENTS POLICY SHA256 SLUG
+        active_seconds actor_for add_request approved_authority boundary bounded_tree checkpoint covered
+        delegated_decision digest encoded evidence fields initial_key initial_state inspect_request
+        matching parse_time policy_field provider_handle raw_value reduce_event require resolve_row
+        safe_path small_change_approval small_change_event small_change_execution small_change_participant
+        small_change_participants small_change_review small_change_started source strict_json target
+        unknown_effect validate_association validate_mapping validate_observation validate_policy validate_request
+    """.split())
+    source = inspect.getsource(core)
+    lifecycle = ast.parse(source)
+    schema = ast.parse(inspect.getsource(schema_module))
+    bootstrap = ast.parse(inspect.getsource(initial))
+    trees = (lifecycle, schema, bootstrap)
+    for tree, owner, name in ((bootstrap, initial, "reduce_initial"), (schema, schema_module, "event_fields")):
+        definitions = [node for module in trees for node in ast.walk(module)
+                       if isinstance(node, ast.FunctionDef) and node.name.lstrip("_") == name]
+        assert len(definitions) == 1 and definitions[0] in tree.body
+        aliases = [(node.module, alias.asname) for node in lifecycle.body if isinstance(node, ast.ImportFrom)
+                   for alias in node.names if alias.name == name]
+        assert aliases == [(owner.__name__, "_" + name)]
+        forbidden = {core.__name__}
+        if tree is schema:
+            forbidden.add(initial.__name__)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name not in forbidden for alias in node.names)
+            if isinstance(node, ast.ImportFrom):
+                module = ("aegis_core." if node.level else "") + (node.module or "")
+                assert module not in forbidden
+                assert all(module.rstrip(".") + "." + alias.name not in forbidden for alias in node.names)
+
+    # Detect a second inline implementation even under a different name.
+    assert [tree for tree in trees for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and n.value == "initial-genesis"] == [bootstrap]
+    targeted = set(legacy.PERMISSIONS) - {"publish", "meter", "succeed"}
+    assert [tree for tree in trees for n in ast.walk(tree) if isinstance(n, ast.Dict)
+            and targeted == {k.value for k in n.keys if isinstance(k, ast.Constant)}] == [schema]
+    # Without a module object there is no qualified call: both owners come in by name only.
+    owners = {initial.__name__, schema_module.__name__}
+    for node in ast.walk(lifecycle):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            prefix = "" if isinstance(node, ast.Import) else (
+                ("aegis_core." if node.level else "") + (node.module or "")).rstrip(".") + "."
+            assert owners.isdisjoint(prefix + alias.name for alias in node.names)
+    dispatch, = [n for n in lifecycle.body if isinstance(n, ast.FunctionDef) and n.name == "_reduce_event"]
+
+    def only_call(name):
+        call, = [n for n in ast.walk(lifecycle) if isinstance(n, ast.Call)
+                 and name in (getattr(n.func, "id", None), getattr(n.func, "attr", None))]
+        assert isinstance(call.func, ast.Name) and call in ast.walk(dispatch)
+        return call
+
+    def only_use(name):
+        # Neither an alias, nor an attribute, nor a name kept as text leads to the owner's function.
+        uses = [n for n in ast.walk(lifecycle) if name.lstrip("_") in (
+            str(getattr(n, "id", "")).lstrip("_"), str(getattr(n, "attr", "")).lstrip("_"),
+            n.value.lstrip("_") if isinstance(n, ast.Constant) and isinstance(n.value, str) else "")]
+        call = only_call(name)
+        assert uses == [call.func]
+        return call
+
+    leaving = [n for n in dispatch.body if isinstance(n, ast.If) and isinstance(n.body[-1], ast.Return)]
+    # Every type outside these branches goes on to the field check; the dispatch has no other way out.
+    assert [n for n in ast.walk(dispatch) if isinstance(n, ast.Return)] == [n.body[-1] for n in leaving]
+    assert [ast.unparse(n.test) for n in leaving[1:]] == ["kind == 'publish'", "kind == 'meter'", "kind == 'succeed'"]
+    assert leaving[0] is dispatch.body[0] and len(leaving[0].body) == 1
+    bootstrap_call = only_use("_reduce_initial")
+    assert leaving[0].body[0].value is bootstrap_call
+    assert {kw.arg: kw.value.id for kw in bootstrap_call.keywords} == {
+        "digest": "digest", "evidence": "evidence", "initial_key": "_initial_key"}
+    after = dispatch.body[dispatch.body.index(leaving[-1]) + 1:]
+    assert after[0].value is only_use("_event_fields") and after[1].value is only_call("_target")
+    assert after[-1].value is only_call("_request_effect")
+    assert len(source.splitlines()) <= 940
+
+
+def assert_invalid_reduction(core, p, state, envelope):
+    before = copy.deepcopy(state)
+    with pytest.raises(core.LifecycleRefusal) as caught:
+        core.reduce_event(p, state, envelope, NOW)
+    assert caught.value.code == "invalid_record"
+    assert str(caught.value) == "lifecycle refused: invalid_record"
+    assert state == before
+
+
+def genesis_envelope(runtime, reservations):
+    return {"schema": legacy.INITIAL_ENVELOPE, "id": "initial-genesis",
+            "event": {"type": "initial_reservations", "approved_plan": runtime.approved_plan_ref,
+                      "channel_witness": runtime.channel_witness,
+                      "reservations": [copy.deepcopy(item.witness) for item in reservations]}}
+
+
+def test_genesis_reservations_are_atomic_and_detached(bootstrap, core):
+    runtime, reservations, *_ = bootstrap
+    for fault in ("duplicate", "order", "profile_sha256", "approved_plan_sha256"):
+        p = policy()
+        state = core.initial_state(p)
+        envelope = genesis_envelope(runtime, reservations)
+        bad = copy.deepcopy(envelope)
+        rows = bad["event"]["reservations"]
+        if fault == "duplicate":
+            rows[-1]["reservation_sequence"] = rows[0]["reservation_sequence"]
+        elif fault == "order":
+            rows[-2], rows[-1] = rows[-1], rows[-2]
+        else:
+            rows[-1][fault] = "e" * 64
+        assert_invalid_reduction(core, p, state, bad)
+        expected = legacy.initial_state(p)
+        legacy.reduce_event(p, expected, copy.deepcopy(envelope), NOW)
+        assert core.reduce_event(p, state, envelope, NOW) is None
+        assert state == expected
+        assert_invalid_reduction(core, p, state, envelope)
+        envelope["event"]["reservations"][-1]["generation"] += 1
+        assert state == expected
+        assert core.checkpoint(p, state) == legacy.checkpoint(p, expected)
+
+
+def journal_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def journal_digest(value):
+    return hashlib.sha256(journal_json(value)).hexdigest()
+
+
+def assert_journal_transition(reader, p, prior, envelope):
+    record = {"schema": legacy.JOURNAL, "sequence": prior["sequence"] + 1, "previous": prior["head"],
+              "policy_sha256": journal_digest(p), "at": NOW, "envelope": envelope,
+              "event_sha256": journal_digest(envelope)}
+    path = reader.root / "events" / ("%06d.json" % record["sequence"])
+    assert path.read_bytes() == journal_json(record) + b"\n"
+    expected = copy.deepcopy(prior)
+    legacy.reduce_event(p, expected, envelope, NOW)
+    receipt = legacy.Lifecycle.finish(expected, record)
+    loaded, state = reader.load()
+    assert state["head"] == journal_digest(record)
+    assert (loaded, state) == (p, expected)
+    assert core_module.checkpoint(loaded, state) == legacy.checkpoint(p, expected)
+    return receipt
+
+
+def test_initial_creation_key_spend_and_recovery(bootstrap, core):
+    runtime, reservations, guard, port, enrollment, box = bootstrap
+    enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
+    reader = writers_module.Lifecycle(runtime.canonical_root, mailbox=box)
+    p, prior = reader.load()
+    genesis = genesis_envelope(runtime, reservations)
+    receipt = assert_journal_transition(reader, p, legacy.initial_state(p), genesis)
+    witness = reservations[0].witness
+    cid = witness["actor_cid"]
+    value = {key: witness[key] for key in ("actor_cid", "role", "generation", "profile_sha256",
+        "cap_seconds", "channel_instance_sha256", "approved_plan_sha256")}
+    value.update(type="initial_creation", genesis_event_sha256=receipt["event_sha256"],
+                 reservation_set_sha256=journal_digest(genesis["event"]["reservations"]),
+                 reservation_witness_sha256=journal_digest(witness))
+    envelope = {"schema": legacy.INITIAL_ENVELOPE, "id": core.initial_key(p, cid), "event": value}
+    missing = copy.deepcopy(prior)
+    missing["initial_bootstrap"]["reservations"].pop(0)
+    assert_invalid_reduction(core, p, missing, envelope)
+    state = copy.deepcopy(prior)
+    assert_invalid_reduction(core, p, state, {**envelope, "id": "other-key"})
+    expected = copy.deepcopy(prior)
+    legacy.reduce_event(p, expected, copy.deepcopy(envelope), NOW)
+    supplied = copy.deepcopy(envelope)
+    assert core.reduce_event(p, state, supplied, NOW) is None
+    supplied["event"]["generation"] += 1
+    assert state == expected
+    assert_invalid_reduction(core, p, state, envelope)
+
+    writer = writers_module.ProtectedCanonicalBootstrapWriter(
+        reader.root, mailbox=box, host_authority=port, clock=lambda: NOW)
+    first = writer.commit_initial_creation(guard, reservations[0])
+    assert first["state"] == "recorded"
+    assert first["receipt"] == assert_journal_transition(reader, p, prior, envelope)
+    saved = lifecycle_bytes(reader.root)
+    recovered = writer.commit_initial_creation(guard, reservations[0])
+    assert recovered["state"] == "recovered" and recovered["receipt"] == first["receipt"]
+    assert lifecycle_bytes(reader.root) == saved
+
+
+def test_targeted_field_refusal_and_retry(core):
+    p = policy()
+    state, expected = core.initial_state(p), legacy.initial_state(p)
+
+    def apply(envelope):
+        legacy.reduce_event(p, expected, copy.deepcopy(envelope), NOW)
+        assert core.reduce_event(p, state, envelope, NOW) is None
+        assert state == expected
+        assert core.checkpoint(p, state) == legacy.checkpoint(p, expected)
+
+    apply(event("publish", request=raw(request())))
+    assert_invalid_reduction(core, p, state, event("read", "router-1", reason="extra", **target()))
+    assert_invalid_reduction(core, p, state, event("decision", "root-1", decision="approve", **target()))
+    apply(event("read", "router-1", **target()))
+    assert state["requests"]["work"]["read"] == {"actor": "router-1", "generation": 1, "at": NOW}
+    apply(event("decision", "root-1", decision="approve", reason="approved", **target()))
+
+
+def test_ordinary_events_carry_no_genesis(bootstrap, core):
+    runtime, reservations, *_ = bootstrap
+    p, genesis = policy(), genesis_envelope(runtime, reservations)
+    state = core.initial_state(p)
+    core.reduce_event(p, state, event("publish", request=raw(request())), NOW)
+    for kind, actor in (("read", "router-1"), ("wait", "operator-1"), ("meter", "operator-1")):
+        assert_invalid_reduction(core, p, state, event(kind, actor, envelope=genesis, **target()))
+        assert_invalid_reduction(core, p, state, {**event(kind, actor, **target()), "event": genesis["event"]})
+    # The same record is valid by itself: only its place in an ordinary event was refused.
+    assert core.reduce_event(p, state, genesis, NOW) is None and "initial_bootstrap" in state
+
+
+def test_every_targeted_type_proves_fields_and_target_before_its_effect(core, monkeypatch):
+    names, = [n for n in ast.walk(ast.parse(inspect.getsource(schema_module.event_fields))) if isinstance(n, ast.Dict)]
+    fields = ast.literal_eval(names)
+    assert set(fields) == set(legacy.PERMISSIONS) - {"publish", "meter", "succeed"}
+    p, reached = policy(), []
+    p["actors"]["decider-1"] = {**copy.deepcopy(p["actors"]["root-1"]), "role": "decider"}
+    p["current"]["decider"] = "decider-1"
+    state = core.initial_state(p)
+    core.reduce_event(p, state, event("publish", request=raw(request())), NOW)
+    # The effect refuses nothing here, so a refusal comes from the checks before it.
+    monkeypatch.setattr(core_module, "_request_effect", lambda _policy, _state, row, event, *_rest: reached.append(
+        (event["type"], row["request"]["id"])))
+    for kind, extra in fields.items():
+        actor = next(cid for role, cid in sorted(p["current"].items()) if role in legacy.PERMISSIONS[kind])
+        # Values of the right shape: the entry's shape check must not answer in place of the field check.
+        payload = {**{name: {} if name in schema_module.MAP_FIELDS else "value" for name in extra}, **target()}
+        for fault in ({"unchecked": True}, {"request_sha256": "0" * 64}, {"request_id": "other"}):
+            assert_invalid_reduction(core, p, state, event(kind, actor, **{**payload, **fault}))
+        assert reached == []
+        assert core.reduce_event(p, state, event(kind, actor, **payload), NOW) is None
+        assert reached == [(kind, "work")]
+        reached.clear()
+
+
+def test_targeted_successor_rolls_back_before_retry(core):
+    p = policy()
+    state = core.initial_state(p)
+    core.reduce_event(p, state, event("publish", request=raw(request())), NOW)
+    following = {**request(), "id": "following", "authority": "following"}
+    change = event("disposition", status="FINAL", resolution={"kind": "next",
+                   "request": raw(following), "evidence": p["authority"]}, **target())
+    # An absent list passes shape validation. The append fails after adding the successor.
+    del state["requests"]["work"]["dispositions"]
+    core.validate_mapping(state)
+    assert_invalid_reduction(core, p, state, change)
+    state["requests"]["work"]["dispositions"] = []
+    assert core.reduce_event(p, state, change, NOW) is None
+    assert state["requests"]["following"]["request"] == following
+    assert len(state["requests"]["work"]["dispositions"]) == 1
+
+
+def test_journal_record_bytes_and_head(journal):
+    reader, _ = journal
+    for envelope in (event("publish", request=raw(request())), event("read", "router-1", **target()),
+                     event("decision", "root-1", decision="approve", reason="approved", **target())):
+        p, prior = reader.load()
+        first = reader.record(envelope)
+        assert first == assert_journal_transition(reader, p, prior, envelope)
+        saved = lifecycle_bytes(reader.root)
+        assert reader.record(envelope) == first
+        assert lifecycle_bytes(reader.root) == saved
+
+
 def test_missing_reservation_shape_refuses_atomically_then_retries(bootstrap, core):
     runtime, reservations, guard, port, enrollment, box = bootstrap
     enrollment.initialize_reserved_genesis(runtime, reservations, runtime.approved_plan_ref)
