@@ -169,6 +169,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_lease_liveness": 0,
     "aegis_core.team_lease_lock": 0,
     "aegis_core.team_lifecycle": 1,
+    "aegis_core.team_lifecycle_initial": 1,
     "aegis_core.team_lifecycle_refusal_advice": 0,
     "aegis_core.team_lifecycle_schema": 1,
     "aegis_core.team_lifecycle_writers": 1,
