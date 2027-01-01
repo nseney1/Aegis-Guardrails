@@ -1241,27 +1241,34 @@ def _watch_retained(monkeypatch, limit):
 
     def note(self):
         found = len(self.executions) + len(self.patches) + len(self.unparsed)
-        found += sum(len(item["calls"]) for item in self.scripts.values())
-        found += sum(1 for item in self.pending.values() if len(item) > 4 and item[4] is not None)
+        for record in self.pending.values():
+            if record.script is not None:
+                found += len(record.script["calls"])
+            elif record.witness is not None:
+                found += 1
         peak["n"] = max(peak["n"], found)
         if limit is not None and found > limit:
             raise RuntimeError("retained %d derived objects" % found)
 
     def open_call(self, *args, **kwargs):
-        original_open_call(self, *args, **kwargs)
+        result = original_open_call(self, *args, **kwargs)
         note(self)
+        return result
 
     def open_script(self, *args, **kwargs):
-        original_open(self, *args, **kwargs)
+        result = original_open(self, *args, **kwargs)
         note(self)
+        return result
 
     def emit(self, *args, **kwargs):
-        original_emit(self, *args, **kwargs)
+        result = original_emit(self, *args, **kwargs)
         note(self)
+        return result
 
     def typed(self, *args, **kwargs):
-        original_typed(self, *args, **kwargs)
+        result = original_typed(self, *args, **kwargs)
         note(self)
+        return result
 
     monkeypatch.setattr(events._ExecEvidence, "open_call", open_call)
     monkeypatch.setattr(events._ExecEvidence, "open_script", open_script)
@@ -1807,6 +1814,388 @@ def test_interleaved_strict_and_unparsed_scripts_keep_attribution_local():
     call, = calls
     assert call["command"] == "echo sample"
     assert scanner.code_mode_calls(source) == admitted
+
+
+def _unpaired_explanation(reason, call_id, turn_id, line):
+    return {
+        "tool": "exec", "reason": reason, "code": 2,
+        "next_action": "Check the matching script output.",
+        "turn_id": turn_id, "call_id": call_id, "line": line,
+    }
+
+
+def _scan_outcome(source):
+    try:
+        calls = scanner.scan_code_mode(source)
+    except scanner.Unrecognized as exc:
+        return ("refuse", exc.reason)
+    return ("ok", tuple(call["command"] for call in calls))
+
+
+def test_pending_record_rejects_duplicates_wrong_turns_and_reuses_ids(decoded_rollout):
+    """One live record owns an ignored, patch or script id until a valid match."""
+    ignored = response("custom_tool_call", name="other", call_id="same", input="x")
+    path = decoded_rollout(META, ignored, ignored)
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path, CID)
+    assert_refusal(caught, "invalid_record")
+    decoded_rollout(META, ignored)
+    assert events.exec_events(path, CID)["command_executions"] == []
+
+    patch_row = response("function_call", name="apply_patch", call_id="patch", arguments="*** Add File: a.txt")
+    decoded_rollout(META, patch_row, patch_row, name="duplicate-patch.jsonl")
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path.with_name("duplicate-patch.jsonl"), CID)
+    assert_refusal(caught, "invalid_record")
+
+    decoded_rollout(META, script("script", shell()), script("script", shell("echo other")), name="duplicate-script.jsonl")
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path.with_name("duplicate-script.jsonl"), CID)
+    assert_refusal(caught, "invalid_record")
+
+    conflict = script("turn", shell())
+    conflict["turn_id"] = "wire"
+    conflict["payload"]["turn_id"] = "other"
+    decoded_rollout(META, conflict, name="conflict.jsonl")
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path.with_name("conflict.jsonl"), CID)
+    assert_refusal(caught, "invalid_record")
+
+    opened = response("function_call", call_id="one", name="apply_patch", arguments="*** Add File: sample.txt",
+                      input="*** Add File: sample.txt")
+    wrong_kind = response("custom_tool_call_output", call_id="one", output="irrelevant")
+    right_kind = response("function_call_output", call_id="one", output="Success")
+    decoded_rollout(META, opened, wrong_kind, right_kind, name="kind.jsonl")
+    entry, = events.exec_events(path.with_name("kind.jsonl"), CID)["patch_applies"]
+    assert entry["success"] is True and entry["line"] == 4 and entry["call_line"] == 2
+
+    wrong_turn = printed("one", chunk(exit_code=9))
+    wrong_turn["payload"]["turn_id"] = "nope"
+    decoded_rollout(META, event("task_started", turn_id="one"), script("one", shell("echo fresh")),
+                    wrong_turn, printed("one", chunk(exit_code=0)), name="turn.jsonl")
+    entry, = events.exec_events(path.with_name("turn.jsonl"), CID)["command_executions"]
+    assert entry["exit_code"] == 0 and entry["line"] == 5 and entry["call_line"] == 3
+
+    decoded_rollout(META, script("one", shell("echo first")), printed("one", chunk(exit_code=0)),
+                    script("one", shell("echo second")), name="reuse.jsonl")
+    first, second = events.exec_events(path.with_name("reuse.jsonl"), CID, "all")["command_executions"]
+    assert (first["command"], first["status"], first["line"], first["call_line"]) == ("echo first", "completed", 3, 2)
+    assert (second["command"], second["status"], second["line"], second["call_line"]) == ("echo second", "unpaired", 4, 4)
+
+
+def test_eof_emits_plain_patches_before_scripts_and_keeps_output_lines(decoded_rollout, tmp_path, monkeypatch):
+    """Unmatched plain patches retire before scripts. A match keeps the output line."""
+    path = decoded_rollout(
+        META, event("task_started", turn_id="t"), script("from-script", patch("script.txt")),
+        response("function_call", name="apply_patch", call_id="plain", arguments="*** Add File: plain.txt\n"))
+    plain, script_patch = events.exec_events(path, CID, "all")["patch_applies"]
+    assert (plain["call_id"], plain["line"], plain["paths"]) == ("plain", 4, ["plain.txt"])
+    assert (script_patch["call_id"], script_patch["line"], script_patch["call_line"], script_patch["paths"]) == (
+        "from-script", 3, 3, ["script.txt"])
+    assert script_patch["status"] == "unpaired"
+
+    matched = decoded_rollout(META, script("matched", patch("done.txt")), printed("matched", "{}"), name="matched.jsonl")
+    entry, = events.exec_events(matched, CID)["patch_applies"]
+    assert (entry["status"], entry["line"], entry["call_line"], entry["paths"]) == ("completed", 3, 2, ["done.txt"])
+    if descriptor_supported():
+        selected = tmp_path / "selected"
+        selected.mkdir(mode=0o700)
+        stored = write_rollout(selected, META, script("matched", patch("done.txt")), printed("matched", "{}"))
+        monkeypatch.setattr(events, "rollout_records", rollout.rollout_records)
+        assert events.exec_events(stored, CID) == legacy.exec_events(stored, CID)
+        assert events.exec_events(stored, CID, explain_unpaired=False) == legacy.exec_events(stored, CID)
+
+
+def test_fifo_coverage_consumes_the_oldest_index_once(decoded_rollout):
+    """Equal commands cover the oldest live index once and drop its options on release."""
+    older = shell("echo same", options=",yield_time_ms:1")
+    newer = shell("echo same", options=",max_output_tokens:2")
+    typed = event("item_completed", item={"type": "CommandExecution", "command": "echo same", "exit_code": 0})
+    path = decoded_rollout(META, event("task_started", turn_id="t"), script("older", older), script("newer", newer), typed)
+    unpaired = [entry for entry in events.exec_events(path, CID, "all")["command_executions"] if entry["status"] == "unpaired"]
+    assert [entry["call_id"] for entry in unpaired] == ["newer"]
+
+    shared = decoded_rollout(META, event("task_started", turn_id="t"), script("older", older), script("newer", newer),
+                             typed, typed, name="shared.jsonl")
+    completed = [entry for entry in events.exec_events(shared, CID)["command_executions"]
+                 if entry["source"] == "item_completed"]
+    assert completed[0]["options"] is completed[1]["options"]
+    assert completed[0]["options"] == ["max_output_tokens", "yield_time_ms"]
+
+    reused = decoded_rollout(
+        META, event("task_started", turn_id="t"), script("older", older), printed("older", chunk(exit_code=0)),
+        script("older", shell("echo same", options=',workdir:"elsewhere"')), typed, name="reuse-options.jsonl")
+    result = events.exec_events(reused, CID)
+    typed_row = next(entry for entry in result["command_executions"] if entry["source"] == "item_completed")
+    assert typed_row["options"] == ["workdir"]
+    assert [entry["status"] for entry in result["command_executions"] if entry["source"] == scanner.CODE_MODE] == ["completed"]
+
+    other_turn = event("item_completed", turn_id="b", item={"type": "CommandExecution", "command": "echo same", "exit_code": 0})
+    separated = decoded_rollout(
+        META, event("task_started", turn_id="a"), script("older", older), event("task_started", turn_id="b"),
+        script("newer", newer), other_turn, name="turns.jsonl")
+    separated_result = events.exec_events(separated, CID, "all")
+    assert [entry["call_id"] for entry in separated_result["command_executions"] if entry["status"] == "unpaired"] == ["older"]
+    marked = next(entry for entry in separated_result["command_executions"] if entry.get("options"))
+    assert marked["turn_id"] == "b" and marked["options"] == ["max_output_tokens"]
+
+
+def test_one_pending_owner_releases_once_after_emission(decoded_rollout, monkeypatch):
+    """A live id has one record. Its charge is refunded once, after the emission is reserved."""
+    log = []
+    original_open = events._ExecEvidence.open_call
+    original_reserve = events._ByteBudget.reserve
+    original_release = events._ByteBudget.release
+
+    def open_call(self, *args, **kwargs):
+        result = original_open(self, *args, **kwargs)
+        assert not hasattr(self, "scripts")
+        assert len(set(self.pending)) == len(self.pending)
+        for call_id, record in self.pending.items():
+            assert record.script is None or record.script["call_id"] == call_id
+            assert record.witness is None or record.script is not None or record.patch is not None
+        return result
+
+    def reserve(self, size):
+        log.append(("reserve", size))
+        return original_reserve(self, size)
+
+    def release(self, size):
+        log.append(("release", size))
+        return original_release(self, size)
+
+    def assert_released_once(record):
+        releases = [size for op, size in record if op == "release" and size]
+        assert len(releases) == 1
+        release_at = record.index(("release", releases[0]))
+        reserved = [size for op, size in record[:release_at] if op == "reserve"]
+        assert reserved[0] == releases[0]
+        assert any(size != releases[0] for size in reserved[1:])
+
+    monkeypatch.setattr(events._ExecEvidence, "open_call", open_call)
+    monkeypatch.setattr(events._ByteBudget, "reserve", reserve)
+    monkeypatch.setattr(events._ByteBudget, "release", release)
+    path = decoded_rollout(META, script("s", shell("echo once")), printed("s", chunk(exit_code=0)))
+    assert events.exec_events(path, CID)["command_executions"][0]["exit_code"] == 0
+    assert_released_once(log)
+    log.clear()
+    opened = decoded_rollout(META, script("s", shell("echo once")), name="eof.jsonl")
+    assert events.exec_events(opened, CID, "all")["command_executions"][0]["status"] == "unpaired"
+    assert_released_once(log)
+    ceiling = events.MAX_OBSERVATION_BYTES
+    monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", 1)
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path, CID)
+    assert_refusal(caught, "too_large")
+    monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", ceiling)
+    assert events.exec_events(path, CID)["command_executions"][0]["exit_code"] == 0
+
+
+def test_plain_strings_skip_strict_decode(monkeypatch):
+    """Admitted plain quotes skip strict_json. Escapes, controls and surrogates do not."""
+    seen = {"n": 0}
+    original = scanner._decode
+
+    def counting(value):
+        seen["n"] += 1
+        return original(value)
+
+    monkeypatch.setattr(scanner, "_decode", counting)
+
+    def outcome(source):
+        seen["n"] = 0
+        kind, value = _scan_outcome(source)
+        return kind, value, seen["n"]
+
+    assert outcome('text(await tools.exec_command({cmd:""}));') == ("refuse", "cmd is not a string literal", 0)
+    assert outcome(shell("echo sample")) == ("ok", ("echo sample",), 0)
+    assert outcome('text(await tools.exec_command({cmd:"echo café"}));') == ("ok", ("echo café",), 0)
+    assert outcome(shell("a\\b")) == ("ok", ("a\\b",), 1)
+    assert outcome('text(await tools.exec_command({cmd:"a\x01b"}));') == (
+        "refuse", "a string literal JSON cannot decode", 1)
+    assert outcome('text(await tools.exec_command({cmd:"' + "\ud800" + '"}));') == ("ok", ("\ud800",), 1)
+    assert outcome("text(await tools.exec_command({cmd:'echo'}));") == (
+        "refuse", "expected a string or number or name", 0)
+    assert outcome('text(await tools.exec_command({cmd:"echo}));') == (
+        "refuse", "a string literal JSON cannot decode", 1)
+    assert scanner.code_mode_calls('text(await tools.exec_command({cmd:""}));') == (
+        [], False, [script_diagnostic("cmd is not a string literal")], True)
+    seen["n"] = 0
+    calls = scanner.scan_code_mode(shell("echo sample") * 300)
+    assert len(calls) == 300 and seen["n"] == 0
+    assert all(call["command"] == "echo sample" for call in calls)
+
+
+def test_scanner_limits_hold_before_a_plain_slice(decoded_rollout, monkeypatch):
+    """Byte, token and call ceilings refuse at the next unit and still convert to one diagnostic."""
+    monkeypatch.setattr(scanner, "MAX_RECORD_BYTES", 96)
+    with pytest.raises(scanner.Unrecognized) as caught:
+        scanner.scan_code_mode("a" * 96)
+    assert caught.value.reason != "code-mode input exceeds observation byte limit"
+    with pytest.raises(scanner.CodeModeLimit) as caught:
+        scanner.scan_code_mode("a" * 97)
+    assert_refusal(caught, "code-mode input exceeds observation byte limit")
+    with pytest.raises(scanner.CodeModeLimit) as caught:
+        scanner.scan_code_mode('text(await tools.exec_command({cmd:"' + ("b" * 200) + '"}));')
+    assert_refusal(caught, "code-mode input exceeds observation byte limit")
+    assert scanner.scan_code_mode(shell())[0]["command"] == "echo sample"
+
+    monkeypatch.setattr(scanner, "MAX_CODE_MODE_TOKENS", 32)
+    with pytest.raises(scanner.Unrecognized) as caught:
+        scanner.scan_code_mode("?" * 32)
+    assert caught.value.reason != "code-mode input exceeds token limit"
+    with pytest.raises(scanner.CodeModeLimit) as caught:
+        scanner.scan_code_mode("?" * 33)
+    assert_refusal(caught, "code-mode input exceeds token limit")
+    assert len(scanner.scan_code_mode(shell())) == 1
+    monkeypatch.setattr(scanner, "MAX_RECORD_BYTES", rollout.MAX_RECORD_BYTES)
+    monkeypatch.setattr(scanner, "MAX_CODE_MODE_TOKENS", 4 * scanner.MAX_JSON_NODES)
+
+    limit = scanner.CODE_MODE_MAX_CALLS
+    source = "const commands = %s; for (const cmd of commands) { text(await tools.exec_command({cmd})); }"
+    assert len(scanner.scan_code_mode(source % json.dumps(["echo sample"] * limit))) == limit
+    with pytest.raises(scanner.CodeModeLimit) as caught:
+        scanner.scan_code_mode(source % json.dumps(["echo sample"] * (limit + 1)))
+    assert_refusal(caught, "code-mode script exceeds %d calls" % limit)
+    path = decoded_rollout(META, script("call", shell() * (limit + 1)), printed("call", chunk(exit_code=0)))
+    result = events.exec_events(path, CID)
+    assert result["command_executions"] == result["patch_applies"] == []
+    refusal, = result["code_mode_unparsed"]
+    assert refusal["reason"] == "code-mode script exceeds %d calls" % limit
+    assert refusal["code"] == 2
+    assert refusal["next_action"] == "Reduce the code-mode script to the observation limits, then retry."
+    decoded_rollout(META, script("call", shell()), printed("call", chunk(exit_code=0)))
+    assert events.exec_events(path, CID)["command_executions"][0]["exit_code"] == 0
+
+
+def test_explain_unpaired_adds_one_row_per_affected_script(decoded_rollout):
+    """Three pairing failures add three reasons, in retirement order, and leave observations unchanged."""
+    two = shell("echo one") + shell("echo two")
+    caught = ("try { " + shell("echo one") + " } catch (e) { text(String(e)); }"
+              "try { " + shell("echo two") + " } catch (e) { text(String(e)); }")
+    path = decoded_rollout(
+        META,
+        event("task_started", turn_id="alpha"),
+        script("paired", two),
+        printed("paired", chunk(exit_code=0), chunk(exit_code=0)),
+        script("covered", two),
+        event("item_completed", item={"type": "CommandExecution", "command": "echo one", "exit_code": 0}),
+        event("item_completed", item={"type": "CommandExecution", "command": "echo two", "exit_code": 0}),
+        script("caught", caught),
+        printed("caught", "boom one", "boom two"),
+        script("unknown-shape", two),
+        printed("unknown-shape", "not-json", "also-not"),
+        script("diagnosed", "text(foo());"),
+        script("header", two),
+        response("custom_tool_call_output", call_id="header", output="not a header"),
+        script("mismatch", two),
+        response("custom_tool_call_output", call_id="mismatch",
+                 output=[{"type": "input_text", "text": "Script completed\n"}]),
+        script("missing", two),
+        event("task_started", turn_id="beta"),
+    )
+    result = events.exec_events(path, CID, "all", explain_unpaired=True)
+    quiet = events.exec_events(path, CID, "all", explain_unpaired=False)
+    absent = events.exec_events(path, CID, "all")
+    assert quiet == absent
+    assert quiet["command_executions"] == result["command_executions"]
+    assert quiet["patch_applies"] == result["patch_applies"]
+    unpaired = [entry for entry in result["command_executions"] if entry["status"] == "unpaired"]
+    assert [(entry["call_id"], entry["command"], entry["turn_id"]) for entry in unpaired] == [
+        ("header", "echo one", "alpha"), ("header", "echo two", "alpha"),
+        ("mismatch", "echo one", "alpha"), ("mismatch", "echo two", "alpha"),
+        ("missing", "echo one", "alpha"), ("missing", "echo two", "alpha"),
+    ]
+    assert [entry["status"] for entry in result["command_executions"] if entry["call_id"] == "paired"] == [
+        "completed", "completed"]
+    assert [entry["status"] for entry in result["command_executions"] if entry["call_id"] == "caught"] == [
+        "failed", "failed"]
+    assert [entry["status"] for entry in result["command_executions"] if entry["call_id"] == "unknown-shape"] == [
+        "unknown", "unknown"]
+    assert result["code_mode_unparsed"] == [
+        {**script_diagnostic("expected text ( await"), "turn_id": "alpha", "call_id": "diagnosed", "line": 12},
+        _unpaired_explanation("unsupported_header", "header", "alpha", 13),
+        _unpaired_explanation("result_mismatch", "mismatch", "alpha", 15),
+        _unpaired_explanation("missing_output", "missing", "alpha", 17),
+    ]
+    assert quiet["code_mode_unparsed"] == result["code_mode_unparsed"][:1]
+    for row in result["code_mode_unparsed"]:
+        assert "stdout" not in row and "stderr" not in row and "command" not in row and "output" not in row
+
+
+def test_explain_unpaired_charges_a_filtered_turn(decoded_rollout, monkeypatch):
+    """The explanation is charged before scope filtering. One byte less refuses, including on retry."""
+    # Hand-counted retain_derived charges for command "echo z", turn "old" and call "c1":
+    # pending call 82, unpaired emission 65, explanation 29.
+    exact = 176
+    path = decoded_rollout(
+        META, event("task_started", turn_id="old"), script("c1", shell("echo z")),
+        event("task_started", turn_id="new"), event("exec_command_end", command="echo now", exit_code=0))
+    monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", exact)
+    result = events.exec_events(path, CID, "current", explain_unpaired=True)
+    assert [entry["command"] for entry in result["command_executions"]] == ["echo now"]
+    assert result["code_mode_unparsed"] == []
+    revealed = events.exec_events(path, CID, "all", explain_unpaired=True)
+    assert revealed["code_mode_unparsed"] == [_unpaired_explanation("missing_output", "c1", "old", 3)]
+    monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", exact - 1)
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path, CID, "current", explain_unpaired=True)
+    assert_refusal(caught, "too_large")
+    monkeypatch.setattr(events, "MAX_OBSERVATION_BYTES", exact)
+    start = Barrier(2, timeout=5)
+
+    def read(scope, explain):
+        start.wait()
+        return events.exec_events(path, CID, scope, explain_unpaired=explain)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        history = workers.submit(read, "all", True)
+        current = workers.submit(read, "current", False)
+        assert history.result(timeout=5)["code_mode_unparsed"] == [_unpaired_explanation("missing_output", "c1", "old", 3)]
+        assert current.result(timeout=5)["code_mode_unparsed"] == []
+        assert [entry["command"] for entry in current.result(timeout=5)["command_executions"]] == ["echo now"]
+
+
+def test_explain_unpaired_rejects_non_bool_before_open(monkeypatch, decoded_rollout):
+    """An integer is refused before the stream opens. Excess parts stay too_large, and a mid-read closes."""
+    calls = []
+    saved_open = events.rollout_records
+
+    def open_records(path, tolerant):
+        calls.append(("open", tolerant))
+
+        def records():
+            try:
+                yield path, 1, b"{}\n", META
+                raise RuntimeError("mid-read")
+            finally:
+                calls.append(("close", tolerant))
+
+        return records()
+
+    monkeypatch.setattr(events, "rollout_records", open_records)
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events("synthetic", CID, explain_unpaired=1)
+    assert_refusal(caught, "invalid_record")
+    assert calls == []
+    with pytest.raises(RuntimeError) as caught:
+        events.exec_events("synthetic", CID, explain_unpaired=True)
+    assert str(caught.value) == "mid-read"
+    assert calls == [("open", False), ("close", False)]
+
+    def open_valid(path, tolerant):
+        if path == "synthetic":
+            calls.append(("retry", tolerant))
+            return decoded_records(path, (META,))
+        return saved_open(path, tolerant)
+
+    monkeypatch.setattr(events, "rollout_records", open_valid)
+    assert events.exec_events("synthetic", CID, explain_unpaired=False)["cid"] == CID
+    path = decoded_rollout(META, script("one", shell()),
+                           printed("one", *(["{}"] * (scanner.CODE_MODE_MAX_CALLS + 2))), name="excess.jsonl")
+    with pytest.raises(rollout.NativeRolloutRefusal) as caught:
+        events.exec_events(path, CID, explain_unpaired=True)
+    assert_refusal(caught, "too_large")
 
 
 def test_token_work_is_bounded_before_parsing_and_after_retry(monkeypatch):
