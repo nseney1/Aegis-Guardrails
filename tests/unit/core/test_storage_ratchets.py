@@ -67,6 +67,7 @@ _DESCRIPTOR_OPERATIONS = _OS_OPERATIONS | {"path.rename", "path.replace"}
 # exact-count ceilings. New writers are never learned automatically by the hook.
 # This file is the single registry read by both the static ratchet and census.
 AUDIT_WRITERS = {
+    ("aegis_core/team_run_state.py", "_transaction"): "Create and set private mode on new state lock only",
     ('aegis_core/team_claims.py', '_restore_receipt'): 'CLAIM-RECEIPT-RETIREMENT: restore the validated bounded receipt bytes exclusively by held parent descriptor in mode 0600 during claim rollback.',
     ('tools/hierarchy_board.py', 'Board._board_exclusion'): 'BOARD-CURSOR-ENCODING: acquire and release the tool board exclusion, by held root descriptor for cursor operations.',
     ('aegis_core/team_board.py', 'Board._discard_cursor_stage'): 'BOARD-CURSOR-ENCODING: unlink only the selected cursor staging name by held positions descriptor under exclusion.',
@@ -164,6 +165,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_landing_runs.py", "_publish_marker"): "BL-16-L10 publishes one immutable 0o600 marker per reserved attempt through the descriptor-held state directory.",
     ("aegis_core/team_landing_runs.py", "_recover"): "BL-16-L10 provisions profile marker directories through confined storage after a fresh durable landing reservation.",
     ("aegis_core/team_landing_runs.py", "_withdrawal_record"): "BL-16-L10 persists an immutable 0o600 disposition bound to the exact landing reservation before issued withdrawal, using descriptor-relative confined storage in the private owner namespace.",
+    ("aegis_core/team_lease_cas.py", "_receipt_scratch"): "Private scratch folder outside the checkout for one receipt-bound lease write.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_host_ports.py", "_status_common_links"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create fixed-name links to held read-only Git data descriptors in the private status projection.",
@@ -383,6 +385,10 @@ AUDIT_FORWARDER_OPERATIONS = {
 # These operations do not own a mutation in the approving frame: read-only I/O
 # or delegation to an independently registered writer/storage boundary.
 AUDIT_READ_ONLY_OPERATIONS = {
+    ("aegis_core/team_run_state.py", "optional", "aegis_core.team_run_state.run_directory"): "checked plan or evidence leaf",
+    ("aegis_core/team_run_state.py", "require_owner_plan", "aegis_core.team_run_state.run_directory"): "no-follow sessions witness",
+    ("aegis_core/team_run_state.py", "run_directory", "os.open"): "retained directory walk",
+    ("aegis_core/team_run_state.py", "writer_lock", "aegis_core.team_run_state.run_directory"): "command directory flock",
     ('aegis_core/team_mailbox_store.py', 'Store.owner_lock', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing read-only owner-directory binding releases the transferred leaf after the reservation.',
     ('aegis_core/team_mailbox_store.py', 'Store._initialize', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing constructor acquires owned leaf descriptors and closes them on failure or store close.',
     ('aegis_core/team_mailbox_store.py', 'Store.directory_name_status', 'aegis_core.team_mailbox_store._open_absolute'): 'Existing read-only name verification compares the held directory identity and closes its temporary leaf.',
@@ -483,6 +489,7 @@ AUDIT_READ_ONLY_OPERATIONS = {
     ("aegis_core/team_native_authority.py", "_directory_chain", "os.open"): "TA-3c round 1b: metadata-only O_PATH binding of the fixed root and each directory from its held parent. Closure is registered on acquisition.",
     ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): "TA-3c round 1b: held-parent O_PATH metadata inspection for regular files and sockets, or a nonblocking read-only regular-byte open. Both modes close through ExitStack.",
     ("aegis_core/team_native_rollout.py", "rollout_records", "os.open"): "TA-3f: existing diagnostic rollout read only; no create, write, publication or execution; anchored directory and leaf released on every exit.",
+    ("aegis_core/team_path_guard.py", "_case_insensitive", "os.open"): "Read public siblings relative to a held directory without following links",
     ("aegis_core/team_path_guard.py", "reference_parent", "os.open"): "open an anchored directory without following links",
     ("aegis_core/team_path_proof.py", "_open_directory", "os.open"): "TA-5f-a-facts walks directories read-only without following links",
     ("aegis_core/team_review_copy.py", "_open_directory", "os.open"): "TA-5g read-only no-follow directory descent, no mutation",
@@ -565,6 +572,7 @@ _ATOMIC_WRAPPERS = {
 # Opener -> flags position in a function/bound-method call; None means no flags
 # parameter. Fixed-flag readers may remain declared so their calls stay reviewed.
 FORWARDING_OPENERS = dict.fromkeys(_ATOMIC_WRAPPERS, None) | {
+    "aegis_core.team_run_state.run_directory": None,
     "aegis_core.workspace.hooks._watch_directory": None,
     "aegis_cli.language_capabilities._package": None,
     "aegis_core.atomicio._open_regular": 1,
@@ -620,6 +628,7 @@ _CAPABILITY_PROBE = ast.dump(ast.parse(
     mode="eval",
 ).body)
 CALLBACK_EXCEPTIONS = {
+    ("aegis_core/team_run_state.py", "run_directory", "os.open", "open_directory"): (1, "Retained no-follow walk with fixed read-only flags"),
     ('aegis_core/team_mailbox_store.py', '_open_absolute', 'os.open', 'open_directory'): (1, 'Slice 5 fixed read-only no-follow flags supplied by the shared leaf-only directory walk.'),
     ('aegis_core/team_mailbox_records.py', '_directory', 'os.open', 'open_directory'): (1, 'Slice 5 fixed read-only no-follow flags supplied by the shared retained directory walk.'),
     ('aegis_core/manager_config.py', 'public_file', 'os.open', 'open_directory'): (1, 'trusted opener receives fixed read-only no-follow directory flags while the bounded leaf open stays in public_file'),
@@ -665,6 +674,12 @@ CALLBACK_EXCEPTIONS = {
 # (file, scope, operation) -> (exact call sites, reason). No scope-wide bypass:
 # another call in an already reviewed function still requires explicit review.
 REVIEWED_DESCRIPTOR_OPERATIONS = {
+    ("aegis_core/team_run_state.py", "optional", "aegis_core.team_run_state.run_directory"): (1, "checked plan or evidence leaf"),
+    ("aegis_core/team_run_state.py", "require_owner_plan", "aegis_core.team_run_state.run_directory"): (1, "no-follow sessions witness"),
+    ("aegis_core/team_run_state.py", "run_directory", "os.open"): (1, "retained directory walk"),
+    ("aegis_core/team_run_state.py", "_transaction", "aegis_core.team_run_state.run_directory"): (1, "hold state parent"),
+    ("aegis_core/team_run_state.py", "_transaction", "os.open"): (2, "exclusive create or open existing private lock"),
+    ("aegis_core/team_run_state.py", "writer_lock", "aegis_core.team_run_state.run_directory"): (1, "command directory flock"),
     ('aegis_core/team_mailbox_store.py', 'Store.owner_lock', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing read-only owner-directory binding releases the transferred leaf after the reservation.'),
     ('aegis_core/team_mailbox_store.py', 'Store._initialize', 'aegis_core.team_mailbox_store._open_absolute'): (2, 'Existing constructor acquires owned leaf descriptors and closes them on failure or store close.'),
     ('aegis_core/team_mailbox_store.py', 'Store.directory_name_status', 'aegis_core.team_mailbox_store._open_absolute'): (1, 'Existing read-only name verification compares the held directory identity and closes its temporary leaf.'),
@@ -797,6 +812,7 @@ REVIEWED_DESCRIPTOR_OPERATIONS = {
     ("aegis_core/team_native_authority.py", "_protected_leaf", "os.open"): (2, "TA-3c round 1b: O_PATH metadata inspection and O_RDONLY|O_NONBLOCK bounded regular-byte reads, both with O_NOFOLLOW|O_CLOEXEC relative to a held parent. The ExitStack closes the leaf."),
     ("aegis_core/team_native_bridge.py", "_file", "os.open"): (1, "TA-3h: exclusive 0600 O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW evidence leaf creation relative to a held Store directory; one closer in finally; no fdopen."),
     ("aegis_core/team_native_rollout.py", "rollout_records", "os.open"): (1, "TA-3f: read-only O_NOFOLLOW|O_NONBLOCK leaf relative to a Store-held directory; regular singly linked file and byte ceiling checked before stream allocation; raw descriptor closed in finally including fdopen failure."),
+    ("aegis_core/team_path_guard.py", "_case_insensitive", "os.open"): (1, "Read public siblings relative to a held directory without following links"),
     ("aegis_core/team_path_guard.py", "reference_parent", "os.open"): (1, "open an anchored directory without following links"),
     ("aegis_core/team_path_proof.py", "_open_directory", "os.open"): (1, "TA-5f-a-facts opens the anchor or a component relative to the held directory without following links"),
     ("aegis_core/team_queue.py", "_publish", "aegis_core.atomicio.atomic_write_bytes"): (1, "BL-16a fixed owner-managed queue-state publication through the reviewed atomic storage boundary"),
