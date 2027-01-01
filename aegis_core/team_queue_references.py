@@ -16,7 +16,7 @@ from aegis_core import team_paths
 from aegis_core.team_claims import valid_revision
 from aegis_core.team_queue_holds import block
 
-__all__ = ["ITEM_FIELDS", "absorption_targets", "audit_references", "retain_reference_source", "validate_references"]
+__all__ = ["ITEM_FIELDS", "absorption_targets", "audit_references", "retain_reference_source", "validate_references", "validate_strings"]
 
 _LIST_FIELDS = ("scope_rulings", "product_absorption", "acceptance_refs", "closure_evidence")
 ITEM_FIELDS = frozenset(_LIST_FIELDS)
@@ -38,6 +38,23 @@ _ACTIONS = {
     "closure_evidence_unavailable": "Recover closure evidence for this promise or record a live successor.",
     "invalid_closure_evidence": "Bind the receipt to the closed item revision and the scoped acceptance record.",
 }
+
+
+def validate_strings(value, *, require, check_key, check_text, limit, paths=False):
+    require(type(value) is list and len(value) <= limit)
+    for entry in value:
+        if not paths:
+            require(check_key(entry))
+        check_text(entry, 256)
+        if paths:
+            require("\\" not in entry and ":" not in entry)
+    require(len(set(value)) == len(value))
+    if paths and value:
+        try:
+            team_paths.claim_paths(value)
+        except team_paths.LeasePathError:
+            require(False)
+    return value
 
 
 def validate_references(item, *, require, check_text, limit):

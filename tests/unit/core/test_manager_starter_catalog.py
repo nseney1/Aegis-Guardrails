@@ -24,6 +24,7 @@ from tests.helpers_manager import manager_root
 from tests.helpers_reviewed_sources import git_environment
 from tests.unit.cli.test_install_package_data import AEGIS_PACKAGES, REPO_ROOT
 from tests.unit.core.test_proposals_store import make_store
+from tests.unit.test_licensing_layers import check_builder_selection, minimum_setuptools
 from tests.unit.test_licensing_layers import LICENCE_FILES, assert_wheel_licences, copy_licences
 
 try:
@@ -43,23 +44,22 @@ RULES = {
 }
 PYTHON_PROBE = """
 from importlib import import_module
-from importlib.util import find_spec
 import json
 import sys
 
 versions = {}
 for name in sys.argv[1:]:
-    if find_spec(name) is None:
+    try:
+        package = import_module(name)
+    except ImportError:
         versions[name] = None
         continue
-    package = import_module(name)
     version = package.__version__ if name == 'setuptools' else ''
     if not isinstance(version, str):
         raise ValueError('probe version must be text')
     versions[name] = version
 print(json.dumps(versions))
 """
-MIN_SETUPTOOLS = Version("68")
 DIAGNOSTIC_INPUT_LIMIT = 8000
 DIAGNOSTIC_DISPLAY_LIMIT = 2000
 GIT_VERSION = re.compile(
@@ -126,12 +126,31 @@ def _run_child(label, executable, *args, cwd, env=None, timeout=10):
     return result
 
 
-def _interpreter_with(directory, packages, missing_reason):
-    candidates = dict.fromkeys((sys.executable, getattr(sys, "_base_executable", sys.executable)))
-    for index, executable in enumerate(candidates, start=1):
+def test_starter_builder_selection(tmp_path):
+    missing = _run_child("missing parent", sys.executable, "-I", "-S", "-c", PYTHON_PROBE,
+                         "packaging.licenses", cwd=tmp_path)
+    assert json.loads(missing.stdout) == {"packaging.licenses": None}
+    check_builder_selection(
+        partial(_starter_builder, tmp_path), ("setuptools", "wheel", "packaging.licenses"),
+        "artifact build needs setuptools>=77.0.3, wheel and packaging.licenses", keyed=True,
+    )
+
+
+def _starter_builder(directory, candidates=(sys.executable, getattr(sys, "_base_executable", sys.executable)),
+                     runner=_run_child):
+    floor = Version(minimum_setuptools())
+    return _interpreter_with(directory, ("setuptools", "wheel", "packaging.licenses"),
+                             f"artifact build needs setuptools>={floor}, wheel and packaging.licenses",
+                             candidates, runner, floor)
+
+
+def _interpreter_with(directory, packages, missing_reason,
+                      candidates=(sys.executable, getattr(sys, "_base_executable", sys.executable)),
+                      runner=_run_child, floor=None):
+    for index, executable in enumerate(dict.fromkeys(candidates), start=1):
         label = f"{'/'.join(packages)} probe (interpreter {index})"
-        probe = _run_child(label, executable, "-I", "-c", PYTHON_PROBE, *packages,
-                           cwd=directory, timeout=30)
+        probe = runner(label, executable, "-I", "-c", PYTHON_PROBE, *packages,
+                       cwd=directory, timeout=30)
         try:
             if len(probe.stdout) > 4096:
                 raise ValueError("oversized probe result")
@@ -141,7 +160,7 @@ def _interpreter_with(directory, packages, missing_reason):
             ):
                 raise ValueError("invalid probe result")
             backend_version = versions.get("setuptools")
-            old_backend = backend_version is not None and Version(backend_version) < MIN_SETUPTOOLS
+            old_backend = backend_version is not None and Version(backend_version) < floor
         except ValueError as exc:
             label = f"{label} ({_diagnostic(executable)})"
             _child_failure(label, f"returned an invalid result (exit status 0): {_diagnostic(str(exc))}", probe)
@@ -152,8 +171,7 @@ def _interpreter_with(directory, packages, missing_reason):
 
 def test_starter_is_in_sdist_and_loads_from_installed_wheel(tmp_path):
     expected = (REPO_ROOT / "aegis_core" / RESOURCE).read_bytes()
-    backend = _interpreter_with(tmp_path, ("setuptools", "wheel"),
-                                "artifact build needs installed setuptools>=68 and wheel")
+    backend = _starter_builder(tmp_path)
     installer = _interpreter_with(tmp_path, ("pip",), "artifact install needs installed pip")
     source = tmp_path / "source"
     source.mkdir()
