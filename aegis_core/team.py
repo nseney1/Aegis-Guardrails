@@ -12,7 +12,7 @@ and preserve the lease's branch, scope and expiry.
 **Events.** The events log's kinds are fixed: every lease change writes a
 ``lease_claimed`` row whose ``result`` names it (claimed, taken_over, renewed,
 transferred, released, collected; a release or collection records the caller's label),
-and a refused claim writes ``lease_denied`` with ``reason`` overlap or taken. Queue
+and an ordinary refused claim writes ``lease_denied`` for overlap or taken. Queue
 receipts reuse ``lease_claimed`` with ``detail.queue`` true and are excluded from
 lease metrics. An event that cannot be written is a warning on the change, never a failure.
 
@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from dataclasses import InitVar, dataclass, field
 import getpass
-import json
 import os
 from pathlib import Path
 import re
@@ -40,62 +39,27 @@ import time
 import types
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from aegis_core import events, gitsafe, team_lease_liveness, team_lease_lock, team_paths
+from aegis_core import events, gitsafe, team_lease_cas, team_lease_liveness, team_lease_lock, team_paths
 from aegis_core.config import MAX_CONFIG_BYTES, ConfigError, read_capped
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.errors import AegisError, AegisValidationError
 from aegis_core.match import normalize_path, require_rule_glob
 from aegis_core.primitives import DuplicateKeyError, is_within, strict_loads, utc_stamp
 from aegis_core.team_label_ingress import OPAQUE_LABEL, admitted_default_label, is_opaque_label
-from aegis_core.team_lease_cas import compare_and_swap as _cas
+from aegis_core.team_lease_cas import LeaseAttempt, compare_and_swap as _cas
 from aegis_core.team_metrics import TeamUsageError, event_counts, merge_metrics, repository_root
 from aegis_core.team_paths import glob_problem
 from aegis_core.workspace.layout import AEGIS_DIRNAME
 
 __all__ = [
-    "glob_problem",
-    "CLOCK_SKEW_S",
-    "DEFAULT_ROLE",
-    "DEFAULT_TTL_S",
-    "LABEL_MAX",
-    "LANES_REF",
-    "LANE_GRAMMAR",
-    "LEASE_NOTE",
-    "MAX_LEASE_BYTES",
-    "MAX_TTL_S",
-    "TEAM_FILE",
-    "GcResult",
-    "Lease",
-    "LeaseChange",
-    "LeaseFormatError",
-    "LeaseRefused",
-    "LeaseSet",
-    "TeamFileError",
-    "TeamPolicy",
-    "TeamUsageError",
-    "Unreadable",
-    "branch_tip", "claim",
-    "default_owner",
-    "describe",
-    "event_counts",
-    "gc",
-    "lane_ref",
-    "lease_branch_evidence",
-    "lease_custody", "verify_lease_repository", "lease_next_action",
-    "lease_view",
-    "live_lease",
-    "load_team",
-    "load_team_at",
-    "merge_metrics",
-    "normalize_branch",
-    "parse_lease",
-    "parse_team",
-    "read_leases",
-    "release",
-    "renew",
-    "renewal_admission",
-    "transfer",
-    "valid_lane",
+    "glob_problem", "CLOCK_SKEW_S", "DEFAULT_ROLE", "DEFAULT_TTL_S", "LABEL_MAX", "LANES_REF",
+    "LANE_GRAMMAR", "LEASE_NOTE", "MAX_LEASE_BYTES", "MAX_TTL_S", "TEAM_FILE", "GcResult", "Lease",
+    "LeaseChange", "LeaseFormatError", "LeaseRefused", "LeaseSet", "TeamFileError", "TeamPolicy",
+    "TeamUsageError", "Unreadable", "branch_tip", "claim", "default_owner", "describe", "event_counts",
+    "gc", "lane_ref", "lease_branch_evidence", "lease_custody", "verify_lease_repository",
+    "lease_next_action", "lease_view", "live_lease", "load_team", "load_team_at", "merge_metrics",
+    "normalize_branch", "parse_lease", "parse_team", "read_leases", "release", "renew",
+    "renewal_admission", "transfer", "valid_lane",
 ]
 
 TEAM_FILE = f"{AEGIS_DIRNAME}/team.json"  # repo-relative POSIX, as git names it
@@ -149,10 +113,10 @@ class LeaseFormatError(AegisValidationError):
 
 
 class LeaseRefused(AegisError):
-    """A lease operation that was refused; nothing was written.
+    """A refused lease operation. An unresolved request may have taken effect.
 
     Reasons include ``overlap``, ``taken``, ``stale``, ``absent``, ``expired``, ``unreadable``,
-    ``legacy_paths``, ``branch_changed`` and ``lease_unavailable``. Evidence can include
+    ``legacy_paths``, ``foreign``, ``unresolved``, ``branch_changed`` and ``lease_unavailable``. Evidence can include
     the current ref OID, its readable lease, overlapping lanes and audit warnings.
     """
 
@@ -368,11 +332,11 @@ def _require_admitted_labels(*values: Optional[str]) -> None:
         raise TeamUsageError(OPAQUE_LABEL, code=OPAQUE_LABEL)
 
 
-def _write_lane_ref(lane: str) -> str:
+def _write_lane_ref(lane: str, *, redact: bool = False) -> str:
     if type(lane) is not str or not 1 <= len(lane) <= 63:
         raise TeamUsageError("invalid lane name", code="invalid_lane_name")
     _require_admitted_labels(lane)
-    if not valid_lane(lane) and (_LANE_DIAGNOSTIC.fullmatch(lane) is None
+    if not valid_lane(lane) and (redact or _LANE_DIAGNOSTIC.fullmatch(lane) is None
                                  or receipt_value(lane, limit=63, identifier=True) != lane):
         raise TeamUsageError("invalid lane name", code="invalid_lane_name")
     return lane_ref(lane)
@@ -479,18 +443,6 @@ class Lease:
     def clock_skew(self, now: int) -> bool:
         """The writer's clock was more than CLOCK_SKEW_S ahead of ``now``."""
         return self.ts > now + CLOCK_SKEW_S
-
-
-def _blob(lane: str, role: str, owner: str, claim_id: str, gen: int, branch: Optional[str],
-          paths: Sequence[str], ts: int, ttl_s: int) -> bytes:
-    fields = {
-        "v": LEASE_VERSION, "lane": lane, "role": role, "owner": owner, "claim_id": claim_id, "gen": gen,
-        "branch": branch, "paths": list(paths), "ts": ts, "ttl_s": ttl_s,
-    }
-    data = (json.dumps(fields, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    if len(data) > MAX_LEASE_BYTES:
-        raise TeamUsageError(f"paths: the lease would be larger than {MAX_LEASE_BYTES // 1024} KiB")
-    return data
 
 
 def _whole(value: object, low: int, high: int) -> bool:
@@ -674,14 +626,17 @@ def _record(root: Path, kind: str, result: str, detail: Dict[str, Any]) -> Tuple
 
 
 def _write(root: Path, lane: str, role: str, owner: str, claim_id: str, gen: int, branch: Optional[str],
-           paths: team_paths.PathSet, ts: int, ttl_s: int, old: Optional[str]) -> Tuple[bool, Optional[str], Lease]:
+           paths: team_paths.PathSet, ts: int, ttl_s: int, old: Optional[str], *,
+           attempt: Optional[LeaseAttempt] = None, binding=None, recheck=None) -> Tuple[bool, Optional[str], Lease]:
     """Store the lease blob (its object id is known before the ref is touched), then CAS
     the lane's ref from ``old`` to it."""
-    data = _blob(lane, role, owner, claim_id, gen, branch, paths.raw, ts, ttl_s)
-    oid = gitsafe.write_blob(root, data)
+    data = team_lease_cas.lease_bytes(LEASE_VERSION, lane, role, owner, claim_id, gen, branch, paths.raw,
+                                     ts, ttl_s, MAX_LEASE_BYTES, TeamUsageError)
+    oid = (gitsafe.write_blob(root, data) if attempt is None else
+           team_lease_cas.store(attempt, lane, lane_ref(lane), data, old, binding, recheck))
     lease = Lease(lane=lane, role=role, owner=owner, claim_id=claim_id, gen=gen, branch=branch,
                   paths=paths.raw, ts=ts, ttl_s=ttl_s, oid=oid, parsed=paths)
-    landed, holder = _cas(root, lane_ref(lane), oid, old)
+    landed, holder = _cas(root, lane_ref(lane), oid, old) if attempt is None else (True, oid)
     return landed, holder, lease
 
 
@@ -732,17 +687,60 @@ def _expected(root: Path, found: LeaseSet, lane: str, expect: str) -> Lease:
     return current
 
 
+def _bound(root, lane, ref, attempt, now, ttl, *, expect=None, owner=None, branch=None, role=None, paths=None):
+    renewing = expect is not None
+    if now is not None and not _whole(now, 0, _MAX_TS):
+        raise TeamUsageError("invalid lease timestamp")
+    try:
+        with team_lease_cas.bound(attempt, root, "lease_renew" if renewing else "lease_claim", expect) as binding:
+            repo = attempt.root
+
+            def check():
+                found = read_leases(repo)
+                current = team_lease_cas.inspect_lease(attempt, lane, ref, found, owner, branch, _now(now),
+                                                       normalize_branch, _admit_lease_branch)
+                hits = _overlapping(found, lane, current.path_set if renewing else paths, _now(now))
+                if renewing and current.expired(_now(now)):
+                    raise team_lease_cas.Refused("expired", current.oid)
+                if hits:
+                    raise team_lease_cas.Refused("overlap", attempt.expected_old, lanes=hits)
+                return current
+
+            current = check()
+            old = attempt.expected_old
+            if renewing:
+                owner, branch, role, paths = current.owner, current.branch, current.role, current.path_set
+                ttl = current.ttl_s if ttl is None else ttl
+            identifier = current.claim_id if renewing else secrets.token_hex(8)
+            gen = current.gen + 1 if current else 1
+            _, _, lease = _write(repo, lane, role, owner, identifier, gen, branch, paths, _now(now), ttl, old,
+                                 attempt=attempt, binding=binding, recheck=check)
+    except team_lease_cas.InvalidAttempt:
+        raise TeamUsageError("invalid lease attempt") from None
+    except team_lease_cas.Refused as exc:
+        raise LeaseRefused(exc.message, exc.reason, lane, exc.current, lanes=exc.lanes, next_action=exc.action) from None
+    action = "renewed" if renewing else "taken_over" if old else "claimed"
+    detail = _detail(lease, old, **({"was_expired": False} if renewing else {}))
+    failure = events.try_append(repo, "lease_claimed", action, detail)
+    warnings = ("event not recorded: event unavailable",) if failure is not None else ()
+    return LeaseChange(action, lane, lease.oid, old, lease, warnings=warnings + tuple(binding.warnings))
+
+
 def claim(root: Any, lane: str, paths: Sequence[str], role: Optional[str] = None, owner: Optional[str] = None,
-          ttl_s: int = DEFAULT_TTL_S, branch: Optional[str] = None, now: Optional[int] = None) -> LeaseChange:
-    """Claim ``lane`` for ``paths`` (see the module docstring). Raises TeamUsageError
-    (nothing written), LeaseRefused (``overlap`` or ``taken``) or GitError."""
-    ref = _write_lane_ref(lane)
+          ttl_s: int = DEFAULT_TTL_S, branch: Optional[str] = None, now: Optional[int] = None, *,
+          attempt: Optional[LeaseAttempt] = None) -> LeaseChange:
+    """Claim ``lane`` for ``paths``. An attempt requires exact absence or explicit expired reclaim.
+    Ordinary calls raise TeamUsageError (nothing written), LeaseRefused (``overlap`` or ``taken``)
+    or GitError. Receipt-bound calls can also refuse an unresolved request."""
+    ref = _write_lane_ref(lane, redact=attempt is not None)
     globs = _claim_paths(paths)
     ttl = _ttl(ttl_s)
     label = _check_label(default_owner() if owner is None else owner, "owner")
     role = _check_label(DEFAULT_ROLE if role is None else role, "role")
-    branch = _check_branch(branch)
+    branch = _check_branch(branch) if attempt is None else normalize_branch(branch)
     _admit_lease_branch(label, branch)
+    if attempt is not None:
+        return _bound(root, lane, ref, attempt, now, ttl, owner=label, branch=branch, role=role, paths=globs)
     repo = repository_root(root)
     moment = _now(now)
     for _ in range(_CLAIM_ATTEMPTS):
@@ -767,14 +765,18 @@ def claim(root: Any, lane: str, paths: Sequence[str], role: Optional[str] = None
     raise gitsafe.GitError(f"{ref} kept changing while it was being claimed; try again")
 
 
-def renew(root: Any, lane: str, expect: str, ttl_s: Optional[int] = None, now: Optional[int] = None) -> LeaseChange:
+def renew(root: Any, lane: str, expect: str, ttl_s: Optional[int] = None, now: Optional[int] = None, *,
+          attempt: Optional[LeaseAttempt] = None) -> LeaseChange:
     """Renew ``lane``'s lease, which must be ``expect``: a live lease keeps its claim (gen
     + 1, ``ts`` now, ``ttl_s`` kept unless given); an expired one is re-claimed through
-    the claim path (overlap check, new ``claim_id``). Raises TeamUsageError, LeaseRefused
-    (``absent``, ``stale``, ``unreadable``, ``legacy_paths``, ``overlap``) or GitError."""
-    _write_lane_ref(lane)
+    the claim path (overlap check, new ``claim_id``). With an attempt, expiry always refuses.
+    Raises TeamUsageError, LeaseRefused (``absent``, ``stale``, ``unreadable``, ``legacy_paths``,
+    ``overlap``, or the additional receipt-bound reasons) or GitError."""
+    ref = _write_lane_ref(lane, redact=attempt is not None)
     expect = _expect(expect)
     ttl = None if ttl_s is None else _ttl(ttl_s)
+    if attempt is not None:
+        return _bound(root, lane, ref, attempt, now, ttl, expect=expect)
     repo = repository_root(root)
     moment = _now(now)
     found = read_leases(repo)

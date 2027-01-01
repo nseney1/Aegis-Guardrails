@@ -78,12 +78,40 @@ def _value_size(value):
     return 8
 
 
+class _PendingCall:
+    """One live call id: expected output, turns, payload, opening witness and charge."""
+    __slots__ = ("output_kind", "recorded_turn", "active_turn", "patch", "script", "witness", "charge")
+
+    def __init__(self, output_kind, recorded_turn, active_turn, patch, script, witness, charge):
+        self.output_kind = output_kind
+        self.recorded_turn = recorded_turn
+        self.active_turn = active_turn
+        self.patch = patch
+        self.script = script
+        self.witness = witness
+        self.charge = charge
+
+
+_UNPAIRED_EXPLANATION = {
+    "tool": "exec",
+    "code": 2,
+    "next_action": "Check the matching script output.",
+}
+
+
+def _unpaired_row(script, reason):
+    """Explain one affected script from the opening record, without output text."""
+    return {**_UNPAIRED_EXPLANATION, "reason": reason, "turn_id": script["turn"],
+            "call_id": script["call_id"], "line": script["line"]}
+
+
 class _ExecEvidence:
-    def __init__(self, scope):
+    def __init__(self, scope, explain_unpaired):
         self.scope = scope
+        self.explain_unpaired = explain_unpaired
         self.turn = None
         self.executions, self.patches, self.unparsed = [], [], []
-        self.pending, self.scripts = {}, {}
+        self.pending = {}
         self.matches = CodeModeMatches()
         # Pending scripts, pending patches and emitted evidence share one ceiling.
         self.budget = _ByteBudget(MAX_OBSERVATION_BYTES)
@@ -99,17 +127,20 @@ class _ExecEvidence:
     def open_call(self, payload, kind, call_id, recorded_turn, path, number, raw, record):
         _require(call_id not in self.pending)
         name = payload.get("name")
-        size = 0
+        output_kind = PATCH_CALLS.get(kind)
         if kind == "custom_tool_call" and name == "exec":
-            self.open_script(payload, call_id, recorded_turn, path, number, raw, record)
-            payload, witness = None, None
+            script = self.open_script(payload, call_id, recorded_turn, path, number, raw, record)
+            witness = None if script is None else script["witness"]
+            charge = 0 if script is None else script["size"]
+            pending = _PendingCall(output_kind, recorded_turn, self.turn, None, script, witness, charge)
         elif kind in PATCH_CALLS and name == "apply_patch":
             witness = witness_of(path, number, raw, record)
-            size = 8 + _value_size(payload) + _value_size(witness)
-            self.budget.reserve(size)
+            charge = 8 + _value_size(payload) + _value_size(witness)
+            self.budget.reserve(charge)
+            pending = _PendingCall(output_kind, recorded_turn, self.turn, payload, None, witness, charge)
         else:
-            payload, witness = None, None
-        self.pending[call_id] = (PATCH_CALLS.get(kind), recorded_turn, self.turn, payload, witness, size)
+            pending = _PendingCall(output_kind, recorded_turn, self.turn, None, None, None, 0)
+        self.pending[call_id] = pending
 
     def open_script(self, payload, call_id, recorded_turn, path, number, raw, record):
         # Legacy associates calls with the active task. The wire turn can
@@ -119,21 +150,46 @@ class _ExecEvidence:
         for diagnostic in skipped:
             entry = {**diagnostic, "turn_id": turn, "call_id": call_id, "line": number}
             self.retain_derived(entry, self.unparsed)
-        if calls or unknown:
-            script = {"calls": calls, "paired": paired, "turn": turn, "call_id": call_id,
-                      "covered": set(), "line": number, "witness": witness_of(path, number, raw, record)}
-            remaining = self.budget.remaining
-            for call in calls:
-                self.budget.reserve(_value_size(call) + _INDEX_OPTION_COST * len(call.get("options", ())))
-            script["size"] = remaining - self.budget.remaining
-            self.matches.admit(script, unknown, recorded_turn)
-            self.scripts[call_id] = script
+        if not calls and not unknown:
+            return None
+        script = {"calls": calls, "paired": paired, "turn": turn, "call_id": call_id,
+                  "covered": set(), "line": number, "witness": witness_of(path, number, raw, record)}
+        remaining = self.budget.remaining
+        for call in calls:
+            self.budget.reserve(_value_size(call) + _INDEX_OPTION_COST * len(call.get("options", ())))
+        script["size"] = remaining - self.budget.remaining
+        self.matches.admit(script, unknown, recorded_turn)
+        return script
 
-    def close_script(self, script, payload, witness):
-        code_mode_close(script, payload, witness, self.emit)
+    def _retire_script(self, call_id, record, payload, output_witness):
+        script, charge = record.script, record.charge
+        witness = script["witness"] if output_witness is None else output_witness
+        # The call list leaves the watched map before its rows are appended.
+        # The budget charge stays until the single refund below.
+        self.pending.pop(call_id, None)
+        record.script = None
+        reason = code_mode_close(script, payload, witness, self.emit)
+        if self.explain_unpaired and reason is not None:
+            self.retain_derived(_unpaired_row(script, reason), self.unparsed)
         self.matches.release(script)
         script["calls"] = ()
-        self.budget.release(script["size"])
+        self.budget.release(charge)
+
+    def _retire(self, call_id, record, payload, output_witness):
+        if record.script is not None:
+            self._retire_script(call_id, record, payload, output_witness)
+            return
+        if record.witness is not None:
+            if payload is None:
+                witness = record.witness
+            else:
+                witness = {**output_witness, "call_line": record.witness["line"]}
+            # Charge the emission while the payload is still in self.pending.
+            self._emit_pending_patch(record.patch, payload, record.active_turn, witness)
+        self.pending.pop(call_id, None)
+        record.patch = None
+        record.witness = None
+        self.budget.release(record.charge)
 
     def response(self, payload, path, number, raw, record):
         kind, call_id = _kind(payload), payload.get("call_id")
@@ -145,25 +201,12 @@ class _ExecEvidence:
             self.open_call(payload, kind, call_id, turn, path, number, raw, record)
             return
         opened = self.pending.get(call_id)
-        if opened is None or kind != opened[0]:
+        if opened is None or kind != opened.output_kind:
             return
         explicit_turn = _recorded_turn(payload, record)
-        if explicit_turn is not None and explicit_turn != opened[1]:
+        if explicit_turn is not None and explicit_turn != opened.recorded_turn:
             return
-        script = self.scripts.get(call_id)
-        if script is not None:
-            del self.pending[call_id]
-            del self.scripts[call_id]
-            self.close_script(script, payload, witness_of(path, number, raw, record))
-            return
-        _opened_kind, _recorded, turn, found, witness, size = opened
-        if witness is not None:
-            # Charge the emission while the payload is still in self.pending.
-            self._emit_pending_patch(found, payload, turn, {
-                **witness_of(path, number, raw, record), "call_line": witness["line"]})
-        del self.pending[call_id]
-        del found, witness, opened
-        self.budget.release(size)
+        self._retire(call_id, opened, payload, witness_of(path, number, raw, record))
 
     def record(self, kind, payload, path, number, raw, record):
         if kind == "response_item" and isinstance(payload, dict):
@@ -194,7 +237,7 @@ class _ExecEvidence:
         _require(turn is None or type(turn) is str)
         reader = command_execution if shell else patch_apply
         evidence = reader(payload, turn, source, witness)
-        self.matches.cover(self.scripts, evidence, shell, active_turn=self.turn, completed=source == "item_completed",
+        self.matches.cover(self.pending, evidence, shell, active_turn=self.turn, completed=source == "item_completed",
                            reserve=lambda size: self.budget.reserve(size))
         # This projection has one entry per bounded input record. The fixed
         # evidence envelope does not consume the amplification budget.
@@ -206,17 +249,17 @@ class _ExecEvidence:
     def _emit_pending_patch(self, found, payload, turn, witness):
         self.retain_derived(recorded_response_patch(found, payload, turn, witness), self.patches)
 
+    def _retire_group(self, ids, select):
+        for call_id in ids:
+            record = self.pending.get(call_id)
+            if record is not None and select(record):
+                self._retire(call_id, record, None, None)
+
     def finish(self, cid):
-        for call_id in list(self.pending):
-            _opened_kind, _recorded, turn, found, witness, size = self.pending[call_id]
-            if witness is not None:
-                self._emit_pending_patch(found, None, turn, witness)
-            del self.pending[call_id]
-            del found, witness
-            self.budget.release(size)
-        for call_id in list(self.scripts):
-            script = self.scripts.pop(call_id)
-            self.close_script(script, None, script["witness"])
+        ids = list(self.pending)
+        self._retire_group(ids, lambda record: record.script is None and record.witness is not None)
+        self._retire_group(ids, lambda record: record.script is not None)
+        self._retire_group(ids, lambda record: True)
         selected = self.scope == "current" and self.turn is not None
         result = {"schema": EXEC_SCHEMA, "cid": cid, "turn_scope": self.scope, "current_turn_id": self.turn,
                   "native_execution_qualified": False, "qualification_blocker": NATIVE_GAP}
@@ -228,17 +271,21 @@ class _ExecEvidence:
 
 
 @rollout_call_boundary
-def exec_events(rollout, cid, scope="current", tolerant=False, *, qualification_gate=None):
+def exec_events(rollout, cid, scope="current", tolerant=False, *, qualification_gate=None,
+                explain_unpaired=False):
     """Return the host's recorded shell and patch observations for one or all turns.
 
     Typed completed items take precedence over code-mode observations.
     The optional downstream gate does not change the status of this reader.
     One read correlates every script. Scope current only filters the result.
+    explain_unpaired appends one charged diagnostic per affected script when a
+    reader asks why script observations remained unpaired. It is off by default.
     """
     _request(cid, tolerant)
     _require(type(scope) is str and scope in ("current", "all"))
     _require(qualification_gate is None or callable(qualification_gate))
-    evidence, saw_session = _ExecEvidence(scope), False
+    _require(type(explain_unpaired) is bool)
+    evidence, saw_session = _ExecEvidence(scope, explain_unpaired), False
     with closing(rollout_records(rollout, tolerant)) as records:
         for path, number, raw, record in records:
             try:
