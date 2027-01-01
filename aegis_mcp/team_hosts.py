@@ -23,18 +23,6 @@ def _writer_families(profile):
     return {_family(settings, host) for host in team_profile.writer_destinations(starts, set(admitted))}
 
 
-def _tier_measurement(usage, name, limits, threshold):
-    if usage is None:
-        return None, False
-    if "credits_left" in usage:
-        return usage, usage["credits_left"] == 0
-    reading = usage.get("windows", {}).get(name)
-    if reading is None:
-        return None, False
-    measured = {**usage, "windows": {name: reading}}
-    return measured, reading["used_pct"] >= team_profile.capacity_thresholds(limits, window=name)[threshold]
-
-
 def _role_tier(profile, registry, role, service, seconds, writer_families):
     # This profile-wide view lacks a queued attempt. Derive independence from
     # all admitted writer families and use the installed tier order.
@@ -50,7 +38,7 @@ def _role_tier(profile, registry, role, service, seconds, writer_families):
     threshold = team_hosts.threshold_key(role, job["voting"])
     for name in ordered:
         tier = registry["tiers"][name]
-        host, window = tier["host"], tier.get("window")
+        host = tier["host"]
         family = _family(settings, host)
         if independent and family in writer_families:
             continue
@@ -59,14 +47,12 @@ def _role_tier(profile, registry, role, service, seconds, writer_families):
             continue
         result["decision"] = "unavailable"
         answer = service.assessment(host, threshold)
-        current = None if {"damaged", "uncertain"}.intersection(answer["gaps"]) else answer["current"]
-        usage, held = _tier_measurement(current, window, settings["capacity"].get(host, {}), threshold)
-        if held:
+        if answer["held"]:
             result["held_tiers"].append(name)
-        elif usage is not None:
-            binding = team_route_policy.binding(registry, name, settings["hosts"][host]["kind"], family)
-            return {**result, "decision": "route", "binding": binding, "usage": usage,
-                    "override_applied": preferred and name == ordered[0]}
+            continue
+        binding = team_route_policy.binding(registry, name, settings["hosts"][host]["kind"], family)
+        return {**result, "decision": "route", "binding": binding, "usage": team_hosts.route_usage(answer),
+                "override_applied": preferred and name == ordered[0]}
     if result["held_tiers"]:
         result["decision"] = "hold"
     return result
