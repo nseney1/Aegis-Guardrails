@@ -179,7 +179,7 @@ generic object merge: the repository layer may only narrow them. See
 | `policy` | `landing` | `target_branch`, `strategy` (combined-full/batch/direct), `batch_max`, `signature_required_for`, `publish` (`remote`, `app`), `registries`, `jobs`, `flake_rerun_count`, `requalify_repeats`, `speculative_wait_s`, `speculative_enabled`, optional `reliable_slot` and `required_legs` |
 | `model_settings` | `hosts` | Named objects with registered `kind`; user-only auth_mode (sso/api/token) |
 | `model_settings` | `roles` | writer, reviewer.correctness, reviewer.security, lens.extra, research; each has hosts (an ordered declared chain), optional model and effort strings, optional and pinned_family booleans |
-| `model_settings` | `capacity` | Per declared host: usage_source (subscription-window/credits/none), thresholds (hold_pct/route_pct/flex_route_pct), window_thresholds (repository overrides by usage window), fallback (per-kind arrays of declared hosts or hold/skip terminals) |
+| `model_settings` | `capacity` | Per declared host: usage_source (subscription-window/credits/none), thresholds (hold_pct/route_pct/flex_route_pct), window_thresholds (repository overrides by usage window), repository-only fresh_s (maximum fresh age in seconds, default 1800) and hold_unknown (hold on unknown usage), fallback (per-kind arrays of declared hosts or hold/skip terminals) |
 | `run_config` | `runners` | Named objects with cpus, image, provider; user-only pool, credentials and budget_usd_month |
 | `run_config` | `autopilot` | queue_full_on_ready, claim_next, resume_writer booleans; rulings |
 | `run_config` | `limits` | Repository-only writers_max, votes_max, research_max |
@@ -544,12 +544,12 @@ Subscription adapters can return `windows`, an object with one to eight entries
 such as `5h` and `7d`. Each entry has `used_pct` (0–100) and `resets_at` in
 `YYYY-MM-DDTHH:MM:SSZ` format. Window keys are durations with a positive
 one- to eight-digit count and a suffix of `s`, `m`, `h`, `d`, `w`, or `mo`.
-The original `window` snapshot keeps its single-window threshold and decision
-semantics. A credit snapshot uses `credits_left`, and zero credits hold.
-`none` disables usage tracking. Real host readers are extension points: no
-credential reader ships here. An unconfigured, failing or malformed reader
-produces `unknown` for that host and does not block work by capacity advice alone;
-profile refusals and family pins still apply.
+A single `window` uses the host thresholds. A reading can include `observed_at`
+in UTC epoch seconds. It becomes old when its age exceeds `fresh_s`. Missing,
+damaged or old plan usage is unknown. The host keeps its place unless
+`hold_unknown` is set or a window still holds. A credit reading uses
+`credits_left`. Zero credits and an unknown balance both hold. `none` disables
+tracking. No live usage reader ships here. Family pins and policy checks still apply.
 
 Default thresholds are `hold_pct: 99` for writers, `route_pct: 95` for voting
 reviews and `flex_route_pct: 80` for non-voting lenses and other flexible jobs.
@@ -569,15 +569,15 @@ refuses equivalent duration keys whose effective thresholds disagree after
 inheritance. User threshold preferences that would create such a conflict
 are recorded as ignored.
 
-With a `windows` snapshot, any measurement that reaches the job's threshold
-before its reset can hold the job or advance its fallback chain. A hold names
-the latest reset among the windows that reached the threshold. At and after its
-reset, a measurement no longer counts toward the decision. Equivalent
-readings retain their individual labels, usage and resets. With no current
-measurements, or when a configured duration has no current reading under
-any equivalent label, the usage status is `unknown`. A current measurement
-that reaches the threshold still holds or advances the chain when another
-duration's evidence is unknown.
+Any window at or above the job's threshold holds until reset, even when
+the reading is old. The hold ends at the latest reset among those windows.
+If any blocking reset is missing or implausible, the hold has no known end.
+At and after reset, that window no longer counts toward the decision.
+Equivalent readings retain their individual labels, usage and resets.
+An unreadable share drops only that row. Usage is `unknown` when no readings
+are current or a configured duration has no current reading under any
+equivalent label. A full window still holds or advances the fallback chain
+when another duration's evidence is unknown.
 
 The host service includes `capacity_evidence` in the usage rows it returns.
 The CLI displays that evidence in `team doctor` and `team hosts status`.
@@ -588,9 +588,8 @@ adapter's window labels. `missing_windows` lists configured labels with no
 equivalent measurement, and `expired_windows` lists measured labels whose
 individual resets have passed or arrived. Both lists are sorted and bounded
 by the eight-window limit on their source. A legacy snapshot shows its
-effective host thresholds under `window`, with empty gap lists and its original
-single-window semantics. Credits, disabled tracking and unavailable snapshots
-have empty threshold maps and gap lists.
+effective host thresholds under `window`, with empty gap lists. Credits, disabled
+tracking and unavailable snapshots have empty threshold maps and gap lists.
 
 Canonical role-specific fallback keys override generic chains, including empty
 overrides. Aliases resolve before key selection. The first `hold` or `skip`
@@ -644,7 +643,7 @@ and `usage` commands continue to use host-level advice.
 | Key | Meaning |
 | --- | --- |
 | `bindings` | Inline `aegis.model-bindings/v1` registry. Rows use declared host aliases. The model-binding validator checks the registry and each selected tier must reference a selectable row with an admitted effort. |
-| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers match current measurements by `window` duration and retain each matching reading's label and reset. Any matching reading at the role threshold holds the tier. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
+| `tiers` | An array of entries with `name`, `host`, model `class` and semantic `effort`. Subscription tiers also declare a `window` duration as binding metadata. A tier can supply its plan's nonnegative accounting `weight`, which defaults to 1. |
 | `chains` | Ordered tier names keyed by canonical roles or lenses. The tier hosts follow the existing role plan, including its terminal and pin. A pinned chain considers its first tier only. |
 | `aliases` | Optional names for configured chains. An alias cannot shadow a job name, refer to another alias or redefine a built-in alias. |
 | `overrides` | Optional array of preferences with a canonical `role` and a `tier` already in its chain. A preference applies from `starts_at` through the second before `expires_at`. Both timestamps use integer UTC epoch seconds. |
@@ -661,7 +660,7 @@ An override cannot bypass a pin. The weight accompanies the chosen binding for
 accounting and leaves chain order and capacity thresholds intact.
 
 Call `route_advice(resolved, role, capacity, attempt, now=...)` with a resolved
-profile, a mapping from tier names to normalized-input usage snapshots, and an
+profile, a dictionary keyed by declared tier or `{}` for no measurements, and an
 attempt with `id`, `status` and `deadline`. Status is `current`, `settled` or
 `expired`. The caller supplies status and UTC epoch seconds for `now` and
 `deadline`. Supply `writer_family` for independent votes and `blind=True` to
@@ -671,21 +670,34 @@ writer can use, including admitted writer destinations reached from another
 legal start. A pinned writer plan contributes only the first destination
 from each admitted start.
 
-A subscription reading must include the tier's own named window and a reset
-later than `now`. The host's thresholds for that window apply. A credit tier
-uses its own `credits_left` reading. Measured capacity is keyed by tier so a
-hold on one tier leaves another tier's reading available.
+All windows of a host count for each of its tiers, including reports supplied
+for another tier outside this chain. Credit tiers share the host balance.
+Unknown plan usage alone permits routing unless the profile requires evidence.
+`allowed_hosts=None` adds no restriction. Pass a `frozenset` of declared host
+aliases to restrict selection. An empty frozenset permits none. Excluded hosts
+never count as held. The scheduler uses this advice for routed votes, passing
+only hosts with room for the vote while keeping all the readings.
 
 | Decision | Meaning |
 | --- | --- |
-| `route` | Current attempt with an eligible binding and usable capacity. Includes the registry's base model, native effort, encoding, selected usage and profile source paths. |
-| `hold` | The consulted eligible tiers include exhausted capacity, or a writer tier whose host may not write. `held_tiers` lists only those tiers, and `reason` names each cause. |
-| `refused` | The attempt shape, role, route or voting policy disallows the request. |
-| `unavailable` | An eligible route lacks usable current capacity evidence. |
+| `route` | Current attempt with an eligible, permitted binding. Includes the registry's base model, native effort, encoding, profile source paths and current usage or `usage=None`. |
+| `hold` | No winner and at least one permitted tier held by capacity policy or the writer boundary. `held_tiers` lists those tiers in order and `reason` names each cause. |
+| `refused` | Invalid attempt, role, policy or allowed host set, or no independent candidate where required. |
+| `unavailable` | No eligible host is permitted, or the measurement dictionary is invalid and no writer boundary holds. |
 | `historical` | A settled or expired attempt, including a current status at or past its deadline. There is no binding or route. |
 
 Decision text is fixed. The advice uses caller-supplied snapshots and reports
 profile provenance for the selected fields. A source whose copied value differs
 from the current profile is reported as unknown. The advice performs no host
-or storage operations. Integration with review reservations and exact-host
-model selection is planned for TP-6b-b-4.
+or storage operations. `availability` describes the winner or the first capacity
+hold, otherwise it is `None`. It includes `held`, `reason`, `until` and `since`
+(times in UTC epoch seconds or `None`). Advice shows usage only for a winner
+with complete current evidence that fits one snapshot. A queue hold can
+retain the first capacity hold's measurement.
+
+**Upgrade every queue reader before publishing a route with unknown usage.**
+A route with `usage=None` stores `"unknown"` as its measurement. Older Aegis
+programs refuse the entire `.aegis/state/team-queue.json` file with
+`invalid_queue_state` as soon as it contains one such route, even when
+looking up a different item. Upgrade the command line, MCP queue server
+and supervisor together.

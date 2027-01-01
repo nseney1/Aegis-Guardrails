@@ -1485,6 +1485,43 @@ def test_queue_route_failed_publication_can_retry_and_reclaims_retire_routes(mak
     assert b"provider-policy" not in state.read_bytes()
 
 
+def test_queue_route_measurements_round_trip_and_conflicts(make_store):
+    from aegis_core import team_hosts, team_profile
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, attempt, document, usage
+
+    root = make_store
+    revision = claim(root, add(root))["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    resolved = team_profile.resolve(repo=document())
+
+    def record(name, evidence):
+        return team_hosts.queued_route(resolved, ROLE, evidence, dict(attempt(), id=name),
+                                       session="review", now=NOW, writer_family="codex")
+
+    def route(name, decision=None):
+        return queue.route(root, "ONE", expect=revision, attempt=name, decision=decision, now=102)
+
+    measured = record("measured", {"swift": usage("5h", 20)})
+    assert measured["measurement"] == {"windows": {"5h": {"used_pct": 20, "resets_at": "2026-11-16T22:00:00Z"}}}
+    assert route("measured", measured)["route"] == measured
+    unknown = record("other", {"swift": usage("5h", 20), "steady": usage("7d", 100)})
+    assert unknown["decision"] == "route" and unknown["proposal"]["tier"] == "spare"
+    assert unknown["measurement"] == "unknown"
+    assert route("other", unknown)["route"] == unknown
+    before = state.read_bytes()
+    assert route("measured")["route"] == measured
+    assert route("other")["route"] == unknown
+    assert route("other", unknown)["route"] == unknown
+    for bad in (dict(unknown, measurement=None), dict(unknown, measurement="other"),
+                dict(unknown, measurement={"windows": {}}), dict(unknown, extra=1),
+                {k: v for k, v in unknown.items() if k != "configured_weight"}):
+        result = route("other", bad)
+        assert (result["reason"], result["exit_code"]) == ("invalid_arguments", 2)
+        assert state.read_bytes() == before
+    assert route("other", record("other", {}))["reason"] == "route_decision_conflict"
+    assert state.read_bytes() == before
+
+
 def test_queue_route_refuses_bad_inputs_and_unsupported_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
     revision = "1" * 64
