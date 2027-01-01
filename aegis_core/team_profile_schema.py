@@ -14,7 +14,7 @@ from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
 
 __all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "UNPROVEN_WRITERS", "SupervisorError", "landing_key_advice",
            "require_distinct_writers", "route_policy_schema", "validate_input", "writer_boundary_allowed",
-           "writer_destinations"]
+           "writer_destinations", "OWNER_WAIVER"]
 
 MAX_ROUTE_TIERS = 32
 MAX_ROUTE_TIMESTAMP = 253402300799  # Last second representable as an RFC3339 UTC date.
@@ -31,6 +31,21 @@ class SupervisorError(ValueError):
         super().__init__(reason)
         self.layer = layer
         self.path = path
+
+
+def _owner_waiver(entry):
+    if entry.keys() != {"person", "signers_sha256"}:
+        raise SupervisorError("invalid value: policy.owner_waiver", path="policy.owner_waiver")
+
+
+OWNER_WAIVER = {
+    "type": "object", "additionalProperties": False, "after": _owner_waiver,
+    "required": ["person", "signers_sha256"],
+    "properties": {
+        "person": {"type": "string", "maxLength": 64, "pattern": _IDENT.pattern},
+        "signers_sha256": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    },
+}
 
 
 def _landing_line(value):
