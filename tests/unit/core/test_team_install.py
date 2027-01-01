@@ -24,6 +24,18 @@ ACTIONS = dict(InstallRefusal.actions, **{
     "busy": "Wait for the holder to finish and retry.",
     "lock_unavailable": "Restore directory locking before retrying.",
     "record_io": "Inspect the saved state, restore storage and run a fresh check.",
+    "record_missing": "Run check for the intended pair.",
+    "record_invalid": "Preserve the evidence and restore the trusted control record before checking again.",
+    "stage_present": "Inspect the unexpected entry and have its owner clear the conflict before checking.",
+    "target_present": "Resolve the named target conflict and check again.",
+    "target_unreadable": "Restore access to the target and check again.",
+    "facts_unavailable": "Restore local mount and resolver observations and check again.",
+    "facts_changed": "Review the changed host settings and run a fresh check.",
+    "lease_unavailable": "Restore the lease reader and run a fresh check.",
+    "lease_invalid": "Obtain a complete typed lease census and check again.",
+    "lease_blocked": "Wait for the named operation to finish and check again.",
+    "lease_stale": "Refresh the named lease evidence and check again.",
+    "stale_pass": "Run a new check for this exact request.",
     "newer_state": "Use the journal-aware version to inspect and recover the installation.",
     "request_invalid": "Supply approved installed targets in the documented form.",
     "wrong_link": "Inspect the physical environments and select the installation with the approved current link.",
@@ -344,3 +356,214 @@ def test_inherited(package, monkeypatch):
     monkeypatch.setattr(install, "measure", fail)
     for reason in InstallRefusal.actions:
         refused(root, target, reason, "current/aegis_core")
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def fingerprint(value):
+    return hashlib.sha256(compact(value)).hexdigest()
+
+
+def record(body):
+    return compact([body, fingerprint(body)])
+
+
+def plant(root, raw):
+    path = root / "check.json"
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def history(package):
+    root, old, new = package
+
+    def side(target):
+        return [target.env, target.site, [7, 1], [7, 2], "1!2+local", "a-1!2+local.dist-info",
+                target.digest, [list(row) for row in target.files]]
+
+    leases = [["current", "run", "active", 0, "a", "a" * 64],
+              ["update", "change", "done", 2**64 - 1, "b", "b" * 64]]
+    body = ["check/1", "PASS", "c" * 32, fingerprint(None), [7, 3], side(old), side(new),
+            ["d", "e"], [True, leases], [7, 2**64 - 1, "d" * 64, "e" * 64], None]
+    return root, body
+
+
+def inspect_history(root, expected, *, changed=None):
+    before, count = snapshot(root), count_open()
+    if isinstance(expected, str):
+        with pytest.raises(install.CheckRefusal) as caught:
+            install.read_check(root)
+        error = caught.value
+        for shown in (error.args, str(error), repr(error), error.as_dict()):
+            assert MARKER not in str(shown)
+        assert error.__suppress_context__
+        assert error.as_dict() == dict(reason=expected, place="", next_action=ACTIONS[expected],
+                                       code=1, status="refused")
+    else:
+        result = install.read_check(root)
+        assert type(result) is install.Decision
+        assert result == expected
+        assert MARKER not in repr(result)
+    assert count_open() == count
+    assert snapshot(root) == (changed[0] if changed else before)
+
+
+def test_historical_pass(history):
+    root, body = history
+    plant(root, record(body))
+    expected = ("PASS", fingerprint(body), "", "", "")
+    inspect_history(root, expected)
+    (root / "current").unlink()
+    for env in ("a", "b"):
+        shutil.rmtree(root / env)
+    inspect_history(root, expected)
+
+
+def test_historical_hold(history):
+    root, _ = history
+    for reason, advice in ACTIONS.items():
+        plant(root, record(["check/1", "HOLD", reason, "leases/item"]))
+        inspect_history(root, ("HOLD", None, reason, "leases/item", advice))
+
+
+def test_history_storage(history):
+    root, body = history
+    inspect_history(root, "record_missing")
+    path = root / "check.json"
+    other = root / "other"
+    symlink_or_skip(other, path)
+    inspect_history(root, "record_invalid")
+    path.unlink()
+    raw = record(body)
+    plant(root, raw)
+    os.link(path, other)
+    inspect_history(root, "record_invalid")
+    other.unlink()
+    for mode in (0o400, 0o644, 0o700, 0o4600):
+        path.chmod(mode)
+        inspect_history(root, "record_invalid")
+    path.chmod(0o600)
+    with path.open("ab") as stream:
+        stream.truncate(16 * 1024 * 1024 + 1)
+    inspect_history(root, "record_invalid")
+    plant(root, raw)
+    inspect_history(root, ("PASS", fingerprint(body), "", "", ""))
+
+
+def test_history_encoding(history):
+    root, body = history
+    raw = record(body)
+    for damaged in (raw[:-1], raw + b"\n", raw.replace(b"PASS", b"P\\u0041SS"),
+                    b'{"x":1,"x":2}', b'\xff', compact([body, "0" * 64]), compact([body]),
+                    record([]), record("abcd"), record(body[:-1]), record(body + [0]),
+                    record(["check/2", "HOLD", "busy", ""]),
+                    record(["check/1", "HOLD", MARKER, ""]),
+                    record(["check/1", "HOLD", "busy", "../" + MARKER]),
+                    record(["check/1", "HOLD", "busy", None])):
+        plant(root, damaged)
+        inspect_history(root, "record_invalid")
+
+
+def test_history_preflight(history, monkeypatch):
+    root, _ = history
+
+    def unexpected(text):
+        pytest.fail("parser reached before lexical refusal")
+
+    monkeypatch.setattr(install, "strict_loads", unexpected)
+    for raw in (b"[" * 13 + b"]" * 13, compact(["x" * 4097]), b"1" * 21,
+                compact([0] * 8193), compact([[0] * 8000] * 25)):
+        plant(root, raw)
+        inspect_history(root, "record_invalid")
+
+
+def test_history_nested(history):
+    root, body = history
+    rows = body[8][1]
+    for path, values in (
+        ((0,), (1, "check/2")), ((1,), (True, "HOLD")), ((2,), (0, "F" * 32, "a" * 31)),
+        ((3,), (None, "f" * 64)), ((4,), ("12", [True, 0], [7, 2**64], [7, -1])),
+        ((5,), ("abcdefgh", [])), ((6,), (None, body[5])), ((7,), ("de", ["e", "d"],
+         ["e", "e"], ["a"], ["b"], ["current"], [1], [f"z{i:03}" for i in range(129)])),
+        ((8,), ("xy", [1, []], [False, []])), ((9,), ("abcd", [])), ((10,), ("a" * 64,)),
+        ((5, 0), ("current",)), ((6, 1), ("../site",)), ((5, 2), ("12", [False, 1])),
+        ((6, 3), ([1], [0, True])), ((5, 4), (1, "", " x", "x\ny", "x" * 65)),
+        ((6, 5), (1, "a", ".dist-info", "a/b.dist-info", "a\\b.dist-info",
+                  "a b.dist-info", "aé.dist-info", "a" * 246 + ".dist-info")),
+        ((6, 6), (0, "x" * 64)), ((5, 7), ("", [], ["abcd"], [[1]], [[DATA, 1, True, "a" * 64]])),
+        ((8, 1), ("", ["abcdef"], [rows[0], rows[0]], rows[::-1],
+                  [[f"r{i:04}", *rows[0][1:]] for i in range(1025)])),
+        ((8, 1, 0, 0), ("bad/name", None)), ((8, 1, 0, 1), ("change", "other", [])),
+        ((8, 1, 0, 2), ("stale", "other", None)), ((8, 1, 0, 3), (True, -1, 2**64)),
+        ((8, 1, 0, 4), ("current",)), ((8, 1, 0, 5), ("X" * 64,)),
+        ((9, 0), (8, True)), ((9, 1), (True, -1, 2**64)), ((9, 2), (None,)), ((9, 3), ("",)),
+    ):
+        for value in values:
+            damaged = json.loads(compact(body))
+            target = damaged
+            for index in path[:-1]:
+                target = target[index]
+            target[path[-1]] = value
+            plant(root, record(damaged))
+            inspect_history(root, "record_invalid")
+
+
+def test_history_unsupported(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(install, "open_directory", lambda *a, **kw: pytest.fail("opened"))
+    inspect_history(tmp_path, "capability_missing")
+
+
+def test_history_exclusion(history, monkeypatch):
+    root, body = history
+    plant(root, b"bad")
+    switch = root / "switch.json"
+    symlink_or_skip("missing", switch)
+    inspect_history(root, "newer_state")
+    switch.unlink()
+    original = install.ConfinedFile
+
+    def concurrent(parent, name):
+        inspect_history(root, "busy")
+        return original(parent, name)
+
+    monkeypatch.setattr(install, "ConfinedFile", concurrent)
+    inspect_history(root, "record_invalid")
+    plant(root, record(body))
+    inspect_history(root, ("PASS", fingerprint(body), "", "", ""))
+
+
+def test_history_io(history, monkeypatch):
+    root, body = history
+    plant(root, record(body))
+    original = install.ConfinedFile
+
+    def fail(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(install, "ConfinedFile", lambda *args: SimpleNamespace(read_checked=fail))
+    for fault in (OSError(MARKER), install.ConfinedFileError("changed"),
+                  install.ConfinedFileError("io")):
+        inspect_history(root, "record_io")
+    monkeypatch.setattr(install, "ConfinedFile", original)
+    inspect_history(root, ("PASS", fingerprint(body), "", "", ""))
+
+
+def test_history_replaced_root(history, monkeypatch):
+    root, body = history
+    plant(root, record(body))
+    original = install.ConfinedFile
+    changed = []
+
+    def exchange(parent, name):
+        old = root.rename(root.parent / "moved")
+        shutil.copytree(old, root, symlinks=True)
+        changed.append(snapshot(root))
+        return original(parent, name)
+
+    monkeypatch.setattr(install, "ConfinedFile", exchange)
+    inspect_history(root, "unsafe_root", changed=changed)

@@ -20,9 +20,11 @@ from aegis_core.skills.slots import DEFAULT_SLOTS, PLATFORM_SLOT_PROFILES
 
 __all__ = [
     "COMMAND_ROLES",
+    "CommandPatterns",
     "CommandToken",
     "SLOT_REF",
     "command_findings",
+    "command_patterns",
     "command_roles",
     "quiet_parse",
 ]
@@ -380,26 +382,38 @@ def _command_prefixes(full):
     return tuple(dict.fromkeys(prefixes))
 
 
+@dataclass(frozen=True)
+class CommandPatterns:
+    """Ordered command mappings and their segment prefixes for one lint call."""
+
+    mappings: tuple[tuple[tuple[_CommandToken, ...], str, str], ...]
+    prefixes: tuple[tuple[tuple[_CommandToken, ...], str, str], ...]
+
+
+def command_patterns(commands, canonical_head):
+    mappings = _command_mappings(commands, canonical_head)
+    return CommandPatterns(mappings, _command_prefixes(mappings))
+
+
 def _matches_at(tokens, begin, pattern):
     return begin + len(pattern) <= len(tokens) and all(
         tokens[begin + offset] == token for offset, token in enumerate(pattern))
 
 
-def _match_command(tokens, mappings, executable):
+def _match_command(tokens, prepared, executable):
     matches, covered, unknown = set(), set(), False
     # Complete compound commands are recognized before segment-prefix fallback.
     for begin, token in enumerate(tokens):
         if token.control or (begin and not tokens[begin - 1].control) or _REF.fullmatch(token.value):
             continue
-        for pattern, code, slot in mappings:
+        for pattern, code, slot in prepared.mappings:
             if _matches_at(tokens, begin, pattern):
                 matches.add((code, slot))
                 covered.update(range(begin, begin + len(pattern)))
-    prefixes = _command_prefixes(mappings)
     for begin, end in _command_segments(tokens):
         if _REF.fullmatch(tokens[begin].value) or all(i in covered for i in range(begin, end)):
             continue
-        found = {(code, slot) for pattern, code, slot in prefixes
+        found = {(code, slot) for pattern, code, slot in prepared.prefixes
                  if len(pattern) <= end - begin and _matches_at(tokens, begin, pattern)}
         matches.update(found)
         values = [token.value for token in tokens[begin:end]]
@@ -409,8 +423,9 @@ def _match_command(tokens, mappings, executable):
     return matches, unknown
 
 
-def command_findings(fields, commands, finding, canonical_head):
-    mappings = _command_mappings(commands, canonical_head)
+def command_findings(fields, commands, finding, canonical_head, *, prepared=None):
+    if prepared is None:
+        prepared = command_patterns(commands, canonical_head)
     slots, unknown = {}, False
     for example, executable, supplemental in (example for text in fields for example in _command_examples(text)):
         if _literal_example(example):
@@ -419,7 +434,7 @@ def command_findings(fields, commands, finding, canonical_head):
         if tokens is None:
             unknown |= not supplemental and (executable or any(c.isspace() for c in example))
             continue
-        matches, unmapped = _match_command(tokens, mappings, executable)
+        matches, unmapped = _match_command(tokens, prepared, executable)
         unknown |= unmapped and not supplemental
         for code, slot in matches:
             slots.setdefault(code, set()).add(slot)

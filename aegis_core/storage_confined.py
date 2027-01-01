@@ -27,9 +27,10 @@ import stat
 import uuid
 
 __all__ = ("ConfinedFile", "ConfinedFileError", "ConfinedParent", "DirectoryAnchor", "confined_file",
-           "descriptor_supported", "open_directory", "read_checked_file")
+           "checked_read_supported", "descriptor_supported", "open_directory", "read_checked_file")
 
 
+_READ_CHUNK = 8192
 _MESSAGES = {
     "missing": "confined file path missing",
     "exists": "confined file already exists",
@@ -77,6 +78,11 @@ def _walk_supported():
     follow = {function.__name__ for function in os.supports_follow_symlinks}
     return (_directory_flags_supported() and {"open", "stat"} <= _descriptor_names()
             and "stat" in follow)
+
+
+def checked_read_supported():
+    """Whether checked reads can walk and inspect names without following links."""
+    return _walk_supported()
 
 
 def descriptor_supported():
@@ -434,11 +440,24 @@ def _check_read_record(info, max_bytes, owner_uid, generation=None, *, admitted=
         raise ConfinedFileError("changed")
 
 
-def _read_bounded(fd, max_bytes, *, overflow="too_large"):
-    data = bytearray()
+def _read_bounded(fd, max_bytes, *, checked=False):
+    overflow = "changed" if checked else "too_large"
+    first = b""
+    if checked and max_bytes < _READ_CHUNK:
+        # The opened length is exact. Reuse a complete read only after EOF.
+        first = os.read(fd, max_bytes + 1)
+        if not first:
+            return first
+        if len(first) > max_bytes:
+            raise ConfinedFileError("changed")
+        if len(first) == max_bytes:
+            if os.read(fd, 1):
+                raise ConfinedFileError("changed")
+            return first
+    data = bytearray(first)
     while True:
         remaining = max_bytes - len(data)
-        chunk = os.read(fd, min(8192, remaining + 1))
+        chunk = os.read(fd, min(_READ_CHUNK, remaining + 1))
         if not chunk:
             return bytes(data)
         if len(chunk) > remaining:
@@ -449,7 +468,7 @@ def _read_bounded(fd, max_bytes, *, overflow="too_large"):
 def _check_read_limit(max_bytes, *, checked=False):
     if type(max_bytes) is not int or max_bytes < 0:
         raise ConfinedFileError("invalid_limit")
-    if checked and not _walk_supported():
+    if checked and not checked_read_supported():
         raise ConfinedFileError("unsupported")
 
 
@@ -620,7 +639,7 @@ class ConfinedFile:
                 policy(info)
             raw = None
             with decision.observe():
-                raw = _read_bounded(fd, info.st_size, overflow="changed")
+                raw = _read_bounded(fd, info.st_size, checked=True)
                 if len(raw) != info.st_size:
                     raise ConfinedFileError("changed")
             self._verify_read_fd(decision, fd, max_bytes, owner_uid, generation)

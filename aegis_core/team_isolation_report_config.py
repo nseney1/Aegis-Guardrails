@@ -10,7 +10,7 @@ import stat
 from aegis_core import pathlookup_fence, storage_confined, team_host_registry, team_isolation_capability, team_roles
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.primitives import DuplicateKeyError, json_preflight, strict_loads
-from aegis_core.storage_confined import ConfinedFile, descriptor_supported, open_directory
+from aegis_core.storage_confined import ConfinedFile, open_directory
 
 __all__ = ["ReportConfig", "ReportConfigRefusal", "load_report_config", "load_resolved_report"]
 
@@ -314,7 +314,7 @@ def load_resolved_report(workspace, role, host):
 
 
 def _load_report(workspace, role, host):
-    if not descriptor_supported():
+    if not storage_confined.checked_read_supported():
         raise ReportConfigRefusal("unsupported_platform")
     if type(workspace) is not str or not 0 < len(workspace) <= 4096 or "\x00" in workspace:
         raise ReportConfigRefusal("invalid_workspace")
