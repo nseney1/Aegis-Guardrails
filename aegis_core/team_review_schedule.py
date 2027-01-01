@@ -554,22 +554,13 @@ def _select_host(state, vote, route, live, families, room, active):
     return None, tuple(skips)
 
 
-def _advice_for_vote(profile, vote, measurements, now, deadline):
-    return team_hosts.route_advice(
-        profile, vote.role, measurements, {"id": vote.attempt, "status": "current", "deadline": deadline},
-        now=now, writer_family=vote.target.writer_family)
-
-
 def _select_routed_host(profile, measurements, vote, now, deadline, live, options):
-    allowed = {host for host, reason in options if not reason}
+    allowed = frozenset(host for host, reason in options if not reason)
     skips = tuple(Skip(host, reason, live[host].family if host in live else None)
                   for host, reason in options if reason)
-    advice = _advice_for_vote(profile, vote, measurements, now, deadline)
-    if advice["decision"] == "route" and advice["binding"]["host"] not in allowed:
-        tiers = profile["profile"]["model_settings"]["route_policy"]["tiers"]
-        available = {tier["name"]: measurements[tier["name"]] for tier in tiers
-                     if tier["host"] in allowed and tier["name"] in measurements}
-        advice = _advice_for_vote(profile, vote, available, now, deadline)
+    advice = team_hosts.route_advice(
+        profile, vote.role, measurements, {"id": vote.attempt, "status": "current", "deadline": deadline},
+        now=now, writer_family=vote.target.writer_family, allowed_hosts=allowed)
     if advice["decision"] != "route":
         return None, skips, advice
     if ((advice["attempt"], advice["role"], advice["disposition"]) != (vote.attempt, vote.role, "current")

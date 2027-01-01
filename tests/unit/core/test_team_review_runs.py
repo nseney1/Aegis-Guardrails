@@ -252,6 +252,30 @@ def test_routed_generation(owner):
     assert book.read().count == 3
 
 
+def test_old_route_replay_checks_every_window(owner):
+    now = 1794862800
+    book = setup_run(owner, "queue", doc=routed_document())
+    request = dict(RESERVE, tier_capacity=swift_usage(20), profile_sha256=profile_digest(book.read().resolved))
+    issued = book.record("reserve", request, now=now)
+    assert issued.reservation.host == "birch"
+    other = owner / "other"
+    other.mkdir(mode=0o700)
+    shutil.copytree(owner / "book", other / "book")
+    # On the old reader this additional window left the issued fields and effect identical.
+    events = book.read().events
+    data = events[-1]["data"]
+    data["tier_capacity"]["swift"]["windows"]["7d"] = {"used_pct": 100, "resets_at": "2026-11-16T22:00:00Z"}
+    rewrite(other / "book", events, 2)
+    older = ReviewRuns(other, "book")
+    before = snapshot(owner / "book"), snapshot(other / "book")
+    assert book.read().current and not older.read().current
+    replay = book.record("reserve", request, now=now)
+    assert replay.status == "replayed" and replay.reservation == issued.reservation
+    refused("journal_outdated", older.record, "reserve", data, now=now)
+    assert book.read().count == older.read().count == 3
+    assert (snapshot(owner / "book"), snapshot(other / "book")) == before
+
+
 def test_start_and_running_priority(owner):
     book = setup_run(owner, "queue")
     for step in ("queue", "reserve", "start", "running", "end"):
