@@ -4,10 +4,11 @@ from dataclasses import FrozenInstanceError, replace
 from itertools import permutations
 import json
 import shutil
+from threading import Barrier
 
 import pytest
 
-from aegis_core import model_select, team_profile
+from aegis_core import model_select, team_hosts, team_profile
 from tests.helpers_team_git import git, queue_seed_env
 
 
@@ -120,6 +121,62 @@ def select_review_route(doc, attempt, route, now):
                                      route=route, now=now)
 
 
+def two_plan_document():
+    doc = routed_document()
+    settings = doc["model_settings"]
+    settings["capacity"]["maple"] = {"usage_source": "subscription-window"}
+    settings["route_policy"]["tiers"][1]["window"] = "7d"
+    return doc
+
+
+def test_live_slots_are_independent_of_plan_readings(scheduler):
+    now = 1794862800
+    doc = two_plan_document()
+    profile = team_profile.resolve(repo=doc)
+    state = enqueue(scheduler, open_schedule(scheduler, doc), vote(scheduler, "first"), now)
+    for birch, maple, expected in ((0, 1, "maple"), (1, 0, "birch"), (0, 0, None), (1, 1, "birch")):
+        live = capacity(scheduler, birch=birch, maple=maple)
+        for data in (None, {}, swift_usage(100)):
+            result = scheduler.reserve_vote(state, "run", live, now=now, current_profile=profile, tier_capacity=data)
+            host = ("maple" if maple else None) if data else expected
+            if host:
+                assert result.effect.status == "reserved" and result.effect.reservation.host == host
+            else:
+                assert result.state is state and result.effect.status == "waiting"
+                assert result.effect.waits[0].reason == ("tier_held" if birch and data else "route_unavailable")
+    data = swift_usage(20)
+    data["swift"]["windows"]["7d"] = {"used_pct": 100, "resets_at": "2026-11-16T22:00:00Z"}
+    result = scheduler.reserve_vote(state, "run", live, now=now, current_profile=profile, tier_capacity=data)
+    assert result.effect.reservation.host == "maple"
+    paid = routed_document()
+    state = enqueue(scheduler, open_schedule(scheduler, paid), vote(scheduler, "first"), now)
+    result = dispatch(scheduler, state, "run", now, current_profile=team_profile.resolve(repo=paid), birch=0, maple=1)
+    assert result.state is state and result.effect.waits[0].reason == "tier_held"
+
+
+def test_new_reservation_uses_current_time_for_freshness(scheduler):
+    now = 1794862800
+    data = swift_usage(20)
+    data["swift"]["observed_at"] = now
+    for strict in (False, True):
+        doc = routed_document()
+        doc["model_settings"]["capacity"]["birch"].update(fresh_s=10, hold_unknown=strict)
+        current = team_profile.resolve(repo=doc)
+        first = vote(scheduler, "first")
+        state = enqueue(scheduler, open_schedule(scheduler, doc), first, now)
+        live = capacity(scheduler, birch=1)
+        for age in (10, 11):
+            attempt = {"id": "first", "status": "current", "deadline": now + age + 7}
+            advice = team_hosts.route_advice(current, first.role, data, attempt, now=now + age,
+                                             writer_family="codex", allowed_hosts=frozenset({"birch"}))
+            result = scheduler.reserve_vote(state, "new", live, now=now + age, tier_capacity=data, current_profile=current)
+            assert advice["usage"] == (swift_usage(20)["swift"] if age == 10 else None)
+            if strict and age == 11:
+                assert result.state is state and result.effect.waits[0].reason == "tier_held"
+            else:
+                assert result.effect.status == "reserved" and result.effect.reservation.host == "birch"
+
+
 def test_route_reservation_matrix_requires_current_tier_capacity(scheduler):
     now = 1794862800  # 2026-11-16T21:00:00Z
     style = vote(scheduler, "style", obj="orchard", role="style")
@@ -128,7 +185,8 @@ def test_route_reservation_matrix_requires_current_tier_capacity(scheduler):
     current = team_profile.resolve(repo=doc)
     state = enqueue(scheduler, open_schedule(scheduler, doc), style, now - 2)
     state = enqueue(scheduler, state, required, now - 1)
-    assert dispatch(scheduler, state, "run", now, current_profile=current, birch=2).effect.status == "waiting"
+    unknown = dispatch(scheduler, state, "run", now, current_profile=current, birch=2)
+    assert (unknown.effect.reservation.vote, unknown.effect.reservation.host) == (style, "birch")
 
     for percent in (20, 75, 90):
         for slots in (0, 1, 2):
@@ -139,9 +197,7 @@ def test_route_reservation_matrix_requires_current_tier_capacity(scheduler):
                 assert issued.state is state
                 assert issued.effect.status == "waiting"
                 assert [wait.reason for wait in issued.effect.waits] == [
-                    "tier_held" if percent >= 65 else "route_unavailable",
-                    "tier_held" if percent >= 85 else "route_unavailable",
-                ]
+                    "tier_held" if slots else "route_unavailable"] * 2
                 continue
             row = issued.effect.reservation
             assert row.vote == (style if (percent, slots) == (20, 2) else required)
@@ -189,9 +245,9 @@ def test_correctness_hold_cannot_reserve_headroom_on_another_roles_tier(schedule
         "7d": {"used_pct": 95, "resets_at": "2026-11-16T22:00:00Z"}}}}
     issued = scheduler.reserve_vote(state, "run", capacity(scheduler, birch=1), now=now,
                                     tier_capacity=measurements, current_profile=team_profile.resolve(repo=doc))
-    assert issued.effect.reservation.vote == style
-    assert issued.effect.route["tier"] == "swift"
-    assert [(wait.vote, wait.reason) for wait in issued.effect.waits] == [(required, "tier_held")]
+    assert issued.state is state and issued.effect.status == "waiting"
+    assert [(wait.vote, wait.reason) for wait in issued.effect.waits] == [
+        (required, "tier_held"), (style, "tier_held")]
 
 
 def test_current_profile_change_cannot_issue_a_route_from_old_role_policy(scheduler):
@@ -235,12 +291,15 @@ def test_unqueued_correctness_headroom_uses_current_tier_eligibility(scheduler):
     style = vote(scheduler, "style", obj="orchard", role="style")
     state = enqueue(scheduler, open_schedule(scheduler, doc), style, now)
     current = team_profile.resolve(repo=doc)
-    for percent, status in ((95, "reserved"), (20, "waiting")):
+    for percent, reason in ((95, "tier_held"), (20, "route_unavailable")):
         measurements = {**swift_usage(20), "checked": {"windows": {
             "7d": {"used_pct": percent, "resets_at": "2026-11-16T22:00:00Z"}}}}
         result = scheduler.reserve_vote(state, "run", capacity(scheduler, birch=1), now=now,
                                         tier_capacity=measurements, current_profile=current)
-        assert result.effect.status == status
+        assert result.state is state and result.effect.status == "waiting"
+        assert result.effect.waits[0].reason == reason
+        if percent == 20:
+            assert result.effect.waits[0].skips[0].reason == "correctness_reserved"
 
 
 def test_two_eligible_correctness_hosts_preserve_fifo_and_concurrency(scheduler):
@@ -311,7 +370,11 @@ def test_routed_headroom_matrix(scheduler, owing, eligible, slots):
         state = enqueue(scheduler, state, correct, now)
     needs_headroom = owing != "settled" and eligible != "held" and (slots == 1 or eligible == "one")
     result = reserve(state, "first", now, 95 if eligible == "held" else 20, int(eligible == "two"))
-    if needs_headroom and owing == "unqueued":
+    if eligible == "held":
+        assert result.state is state and result.effect.status == "waiting"
+        assert [(w.vote, w.reason) for w in result.effect.waits] == [
+            (v, "tier_held") for v in ((style, correct) if owing == "queued" else (style,))]
+    elif needs_headroom and owing == "unqueued":
         assert result.state is state and result.effect.status == "waiting"
         assert any(skip.reason == "correctness_reserved" for skip in result.effect.waits[0].skips)
     else:
@@ -322,20 +385,25 @@ def test_routed_headroom_matrix(scheduler, owing, eligible, slots):
         assert (second.effect.reservation.vote, second.effect.reservation.host) == (correct, "maple")
 
 
-def test_routed_fallback_skips_full_host_and_concurrent_replay_cannot_issue(scheduler):
+@pytest.mark.parametrize("unknown", [False, True], ids=["measured", "unknown"])
+def test_routed_fallback_skips_full_host_and_concurrent_replay_cannot_issue(scheduler, unknown):
     now = 1794862800
     first = vote(scheduler, "first")
     second = vote(scheduler, "second")
-    doc = routed_document()
+    doc = two_plan_document() if unknown else routed_document()
     current = team_profile.resolve(repo=doc)
     state = enqueue(scheduler, open_schedule(scheduler, doc), first, now - 1)
     live = capacity(scheduler, birch=1, maple=1)
-    measurements = {**swift_usage(20), "spare": {"credits_left": 1}}
+    measurements = {} if unknown else {**swift_usage(20), "spare": {"credits_left": 1}}
     initial = scheduler.reserve_vote(state, "first-run", live, now=now, tier_capacity=measurements,
                                      current_profile=current)
+    assert initial.effect.reservation.host == "birch"
     state = enqueue(scheduler, initial.state, second, now)
+    barrier = Barrier(2, timeout=5)
 
     def reserve(snapshot, event):
+        if snapshot is state:
+            barrier.wait()
         return scheduler.reserve_vote(snapshot, event, live, now=now, tier_capacity=measurements, current_profile=current)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -343,8 +411,9 @@ def test_routed_fallback_skips_full_host_and_concurrent_replay_cannot_issue(sche
         issued, concurrent = (call.result(timeout=2) for call in calls)
     assert issued == concurrent  # The caller publishes just one successor against the shared predecessor.
     assert issued.effect.reservation.vote == second
+    state_after = issued.state
     assert (issued.effect.route["host"], issued.effect.route["tier"]) == ("maple", "spare")
-    replay = reserve(issued.state, "second-run")
+    replay = reserve(state_after, "second-run")
     assert replay.state is issued.state and replay.effect.route is None
     assert replay.effect.status == "replayed"
 
@@ -366,10 +435,17 @@ def test_routed_reservation_rechecks_usage_on_replacement(scheduler):
     refused = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
                                      tier_capacity={"swift\nother": {}}, current_profile=current)
     assert refused.state is state and refused.effect.reason == "invalid_tier_capacity"
-    for measurements in (swift_usage(90), swift_usage(20, "2026-11-16T21:00:00Z")):
-        waiting = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
-                                         tier_capacity=measurements, current_profile=current)
-        assert waiting.state is state and waiting.effect.status == "waiting"
+    for invalid in ({"retired": {}}, [], dict.fromkeys(map(str, range(33)))):
+        refused = scheduler.reserve_vote(state, "new", live, now=row.deadline,
+                                         tier_capacity=invalid, current_profile=current)
+        assert refused.state is state and refused.effect.reason == "invalid_tier_capacity"
+    waiting = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
+                                     tier_capacity=swift_usage(90), current_profile=current)
+    assert waiting.state is state and waiting.effect.status == "waiting"
+    assert waiting.effect.waits[0].reason == "tier_held"
+    ended = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline,
+                                   tier_capacity=swift_usage(20, "2026-11-16T21:00:00Z"), current_profile=current)
+    assert ended.effect.route["attempt"] == replacement.attempt and ended.effect.reservation.host == "birch"
     issued = scheduler.reserve_vote(state, "replacement-run", live, now=row.deadline, tier_capacity=swift_usage(20),
                                     current_profile=current)
     assert issued.effect.route["attempt"] == replacement.attempt
