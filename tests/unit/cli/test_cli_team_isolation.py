@@ -16,6 +16,7 @@ import pytest
 
 from aegis_cli import team_isolation as adapter
 from aegis_cli.cli import main
+from aegis_core import team_host_registry
 from aegis_core.team_isolation_refusal import IsolationRefusal, REFUSALS, plan_response, plan_text
 from aegis_core.team_isolation_verify import container_name
 from conftest import symlink_or_skip
@@ -626,12 +627,53 @@ def test_engine_lookup_refuses_shared_writable_path(engine_store):
         adapter.inspect_image(argv, workspace=workspace, search_path=search_path)
 
 
+def test_planning_ignores_oversized_non_home_metadata(mount_inputs, capsys, monkeypatch):
+    config, _ = container_inputs(mount_inputs)
+    clean = invoke(mount_inputs, capsys, "--config", str(config))
+    assert clean[0] == 0
+    kind = team_host_registry.CODEX
+    row = dict(team_host_registry._HOSTS[kind], extra="x" * 16385)
+    monkeypatch.setattr(team_host_registry, "_HOSTS", {**team_host_registry._HOSTS, kind: row})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("copied an entry during home selection")
+
+    monkeypatch.setattr(team_host_registry, "entry", unexpected)
+    monkeypatch.setattr(team_host_registry, "json", SimpleNamespace(loads=unexpected, dumps=unexpected))
+    assert invoke(mount_inputs, capsys, "--config", str(config)) == clean
+
+
+def test_registry_lookup_only_once_per_admitted_container_plan(mount_inputs, capsys, monkeypatch):
+    calls = []
+
+    def records():
+        calls.append(True)
+        return team_host_registry.team_home_records()
+
+    monkeypatch.setattr(adapter, "team_host_registry", SimpleNamespace(team_home_records=records))
+    host, actual = mount_inputs / "host.json", mount_inputs / "inspect.json"
+    host.write_text("{}", encoding="utf-8")
+    assert invoke(mount_inputs, capsys, "--config", str(host))[0] == 0
+    assert calls == []
+    config, _ = container_inputs(mount_inputs)
+    actual.write_text("[]", encoding="utf-8")
+    assert invoke(mount_inputs, capsys, "--config", str(config), "--inspect", str(actual)) == (
+        1, {"status": "mismatch", "mismatches": ["inspect"]})
+    assert calls == []
+    for count in (1, 2):
+        assert invoke(mount_inputs, capsys, "--config", str(config))[0] == 0
+        assert len(calls) == count
+
+
 def test_new_registry_owner_folder_blocks_mount_and_supplies_runtime_home(mount_inputs, capsys, monkeypatch):
     config, _ = container_inputs(mount_inputs)
     registry = adapter.team_host_registry
     added = {"home": {"variable": "FIXTURE_STATE", "run_folder": "fixture-state", "owner_folder": ".next-host"}}
-    monkeypatch.setattr(adapter, "team_host_registry", SimpleNamespace(
-        TEAM_HOSTS=(*registry.TEAM_HOSTS, "fixture"), entry=lambda kind: added if kind == "fixture" else registry.entry(kind)))
+
+    def records():
+        return dict(registry.team_home_records(), fixture=added)
+
+    monkeypatch.setattr(adapter, "team_host_registry", SimpleNamespace(team_home_records=records))
     status, plan = invoke(mount_inputs, capsys, "--config", str(config))
     assert status == 0
     assert f"FIXTURE_STATE={mount_inputs / 'run' / 'fixture-state'}" in plan["create_argv"]
@@ -643,6 +685,11 @@ def test_new_registry_owner_folder_blocks_mount_and_supplies_runtime_home(mount_
     actual = mount_inputs / "inspect.json"
     actual.write_text("{}", encoding="utf-8")
     assert invoke(mount_inputs, capsys, "--config", str(config), "--inspect", str(actual))[1]["code"] == "unsafe_mount"
+    for options in ((), ("--inspect", str(actual))):
+        assert invoke(mount_inputs, capsys, "--config", str(config), *options) == (
+            1, plan_response(IsolationRefusal("unsafe_mount")))
+    config.write_text(json.dumps(value), encoding="utf-8")
+    assert invoke(mount_inputs, capsys, "--config", str(config)) == (0, plan)
 
 
 def test_engine_launch_uses_the_qualified_inode_after_rename(engine_store, monkeypatch):
