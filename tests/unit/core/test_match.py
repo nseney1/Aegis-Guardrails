@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from aegis_core import match
 from aegis_core.match import (
     credit_weights,
     first_match,
@@ -99,6 +100,67 @@ def test_first_match_returns_the_first_pattern_that_applies() -> None:
     assert first_match(["docs/*.md", "src/*.py", "*.py"], "src/a.py") == "src/*.py"
     assert first_match([], "src/a.py") is None
     assert first_match("src/*.py", "src/a.py") == "src/*.py"  # a single pattern string
+
+
+def test_fixed_width_counts_only_literal_characters() -> None:
+    for pattern, width in [
+        ("**", 0), ("**/*.py", 3), ("aegis_core/**", 11),
+        ("aegis_core/scan*.py", 18), ("Makefile", 8), ("a?c", 2), ("[ab]c", 1),
+        ("./aegis_core/scan*.py", 18), (r"aegis_core\scan*.py", 18),
+        ("[z-a]c", 1), ("[", 1), ("[!x].", 1), ("[[[", 3), ("[a[b]c", 1), ("]a", 2),
+        ("[]", 2), ("[]a", 3), ("[]a]b", 1), ("[]]a", 1), ("[!]a", 4), ("[!]a]b", 1), ("[a]b[c", 3),
+    ]:
+        assert match.fixed_width(pattern) == width, pattern
+
+
+def test_widest_match_uses_only_patterns_that_match_any_file() -> None:
+    patterns = ["**", "src/**", "src/a*.py", "src/absent*.py"]
+    files = ["docs/x", "src/a.py"]
+    for order in (patterns, reversed(patterns)):
+        assert match.widest_match(order, iter(files)) == 8
+    assert match.widest_match(["src/**"], ["other/a.py"]) == 0
+    assert match.widest_match([], files) == 0
+    assert match.widest_match(patterns, []) == 0
+
+
+def test_widest_match_checks_distinct_patterns_in_order_and_stops() -> None:
+    calls = []
+
+    def check(pattern, path):
+        calls.append((pattern, path))
+        return pattern == "b*" and path == "second"
+
+    patterns = ["*", "b*", "a*", "long*", "a*"]
+    assert match.widest_match(patterns, ["first", "second"], check) == 1
+    assert calls == [
+        ("long*", "first"), ("long*", "second"), ("a*", "first"), ("a*", "second"),
+        ("b*", "first"), ("b*", "second"),
+    ]
+
+
+def test_an_unclosed_bracket_does_not_read_the_rest_of_the_pattern_again() -> None:
+    hostile = "[" * 20000
+    before = time.process_time()
+    assert match.fixed_width(hostile) == 20000
+    assert time.process_time() - before < 2  # Reading the rest for each bracket takes several times as long.
+
+
+def test_the_order_of_a_rules_patterns_is_computed_once(monkeypatch) -> None:
+    measured = []
+    fixed_width = match.fixed_width
+    monkeypatch.setattr(match, "fixed_width", lambda pattern: measured.append(pattern) or fixed_width(pattern))
+    patterns = ["once/**", "once/a*.py", "once/**"]
+    for path, width in [("once/a.py", 9), ("once/b.py", 5), ("other.py", 0)]:
+        assert match.widest_match(patterns, [path]) == width
+    assert sorted(measured) == ["once/**", "once/a*.py"]
+
+
+def test_width_helpers_preserve_lease_glob_refusal() -> None:
+    lease = match.LeaseGlob("src/**")
+    with pytest.raises(match.LeaseGlobError, match="^lease globs cannot use rule matching$"):
+        match.fixed_width(lease)
+    with pytest.raises(match.LeaseGlobError, match="^lease globs cannot use rule matching$"):
+        match.widest_match(["src/**", lease], ["src/a.py"])
 
 
 def test_matching_files_keeps_order_and_drops_duplicates() -> None:

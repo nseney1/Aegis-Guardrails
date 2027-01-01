@@ -1,9 +1,13 @@
 """Landing proofs exercised against independent Git history and resolved policy."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
 from functools import partial
+import os
+from pathlib import PurePosixPath
 import shutil
 import subprocess
+from types import MappingProxyType
 
 import pytest
 
@@ -79,6 +83,177 @@ def _commit_tree(repo, env, oid):
     return git(repo, "rev-parse", oid + "^{tree}", env=env).decode().strip()
 
 
+def _preview_refuses(code, policy, path, raw, rows=()):
+    with pytest.raises(team_git.GitRefusal) as refused:
+        landing.preview_registry(policy, path, raw, rows)
+    assert type(refused.value) is team_git.GitRefusal
+    assert refused.value.code == code
+    assert refused.value.next_action is None
+    assert str(refused.value) == "Lane Git operation refused: " + code
+
+
+def test_preview_whole_file_presence():
+    path = "data/table"
+    policy = _landing("release", path, "whole_file", "row", "|")
+    preview = partial(landing.preview_registry, policy, path)
+    add = landing.RegistryRow(path, "one", "rev", "set", "a", "x")
+    remove = replace(add, operation="remove", value=None)
+    assert preview(None, ()) is None
+    assert preview(None, (remove,)) is None
+    assert preview(None, (add, remove)) is None
+    assert preview(None, (add,)) == b"a|x\n"
+    assert preview(b"", ()) == b""
+    assert preview(b"", (add, remove)) == b""
+    assert preview(b"a|x\n", (remove,)) == b""
+
+
+def test_preview_marked_bytes_and_retry():
+    path = "data/table"
+    prefix, suffix = b"\xff\r\n# BEGIN tag\n", b"# END tag\n\xfe tail "
+    rows = (landing.RegistryRow(path, "one", "rev", "set", "z", "last"),
+            landing.RegistryRow(path, "one", "rev", "set", "a", "é"))
+    removals = tuple(replace(row, operation="remove", value=None) for row in rows)
+    for sep, body in (("|", b"a|\xc3\xa9\nz|last\n"), ("\t", b"a\t\xc3\xa9\nz\tlast\n")):
+        preview = partial(landing.preview_registry, _landing("release", path, "line_table", "tag", sep), path)
+        assert preview(prefix + suffix, ()) == prefix + suffix
+        result = preview(prefix + suffix, rows)
+        assert type(result) is bytes
+        assert result == prefix + body + suffix
+        assert preview(result, rows) == result
+        assert preview(result, removals) == prefix + suffix
+
+
+def test_preview_ordered_owner_claims():
+    path, base = "data/table", b"a|base\n"
+    policy = _landing("release", path, "whole_file", "row", "|")
+    preview = partial(landing.preview_registry, policy, path, base)
+    first = landing.RegistryRow(path, "one", "rev", "set", "a", "x")
+    remove = replace(first, operation="remove", value=None)
+    second = replace(first, owner="two")
+    conflict = replace(second, value="y")
+    assert preview((first, remove)) == base
+    assert preview((remove, first)) == b"a|x\n"
+    assert preview((first, remove, first)) == b"a|x\n"
+    assert preview((first, second)) == b"a|x\n"
+    _preview_refuses("disputed_registry_key", policy, path, base, (first, conflict))
+    assert preview((first, conflict, replace(remove, owner="two"))) == b"a|x\n"
+
+
+def test_preview_checks_policy_and_request_before_blob():
+    class Blob(bytes):
+        pass
+
+    class Row(landing.RegistryRow):
+        pass
+
+    path = "data/table"
+    policy = _landing("release", path, "whole_file", "row", "|")
+    spec, = policy["registries"]
+    other = dict(spec, path="data/other")
+    for invalid in (MappingProxyType(policy), dict(policy, target_branch="bad branch"),
+                    dict(policy, registries=[spec, spec]),
+                    dict(policy, registries=[spec, dict(spec, path="data")]),
+                    dict(policy, registries=[spec, dict(other, encoding="line_table", key="bad tag")])):
+        _preview_refuses("invalid_registry_profile", invalid, path, b"")
+    _preview_refuses("invalid_registry_profile", dict(policy, target_branch=""), "../bad", None)
+    refuse = partial(_preview_refuses, "invalid_registry_row")
+    refuse(dict(policy, registries=[]), path, None)
+    for bad_path in (path.encode(), PurePosixPath(path), "../table", "other"):
+        refuse(policy, bad_path, b"")
+    row = landing.RegistryRow(path, "one", "rev", "set", "a", "x")
+    both = dict(policy, registries=[spec, other])
+    crossed = (replace(row, path=other["path"]),)
+    refuse(both, path, b"", crossed)
+    refuse(both, path, b"broken", crossed)
+    refuse(dict(policy, registries=[dict(spec, encoding="line_table"), other]), path, b"", crossed)
+    for raw in ("", bytearray(b"a|x\n"), memoryview(b""), Blob(b"")):
+        refuse(policy, path, raw)
+    refuse(policy, path, None, [])
+    for bad in (asdict(row), Row(**asdict(row)), replace(row, owner=""), replace(row, source_revision=""),
+                replace(row, source_revision="a\nb"), replace(row, source_revision="é" * 65),
+                replace(row, value="x|y"), replace(row, operation="remove"), replace(row, value=None)):
+        refuse(policy, path, None, (bad,))
+
+
+def test_preview_validates_unchanged_source():
+    path = "data/table"
+    marked = _landing("release", path, "line_table", "tag", "|")
+    begin, end = b"# BEGIN tag\n", b"# END tag\n"
+    for raw in (None, b"", begin, end, begin + begin + end, begin + end + end, end + begin, begin + end[:-1]):
+        _preview_refuses("invalid_registry_encoding", marked, path, raw)
+    policy = _landing("release", path, "whole_file", "row", "|")
+    for raw in (b"a|x", b"a|x\na|x\n", b"b|x\na|x\n", b"a\n", b"a|x|y\n", b"|x\n", b"a|\xff\n"):
+        _preview_refuses("invalid_registry_encoding", policy, path, raw)
+    for raw in (b"a|\n", b"a|x\r\n", b"a|" + b"x" * 4097 + b"\n", b"x" * 8194 + b"\n"):
+        _preview_refuses("invalid_registry_row", policy, path, raw)
+
+
+def test_preview_row_and_field_limits():
+    path = "data/table"
+    policy = _landing("release", path, "whole_file", "row", "|")
+    preview = partial(landing.preview_registry, policy, path)
+    refuse = partial(_preview_refuses, "invalid_registry_row", policy, path)
+    row = landing.RegistryRow(path, "one", "rev", "set", "a", "x")
+    assert preview(None, (row,) * 4096) == b"a|x\n"
+    refuse(None, (row,) * 4097)
+    full = b"".join(b"%04d|x\n" % i for i in range(4096))
+    assert preview(full, ()) == full
+    refuse(full + b"4096|x\n")
+    refuse(full, (row,))
+    value = "é" * 2048
+    expected = b"a|" + b"\xc3\xa9" * 2048 + b"\n"
+    assert preview(None, (replace(row, value=value),)) == expected
+    assert preview(expected, ()) == expected
+    refuse(None, (replace(row, value=value + "x"),))
+    refuse(expected[:-1] + b"x\n")
+
+
+def test_preview_complete_blob_limits():
+    path = "data/table"
+    policy = _landing("release", path, "line_table", "tag", "|")
+    row = landing.RegistryRow(path, "one", "rev", "set", "a", "x")
+    prefix, suffix = b"header\n# BEGIN tag\n", b"# END tag\n"
+    body = b"a|x\n"
+    suffix += b"." * (1048576 - len(prefix + body + suffix))
+    full = prefix + body + suffix
+    assert landing.preview_registry(policy, path, full, ()) == full
+    assert landing.preview_registry(policy, path, prefix + suffix, (row,)) == full
+    refuse = partial(_preview_refuses, "invalid_registry_row", policy, path)
+    refuse(full + b".", (replace(row, operation="remove", value=None),))
+    refuse(prefix + suffix + b".", (row,))
+    refuse(b"." * 1048577)
+
+
+@pytest.fixture
+def empty_project(tmp_path):
+    previous = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        yield tmp_path
+    finally:
+        os.chdir(previous)
+
+
+def test_preview_isolated_requests(empty_project, monkeypatch):
+    monkeypatch.setattr(landing, "descriptor_supported", lambda: False)
+    assert list(empty_project.iterdir()) == []
+    first = _landing("release", "one", "whole_file", "row", "|")
+    second = _landing("next", "two", "whole_file", "row", "\t")
+    rows = (landing.RegistryRow("one", "owner", "rev", "set", "a", "x"),)
+    other = (replace(rows[0], path="two", value="y"),)
+    original = deepcopy((first, second, rows, other))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for _ in range(2):
+            a = workers.submit(landing.preview_registry, first, "one", None, rows)
+            b = workers.submit(landing.preview_registry, second, "two", b"b\tz\n", other)
+            assert a.result(timeout=10) == b"a|x\n"
+            assert b.result(timeout=10) == b"a\ty\nb\tz\n"
+            _preview_refuses("invalid_registry_row", first, "one", None, other)
+            _preview_refuses("invalid_registry_row", second, "two", None, rows)
+            assert (first, second, rows, other) == original
+            assert list(empty_project.iterdir()) == []
+
+
 def test_unsupported_platform_refuses_before_observation(monkeypatch, tmp_path):
     document = tmp_path / "receipt.json"
     document.write_bytes(b"{}\n")
@@ -147,6 +322,9 @@ def test_public_registry_landing_proofs(tmp_path, monkeypatch):
             assert proof.reviews == reviews and proof.rows == rows
             assert store.read_blob(proof.tree, path) == registry(
                 (b"a", b"reviewed"), (b"b", b"tip"), (b"m", b"base"), (b"n", b"second"), (b"z", b"tip"))
+            preview = partial(landing.preview_registry, policy, path)
+            assert preview(store.read_blob(base, path), rows) == store.read_blob(head, path)
+            assert preview(store.read_blob(tip, path), rows) == store.read_blob(proof.tree, path)
             assert landing.recompute_proof(store, proof, landing=policy, rows=rows, reviews=reviews) == proof
             stacked = (rows[0], replace(rows[1], owner="work-two", source_revision="revision-two"))
             batch = landing.build_candidate(store, identity=IDENTITY, **dict(args, rows=stacked))
@@ -439,6 +617,15 @@ def test_stacked_reviewed_heads(tmp_path, encoding):
                                             rows=rows, reviews=combined_review, identity=IDENTITY, **args)
         assert proof.renderer == aggregate.renderer
         assert store.read_blob(proof.tree, rows[0].path) == store.read_blob(aggregate.tree, rows[0].path)
+        path = rows[0].path
+        preview = partial(landing.preview_registry, args["landing"], path)
+        original = store.read_blob(base, path)
+        for entry in entries:
+            assert preview(original, entry.rows) == store.read_blob(entry.reviewed_head, path)
+        assert preview(original, rows) == store.read_blob(combined, path)
+        assert store.read_blob(proof.tree, path) == registry(
+            (b"a", b"reviewed"), (b"b", b"tip"), (b"c", b"other"), (b"m", b"base"), (b"n", b"second"), (b"z", b"tip"))
+        assert preview(store.read_blob(args["target_oid"], path), rows) == store.read_blob(proof.tree, path)
         assert git(repo, "show-ref", env=env) == before
         with team_git.GitStore(repo, store.scratch) as restarted:
             assert landing.recompute_proof(restarted, proof, landing=args["landing"], entries=entries) == proof
