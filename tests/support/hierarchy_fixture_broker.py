@@ -203,7 +203,8 @@ def call(directory, raw_frame):
     directory = path_value(directory)
     endpoint = socket_path(directory)
     ready(directory)
-    deadline = time.monotonic() + 1
+    # Longer than the longest answer: a cancel waits for the worker and then reaps it.
+    deadline = time.monotonic() + 2
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
             stream.settimeout(max(0.001, deadline - time.monotonic()))
@@ -345,7 +346,8 @@ class Work:
                     os.kill(self.process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass  # The leader can exit between waitid and delivery.
-                end = time.monotonic() + 0.2
+                # A loaded computer needs more than 0.2 seconds to end the worker and its child.
+                end = time.monotonic() + 0.6
                 while time.monotonic() < end and self.ownership() is None:
                     time.sleep(0.01)
             if self.ownership() is None or self.uncertain:
@@ -505,7 +507,8 @@ def serve(directory, lifecycle_root, *, work_seconds, lifetime_seconds, with_des
                         # Client read loss is confined to this connection.
                         continue
                     try:
-                        stream.settimeout(max(0.001, deadline - time.monotonic()))
+                        # A cancel can use up the time for reading. The reply keeps a share of its own.
+                        stream.settimeout(max(0.1, deadline - time.monotonic()))
                         stream.sendall(output)
                     except OSError:
                         # Reply loss never discards the actual owned workload.
