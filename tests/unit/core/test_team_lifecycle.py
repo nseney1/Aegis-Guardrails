@@ -2111,8 +2111,9 @@ def test_initial_and_targeted_dispatch_ownership(core):
     assert leaving[0] is dispatch.body[0] and len(leaving[0].body) == 1
     bootstrap_call = only_use("_reduce_initial")
     assert leaving[0].body[0].value is bootstrap_call
-    assert {kw.arg: kw.value.id for kw in bootstrap_call.keywords} == {
-        "digest": "digest", "evidence": "evidence", "initial_key": "_initial_key"}
+    # The bootstrap reducer takes no check of its own: the caller's check goes in with the bound evidence reader.
+    assert {kw.arg: ast.unparse(kw.value) for kw in bootstrap_call.keywords} == {
+        "digest": "digest", "evidence": "partial(evidence, path_check=path_check)", "initial_key": "_initial_key"}
     after = dispatch.body[dispatch.body.index(leaving[-1]) + 1:]
     assert after[0].value is only_use("_event_fields") and after[1].value is only_call("_target")
     assert after[-1].value is only_call("_request_effect")
@@ -2263,8 +2264,8 @@ def test_every_targeted_type_proves_fields_and_target_before_its_effect(core, mo
     state = core.initial_state(p)
     core.reduce_event(p, state, event("publish", request=raw(request())), NOW)
     # The effect refuses nothing here, so a refusal comes from the checks before it.
-    monkeypatch.setattr(core_module, "_request_effect", lambda _policy, _state, row, event, *_rest: reached.append(
-        (event["type"], row["request"]["id"])))
+    monkeypatch.setattr(core_module, "_request_effect", lambda _policy, _state, row, event, *_rest, path_check:
+                        reached.append((event["type"], row["request"]["id"])))
     for kind, extra in fields.items():
         actor = next(cid for role, cid in sorted(p["current"].items()) if role in legacy.PERMISSIONS[kind])
         # Values of the right shape: the entry's shape check must not answer in place of the field check.
