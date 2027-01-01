@@ -7,7 +7,7 @@ from datetime import datetime
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 from typing import Optional, Tuple, Union
 
@@ -442,6 +442,21 @@ def _sha256(value, code="invalid_receipt"):
     _require(type(value) is str and _SHA256.fullmatch(value) is not None, code)
     return value
 
+def _names_copy(value, copy, root):
+    if root is not None:
+        return value in (copy, str(root.joinpath(*_relative_parts(copy))))
+    if value == copy:
+        return True
+    # Without a root, only check the spelling and suffix. No file is opened.
+    if type(value) is not str or _LINE_BREAKS.intersection(value):
+        return False
+    # Check the raw prefix before native path parsing can interpret it as a network drive.
+    if len(value) >= 2 and value[0] in "/\\" and value[1] in "/\\":
+        return False
+    name, parts = PurePath(value), PurePath(copy).parts
+    return (name.is_absolute() and str(name) == value
+            and ".." not in name.parts and name.parts[-len(parts):] == parts)
+
 def _kept_junit(kept, root, artifact_dir):
     """Validate declarations without opening files. A null copy denotes a reported error."""
     _require(type(kept) is list, "invalid_receipt")
@@ -461,9 +476,10 @@ def _kept_junit(kept, root, artifact_dir):
         else:
             _require(row.keys() == {"path", "copy", "sha256", "bytes"}, "invalid_receipt")
             digest = _sha256(row["sha256"])
-            _require(root is not None and artifact_dir is not None, "invalid_receipt")
+            # Only JUnit declarations are tracked as unresolved without a root.
+            _require(artifact_dir is not None and (root is not None or path in _JUNIT_PATHS), "invalid_receipt")
             copy = artifact_dir + "/" + path
-            _require(row["copy"] in (copy, str(root.joinpath(*_relative_parts(copy)))), "unsafe_path")
+            _require(_names_copy(row["copy"], copy, root), "unsafe_path")
         if path in _JUNIT_PATHS:
             _require(junit is None, "invalid_receipt")
             _require(copy is None or size <= MAX_JUNIT_BYTES, "limit_exceeded")
@@ -852,14 +868,21 @@ def _classify_shards(records, tree, command, gate, root):
     orders = {shard: _attempt_order([(row.admitted.attempt, row.finished) for row in bucket], "invalid_receipt")
               for shard, bucket in by_shard.items() if bucket}
     superseded, totals, excludes_counts = 0, None, False
-    states.update(outstanding=False, missing=[shard for shard in by_shard if shard not in orders])
+    states.update(outstanding=False, unrepaired=False, missing=[shard for shard in by_shard if shard not in orders])
     for shard, order in orders.items():
         latest, bucket = max(order), by_shard[shard]
         current = [record for record, ordinal in zip(bucket, order) if ordinal == latest]
         outcome, counts = _choose_receipt(current, root)
         states[outcome].append(shard)
         states["outstanding"] |= any(record.outstanding for record in current)
-        superseded += sum(_outcome(record)[0] == "pass" for record, ordinal in zip(bucket, order) if ordinal < latest)
+        earlier = [(ordinal, _outcome(record)[0]) for record, ordinal in zip(bucket, order) if ordinal < latest]
+        passes = [ordinal for ordinal, state in earlier if state == "pass"]
+        superseded += len(passes)
+        # Count each superseded pass, but only a later attempt with all receipts passing clears a failure.
+        non_pass = {ordinal for ordinal, state in earlier if state != "pass"}
+        last_pass = max((ordinal for ordinal in passes if ordinal not in non_pass), default=None)
+        states["unrepaired"] |= outcome in ("incomplete", "missing_tests") and any(
+            state == "red" and (last_pass is None or ordinal >= last_pass) for ordinal, state in earlier)
         excludes_counts |= counts is None and any(record.has_xml for record in current)
         if counts is not None and not excludes_counts:
             totals = {key: counts[key] + (totals[key] if totals is not None else 0) for key in _TEST_KEYS}
@@ -886,7 +909,7 @@ def _recovery_action(states, action):
     guard = "Verify owner attempt state before launching any gate run." if states is None else ""
     if states and states["outstanding"]:
         guard = "Wait for all outstanding gate attempts to settle before launching any gate run."
-    fix = "Fix the failing gate run." if states and states["red"] else ""
+    fix = "Fix the failing gate run." if states and (states["red"] or states["unrepaired"]) else ""
     return " ".join(filter(None, (guard, fix, "" if guard else action)))
 
 def decide_reuse(receipts: object, *, tree: object, command: object, gate: object,
