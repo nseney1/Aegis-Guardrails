@@ -12,7 +12,7 @@ gate dry run and report assembly.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import hashlib
 from pathlib import Path
@@ -42,6 +42,7 @@ from aegis_core.rule_lint_grammar import (
     CommandToken as _CommandToken,
     SLOT_REF as _REF,
     command_findings,
+    command_patterns,
     command_roles,
     quiet_parse as _quiet_parse,
 )
@@ -163,7 +164,7 @@ def _guidance(body):
     return retained, prefix
 
 
-def _content(rule, body, retained, prefix, commands):
+def _content(rule, body, retained, prefix, profiles):
     findings = []
     for value in (*rule.meta.values(), body):
         if type(value) is str:
@@ -187,10 +188,7 @@ def _content(rule, body, retained, prefix, commands):
     references = list(_REF.finditer(guidance))
     if any(ref[1] not in known for ref in references) or "${SLOT" in _REF.sub("", guidance):
         findings.append(_finding(3, "unknown_slot", "unknown slot or incomplete ${SLOT.*} placeholder"))
-    if prefix is None or not all(
-            detail_instruction_visible(body, prefix,
-                                       SlotRegistry({**DEFAULT_SLOTS, **profile, **commands}).sanitized())
-            for profile in PLATFORM_SLOT_PROFILES.values()):
+    if prefix is None or not all(detail_instruction_visible(body, prefix, registry) for registry in profiles):
         findings.append(_finding(2, "do_window", "first Do instruction must fit the rendered 300-character Detail window"))
     return findings, fields
 
@@ -261,42 +259,99 @@ def _extension_summary(extensions):
     return ", ".join(selected)
 
 
-def _dry_run(rule, sources):
-    spec = rule.meta.get("forbid_ast")
-    if not spec or forbid_ast_spec_error(spec) is not None:
-        return [], None, 0
-    if sources is None:
-        return [_finding(6, "source_unavailable", "gate dry run not evaluated: no source snapshot", "warning")], None, 0
-    findings, count, checked, unevaluated = [], 0, 0, Counter()
+_SOURCE_ERRORS = (ASTExtractionError, ASTDriverError, ValueError, UnicodeError, RecursionError, SyntaxError, OSError)
+
+
+@dataclass
+class _Gate:
+    rule: Rule
+    count: int = 0
+    checked: int = 0
+    failure: LintFinding | None = None
+    unevaluated: Counter = field(default_factory=Counter)
+
+    def report(self):
+        count, checked, unevaluated = self.count, self.checked, self.unevaluated
+        findings = [self.failure] if self.failure else [
+            _finding(6, "gate_hits", f"gate dry run: {count} hit(s) across {checked} supported file(s)", "warning")]
+        if unevaluated:
+            extensions = _extension_summary(unevaluated)
+            findings.append(_finding(6, "dry_run_incomplete",
+                                     f"gate dry run incomplete: {sum(unevaluated.values())} unevaluated file(s); extensions: {extensions}", "warning"))
+        return (findings, None, 0) if self.failure else (findings, count, checked)
+
+
+def _snapshot_failure(code):
+    return _finding(6, code, "gate dry run not evaluated: source snapshot unavailable or over limit", "warning")
+
+
+def _parse_failure():
+    return _finding(6, "source_unavailable", "gate dry run not evaluated: source could not be parsed", "warning")
+
+
+def _evaluate_source(path, data, suffix, live):
+    """Keep decoded text, tree and evaluator output local to this file."""
     try:
-        _source_shape(sources)
-        unevaluated = Counter(Path(path).suffix for path in sources if rule.applies_to(path)
-                              and Path(path).suffix.lower() not in _SOURCE_EXTENSIONS and not _documentation(path))
-        for path, data in sorted(sources.items()):
-            if not rule.applies_to(path):
-                continue
-            suffix = Path(path).suffix.lower()
-            if suffix not in _SOURCE_EXTENSIONS:
-                continue
-            source = decode_python_source(data) if suffix == ".py" else data.decode("utf-8")
-            tree = _quiet_parse(extract_normalized_ast, path, code=source)
-            if tree is None:
-                raise _LintError("source_unavailable")
-            hits = evaluate_forbid_ast_structured(tree, spec, rule_id=rule.id, source=source)
-            count += len(hits)
-            checked += 1
-    except _LintError as error:
-        findings.append(_finding(6, error.code, "gate dry run not evaluated: source snapshot unavailable or over limit", "warning"))
-    except (ASTExtractionError, ASTDriverError, ValueError, UnicodeError, RecursionError, SyntaxError, OSError):
-        findings.append(_finding(6, "source_unavailable", "gate dry run not evaluated: source could not be parsed", "warning"))
-    incomplete = []
-    if unevaluated:
-        extensions = _extension_summary(unevaluated)
-        incomplete = [_finding(6, "dry_run_incomplete",
-                               f"gate dry run incomplete: {sum(unevaluated.values())} unevaluated file(s); extensions: {extensions}", "warning")]
-    if findings:
-        return findings + incomplete, None, 0
-    return [_finding(6, "gate_hits", f"gate dry run: {count} hit(s) across {checked} supported file(s)", "warning")] + incomplete, count, checked
+        source = decode_python_source(data) if suffix == ".py" else data.decode("utf-8")
+        tree = _quiet_parse(extract_normalized_ast, path, code=source)
+    except _SOURCE_ERRORS:
+        for gate in live:
+            gate.failure = _parse_failure()
+        return
+    if tree is None:
+        for gate in live:
+            gate.failure = _snapshot_failure("source_unavailable")
+        return
+    for gate in live:
+        rule = gate.rule
+        try:
+            gate.count += len(evaluate_forbid_ast_structured(
+                tree, rule.meta["forbid_ast"], rule_id=rule.id, source=source))
+            gate.checked += 1
+        except _SOURCE_ERRORS:
+            gate.failure = _parse_failure()
+
+
+def _dry_runs(gates, sources, source_error=None):
+    states = {rule.path: _Gate(rule) for rule in gates}
+    if not states:
+        return states
+    if source_error is None:
+        if sources is None:
+            source_error = _finding(6, "source_unavailable", "gate dry run not evaluated: no source snapshot", "warning")
+        else:
+            try:
+                _source_shape(sources)
+            except _LintError as error:
+                source_error = _snapshot_failure(error.code)
+    if source_error:
+        for gate in states.values():
+            gate.failure = source_error
+        return states
+    for path, data in sorted(sources.items()):
+        extension = Path(path).suffix
+        suffix = extension.lower()
+        if suffix not in _SOURCE_EXTENSIONS:
+            # Even failed gates report the entire unsupported part of their scope.
+            if not _documentation(path):
+                for gate in states.values():
+                    if gate.rule.applies_to(path):
+                        gate.unevaluated[extension] += 1
+            continue
+        live = [gate for gate in states.values() if not gate.failure and gate.rule.applies_to(path)]
+        if live:
+            _evaluate_source(path, data, suffix, live)
+    return states
+
+
+def _prepare(rules, command_slots):
+    commands = command_roles(command_slots, _LintError)
+    patterns = command_patterns(commands, _canonical_head)
+    profiles = tuple(SlotRegistry({**DEFAULT_SLOTS, **profile, **commands}).sanitized()
+                     for profile in PLATFORM_SLOT_PROFILES.values())
+    gates = [rule for rule in rules if rule.meta.get("forbid_ast")
+             and forbid_ast_spec_error(rule.meta["forbid_ast"]) is None]
+    return (commands, patterns, profiles), gates
 
 
 def lint_rule(data, path, *, original=None, command_slots=None, sources=None):
@@ -314,22 +369,23 @@ def lint_rule(data, path, *, original=None, command_slots=None, sources=None):
     if rule is None or not _accepted(rule, path):
         message = loader_message(rule, _destination(path))
         return LintResult(display_text(path), (_finding(1, "loader", message),))
-    return _lint_loaded(rule, data, path, original, command_slots, sources)
-
-
-def _lint_loaded(rule, data, path, original, command_slots, sources, source_error=None, simulation="not evaluated: no scan workspace"):
     try:
-        commands = command_roles(command_slots, _LintError)
+        prepared, gates = _prepare([rule], command_slots)
     except _LintError as error:
         return _refusal(path, error.code)
+    return _lint_loaded(rule, data, path, original, prepared, _dry_runs(gates, sources).get(path))
+
+
+def _lint_loaded(rule, data, path, original, prepared, gate, simulation="not evaluated: no scan workspace"):
+    commands, patterns, profiles = prepared
     body = split_frontmatter(data.decode("utf-8-sig"))[2]
     retained, prefix = _guidance(body)
-    findings, guidance = _content(rule, body, retained, prefix, commands)
-    findings.extend(command_findings(guidance, commands, _finding, _canonical_head))
+    findings, guidance = _content(rule, body, retained, prefix, profiles)
+    findings.extend(command_findings(guidance, commands, _finding, _canonical_head, prepared=patterns))
     findings.extend(_enforcement(rule, original))
     if not rule.target_paths and "forbid_ast" not in rule.meta:
         findings.append(_finding(6, "target_paths", "target_paths is empty without forbid_ast", "warning"))
-    dry, hits, checked = ([source_error], None, 0) if source_error else _dry_run(rule, sources)
+    dry, hits, checked = gate.report() if gate else ([], None, 0)
     findings.extend(dry)
     findings.append(_finding(7, "scan_simulation", simulation, "warning"))
     return LintResult(display_text(path), tuple(findings), hits, checked)
@@ -371,8 +427,14 @@ def lint_workspace(root, paths=(), *, command_slots=None):
             simulations = (getattr(scan_service, "simulate_rule_selection", None) or (lambda *_: {}))(root, *captured)
         duplicates = {name for name, count in identities.items() if count > 1}
         selected = sorted((rule for rule in records if rule.path in snapshot), key=lambda rule: rule.path)
-        gates = [rule for rule in selected if rule.path not in oversized and _accepted(rule, rule.path)
-                 and "forbid_ast" in rule.meta and forbid_ast_spec_error(rule.meta["forbid_ast"]) is None]
+        eligible = {rule.path: rule for rule in selected if rule.path not in oversized
+                    and rule.id not in duplicates and _accepted(rule, rule.path)}
+        prepared, role_error, gates = None, None, []
+        if eligible:
+            try:
+                prepared, gates = _prepare(eligible.values(), command_slots)
+            except _LintError as error:
+                role_error = error.code
         sources, source_error = None, None
         if gates:
             try:
@@ -387,6 +449,7 @@ def lint_workspace(root, paths=(), *, command_slots=None):
                 source_error = _source_refusal(error.reason)
             except (OSError, ValueError, UnicodeError):
                 source_error = _source_refusal("source_unavailable")
+        dry_runs = _dry_runs(gates, sources, source_error)
         results = []
         by_path = {rule.path: rule for rule in selected}
         for path in sorted(snapshot.keys() | oversized):
@@ -401,12 +464,13 @@ def lint_workspace(root, paths=(), *, command_slots=None):
                 continue
             if rule.id in duplicates:
                 result = LintResult(display_text(rule.path), (_duplicate_finding(),))
-            elif not _accepted(rule, rule.path):
+            elif path not in eligible:
                 message = loader_message(rule, _destination(rule.path))
                 result = LintResult(display_text(rule.path), (_finding(1, "loader", message),))
+            elif role_error:
+                result = _refusal(path, role_error)
             else:
-                result = _lint_loaded(rule, snapshot[rule.path], rule.path, None, command_slots, sources,
-                                      source_error if rule in gates else None,
+                result = _lint_loaded(rule, snapshot[path], path, None, prepared, dry_runs.get(path),
                                       simulations.get(rule.id, "not evaluated: scan API unavailable"))
             results.append(result)
         return tuple(results)
