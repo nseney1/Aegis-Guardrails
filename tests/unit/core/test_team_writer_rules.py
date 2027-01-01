@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
 """One settings row and a real linked checkout, with planted homes only."""
+import hashlib
 import io
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
+from string import Template
 
 import pytest
 
+from aegis_core import pathlookup
 from aegis_core import team_write_lock as lock
 from aegis_core import team_writer_rules as rules
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.gitsafe import GitError
 from aegis_core.hosts import all_hosts
+from aegis_core.storage_confined import ConfinedFileError
+from aegis_core.team_escape_proof import Binding
 from aegis_core.team_host_registry import TEAM_HOSTS, entry
 from tests.conftest import symlink_or_skip
 from tests.helpers_team_git import owned_git
@@ -43,7 +49,17 @@ ADVICE = {
     "place_invalid": "Name an existing folder or file by its absolute path without links.",
     "login_place_open": "Take this place out of the settings, or name a smaller folder beside the login.",
     "place_reserved": "Name another place or a folder below /tmp; the lock has its own /proc, /dev, /tmp and /var/tmp.",
+    "login_not_covered": "Choose a login covered by this settings row.",
+    "mode_unknown": "Choose new or resume.",
+    "program_missing": "Supply the absolute path of the installed program.",
+    "computer_unknown": "Check the computer identity and system settings, then retry.",
 }
+RULE_REASONS = {
+    "row_invalid", "worktree_invalid", "places_overlap", "path_unusable",
+    "login_not_covered", "mode_unknown", "program_missing", "computer_unknown",
+}
+BARE = rules.WriterRow("bare", rules.AEGIS, "1", ("local",), ("start=$worktree",))
+IDENT = b"0123456789abcdef0123456789abcdef"
 
 
 def refused(reason, place, row, folders, **changes):
@@ -313,7 +329,7 @@ def test_git_errors_and_links(folders, tmp_path, monkeypatch):
 
 def test_public_surface(monkeypatch):
     assert rules.__all__ == ["OWN", "AEGIS", "WriterRow", "WriterRules", "RulesRefusal", "ROWS",
-                             "row_for", "writer_rules"]
+                             "row_for", "writer_rules", "ProofFacts", "proof_facts"]
     assert (rules.OWN, rules.AEGIS) == ("own", "aegis")
     assert rules.ROWS == ()
     assert rules.row_for("orchid") is None
@@ -322,8 +338,15 @@ def test_public_surface(monkeypatch):
     assert rules.row_for("walnut") is WALNUT
     assert rules.row_for("missing") is None
     assert rules.row_for([]) is None
+    assert [field.name for field in fields(rules.ProofFacts)] == ["binding", "available", "folder"]
+    sample = rules.ProofFacts(
+        Binding("kind", "1", "Linux-1-x", "a" * 64, "local", "new", "b" * 64, 1, 1),
+        False, Path("write-proof"))
+    with pytest.raises(FrozenInstanceError):
+        sample.available = True
     monkeypatch.setattr(rules, "descriptor_supported", lambda: False)
     refused("unsupported_platform", None, None, dict(worktree=None, temp=None, own_home=None))
+    facts_refused("unsupported_platform", None, None, program=None, login=None, mode=None)
     assert rules.row_for("walnut") is WALNUT
 
 
@@ -379,3 +402,505 @@ for path, mode, expected in ((Path(".git"), "ab", 30), (common / "new", "xb", 30
     assert result.proved
     assert (tmp_path / "tree/output").is_file()
     assert (tmp_path / "temp/output").is_file()
+
+
+def facts_refused(reason, place, row, **kwargs):
+    with pytest.raises(lock.LockRefusal) as error:
+        rules.proof_facts(row, **kwargs)
+    assert type(error.value) is (rules.RulesRefusal if reason in RULE_REASONS else lock.LockRefusal)
+    expected = receipt_value(place, limit=256) if type(place) is str else None
+    assert error.value.as_dict() == dict(status="refused", reason=reason, next_action=ADVICE[reason], place=expected)
+    return error.value
+
+
+def both_refused(reason, place, row, folders, reads=()):
+    refused(reason, place, row, folders, reads=reads)
+    facts_refused(reason, place, row, program=None, login="local", mode="new", reads=reads)
+
+
+def digest(value):
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def machine_digest(ident):
+    return hashlib.sha256(b"aegis writer lock\0" + ident).hexdigest()
+
+
+def measured(path):
+    resolved = os.path.realpath(path)
+    info = os.stat(resolved)
+    return [resolved, info.st_size, info.st_mtime_ns]
+
+
+def independent_rules(row, parts, reads, places):
+    """Placeholder render from the order, not from the function under test."""
+    folders = dict(worktree="<worktree>", common="<common>", temp="<temp>", own_home="<own home>")
+    closed = (*places, "<own home>")
+    opened = tuple(dict.fromkeys(("<common>", "<worktree>/.git", *reads)))
+    names = tuple(sorted({name for host in all_hosts() for name in host.billing_variables}.union(row.variables)))
+    lists = dict(reads=tuple(dict.fromkeys(("<common>", *parts, *reads))), places=closed,
+                 variables=names, addresses=row.addresses)
+    values = dict(folders)
+    for name, text in row.items:
+        values[name] = ",".join(Template(text).substitute(item=item) for item in lists[name])
+    arguments = tuple(Template(text).substitute(values) for text in row.arguments)
+    probe = tuple(Template(text).substitute(values) for text in row.probe)
+    rules_lock = lock.LockRules(opened, ("<worktree>",), "<temp>", "<worktree>", closed)
+    return rules.WriterRules(rules_lock, arguments, probe, names)
+
+
+def expect_facts(row, program, login, mode, reads, places, ident, state, need_files, available, parts=()):
+    canonical = tuple(sorted(set(reads)))
+    rendered = independent_rules(row, parts, canonical, places)
+    files = [measured(program), *need_files]
+    settings = asdict(row)
+    del settings["on"]
+    del settings["logins"]
+    info = os.uname()
+    binding = Binding(
+        row.kind, row.version, info.sysname + "-" + info.release + "-" + info.machine,
+        machine_digest(ident), login, mode, digest([settings, asdict(rendered), files]),
+        len(rendered.lock.login_places), len(rendered.variables))
+    folder = Path(state).resolve() / "write-proof" / ",".join((row.kind, login, mode, digest(canonical)[:16]))
+    return rules.ProofFacts(binding, available, folder)
+
+
+def arm(monkeypatch, tmp_path, ident=IDENT):
+    home = tmp_path / "person"
+    home.mkdir(exist_ok=True)
+    program = tmp_path / "program"
+    program.write_bytes(b"v1")
+    program.chmod(0o644)
+    state = tmp_path / "state-root"
+    monkeypatch.setattr(rules, "login_places", lambda: lock.login_places([home]))
+    monkeypatch.setattr(rules, "_home", lambda: str(home))
+    monkeypatch.setattr(rules, "default_state_root", lambda: str(state))
+    monkeypatch.setattr(rules, "read_checked_file", lambda root, parts, limit: (ident, None))
+    return home, program, state
+
+
+def hidden(text, marker):
+    if marker:
+        assert marker not in text
+
+
+@SUPPORTED
+def test_facts_share_row_and_read_refusals(tmp_path, folders):
+    missing = dict(worktree=str(tmp_path / "w"), temp=str(tmp_path / "t"), own_home=str(tmp_path / "h"))
+    both_refused("row_invalid", None, None, missing)
+    base = replace(WALNUT, kind=TEAM_HOSTS[0])
+    for name, values in invalid_fields():
+        for value in values:
+            both_refused("row_invalid", name, replace(base, **{name: value}), missing)
+    for name in ("arguments", "probe"):
+        for bad in ("$unknown", "$", "$places"):
+            both_refused("row_invalid", name, replace(WALNUT, **{name: (bad,)}), missing)
+    for way in (rules.OWN, rules.AEGIS):
+        both_refused("place_invalid", "/nope", replace(ORCHID, way=way), folders, reads=("/nope",))
+    both_refused("place_invalid", None, ORCHID, folders, reads=[])
+    both_refused("place_reserved", "/proc", ORCHID, folders, reads=("/proc",))
+    both_refused("login_place_open", str(tmp_path / "person/.config"), ORCHID, folders,
+                 reads=(str(tmp_path / "person/.config"),))
+    kind = TEAM_HOSTS[0]
+    top = tmp_path / "person" / entry(kind)["home"]["owner_folder"]
+    absent = os.path.realpath(str(top / "missing-part"))
+    own = replace(ORCHID, kind=kind, way=rules.OWN, own_reads=("missing-part",))
+    both_refused("place_invalid", absent, own, folders)
+    bad = tmp_path / "bad["
+    bad.mkdir()
+    both_refused("path_unusable", str(bad), ORCHID, folders, reads=(str(bad),))
+    link = tmp_path / "read-link"
+    symlink_or_skip(folders["temp"], link, True)
+    both_refused("place_invalid", str(link), ORCHID, folders, reads=(str(link),))
+
+
+@SUPPORTED
+def test_facts_refusal_order(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+
+    def places_closed():
+        raise AssertionError("login places")
+
+    monkeypatch.setattr(rules, "login_places", places_closed)
+    facts_refused("login_not_covered", None, ORCHID, program=None, login="other", mode="later")
+    facts_refused("mode_unknown", None, ORCHID, program=None, login="local", mode="later")
+    monkeypatch.setattr(rules, "login_places", lambda: lock.login_places([home]))
+    origin = os.getcwd()
+    try:
+        os.chdir(program.parent)
+        facts_refused("program_missing", None, BARE, program=program.name, login="local", mode="new")
+    finally:
+        os.chdir(origin)
+    folder = tmp_path / "program-dir"
+    folder.mkdir()
+    for program_value in (str(tmp_path / "missing-program"), str(folder), None, "/tmp/\0program"):
+        facts_refused("program_missing", None, BARE, program=program_value, login="local", mode="new")
+
+    def unread(*args, **kwargs):
+        raise AssertionError("machine")
+
+    loop = tmp_path / "loop"
+    symlink_or_skip("loop", loop)
+    monkeypatch.setattr(rules, "read_checked_file", unread)
+    before = snapshot(tmp_path)
+    monkeypatch.setattr(rules, "default_state_root", lambda: None)
+    facts_refused("login_places_missing", None, BARE, program=str(program), login="local", mode="new")
+    monkeypatch.setattr(rules, "default_state_root", lambda: str(loop))
+    facts_refused("login_places_missing", None, BARE, program=str(program), login="local", mode="new")
+    assert snapshot(tmp_path) == before
+    assert not state.exists()
+
+
+@SUPPORTED
+def test_computer_unknown_hides_input(tmp_path, monkeypatch, capsys):
+    home, program, _state = arm(monkeypatch, tmp_path)
+    marker = IDENT.decode("ascii")
+    samples = (
+        b"", b"ABCDEFabcdef0123456789abcdef0123", b"0123456789abcdef0123456789abcdefg",
+        IDENT[:31], IDENT + b"0", IDENT + b"\n\n", IDENT + b"\r\n", b" \n" + IDENT + b"\n",
+        b"\t" + IDENT, IDENT + b" ",
+    )
+
+    def show(raw):
+        monkeypatch.setattr(rules, "read_checked_file", lambda root, parts, limit: (raw, None))
+        error = facts_refused("computer_unknown", None, BARE, program=str(program), login="local", mode="new")
+        leaked = raw.decode("ascii", "replace")
+        text = str(error) + repr(error) + repr(error.as_dict())
+        hidden(text, marker if marker in leaked else leaked.strip())
+        assert error.__cause__ is None
+
+    for raw in samples:
+        show(raw)
+
+    def broken(*args, **kwargs):
+        raise ConfinedFileError("io")
+
+    monkeypatch.setattr(rules, "read_checked_file", broken)
+    error = facts_refused("computer_unknown", None, BARE, program=str(program), login="local", mode="new")
+    assert error.__cause__ is None
+    hidden(repr(error), "confined file")
+
+    class BrokenName:
+        path = os.path
+        stat = staticmethod(os.stat)
+
+        def uname(self):
+            raise OSError("secret-uname-marker")
+
+    monkeypatch.setattr(rules, "read_checked_file", lambda root, parts, limit: (IDENT, None))
+    monkeypatch.setattr(rules, "os", BrokenName())
+    error = facts_refused("computer_unknown", None, BARE, program=str(program), login="local", mode="new")
+    assert error.__cause__ is None
+    hidden(repr(error), "secret-uname-marker")
+
+    class SystemInfo:
+        sysname = "bad system"
+        release = "1"
+        machine = "x"
+
+    class BadSystem:
+        path = os.path
+        stat = staticmethod(os.stat)
+
+        def uname(self):
+            return SystemInfo()
+
+    monkeypatch.setattr(rules, "os", BadSystem())
+    error = facts_refused("computer_unknown", None, BARE, program=str(program), login="local", mode="new")
+    assert error.__cause__ is None
+    hidden(repr(error), "bad system")
+    hidden(str(error.as_dict()), "context_invalid")
+    captured = capsys.readouterr()
+    hidden(captured.out, marker)
+    hidden(captured.err, marker)
+    assert home.is_dir()
+
+
+@SUPPORTED
+def test_machine_digest_ignores_one_line_feed(tmp_path, monkeypatch, capsys):
+    _home, program, state = arm(monkeypatch, tmp_path)
+    places = lock.login_places([tmp_path / "person"])
+
+    def ask(ident, feed):
+        raw = ident + (b"\n" if feed else b"")
+        monkeypatch.setattr(rules, "read_checked_file", lambda root, parts, limit: (raw, None))
+        return rules.proof_facts(BARE, program=str(program), login="local", mode="new")
+
+    plain = ask(IDENT, False)
+    fed = ask(IDENT, True)
+    assert plain == fed
+    assert plain == expect_facts(BARE, str(program), "local", "new", (), places, IDENT, str(state), (), True)
+    assert plain.binding.machine == machine_digest(IDENT)
+    other = IDENT[:31] + b"0"
+    changed = ask(other, False)
+    assert changed.binding.machine == machine_digest(other)
+    assert replace(changed.binding, machine=plain.binding.machine) == plain.binding
+    assert changed.available is plain.available
+    assert changed.folder == plain.folder
+    leaked = IDENT.decode("ascii")
+    hidden(repr(plain), leaked)
+    hidden(repr(changed), other.decode("ascii"))
+    captured = capsys.readouterr()
+    hidden(captured.out + captured.err, leaked)
+
+
+@SUPPORTED
+def test_facts_ignore_worktree_alias_on_and_login(tmp_path, folders, monkeypatch):
+    _home, program, state = arm(monkeypatch, tmp_path)
+    alias = tmp_path / "program-alias"
+    symlink_or_skip(program, alias)
+    places = lock.login_places([tmp_path / "person"])
+    extra = tmp_path / "caller-read"
+    extra.write_bytes(b"read")
+    reads = (str(extra),)
+    left = tmp_path / "tree-a"
+    right = tmp_path / "tree-b"
+    left.mkdir()
+    right.mkdir()
+    origin = os.getcwd()
+    try:
+        os.chdir(left)
+        first = rules.proof_facts(ORCHID, program=str(program), login="local", mode="new", reads=reads)
+        os.chdir(right)
+        second = rules.proof_facts(ORCHID, program=str(alias), login="local", mode="new", reads=reads)
+    finally:
+        os.chdir(origin)
+    assert first == second
+    assert first == expect_facts(ORCHID, str(program), "local", "new", reads, places, IDENT, str(state), (), True)
+    assert not state.exists()
+    covered = replace(ORCHID, on=True, logins=("local", "other"))
+    assert rules.proof_facts(covered, program=str(program), login="local", mode="new", reads=reads) == first
+    resumed = rules.proof_facts(ORCHID, program=str(program), login="local", mode="resume", reads=reads)
+    assert resumed.binding == replace(first.binding, mode="resume")
+    assert resumed.available is first.available
+    assert resumed.folder == Path(str(state)).resolve() / "write-proof" / ",".join(
+        ("orchid", "local", "resume", first.folder.name.split(",")[-1]))
+    for way in (rules.OWN, rules.AEGIS):
+        row = replace(ORCHID, way=way)
+        for mode in ("new", "resume"):
+            got = rules.proof_facts(row, program=str(program), login="local", mode=mode, reads=reads)
+            assert got == expect_facts(row, str(program), "local", mode, reads, places, IDENT, str(state), (), True)
+            started = rules.writer_rules(row, **folders, reads=reads)
+            assert got.binding.places == len(started.lock.login_places)
+            assert got.binding.variables == len(started.variables)
+    before = snapshot(tmp_path)
+    assert rules.proof_facts(ORCHID, program=str(program), login="local", mode="new", reads=reads) == first
+    assert snapshot(tmp_path) == before
+
+
+@SUPPORTED
+def test_policy_tracks_each_setting_and_restores(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+    places = lock.login_places([home])
+    base_row = BARE
+    base = rules.proof_facts(base_row, program=str(program), login="local", mode="new")
+    assert base == expect_facts(base_row, str(program), "local", "new", (), places, IDENT, str(state), (), True)
+    changes = dict(
+        kind="bare2", way=rules.OWN, version="9", arguments=("start=$temp",),
+        items=(("variables", "$item"),), probe=("$worktree",), old_switches=("--old",),
+        first_event="{}", addresses=("a.example",), variables=("EXTRA_NAME",),
+        needs=("one", "two"), leaves=("leaf",))
+    for name, value in changes.items():
+        changed = rules.proof_facts(replace(base_row, **{name: value}), program=str(program), login="local", mode="new")
+        assert changed.binding.policy != base.binding.policy
+        restored = rules.proof_facts(base_row, program=str(program), login="local", mode="new")
+        assert restored == base
+    ordered = rules.proof_facts(replace(base_row, needs=("two", "one")), program=str(program), login="local", mode="new")
+    forward = rules.proof_facts(replace(base_row, needs=("one", "two")), program=str(program), login="local", mode="new")
+    assert ordered.binding.policy != forward.binding.policy
+    monkeypatch.setattr(rules, "login_places", lambda: ("/tmp/place-a",))
+    protected = rules.proof_facts(base_row, program=str(program), login="local", mode="new")
+    monkeypatch.setattr(rules, "login_places", lambda: ("/tmp/place-b",))
+    moved = rules.proof_facts(base_row, program=str(program), login="local", mode="new")
+    assert moved.binding.policy != protected.binding.policy
+    assert moved.binding.places == protected.binding.places == 2
+    monkeypatch.setattr(rules, "login_places", lambda: ("/tmp/place-a",))
+    assert rules.proof_facts(base_row, program=str(program), login="local", mode="new").binding.policy == protected.binding.policy
+    kind = TEAM_HOSTS[0]
+    top = home / entry(kind)["home"]["owner_folder"]
+    part = top / "bin"
+    part.mkdir(parents=True)
+    own = replace(base_row, kind=kind, way=rules.OWN)
+    monkeypatch.setattr(rules, "login_places", lambda: lock.login_places([home]))
+    plain = rules.proof_facts(own, program=str(program), login="local", mode="new")
+    planted = rules.proof_facts(replace(own, own_reads=("bin",)), program=str(program), login="local", mode="new")
+    assert planted.binding.policy != plain.binding.policy
+    assert planted.folder == plain.folder
+    assert rules.proof_facts(own, program=str(program), login="local", mode="new") == plain
+
+
+@SUPPORTED
+def test_canonical_reads_bind_policy_and_folder(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+    places = lock.login_places([home])
+    first = tmp_path / "read-a"
+    second = tmp_path / "read-b"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    row = BARE
+
+    def ask(reads):
+        return rules.proof_facts(row, program=str(program), login="local", mode="new", reads=reads)
+
+    same = ask((str(second), str(first), str(second)))
+    assert same == ask((str(first), str(second)))
+    assert same == expect_facts(row, str(program), "local", "new", (str(first), str(second)), places, IDENT,
+                                str(state), (), True)
+    other = ask((str(first),))
+    assert other.binding.policy != same.binding.policy
+    assert other.folder != same.folder
+    assert other.folder.name.split(",")[-1] != same.folder.name.split(",")[-1]
+    assert other.folder.parent == same.folder.parent
+    assert "reads" not in row.arguments[0]
+
+
+@SUPPORTED
+def test_measured_metadata_changes_policy(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+    places = lock.login_places([home])
+    info = program.stat()
+    other = tmp_path / "other-program"
+    other.write_bytes(b"v1")
+    os.utime(other, ns=(info.st_atime_ns, info.st_mtime_ns))
+    link = tmp_path / "program-link"
+    symlink_or_skip(program, link)
+    need = tmp_path / "need-file"
+    need.write_bytes(b"need")
+    need.chmod(0o755)
+    need_info = need.stat()
+    other_need = tmp_path / "other-need"
+    other_need.write_bytes(b"need")
+    other_need.chmod(0o755)
+    os.utime(other_need, ns=(need_info.st_atime_ns, need_info.st_mtime_ns))
+    bindir = tmp_path / "needs"
+    bindir.mkdir()
+    tool = bindir / "tool"
+    symlink_or_skip(need, tool)
+    monkeypatch.setattr(rules, "SEARCH_PATH", str(bindir))
+    row = replace(BARE, needs=("tool",))
+
+    def current():
+        return rules.proof_facts(row, program=str(link), login="local", mode="new")
+
+    def retarget(link_path, target):
+        link_path.unlink()
+        symlink_or_skip(target, link_path)
+
+    base = current()
+    assert base.available is True
+    assert base.binding.policy == expect_facts(
+        row, str(link), "local", "new", (), places, IDENT, str(state),
+        (measured(str(tool)),), True).binding.policy
+    retarget(link, other)
+    assert current().binding.policy != base.binding.policy
+    retarget(link, program)
+    assert current().binding.policy == base.binding.policy
+    stamp = program.stat()
+    program.write_bytes(b"v1!")
+    os.utime(program, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert current().binding.policy != base.binding.policy
+    program.write_bytes(b"v1")
+    os.utime(program, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert current().binding.policy == base.binding.policy
+    os.utime(program, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000))
+    assert current().binding.policy != base.binding.policy
+    os.utime(program, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert current().binding.policy == base.binding.policy
+    retarget(tool, other_need)
+    assert current().binding.policy != base.binding.policy
+    retarget(tool, need)
+    assert current().binding.policy == base.binding.policy
+    need.write_bytes(b"need!")
+    os.utime(need, ns=(need_info.st_atime_ns, need_info.st_mtime_ns))
+    assert current().binding.policy != base.binding.policy
+    need.write_bytes(b"need")
+    need.chmod(0o755)
+    os.utime(need, ns=(need_info.st_atime_ns, need_info.st_mtime_ns))
+    assert current().binding.policy == base.binding.policy
+    os.utime(need, ns=(need_info.st_atime_ns, need_info.st_mtime_ns + 1000))
+    assert current().binding.policy != base.binding.policy
+    os.utime(need, ns=(need_info.st_atime_ns, need_info.st_mtime_ns))
+    assert current().binding.policy == base.binding.policy
+
+
+@SUPPORTED
+def test_need_lookup_uses_way_and_continues(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+    places = lock.login_places([home])
+    own_bin = tmp_path / "own-bin"
+    aegis_bin = tmp_path / "aegis-bin"
+    own_bin.mkdir()
+    aegis_bin.mkdir()
+    planted = own_bin / "sh"
+    planted.write_bytes(b"#!/bin/sh\n")
+    planted.chmod(0o755)
+    seen = []
+
+    class Lookup:
+        def which(self, name, path=None, **kwargs):
+            seen.append((name, path))
+            if path is None:
+                return pathlookup.which(name, path=str(own_bin))
+            return pathlookup.which(name, path=path)
+
+    monkeypatch.setattr(rules, "pathlookup", Lookup())
+    monkeypatch.setattr(rules, "SEARCH_PATH", str(aegis_bin))
+
+    def ask(way, needs):
+        seen.clear()
+        row = replace(BARE, way=way, needs=needs)
+        return rules.proof_facts(row, program=str(program), login="local", mode="new"), row
+
+    found, own_row = ask(rules.OWN, ("sh",))
+    assert seen == [("sh", None)]
+    assert found.available is True
+    assert found == expect_facts(own_row, str(program), "local", "new", (), places, IDENT, str(state),
+                                 (measured(str(planted)),), True)
+    missed, aegis_row = ask(rules.AEGIS, ("sh",))
+    assert seen == [("sh", str(aegis_bin))]
+    assert missed.available is False
+    assert missed == expect_facts(aegis_row, str(program), "local", "new", (), places, IDENT, str(state),
+                                  (None,), False)
+    mixed, mixed_row = ask(rules.OWN, ("missing", "sh"))
+    assert seen == [("missing", None), ("sh", None)]
+    assert mixed.available is False
+    assert mixed == expect_facts(mixed_row, str(program), "local", "new", (), places, IDENT, str(state),
+                                 (None, measured(str(planted))), False)
+    restored = aegis_bin / "sh"
+    restored.write_bytes(planted.read_bytes())
+    restored.chmod(0o755)
+    back, _row = ask(rules.AEGIS, ("sh",))
+    assert back.available is True
+    assert back.binding.policy == expect_facts(
+        aegis_row, str(program), "local", "new", (), places, IDENT, str(state),
+        (measured(str(restored)),), True).binding.policy
+    assert back.binding.policy != missed.binding.policy
+
+
+@SUPPORTED
+def test_facts_retry_and_concurrent(tmp_path, monkeypatch):
+    home, program, state = arm(monkeypatch, tmp_path)
+    calls = {"n": 0}
+
+    def places():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise lock.LockRefusal("login_places_missing")
+        return lock.login_places([home])
+
+    monkeypatch.setattr(rules, "login_places", places)
+    facts_refused("login_places_missing", None, BARE, program=str(program), login="local", mode="new")
+    done = rules.proof_facts(BARE, program=str(program), login="local", mode="new")
+    assert done.available is True
+    assert not state.exists()
+
+    def build(mode):
+        return rules.proof_facts(BARE, program=str(program), login="local", mode=mode)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(build, ("new", "resume"), timeout=30))
+    assert results[0].binding.mode == "new"
+    assert results[1].binding.mode == "resume"
+    assert results[0].binding.policy == results[1].binding.policy
+    assert results[0].folder != results[1].folder

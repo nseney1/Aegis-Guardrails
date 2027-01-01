@@ -842,4 +842,4 @@ def test_billing_literals():
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and any(n in node.value for n in names):
                 actual.add(path.relative_to(root).as_posix())
-    assert actual == {"hosts.py", "team_host_registry.py", "team_host_agy.py"}
+    assert actual == {"hosts.py", "team_host_agy.py"}
