@@ -387,8 +387,7 @@ def run_isolation(args):
         config = _read_config(args.config)
         value = core.check(config, observer=observe, owner_homes=owner_homes,
                            owner_identity=lambda: (os.geteuid(), os.getegid()), cpu_count=os.cpu_count,
-                           platform=sys.platform, host_table=lambda: {kind: team_host_registry.entry(kind)
-                                                                      for kind in team_host_registry.TEAM_HOSTS},
+                           platform=sys.platform, host_table=team_host_registry.team_home_records,
                            source=str(Path(__file__).absolute().parents[1]), private_groups=_private_groups,
                            inspect=(lambda: _read_document(args.inspect, "container-inspection"))
                            if args.inspect is not None else None,

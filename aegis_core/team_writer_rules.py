@@ -2,7 +2,9 @@
 """Check one writer's settings and describe one start without launching it."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,15 +12,20 @@ import stat
 from string import Template
 from typing import Optional, Tuple
 
+from aegis_core import pathlookup
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.gitsafe import GitError, common_dir, toplevel
 from aegis_core.hosts import all_hosts
 from aegis_core.primitives import strict_loads
+from aegis_core.storage_confined import ConfinedFileError, read_checked_file
+from aegis_core.team_escape_proof import Binding, expected
+from aegis_core.team_host_qualify import default_state_root
 from aegis_core.team_host_registry import HostRefusal, entry
 from aegis_core.team_isolation_mounts import ENV_NAME
-from aegis_core.team_write_lock import RESERVED, LockRefusal, LockRules, descriptor_supported, login_places
+from aegis_core.team_write_lock import RESERVED, SEARCH_PATH, LockRefusal, LockRules, descriptor_supported, login_places
 
-__all__ = ["OWN", "AEGIS", "WriterRow", "WriterRules", "RulesRefusal", "ROWS", "row_for", "writer_rules"]
+__all__ = ["OWN", "AEGIS", "WriterRow", "WriterRules", "RulesRefusal", "ROWS", "row_for", "writer_rules",
+           "ProofFacts", "proof_facts"]
 
 OWN = "own"
 AEGIS = "aegis"
@@ -51,11 +58,22 @@ class WriterRules:
     variables: Tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ProofFacts:
+    binding: Binding
+    available: bool
+    folder: Path
+
+
 _ADVICE = {
     "row_invalid": "Correct the named field in the settings row of this company.",
     "worktree_invalid": "Name the top folder of a linked Git worktree.",
     "places_overlap": "Keep the worktree, the temporary folder and the named folders apart.",
     "path_unusable": "Use a path of letters, digits, spaces and / . _ - + : = @ % ~ only.",
+    "login_not_covered": "Choose a login covered by this settings row.",
+    "mode_unknown": "Choose new or resume.",
+    "program_missing": "Supply the absolute path of the installed program.",
+    "computer_unknown": "Check the computer identity and system settings, then retry.",
 }
 
 
@@ -319,3 +337,109 @@ def writer_rules(row, *, worktree, temp, own_home, reads=()) -> WriterRules:
     _apart(temp, (common, *reads))
     folders = dict(worktree=worktree, common=common, temp=temp, own_home=own_home)
     return _render(row, folders, parts, reads, places, _variables(row))
+
+
+def _digest(value):
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _file_record(path):
+    """One stat of the resolved regular file. Links count as their target."""
+    if (type(path) is not str or len(path) > 4096 or "\0" in path
+            or not path.startswith("/") or path.startswith("//")):
+        return None
+    try:
+        resolved = os.path.realpath(path)
+        info = os.stat(resolved)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return [resolved, info.st_size, info.st_mtime_ns]
+
+
+def _machine_digest():
+    try:
+        found = read_checked_file(Path("/etc"), ("machine-id",), 64)
+    except ConfinedFileError:
+        raise RulesRefusal("computer_unknown") from None
+    if type(found) is not tuple or len(found) != 2 or type(found[0]) is not bytes:
+        raise RulesRefusal("computer_unknown")
+    raw = found[0]
+    if len(raw) == 33 and raw.endswith(b"\n"):
+        body = raw[:32]
+    elif len(raw) == 32:
+        body = raw
+    else:
+        raise RulesRefusal("computer_unknown")
+    if any(byte not in b"0123456789abcdef" for byte in body):
+        raise RulesRefusal("computer_unknown")
+    return hashlib.sha256(b"aegis writer lock\0" + body).hexdigest()
+
+
+def _computer():
+    try:
+        info = os.uname()
+        sysname, release, name = info.sysname, info.release, info.machine
+    except (AttributeError, OSError):
+        raise RulesRefusal("computer_unknown") from None
+    if not all(type(part) is str for part in (sysname, release, name)):
+        raise RulesRefusal("computer_unknown")
+    return sysname + "-" + release + "-" + name
+
+
+def _proof_folder(row, login, mode, reads):
+    root = default_state_root()
+    if type(root) is not str or not root or "\0" in root:
+        raise LockRefusal("login_places_missing")
+    try:
+        resolved = Path(root).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        raise LockRefusal("login_places_missing") from None
+    name = ",".join((row.kind, login, mode, _digest(reads)[:16]))
+    return resolved / "write-proof" / name
+
+
+def proof_facts(row, *, program, login, mode, reads=()) -> ProofFacts:
+    """Build the proof question for one checked row without creating its folder.
+
+    Placeholders stand in for the worktree, common folder, temporary folder and
+    own home. Only a real start compares those with its own paths.
+    """
+    _supported()
+    _check_row(row)
+    if type(login) is not str or login not in row.logins:
+        raise RulesRefusal("login_not_covered")
+    if type(mode) is not str or mode not in ("new", "resume"):
+        raise RulesRefusal("mode_unknown")
+    places = _login_places()
+    parts = _own_reads(row)
+    reads = _reads(reads, places)
+    rendered = _render(row, _FOLDERS, parts, reads, places, _variables(row))
+    measured = _file_record(program)
+    if measured is None:
+        raise RulesRefusal("program_missing")
+    files = [measured]
+    available = True
+    for name in row.needs:
+        found = pathlookup.which(name, path=SEARCH_PATH if row.way == AEGIS else None)
+        record = _file_record(found)
+        files.append(record)
+        if record is None:
+            available = False
+    settings = asdict(row)
+    del settings["on"]
+    del settings["logins"]
+    policy = _digest([settings, asdict(rendered), files])
+    folder = _proof_folder(row, login, mode, reads)
+    machine = _machine_digest()
+    system = _computer()
+    binding = Binding(
+        row.kind, row.version, system, machine, login, mode, policy,
+        len(rendered.lock.login_places), len(rendered.variables))
+    try:
+        expected(binding)
+    except ValueError:
+        raise RulesRefusal("computer_unknown") from None
+    return ProofFacts(binding, available, folder)
