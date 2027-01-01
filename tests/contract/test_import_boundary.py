@@ -40,6 +40,7 @@ PACKAGES = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk")
 # own __init__ (version only) is L0; it is not a prefix, so a new module has no layer.
 CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_review_launch": 2,
+    "aegis_core.team_install": 0,
     "aegis_core.team_install_files": 0,
     "aegis_core.team_jobs_tree": 0,
     "aegis_core.team_jobs_witness_config": 0,
