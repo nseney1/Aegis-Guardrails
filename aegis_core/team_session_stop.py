@@ -73,6 +73,18 @@ from aegis_core.team_session_census import (
 )
 from aegis_core.team_session_custody import CustodyRuntime, StopCustody, custody_instance
 
+STOP_NEXT = {
+    'open': 'a stop is running or was cut off; wait for it, or run stop again',
+    'blocked': 'stop may not signal the original process; end it by hand, then run stop again',
+    'lost': 'run stop again; if it fails again, preserve the evidence and have the owner confirm that the '
+            'original process has ended',
+}
+TURN_NEXT = 'a turn is running or was cut off; wait for its end, or run stop'
+MARKER_NEXT = ('a wake is running or was cut off; wait for its end, or run stop (it refuses a background session, a '
+               'native thread and ROOT); if this row stays after stop reported stopped or not_running, or refused such '
+               'a session, have the owner confirm that the wake itself has ended and reconcile its marker')
+UNREADABLE_NEXT = 'run status again; if this stays, preserve the evidence and reconcile it before the next start or resume'
+
 
 @dataclass(frozen=True)
 class StopPorts:
@@ -823,6 +835,40 @@ class StopRuntime(CustodyRuntime):
             return []
         return sorted(names)
 
+    def read_settled(self, read):
+        """(value, readable). A healthy writer can make one read fail, so read up to three times."""
+        for attempt in range(3):
+            try:
+                return read(), True
+            except ValueError:
+                if attempt < 2:
+                    self.time.sleep(POLL_SECONDS)
+        return None, False
+
+    def open_operations(self, launches, endpoint):
+        """What this endpoint still has open, from the evidence that stop and wake themselves honour."""
+        rows = []
+
+        def add(operation, state, command):
+            rows.append({'operation': operation, 'state': state,
+                         'next_action': {'actor': 'owner', 'command': command}})
+        retained, readable = self.read_settled(
+            lambda: self.stop_custody(launches.base, endpoint, None, create=False).read())
+        if not readable:
+            add('stop', 'unknown', UNREADABLE_NEXT)
+        elif retained is not None and retained[0]['active']:
+            entries = [entry for entry, _, _ in retained[1]]
+            cause = ('lost' if any(entry['identity_lost'] for entry in entries) else
+                     'blocked' if any(entry['blocked'] and not entry['resolved'] for entry in entries) else 'open')
+            add('stop', 'open', STOP_NEXT[cause])
+        running, known = self.read_settled(lambda: self.read_running_wake(launches.base, endpoint))
+        marker, seen = self.read_settled(lambda: self.mailbox_wake_pending(launches.mailbox, endpoint))
+        if running is not None or marker:
+            add('turn', 'open', TURN_NEXT if running is not None else MARKER_NEXT)
+        elif not (known and seen):
+            add('turn', 'unknown', UNREADABLE_NEXT)
+        return rows
+
     @guarded
     def status(self, launches, endpoint):
         if not self.launch_descriptor_capable():
@@ -843,8 +889,12 @@ class StopRuntime(CustodyRuntime):
             names = self.status_endpoints(launches.base)
         rows = {}
         for name in names:
+            # First: a turn that ends in between then shows beside its new record, never as "stopped" alone.
+            work = self.open_operations(launches, name)
             binding = launches.binding(name)
             rows[name] = {'binding': None if binding is None else {key: binding[key] for key in ('host', 'session', 'generation')}, 'last': None, 'records': None}
+            if work:
+                rows[name]['open'] = work
             paths = []
             try:
                 paths = self.launch_record_paths(launches.base, name)
