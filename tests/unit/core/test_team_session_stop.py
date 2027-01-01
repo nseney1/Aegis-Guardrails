@@ -1,5 +1,7 @@
 """Signal-time gates use owned OS facades; no test signals a real process."""
 import errno
+import itertools
+import json
 import os
 from contextlib import contextmanager
 from types import FunctionType
@@ -11,6 +13,7 @@ from aegis_core import team_host_registry as hosts
 from aegis_core.team_mailbox import RoleTables
 from aegis_core import team_session_census as census
 from aegis_core import team_session_stop as stopping
+from aegis_core.team_session_wake import claim_wake
 from tests.unit.core.test_team_session_census import row
 from tests.unit.core.test_team_session_census import oversized_argv, unavailable_row
 
@@ -156,7 +159,7 @@ def test_stop_entrypoint_empty_scope_preserves_successful_outcome(tmp_path):
 def test_status_without_descriptors_names_prerequisite_without_reading_history(tmp_path, monkeypatch, endpoint):
     class StatusProbe(stopping.StopRuntime):
         def __init__(self):
-            super().__init__(hosts, roles=RoleTables())
+            super().__init__(hosts, roles=RoleTables(), clock=SimpleNamespace(sleep=lambda seconds: None))
             self.history_requests = []
 
         def status_endpoints(self, base):
@@ -546,3 +549,315 @@ def test_complete_irrelevant_and_foreign_partial_rows_do_not_hold_stop(tmp_path,
         assert code == 0 and result['state'] == ('stopped' if owner else 'not_running')
         assert signals == ([(41, 15)] if owner else [])
         assert 42 not in result.get('unresolved_pids', [])
+
+
+WORKER, OTHER = 'team/lane/worker', 'team/lane/other'
+BINDING = dict(host='codex-cli', session='session-a', generation=1)
+# The advice is public output, so the expected words stand here a second time.
+STOP_TEXT = 'a stop is running or was cut off; wait for it, or run stop again'
+BLOCKED_TEXT = 'stop may not signal the original process; end it by hand, then run stop again'
+LOST_TEXT = ('run stop again; if it fails again, preserve the evidence and have the owner confirm that the original '
+             'process has ended')
+TURN_TEXT = 'a turn is running or was cut off; wait for its end, or run stop'
+MARKER_TEXT = ('a wake is running or was cut off; wait for its end, or run stop (it refuses a background session, a '
+               'native thread and ROOT); if this row stays after stop reported stopped or not_running, or refused such '
+               'a session, have the owner confirm that the wake itself has ended and reconcile its marker')
+UNREADABLE_TEXT = ('run status again; if this stays, preserve the evidence and reconcile it before the next start or '
+                   'resume')
+
+
+def entry(operation, state, command):
+    return dict(operation=operation, state=state, next_action=dict(actor='owner', command=command))
+
+
+class StatusStop(stopping.StopRuntime):
+    """Real evidence files; the namespace, the boot, the process table and the clock are recorded."""
+    capable = True
+
+    def __init__(self):
+        self.pauses, self.boot, self.writer = [], 'boot-one', iter(())
+        self.observation = census.ProcessObservation('CONFIRMED_ABSENT', 41, proof='qualified_namespace_ESRCH')
+        def forbidden(*args):
+            pytest.fail('a status or an empty stop reached for a process')
+        super().__init__(hosts, roles=RoleTables(), identity=SimpleNamespace(boot_id=lambda: self.boot),
+            system=SimpleNamespace(geteuid=lambda: 1000, pidfd_open=forbidden, kill=forbidden, killpg=forbidden),
+            signals=SimpleNamespace(pidfd_send_signal=forbidden),
+            clock=SimpleNamespace(monotonic=lambda: 0.0, sleep=self.pause),
+            ports=stopping.StopPorts(bound_session=lambda *args: (dict(BINDING), None),
+                                     profile_mode=lambda profile: None, native_host='codex'))
+
+    def pause(self, seconds):
+        self.pauses.append(seconds)
+        next(self.writer, lambda: None)()
+
+    def launch_descriptor_capable(self):
+        return self.capable and super().launch_descriptor_capable()
+
+    def require_pid_namespace(self, *args):
+        return dict(device=1, inode=2)
+
+    def read_process(self, *args):
+        return self.observation
+
+    def process_census(self, session):
+        return census.ProcessCensus([], 'proven')
+
+    def ancestors(self):
+        return set()
+
+
+def status_fixture(tmp_path, runtime=StatusStop):
+    core = runtime()
+    if not core.launch_descriptor_capable():
+        pytest.skip('descriptor-relative status unavailable')
+    from tools import hierarchy_launcher as legacy
+    root, numbers = tmp_path / 'mailbox', itertools.count(1)
+    for endpoint in (WORKER, OTHER):
+        (root / 'bindings' / endpoint).mkdir(parents=True)
+    def folder(endpoint):
+        return tmp_path / 'launches' / endpoint.replace('/', '%2F')
+    def record(endpoint, identifier, action, state, **details):
+        result = dict(endpoint=endpoint, action=action, state=state, **details)
+        folder(endpoint).mkdir(parents=True, exist_ok=True)
+        (folder(endpoint) / (identifier + '.json')).write_text(json.dumps(result), encoding='utf-8')
+        return result
+    mailbox = SimpleNamespace(root=root, endpoint=lambda name: None, timestamp=lambda: 'recorded',
+        store=SimpleNamespace(directory=core.directory_descriptor),
+        wake_marker=lambda name: root / ('.wake-' + name.replace('/', '%2F') + '.lock'))
+    return core, SimpleNamespace(base=tmp_path, mailbox=mailbox, folder=folder, record=record,
+        paths=lambda endpoint: legacy.launch_record_paths(tmp_path, endpoint), resolve=lambda endpoint: endpoint,
+        new_id=lambda: 'record-%03d' % next(numbers), binding=lambda endpoint: dict(BINDING),
+        refuse=lambda *args, **kwargs: pytest.fail('unexpected stop refusal'))
+
+
+def files_below(base):
+    facts = {path: path.lstat() for path in [base, *base.rglob('*')]}
+    return {path: (info.st_ino, info.st_size, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+            for path, info in facts.items()}
+
+
+def status_row(core, launches, endpoint=WORKER, listed=True):
+    """One endpoint and all endpoints give the same row; neither call refuses or writes."""
+    before = files_below(launches.base)
+    code, named = core.status(launches, endpoint)
+    assert code == 0 and named.keys() == {'schema', 'endpoints'} and named['endpoints'].keys() == {endpoint}
+    code, every = core.status(launches, None)
+    assert code == 0 and every['schema'] == named['schema'] == census.STATUS_SCHEMA
+    assert every['endpoints'].get(endpoint) == (named['endpoints'][endpoint] if listed else None)
+    assert files_below(launches.base) == before
+    return named['endpoints'][endpoint]
+
+
+def publish_turn(core, launches, endpoint=WORKER):
+    record = dict(schema='aegis.hierarchy-running-wake/v3', binding=dict(BINDING), wake_id='wake-' + 'a' * 32,
+                  driver_pid=40, host_pid=None, pid_namespace=dict(device=1, inode=2), snapshot=None)
+    core.publish_wake_record(launches, endpoint, record)
+    return record
+
+
+def save_stop(core, launches, active=True, **changes):
+    state = dict(dict(candidates={41: row()}, initial_unavailable={}, blocked=set(), identity_lost=set(), resolved={},
+                      coverage=None, pid_namespace=dict(device=1, inode=2)), **changes)
+    with core.stop_custody(launches, WORKER, BINDING) as store:
+        store.save(state, set(), active=active)
+    return store.path
+
+
+def settle_stop(core, launches):
+    return save_stop(core, launches, active=False, resolved={41: 'qualified_namespace_ESRCH'})
+
+
+def test_status_names_a_wake_after_a_stop_until_its_marker_is_reconciled(tmp_path):
+    core, launches = status_fixture(tmp_path)
+    stopped = launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    marker = claim_wake(launches.mailbox, WORKER)
+    expected = dict(binding=BINDING, last=stopped, records=1, open=[entry('turn', 'open', MARKER_TEXT)])
+    assert status_row(core, launches) == expected
+    code, result = core.stop(launches, WORKER, 0)
+    assert (code, result['state'], result['wake_marker_present']) == (0, 'not_running', True)
+    # Stop leaves this marker, so the row must name the last step or a person would run stop for ever.
+    assert status_row(core, launches) == dict(expected, last=result, records=2)
+    marker.unlink()
+    assert status_row(core, launches) == dict(binding=BINDING, last=result, records=2)
+    assert core.pauses == []
+
+
+def test_status_names_one_turn_for_one_or_both_markers(tmp_path):
+    core, launches = status_fixture(tmp_path)
+    stopped = launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    running = publish_turn(core, launches)
+    expected = dict(binding=BINDING, last=stopped, records=1, open=[entry('turn', 'open', TURN_TEXT)])
+    assert status_row(core, launches) == expected
+    marker = claim_wake(launches.mailbox, WORKER)
+    assert status_row(core, launches) == expected
+    core.clear_running_wake(launches.base, WORKER, running)
+    assert status_row(core, launches)['open'] == [entry('turn', 'open', MARKER_TEXT)]
+    marker.unlink()
+    assert 'open' not in status_row(core, launches)
+
+
+@pytest.mark.parametrize('evidence,command', [
+    (dict(), STOP_TEXT),
+    (dict(blocked={41}), BLOCKED_TEXT),
+    (dict(blocked={41}, identity_lost={41}), LOST_TEXT),
+    (dict(candidates={41: row(), 43: row(43)}, blocked={41}, resolved={41: 'original_pidfd_exit'}), STOP_TEXT),
+], ids=['plain', 'blocked', 'identity-lost', 'blocked-but-ended'])
+def test_status_names_an_open_stop_and_the_step_for_its_cause(tmp_path, evidence, command):
+    core, launches = status_fixture(tmp_path)
+    resumed = launches.record(WORKER, launches.new_id(), 'resume', 'completed')
+    save_stop(core, launches, **evidence)
+    expected = dict(binding=BINDING, last=resumed, records=1, open=[entry('stop', 'open', command)])
+    assert status_row(core, launches) == expected
+    marker = claim_wake(launches.mailbox, WORKER)
+    expected['open'].append(entry('turn', 'open', MARKER_TEXT))
+    assert status_row(core, launches) == expected
+    marker.unlink()
+    settle_stop(core, launches)
+    assert status_row(core, launches) == dict(binding=BINDING, last=resumed, records=1)
+
+
+@pytest.mark.parametrize('case', ['other-boot', 'number-in-use'])
+def test_status_says_unknown_for_a_stop_that_cannot_be_proved(tmp_path, case):
+    core, launches = status_fixture(tmp_path)
+    launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    publish_turn(core, launches)
+    absent = core.observation
+    if case == 'other-boot':
+        save_stop(core, launches)
+        core.boot = 'boot-two'
+    else:
+        settle_stop(core, launches)
+        core.observation = census.ProcessObservation('PRESENT', 41, row(birth='456'))
+    # A running marker from before the restart is still open: nobody has closed it.
+    turn = entry('turn', 'open', TURN_TEXT)
+    assert core.status(launches, WORKER)[1]['endpoints'][WORKER].get('open') == [
+        entry('stop', 'unknown', UNREADABLE_TEXT), turn]
+    assert core.pauses == [census.POLL_SECONDS] * 2
+    status_row(core, launches)
+    core.boot, core.observation = 'boot-one', absent
+    assert status_row(core, launches).get('open') == (
+        [entry('stop', 'open', STOP_TEXT), turn] if case == 'other-boot' else [turn])
+
+
+@pytest.mark.parametrize('raw', [b'{"made-up-word": ', b'{"schema": "made-up-word", "made-up-word": 1}'],
+                         ids=['cut', 'foreign'])
+@pytest.mark.parametrize('damaged', [('turn',), ('stop',), ('stop', 'turn')], ids='-'.join)
+def test_status_reports_damaged_evidence_without_its_bytes(tmp_path, damaged, raw):
+    core, launches = status_fixture(tmp_path)
+    stopped = launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    healthy = launches.record(OTHER, launches.new_id(), 'resume', 'completed')
+    if 'stop' in damaged:
+        save_stop(core, launches).write_bytes(raw)
+    if 'turn' in damaged:
+        publish_turn(core, launches)
+        (launches.folder(WORKER) / '.running-wake').write_bytes(raw)
+    expected = dict(binding=BINDING, last=stopped, records=1,
+                    open=[entry(operation, 'unknown', UNREADABLE_TEXT) for operation in damaged])
+    assert status_row(core, launches) == expected
+    assert status_row(core, launches, OTHER) == dict(binding=BINDING, last=healthy, records=1)
+    assert 'made-up-word' not in json.dumps([core.status(launches, None), core.status(launches, WORKER)])
+    claim_wake(launches.mailbox, WORKER)
+    expected['open'] = expected['open'][:damaged.count('stop')] + [entry('turn', 'open', MARKER_TEXT)]
+    assert status_row(core, launches) == expected
+
+
+def test_status_names_a_turn_when_the_mailbox_or_the_history_cannot_be_read(tmp_path):
+    core, launches = status_fixture(tmp_path)
+    stopped = launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    launches.mailbox.root.rename(tmp_path / 'moved')
+    assert status_row(core, launches) == dict(binding=BINDING, last=stopped, records=1,
+                                              open=[entry('turn', 'unknown', UNREADABLE_TEXT)])
+    publish_turn(core, launches)
+    (launches.folder(WORKER) / 'record-999.json').write_bytes(b'{')
+    unreadable = status_row(core, launches)
+    assert unreadable.pop('open', None) == [entry('turn', 'open', TURN_TEXT)]
+    assert (unreadable['state'], unreadable['last'], unreadable['records']) == ('unknown', None, 2)
+
+
+@pytest.mark.parametrize('pauses', [1, 2])
+@pytest.mark.parametrize('source', ['turn', 'stop', 'turn-ends'])
+def test_status_waits_for_a_healthy_writer_before_it_says_unknown(tmp_path, source, pauses):
+    core, launches = status_fixture(tmp_path)
+    if source == 'stop':
+        path = save_stop(core, launches)
+    else:
+        publish_turn(core, launches)
+        path = launches.folder(WORKER) / '.running-wake'
+    second = path.with_name('second-name')
+    os.link(path, second)
+    def publish():
+        second.unlink()
+        if source == 'turn-ends':
+            path.unlink()
+    core.writer = iter([lambda: None] * (pauses - 1) + [publish])
+    code, answer = core.status(launches, WORKER)
+    expected = {'turn': [entry('turn', 'open', TURN_TEXT)], 'stop': [entry('stop', 'open', STOP_TEXT)]}
+    assert code == 0 and answer['endpoints'][WORKER].get('open') == expected.get(source)
+    assert core.pauses == [census.POLL_SECONDS] * pauses
+
+
+@pytest.mark.parametrize('endpoint', [None, WORKER], ids=['all', 'one'])
+def test_status_names_a_turn_that_ends_while_the_history_is_read(tmp_path, endpoint):
+    class EndingTurn(StatusStop):
+        def launch_record_paths(self, base, name):
+            ended.append(launches.record(name, launches.new_id(), 'resume', 'completed'))
+            marker.unlink()
+            return super().launch_record_paths(base, name)
+    core, launches = status_fixture(tmp_path, EndingTurn)
+    launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    marker, ended = claim_wake(launches.mailbox, WORKER), []
+    code, answer = core.status(launches, endpoint)
+    # The other order would answer "stopped" with nothing open while the turn runs.
+    assert code == 0 and answer['endpoints'][WORKER] == dict(
+        binding=BINDING, last=ended[0], records=2, open=[entry('turn', 'open', MARKER_TEXT)])
+
+
+@pytest.mark.parametrize('case', ['never-used', 'settled-stop', 'history'])
+def test_status_with_nothing_open_keeps_its_former_answer(tmp_path, case):
+    core, launches = status_fixture(tmp_path)
+    last = None if case == 'never-used' else launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    if case == 'settled-stop':
+        settle_stop(core, launches)
+    expected = dict(binding=BINDING, last=last, records=0 if last is None else 1)
+    assert status_row(core, launches, listed=last is not None) == expected
+    assert core.pauses == []
+
+
+def test_status_still_refuses_when_a_binding_cannot_be_read(tmp_path):
+    core, launches = status_fixture(tmp_path)
+    claim_wake(launches.mailbox, WORKER)
+    def unreadable(endpoint):
+        raise ValueError('made-up-word')
+    launches.binding = unreadable
+    with pytest.raises(census.SessionRefused) as caught:
+        core.status(launches, WORKER)
+    assert caught.value.code == 'invalid_evidence' and 'made-up-word' not in str(caught.value)
+
+
+@pytest.mark.parametrize('endpoint', [None, WORKER], ids=['all', 'one'])
+def test_status_without_descriptors_names_no_open_work(tmp_path, endpoint):
+    core, launches = status_fixture(tmp_path)
+    save_stop(core, launches)
+    publish_turn(core, launches)
+    core.capable = False
+    unknown = dict(state='unknown', records=None, code='unsupported_platform', reason='descriptor support unavailable',
+                   next_action=dict(actor='owner', command='use a host with descriptor support to inspect launch history'))
+    assert core.status(launches, endpoint) == (0, dict(schema=census.STATUS_SCHEMA, endpoints={}, **unknown)
+        if endpoint is None else dict(schema=census.STATUS_SCHEMA, endpoints={WORKER: dict(binding=BINDING, **unknown)}))
+    assert core.pauses == []
+
+
+@pytest.mark.parametrize('endpoint', [None, WORKER], ids=['all', 'one'])
+def test_status_matches_the_old_program_except_for_the_wanted_key_open(tmp_path, endpoint):
+    """The old program shows the last record alone. Naming the open turn is a wanted difference to it."""
+    from tools import hierarchy_launcher as legacy
+    core, launches = status_fixture(tmp_path)
+    assert core.status(launches, endpoint) == legacy.status(launches, endpoint)
+    launches.record(WORKER, launches.new_id(), 'resume', 'completed')
+    launches.record(WORKER, launches.new_id(), 'stop', 'stopped')
+    settle_stop(core, launches)
+    assert core.status(launches, endpoint) == legacy.status(launches, endpoint)
+    claim_wake(launches.mailbox, WORKER)
+    code, answer = core.status(launches, endpoint)
+    assert answer['endpoints'][WORKER].pop('open', None) == [entry('turn', 'open', MARKER_TEXT)]
+    assert (code, answer) == legacy.status(launches, endpoint)
