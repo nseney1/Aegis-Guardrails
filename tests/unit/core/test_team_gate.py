@@ -9,8 +9,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
+from itertools import permutations
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 
 from tests.conftest import symlink_or_skip
@@ -573,6 +575,208 @@ def test_latest_applicable_attempt_supersedes_older_pass_and_ties_favor_red():
         assert tied["reusable"] is False
         assert tied["evidence_state"] == "red"
         assert tied["reason"] == "red_evidence"
+
+
+def _retry_receipt(attempt, **kwargs):
+    return _gate_receipt(attempt=attempt, finished_at=f"2026-11-24T02:00:0{attempt}Z", **kwargs)
+
+
+def _kept_retry(path="run/junit.xml", name="art/run/junit.xml"):
+    kept = {"path": path, "copy": name, "sha256": "d" * 64, "bytes": 10}
+    return _retry_receipt(2, extra={"kept": [kept]})
+
+
+def _check_unresolved_retry(report, root=None):
+    older, passed = _gate_receipt(), _retry_receipt(2)
+    for rows in ([older, passed, report], [older, report, passed], [report, passed]):
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(report))]["artifact_dir"] = "art"
+        result = team_gate.decide_reuse(rows, root=root, **_REQUEST, **owner)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "missing_test_evidence")
+        assert result["tests"] is None
+        assert result["incomplete_shards"] == ["default"]
+        assert result["superseded_pass_count"] == int(older in rows)
+
+
+def test_kept_junit_without_root_cannot_credit_a_tied_pass(tmp_path):
+    for path in ("run/junit.xml", "junit.xml"):
+        for name in ("art/" + path, str(tmp_path / "art" / path)):
+            _check_unresolved_retry(_kept_retry(path, name))
+
+
+def test_missing_kept_junit_with_root_cannot_credit_a_tied_pass(tmp_path):
+    report = _retry_receipt(2, extra={"kept": [{"path": "run/junit.xml", "error": "missing"}]})
+    _check_unresolved_retry(report, make_store(tmp_path))
+
+
+_DOUBLE_PREFIX_COPIES = (
+    r"\\server\share\art\run\junit.xml", "//server/share/art/run/junit.xml",
+    r"\/server/art/run/junit.xml", r"/\server/art/run/junit.xml",
+)
+
+
+@pytest.mark.parametrize("name", [
+    "art/run/other.xml", "prefix/art/run/junit.xml", 42,
+    "/other/run/junit.xml", "/art/../art/run/junit.xml", "/./art/run/junit.xml", "/tmp//art/run/junit.xml",
+    "/art/./run/junit.xml", "/art//run/junit.xml", "/art/run/junit.xml/",
+    "/line\nbreak/art/run/junit.xml", "/nul\x00byte/art/run/junit.xml", "//prefix/art/run/junit.xml",
+    *_DOUBLE_PREFIX_COPIES,
+], ids=["wrong", "prefix", "number", "folder", "parent", "dot", "double", "inner-dot", "inner-double",
+        "trailing", "newline", "nul", "leading-double", "unc", "network", "backslash-slash", "slash-backslash"])
+def test_kept_copy_without_root_still_checks_name(tmp_path, name):
+    if isinstance(name, str) and name.startswith("/") and not name.startswith(("//", "/\\")):
+        name = str(tmp_path) + name.replace("/", os.sep)
+    rows = [_kept_retry(name=name)]
+    owner = _owner_evidence(rows)
+    owner["admissions"]["0"]["artifact_dir"] = "art"
+    with pytest.raises(team_gate.GateRefusal) as error:
+        team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+@pytest.mark.parametrize("path_type,local,foreign", [
+    (PurePosixPath, "/kept/art/run/junit.xml", r"C:\kept\art\run\junit.xml"),
+    (PureWindowsPath, r"C:\kept\art\run\junit.xml", "/kept/art/run/junit.xml"),
+], ids=["posix", "windows"])
+def test_rootless_copy_requires_plain_local_spelling(monkeypatch, path_type, local, foreign):
+    monkeypatch.setattr(team_gate, "PurePath", path_type)
+    for name in ("art/run/junit.xml", local):
+        _check_unresolved_retry(_kept_retry(name=name))
+    for name in (*_DOUBLE_PREFIX_COPIES, foreign, r"\kept\art\run\junit.xml"):
+        rows = [_kept_retry(name=name)]
+        owner = _owner_evidence(rows)
+        owner["admissions"]["0"]["artifact_dir"] = "art"
+        with pytest.raises(team_gate.GateRefusal) as error:
+            team_gate.decide_reuse(rows, **_REQUEST, **owner)
+        assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+def test_rooted_copy_requires_exact_join_or_relative_name(tmp_path):
+    root = make_store(tmp_path)
+    _, receipt, owner = _stored_receipt(root, direct=True)
+    kept = receipt["kept"][0]
+    relative = owner["admissions"]["0"]["artifact_dir"] + "/" + kept["path"]
+    for name in (relative, str(root / relative), str(root / "other" / relative), *_DOUBLE_PREFIX_COPIES):
+        kept["copy"] = name
+        owner["completions"]["0"]["result_sha256"] = team_gate.evidence_digest(receipt)
+        if name in (relative, str(root / relative)):
+            result = team_gate.decide_reuse([receipt], root=root, **_REQUEST, **owner)
+            assert result["reason"] == "stale_incomplete"
+        else:
+            with pytest.raises(team_gate.GateRefusal) as error:
+                team_gate.decide_reuse([receipt], root=root, **_REQUEST, **owner)
+            assert (error.value.code, error.value.exit_code) == ("unsafe_path", 1)
+
+
+@pytest.mark.parametrize("path", ["out.txt", "run/junit.xml"])
+def test_rootless_copy_requires_junit_and_admitted_folder(path):
+    rows = [_kept_retry(path, "art/" + path)]
+    owner = _owner_evidence(rows)
+    if path == "out.txt":
+        owner["admissions"]["0"]["artifact_dir"] = "art"
+    with pytest.raises(team_gate.GateRefusal) as error:
+        team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert (error.value.code, error.value.exit_code) == ("invalid_receipt", 1)
+
+
+def _red_attempt(attempt, **kwargs):
+    counts = {"total": 5, "passed": 4, "failed": 1, "errors": 0, "skipped": 0}
+    return _retry_receipt(attempt, state="failed", exit_code=1, tests=counts, **kwargs)
+
+
+def test_tied_incomplete_retry_keeps_earlier_failure_advice():
+    incomplete = _retry_receipt(2, extra={"after": None})
+    for rows in permutations([_red_attempt(1), _retry_receipt(2), incomplete]):
+        result = team_gate.decide_reuse(rows, **_REQUEST, **_owner_evidence(rows))
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "stale_incomplete")
+        assert (result["red_shards"], result["incomplete_shards"], result["tests"]) == ([], ["default"], None)
+        assert result["next_action"] == (
+            "Fix the failing gate run. Run the configured local gate afresh to replace incomplete evidence."
+        )
+
+
+def test_retry_advice_clears_after_settled_pass_and_ignores_earlier_pass():
+    repaired = _decide([_red_attempt(1), _retry_receipt(2)], **_REQUEST)
+    assert (repaired["decision"], repaired["reusable"], repaired["reason"]) == ("reuse", True, "exact_tree_pass")
+    assert "Fix" not in repaired["next_action"]
+    pending = _decide([_gate_receipt(), _retry_receipt(2, extra={"after": None})], **_REQUEST)
+    assert pending["reason"] == "stale_incomplete"
+    assert "Fix" not in pending["next_action"]
+
+
+def test_only_a_strictly_later_pass_repairs_red_before_incomplete_retry():
+    incomplete = _retry_receipt(3, extra={"after": None})
+    for red, passed, needs_fix in ((1, 2, False), (2, 1, True), (2, 2, True)):
+        for rows in permutations([_red_attempt(red), _retry_receipt(passed), incomplete]):
+            result = _decide(rows, **_REQUEST)
+            assert result["reason"] == "stale_incomplete"
+            assert result["superseded_pass_count"] == 1
+            assert ("Fix" in result["next_action"]) is needs_fix
+
+
+@pytest.mark.parametrize("history,needs_fix,passes", [
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(2, extra={"after": None})], True, 1),
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(2, tests=False)], True, 1),
+    ([_red_attempt(1), _retry_receipt(2)], False, 1),
+    ([_red_attempt(1), _retry_receipt(2), _retry_receipt(3), _retry_receipt(3, extra={"after": None})], False, 2),
+], ids=["incomplete", "missing-tests", "pass", "pass-before-tie"])
+def test_only_a_whole_passing_attempt_clears_failure_advice(history, needs_fix, passes):
+    latest = _retry_receipt(history[-1]["attempt"] + 1, extra={"after": None})
+    for rows in permutations([*history, latest]):
+        result = _decide(rows, **_REQUEST)
+        assert (result["decision"], result["reason"]) == ("run", "stale_incomplete")
+        assert result["superseded_pass_count"] == passes
+        assert result["next_action"].startswith("Fix the failing gate run.") is needs_fix
+
+
+def test_repaired_shard_does_not_add_fix_advice_to_incomplete_shard():
+    gate = _gate_config(shards=["unit", "integration"])
+    rows = [
+        _red_attempt(1, gate=gate, shard="unit"),
+        _retry_receipt(2, gate=gate, shard="unit"),
+        _retry_receipt(1, gate=gate, shard="integration"),
+        _retry_receipt(2, gate=gate, shard="integration", extra={"after": None}),
+    ]
+    result = _decide(rows, tree=TREE_A, command=LOCAL_CMD, gate=gate)
+    assert (result["reason"], result["passed_shards"], result["incomplete_shards"]) == (
+        "partial_evidence", ["unit"], ["integration"],
+    )
+    assert "Fix" not in result["next_action"]
+
+
+def test_missing_tests_keep_earlier_failure_advice():
+    rows = [_red_attempt(1), _retry_receipt(2, tests=False)]
+    result = _decide(rows, **_REQUEST)
+    assert result["reason"] == "missing_test_evidence"
+    assert result["next_action"].startswith("Fix the failing gate run.")
+
+
+def test_outstanding_retry_waits_before_earlier_failure_advice():
+    rows = [_red_attempt(1), _retry_receipt(2)]
+    owner = _owner_evidence(rows)
+    owner["completions"]["1"]["settled"] = False
+    result = team_gate.decide_reuse(rows, **_REQUEST, **owner)
+    assert result["next_action"] == (
+        "Wait for all outstanding gate attempts to settle before launching any gate run. Fix the failing gate run."
+    )
+    owner["completions"]["1"]["settled"] = True
+    assert team_gate.decide_reuse(rows, **_REQUEST, **owner)["reason"] == "exact_tree_pass"
+
+
+def test_concurrent_reuse_decisions_keep_unresolved_report_and_repair_separate():
+    rows = [_red_attempt(1), _kept_retry()]
+    repaired = [*rows, _retry_receipt(3)]
+    owner = _owner_evidence(rows)
+    owner["admissions"]["1"]["artifact_dir"] = "art"
+    fresh = _owner_evidence(repaired)
+    fresh["admissions"]["1"]["artifact_dir"] = "art"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        unresolved = pool.submit(team_gate.decide_reuse, rows, **_REQUEST, **owner)
+        settled = pool.submit(team_gate.decide_reuse, repaired, **_REQUEST, **fresh)
+        result = unresolved.result(timeout=10)
+        assert result["reason"] == "missing_test_evidence"
+        assert result["next_action"].startswith("Fix the failing gate run.")
+        assert settled.result(timeout=10)["reason"] == "exact_tree_pass"
 
 
 def test_timestamp_ordering_when_attempt_is_absent_and_stale_tree_does_not_poison_current_pass():
