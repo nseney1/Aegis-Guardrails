@@ -3813,7 +3813,7 @@
                 "required": false
               }
             ],
-            "description": null,
+            "description": "Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated.",
             "help": "Report rule lint findings without changing rules"
           },
           "list": {
