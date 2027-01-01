@@ -33,6 +33,7 @@ _NEXT = {
     "private_identity_failed": "Restore access to private folder metadata.",
     "private_identity_unavailable": "Use a file system with stable identities.",
     "host_home_changed": "Restart the request with stable host home settings.",
+    "host_plan_changed": "Restart the request with a stable host plan.",
     "owner_policy_changed": "Restart the request with a stable owner policy.",
     "private_path": "Choose an input outside the private host folders of the owner.",
     "unsupported_anchor": "Use a path that starts with a drive letter.",
