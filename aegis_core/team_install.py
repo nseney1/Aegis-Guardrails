@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
-"""Select an approved environment for a start or inspect a historical check.
+"""Select an approved environment for a start or check a proposed change.
 
 The owner supplies a trusted approval independently of the files seen at start.
 Resolve once per run and keep the result for all children. The exclusive lock
 never waits. The result describes this moment only. TA-4g and TA-4g-python-start
 bind the actual start, including interpreter and bytecode handling.
+
+The owner supplies approved rows and digests independently of today's
+measurement. Trusted read-only callbacks finish within the caller's budget,
+never reenter and borrow descriptors without closing them. Facts describe
+the held mount and local resolver hashes without a query. Leases cover every
+run and change. Report complete=False if writers cannot be excluded, mark
+expired rows stale, increase revision on every change (including renewal)
+and supply the SHA-256 of each run or operation's binding.
 
 Measurement does not report folder modes inside the four packages. We check
 folders down to the site folder, not below it. The private install folder keeps
@@ -14,11 +22,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
-from typing import NamedTuple, Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 from aegis_core.gitops_rows import encoded
 from aegis_core.kernel_identity import IdentityError, descriptor_supported, owner_directory_lock
@@ -31,7 +41,7 @@ from aegis_core.team_install_files import (
 
 __all__ = (
     "CheckRefusal", "Target", "resolve_current", "Request", "Lease", "Census",
-    "Facts", "Decision", "read_check",
+    "Facts", "Decision", "read_check", "check", "verify",
 )
 
 MAX_CHECK_BYTES = 16 * 1024 * 1024
@@ -127,6 +137,10 @@ class Decision(NamedTuple):
     next_action: str
 
 
+Leases = Callable[[], Census]
+Observe = Callable[[int], Facts]
+
+
 def _refuse(reason, place=""):
     raise CheckRefusal(reason, place) from None
 
@@ -186,13 +200,13 @@ def _ready(root) -> None:
         _refuse("unsafe_root")
 
 
-def _check_path(root, target):
+def _check_path(root, target, side=""):
     try:
         full = root / target.env / target.site
         if len(full.parts) > 128 or len(os.fsencode(full)) > 4096:
-            _refuse("evidence_limit")
+            _refuse("evidence_limit", side)
     except UnicodeError:
-        _refuse("unsafe_root")
+        _refuse("unsafe_root", side)
 
 
 @contextmanager
@@ -220,10 +234,22 @@ def _check_switch(held):
     _refuse("newer_state")
 
 
+class _Held:
+    """Track publication for the final anchor check without changing the anchor."""
+
+    def __init__(self, folder):
+        self.fd = folder.fd
+        self.identity = folder.identity
+        self.observations = folder.observations
+        self.check = folder.check
+        self.published = False
+
+
 @contextmanager
 def _locked(root):
     try:
-        with _opened(root) as held:
+        with _opened(root) as folder:
+            held = _Held(folder)
             _, _, owner, mode = held.observations[-1]
             if owner != os.geteuid() or mode & 0o7077:
                 _refuse("unsafe_root")
@@ -231,7 +257,10 @@ def _locked(root):
                 held.check()
                 _check_switch(held)
                 yield held
-                held.check()
+                try:
+                    held.check()
+                except (ConfinedFileError, OSError):
+                    _refuse("record_io" if held.published else "unsafe_root")
     except IdentityError as error:
         reasons = {"unsupported": "capability_missing", "locked": "busy"}
         _refuse(reasons.get(error.reason, "lock_unavailable"))
@@ -272,6 +301,8 @@ def _walk(root, held, target, side, previous=None):
             try:
                 os.stat(target.env, dir_fd=held.fd, follow_symlinks=False)
             except FileNotFoundError:
+                if side == "new":
+                    _refuse("root_missing", side)
                 _refuse("wrong_link", "current")
             except OSError:
                 _refuse("unsafe_root", side)
@@ -309,6 +340,7 @@ def _check_measured(site, target, side):
         _refuse(reason, _place(side, name, target.files))
     if observed.digest != target.digest:
         _refuse("bytes_changed", side)
+    return observed
 
 
 def _held_folder(root, held, target, side):
@@ -504,3 +536,143 @@ def read_check(root: Path) -> Decision:
     _ready(root)
     with _locked(root) as held:
         return _read(held)[0]
+
+
+def _absences(held, names):
+    for index, name in enumerate((".next", *names), start=-1):
+        place = "" if index < 0 else f"absent/{index}"
+        try:
+            os.stat(name, dir_fd=held.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _refuse("target_unreadable", place)
+        _refuse("stage_present" if index < 0 else "target_present", place)
+
+
+def _census(root, held, request, *, leases, facts):
+    _check_link(held, request.old)
+    sides, walks = [], []
+    for side, target in (("old", request.old), ("new", request.new)):
+        _check_path(root, target, side)
+        seen = _walk(root, held, target, side)
+        walks.append((target, side, seen))
+        observed = _check_measured(root / target.env / target.site, target, side)
+        _metadata(observed.version, observed.manifest, side)
+        sides.append([target.env, target.site, seen[1][:2], seen[-1][:2],
+                      observed.version, observed.manifest, target.digest, target.files])
+    _absences(held, request.absent)
+    try:
+        observation = facts(held.fd)
+    except Exception:
+        _refuse("facts_unavailable")
+    observed_facts = _facts(observation, held.identity[0])
+    try:
+        rows = leases()
+    except Exception:
+        _refuse("lease_unavailable")
+    census = _leases(rows)
+    for target, side, seen in walks:
+        _walk(root, held, target, side, seen)
+    _absences(held, request.absent)
+    _check_link(held, request.old)
+    held.check()
+    return [held.identity, *sides, request.absent, census, observed_facts, request.back_of]
+
+
+def _fits(body):
+    # Count compact ASCII chunks with a fixed-width hash before allocating
+    # the full canonical form. Every individual string is already bounded.
+    encoder = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    remaining = MAX_CHECK_BYTES
+    for chunk in encoder.iterencode([body, "0" * 64]):
+        remaining -= len(chunk)
+        if remaining < 0:
+            return False
+    return True
+
+
+def _publish(held, body):
+    if not _fits(body):
+        if body[1] == "HOLD":
+            _refuse("record_io")
+        body = ["check/1", "HOLD", "evidence_limit", ""]
+        if not _fits(body):
+            _refuse("record_io")
+    raw = encoded([body, _hash(body)])
+    decision = _decode(raw)[0]
+    held.check()
+    try:
+        os.fsync(held.fd)
+    except OSError:
+        _refuse("capability_missing")
+    try:
+        record = ConfinedFile(held.fd, "check.json")
+        record.publish_bytes(raw, replace=True, mode=0o600)
+        held.published = True
+        actual, info = record.read_checked(MAX_CHECK_BYTES, owner_uid=os.geteuid())
+        if actual != raw or stat.S_IMODE(info.st_mode) != 0o600:
+            _refuse("record_io")
+        held.check()
+    except (ConfinedFileError, OSError):
+        _refuse("record_io")
+    return decision
+
+
+def _hold(held, error):
+    if error.reason == "record_io" or (error.reason == "unsafe_root" and not error.place):
+        raise error from None
+    return _publish(held, ["check/1", "HOLD", error.reason, error.place])
+
+
+def check(root: Path, request: Request, *, leases: Leases, facts: Observe) -> Decision:
+    """Record a fresh decision. A storage failure can leave either complete record."""
+    _request(request)
+    _ready(root)
+    with _locked(root) as held:
+        _read(held, optional=True)
+        try:
+            values = _census(root, held, request, leases=leases, facts=facts)
+        except CheckRefusal as error:
+            return _hold(held, error)
+        try:
+            nonce = secrets.token_hex(16)
+        except OSError:
+            _refuse("record_io")
+        return _publish(held, ["check/1", "PASS", nonce, _hash(None), *values])
+
+
+def _compare_saved(body, values):
+    root, old, new, _, census, facts, _ = values
+    for side, saved, live in (("", body[4], root), ("old", body[5], old), ("new", body[6], new)):
+        if encoded(saved) != encoded(live):
+            _refuse("binding_changed", side)
+    if encoded(body[9]) != encoded(facts):
+        _refuse("facts_changed")
+    previous = {row[0]: row for row in body[8][1]}
+    current = {row.record: row for row in census.rows}
+    for name in sorted(previous.keys() | current.keys()):
+        if encoded(previous.get(name)) != encoded(current.get(name)):
+            _refuse("lease_stale", "leases/" + name)
+
+
+def verify(root: Path, request: Request, token: str, *, leases: Leases, facts: Observe) -> Decision:
+    """Confirm a PASS for this instant or retire a matching PASS on drift."""
+    _request(request)
+    _ready(root)
+    with _locked(root) as held:
+        saved, approved, body = _read(held)
+        if saved.status == "HOLD":
+            _refuse(saved.reason, saved.place)
+        if not _valid_sha(token) or token != saved.token:
+            _refuse("stale_pass")
+        try:
+            if approved != request:
+                _refuse("stale_pass")
+            values = _census(root, held, request, leases=leases, facts=facts)
+            _compare_saved(body, values)
+        except CheckRefusal as error:
+            retired = _hold(held, error)
+        else:
+            return saved
+    _refuse(retired.reason, retired.place)
