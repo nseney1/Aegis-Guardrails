@@ -125,6 +125,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_test_copy": 0,
     "aegis_core.team_transition_observer": 2,
     "aegis_core.team_wake_adapters": 0,
+    "aegis_core.team_wake_facts": 0,
     "aegis_core.team_wake_proof": 0,
     "aegis_core.team_workspace_capacity": 0,
     "aegis_core.team_workspace_events": 0,

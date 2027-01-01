@@ -582,12 +582,14 @@ def settle_failed_launch(profile, may_exist, *, live):
 def stop_group(process):
     """Stop every process in the turn's group before reporting, so nothing keeps writing after a verdict.
 
-    Returns only when no process of the group answers any more. Otherwise it refuses; a later call may try again."""
+    Returns only when no process of the group answers any more. Otherwise it refuses; a later call may try again.
+    A process with `signal_group` sends to its group itself; every other group is named by the process number."""
     with _refusals():
         require(os.name == "posix" and hasattr(os, "killpg"), reason="unsupported_platform")
+        send = getattr(process, "signal_group", None) or (lambda number: os.killpg(process.pid, number))
         for signal_number in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(process.pid, signal_number)
+                send(signal_number)
             except ProcessLookupError:
                 break
             probe_error = None
@@ -595,7 +597,7 @@ def stop_group(process):
             while time.monotonic() < deadline:
                 process.poll()
                 try:
-                    os.killpg(process.pid, 0)
+                    send(0)
                     probe_error = None
                 except ProcessLookupError:
                     process.wait()
