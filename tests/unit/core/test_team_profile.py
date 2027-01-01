@@ -1018,6 +1018,38 @@ def test_policy_blocks_are_repository_only(layer, document):
         profile.resolve(**{layer: document})
 
 
+def test_owner_waiver_requires_one_repository_person_and_pin():
+    entry = {"person": "Tess.A-9", "signers_sha256": "a" * 64}
+    repo = {"policy": {"owner_waiver": entry}}
+    baseline = profile.resolve()
+    assert "owner_waiver" not in baseline["profile"]["policy"]
+    assert profile.resolve(repo={"policy": {}}) == baseline
+    resolved = profile.resolve(repo=repo)
+    assert resolved["profile"]["policy"]["owner_waiver"] == entry
+    assert resolved["values"]["policy.owner_waiver.person"]["layer"] == "repo"
+    for layer in ("user", "flags"):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, **{layer: repo})
+        assert str(refused.value) == "governance policy is repository-only; use the approval-before-merge path"
+        assert refused.value.layer == layer
+    for value, reason, suffix in (
+        ({}, "invalid value", ""), ({"person": "Tess"}, "invalid value", ""),
+        ({"signers_sha256": "a" * 64}, "invalid value", ""),
+        (dict(entry, person=["Tess", "Mo"]), "wrong type", ".person"),
+        (dict(entry, person="9"), "invalid identifier", ".person"),
+        (dict(entry, person="A" * 65), "profile string size limit exceeded", ".person"),
+        (dict(entry, extra=True), "unknown key", ".extra"),
+        (dict(entry, signers_sha256="A" * 64), "invalid identifier", ".signers_sha256"),
+        (dict(entry, signers_sha256="a" * 63), "invalid identifier", ".signers_sha256"),
+    ):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo={"policy": {"owner_waiver": value}})
+        path = "policy.owner_waiver" + suffix
+        message = reason if reason == "profile string size limit exceeded" else reason + ": " + path
+        assert (str(refused.value), refused.value.path, refused.value.layer) == (message, path, "repo")
+    assert profile.resolve() == baseline
+
+
 WRITER_LIST = "policy.write_boundary.unproven_writers"
 
 

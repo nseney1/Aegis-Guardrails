@@ -98,6 +98,7 @@ class JobSourceRefusal(ValueError):
         self.reason, self.code, self.status = reason, 1, "refused"
         self.next_action = _ACTIONS[reason]
         self.path_index = path_index
+        self.path = None
         super().__init__("job source refused: " + reason)
 
     def as_dict(self):
@@ -827,7 +828,12 @@ class JobSource:
                     _clock(deadline)
                     directory_ids.add((parent_id, child_id))
                 for path, payload in links.items():
-                    _confine_link(root, path, payload, export_root, directory_ids, deadline)
+                    try:
+                        _confine_link(root, path, payload, export_root, directory_ids, deadline)
+                    except JobSourceRefusal as error:
+                        if error.reason == "unsafe_link":
+                            error.path = b"/".join(path)
+                        raise
                 _seal_export(root, directory_ids, deadline)
         record = {"commit": commit, "tree": tree, "entries": len(entries), "bytes": size}
         if git_stub:
