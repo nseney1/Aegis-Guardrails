@@ -743,7 +743,7 @@ def test_route_tiers_match_duration_without_discarding_equivalent_readings():
     settings["route_policy"]["chains"]["writer"] = ["swift"]
     settings["route_policy"].pop("overrides")
     settings["capacity"]["birch"]["window_thresholds"] = {"300m": {"hold_pct": 65}}
-    measurements["swift"]["windows"]["18000s"] = {"used_pct": 65, "resets_at": WEEK_RESET}
+    measurements["swift"]["windows"]["18000s"] = {"used_pct": 65, "resets_at": "2026-11-16T22:00:00Z"}
     body = profile.resolve(repo=doc)
 
     held = hosts.queued_route(body, "writer", measurements, attempt, session="active-17", now=now)
@@ -1383,16 +1383,19 @@ def test_queued_route_uses_supplied_reservation_without_effects(reservation, dec
         assert result["proposal"] is None
 
 
-@pytest.mark.parametrize(("measurements", "decision"), [
-    ({}, "unavailable"), ({"spare": {"windows": {"7d": {"used_pct": 101}}}}, "unavailable"),
-    ({"spare": {"windows": {"7d": {"used_pct": 100, "resets_at": "2026-11-16T22:00:00Z"}}}}, "hold"),
-])
-def test_queued_route_never_infers_missing_measurement(measurements, decision):
+def test_queued_route_never_infers_missing_measurement():
+    from tests.unit.core.test_team_route_policy import usage
+
     doc, _, attempt, now = queued_route_fixture()
-    result = hosts.queued_route(profile.resolve(repo=doc), "writer", measurements, attempt, session="active-17", now=now)
-    assert result["decision"] == decision
-    assert result["measurement"] == (measurements["spare"] if decision == "hold" else "unknown")
-    assert result["execution"] == "unknown"
+    resolved = profile.resolve(repo=doc)
+    full = usage("7d", 100)
+    for measurements, tier in (({}, "spare"), ({"spare": {"windows": {"7d": {"used_pct": 101}}}}, "spare"),
+                               ({"spare": full}, "swift"), ({"spare": full, "swift": usage("5h", 99)}, None)):
+        result = hosts.queued_route(resolved, "writer", measurements, attempt, session="active-17", now=now)
+        assert result["decision"] == ("route" if tier else "hold")
+        assert (result["proposal"]["tier"] if tier else result["proposal"]) == tier
+        assert result["measurement"] == ("unknown" if tier else full)
+        assert result["execution"] == "unknown"
 
 
 def test_queued_route_keeps_recorded_provider_stop_after_deadline():
