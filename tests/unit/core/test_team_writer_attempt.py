@@ -454,7 +454,7 @@ class NoIteration(tuple):
         raise AssertionError("unexpected traversal")
 
 
-def read_boundary(attempt, record):
+def read_boundary(attempt, record, tmp_path):
     from aegis_core import team_writer_attempt as api
 
     link = rows(dict(subject=record["expected"], transaction_id="tx", action="renewed", outcome="committed",
@@ -483,6 +483,154 @@ def read_boundary(attempt, record):
                 NoIteration(obs), (NoIteration(obs[0]),) + obs[1:], (list(obs[0]),) + obs[1:],
                 ((team_paths.LeaseGlob("governing"), obs[0][1]),) + obs[1:]):
         decision(attempt, bad, EVIDENCE)
+    for width in (40, 64):
+        renewed_surveys(Evidence(tmp_path, width, True, False))
+
+
+def renewal(case, record, generation, previous, now, *, width=None, raw=None, **changes):
+    gen = generation
+    data = dict(case.data, gen=gen, ts=now, ttl_s=gen)
+    data.update(changes)
+    blob = json.dumps(data).encode() if raw is None else raw
+    oid = gitsafe.blob_id(blob, width or len(previous))
+    return rows(dict(subject=record["expected"], transaction_id=f"tx-{gen}", action="renewed",
+                     outcome="committed", previous=previous, previous_gen=gen - 1, now=now,
+                     oid=oid, blob=blob, binding=(LANE, "e" * 16, gen, PROCESS)))
+
+
+def confirmed(record, chain):
+    final = dict(chain[-1])
+    current = revise(record["current"], oid=final["oid"], blob=final["blob"])
+    return dict(record, current=current, binding=final["binding"],
+                renewals=tuple(rows(dict(link)) for link in chain))
+
+
+def renewed_surveys(case):
+    attempt, record = survey(case)
+    start = case.data["ts"]
+    initial = case.entry["oid"]
+    first = renewal(case, record, 2, initial, start)
+    second = renewal(case, record, 3, dict(first)["oid"], start - 1)
+    chain = (first, second)
+    live = confirmed(record, chain)
+    before = deepcopy((chain, live))
+    for history in ((first,), chain):
+        for _ in range(2):
+            decision(attempt, confirmed(record, history), LIVE, chain=history)
+    decision(attempt, live, EVIDENCE)
+    decision(attempt, record, LEASE, chain=chain)
+    decision(attempt, None, LEASE, chain=chain)
+    decision(attempt, TimeoutError(), EVIDENCE, chain=chain)
+    decision(attempt, NoIteration(rows(live)), LEASE, chain=chain)
+    decision(attempt, rows(record) + (("wrong", chain),), LEASE, chain=chain)
+    decision(attempt, rows(record) + (NoIteration(("renewals", chain)),), LEASE, chain=chain)
+    if len(initial) == 40:
+        # A repeated link would also fail continuity, masking a missing count check.
+        history = [first]
+        for gen in range(3, mailbox.MAX_RECORDS + 3):
+            history.append(renewal(case, record, gen, dict(history[-1])["oid"], start))
+        oversized = tuple(history)
+        decision(attempt, confirmed(record, oversized), LEASE, chain=oversized)
+    for bad in (list(chain), NoIteration(chain), (first,) * (mailbox.MAX_RECORDS + 1),
+                (first,), chain[::-1], (first[::-1], second), (NoIteration(first), second),
+                (revise(first, previous_gen=True), second),
+                (revise(first, transaction_id=team_paths.LeaseGlob("tx-2")), second),
+                (revise(first, transaction_id="different"), second)):
+        decision(attempt, live, LEASE, chain=bad)
+        decision(attempt, dict(live, renewals=bad), LEASE, chain=chain)
+    decision(attempt, dict(live, owner=None, renewals=()), LEASE, chain=chain)
+    decision(attempt, dict(live, owner=None), STATE, chain=chain)
+    decision(attempt, dict(live, renewals=chain[::-1]), LEASE, chain=chain[::-1])
+    for history in ((second,), (first, first, second), (first[:-1], second)):
+        decision(attempt, dict(live, renewals=history), LEASE, chain=history)
+
+    def reject(link):
+        decision(attempt, confirmed(record, (link,)), LEASE, chain=(link,))
+
+    for change in (dict(transaction_id=" "), dict(transaction_id="x" * mailbox.MAX_BYTES),
+                   dict(transaction_id="x\ny"), dict(action="transfer"), dict(outcome="pending"),
+                   dict(previous="0" * len(initial)), dict(previous_gen=2), dict(previous_gen=True),
+                   dict(now=start - 1), dict(now=True), dict(blob=dict(first)["blob"] + b" "),
+                   dict(binding=None), dict(binding=record["binding"]),
+                   dict(binding=(LANE, "e" * 16, 2, PROCESS[:3] + (True,)))):
+        reject(revise(first, **change))
+    for key in ("reservation_id", "start_generation", "ownership_generation", "binding_generation"):
+        reject(revise(first, subject=revise(record["expected"], **{key: "other" if key == "reservation_id" else 5})))
+    for change in (dict(ts=start - 1), dict(gen=3), dict(claim_id="f" * 16), dict(lane="demo-other"),
+                   dict(owner="demo/lane/teams"), dict(role="reviewer"), dict(branch="elsewhere"),
+                   dict(paths=["doc", "src/**"]), dict(width=64 if len(initial) == 40 else 40),
+                   dict(raw=b"{}"), dict(raw=b" " * (team.MAX_LEASE_BYTES + 1))):
+        reject(renewal(case, record, 2, initial, start, **change))
+    reject(renewal(case, record, 2, initial, start + 1))
+    reject(renewal(case, record, 2, initial, start + 1, claim_id="a" * 16))
+    reject(revise(renewal(case, record, 2, initial, 1), now=True))
+    malformed = revise(first, binding=(LANE, "e" * 16, 2, PROCESS[:3] + (True,)))
+    decision(attempt, dict(live, owner=None, renewals=(malformed,)), LEASE, chain=(malformed,))
+    skipped = revise(renewal(case, record, 3, initial, start), previous_gen=1)
+    reject(skipped)
+    duplicate = revise(second, transaction_id="tx-2")
+    switched = revise(first, binding=(LANE, "e" * 16, 2, CHILD))
+    for history in ((first, duplicate), (switched, second), (switched,)):
+        decision(attempt, confirmed(record, history), LEASE, chain=history)
+    # Each link fits on its own, even when the pair exceeds the JSON byte budget.
+    large = tuple(revise(link, transaction_id=c * (mailbox.MAX_BYTES // 2))
+                  for c, link in zip("ab", chain))
+    decision(attempt, confirmed(record, large), LIVE, chain=large)
+    renewed_runtime(case, attempt, record, live, chain)
+    assert (chain, live) == before
+
+
+def renewed_runtime(case, attempt, record, live, chain):
+    from aegis_core import team_writer_attempt as api
+
+    def check_live(reason, **changes):
+        decision(attempt, dict(live, **changes), reason, chain=chain)
+
+    ancestor = next((0, i) for i in range(3) if (0, i) not in case.walk)
+    for change in (dict(walk=(ancestor, case.walk[-1])), dict(ref=team.lane_ref("demo-other")),
+                   dict(blob=b""), dict(oid=case.entry["oid"])):
+        check_live(LEASE, current=revise(live["current"], **change))
+    competitor = renewal(case, record, 3, dict(chain[0])["oid"], case.data["ts"], ttl_s=5)
+    check_live(LEASE, current=confirmed(record, (competitor,))["current"])
+    for binding in (record["binding"], None, live["binding"][:3] + (CHILD,)):
+        check_live(LEASE, binding=binding)
+    missing = dict(live)
+    del missing["binding"]
+    decision(attempt, missing, EVIDENCE, chain=chain)
+    ordinary = rows(live)
+    decision(attempt, ordinary[1:2] + ordinary[:1] + ordinary[2:], EVIDENCE, chain=chain)
+    other = deepcopy(case)
+    other.claims["lanes"]["demo/lane/teams"] = dict(other.entry, lane="demo-teams")
+    check_live(LIVE, governing=rows(other.governing))
+    s = record["expected"]
+    changed = revise(s, ownership_generation=4)
+    check_live(STATE, custody=custody(changed, dict(attempt.custody)["grant"]))
+    check_live(STATE, expected=changed, binding=None)
+    for change in (dict(observed_fence="old"), dict(holds=("pending",)), dict(authority=changed),
+                   dict(effect=("other", record["attachment"])), dict(prior=("op", (s, CHILD))),
+                   dict(prior=("op", (s, CHILD)), binding=None), dict(complete=False)):
+        check_live(EVIDENCE, **change)
+    check_live(LIVE, prior=record["effect"])
+    absent = PROCESS[:3] + (None,)
+    check_live(EVIDENCE, members=(CHILD,), probe=absent)
+    check_live(ABSENT, members=(), probe=absent)
+    check_live(REPLACED, members=(), probe=PROCESS[:3] + (0,))
+    final, stale = live["binding"], record["binding"]
+    for proof, hand, expected in ((final, final, HAND), (stale, final, EVIDENCE), (final, stale, EVIDENCE)):
+        check_live(expected, members=(), probe=PROCESS[:3] + (("quiescent", "n", proof),),
+                   handback=("actor", s, hand))
+
+    def overlapping_read(arg):
+        assert arg is attempt
+        check_live(LEASE, binding=stale)
+        return rows(live)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        active = pool.submit(api.evaluate_attempt, attempt, overlapping_read, chain=chain)
+        missing_writer = pool.submit(check_live, ABSENT, members=(), probe=absent)
+        assert active.result() == api.AttemptDecision(*ANSWERS[LIVE])
+        missing_writer.result()
+    check_live(LIVE)
 
 
 def fresh_origin(base, attempt, record):
@@ -637,7 +785,7 @@ def test_writer_attempt(tmp_path):
             else:
                 assert param.kind == Parameter.POSITIONAL_OR_KEYWORD and param.default is Parameter.empty
     preparation(attempt, record)
-    read_boundary(attempt, record)
+    read_boundary(attempt, record, tmp_path)
     fresh_origin(base, attempt, record)
     journal(base, attempt, record)
     coverage(base, attempt, record)
