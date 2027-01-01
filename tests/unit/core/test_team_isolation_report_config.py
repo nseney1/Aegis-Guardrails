@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aegis_core import storage_confined
 from aegis_core import team_isolation_capability as capability
 from aegis_core import team_isolation_report_config as config
 from tests.conftest import symlink_or_skip
@@ -77,7 +78,7 @@ def _unexpected(*_args, **_kwargs):
 
 
 def _assert_unsupported_platform(monkeypatch):
-    monkeypatch.setattr(config, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(storage_confined, "checked_read_supported", lambda: False)
     monkeypatch.setattr(config, "_owner_home", _unexpected)
     _refuses("unsupported_platform", "/pinned-workspace")
     _refuses("unsupported_platform", r"C:\pinned-workspace")
@@ -350,6 +351,70 @@ def owner_config(tmp_path, monkeypatch):
     source.write_text(raw, encoding="utf-8")
     monkeypatch.setattr(config, "_owner_home", lambda: home)
     return source, workspace, home
+
+
+def test_owner_reports_need_read_support_only(owner_config, monkeypatch):
+    source, workspace, _home = owner_config
+    pin = str(workspace)
+    expected = config.load_report_config(pin, _READER, _HOST)
+    report = config.load_resolved_report(pin, _READER, _HOST)
+    view = SimpleNamespace(**{**vars(os), "supports_dir_fd": os.supports_dir_fd - {os.link}})
+    monkeypatch.setattr(storage_confined, "os", view)
+    assert config.load_report_config(pin, _READER, _HOST) == expected
+    assert config.load_resolved_report(pin, _READER, _HOST) == report
+    assert report["status"] == "resolved"
+    assert storage_confined.checked_read_supported() and not storage_confined.descriptor_supported()
+    with pytest.raises(storage_confined.ConfinedFileError) as caught:
+        with storage_confined.confined_file(source.parent, (source.name,)):
+            pytest.fail("publication must remain unavailable")
+    assert caught.value.reason == "unsupported"
+
+
+def test_owner_reports_refuse_before_access_without_nofollow_stat(monkeypatch):
+    view = SimpleNamespace(**{**vars(os), "supports_follow_symlinks": os.supports_follow_symlinks - {os.stat},
+                              "open": _unexpected, "stat": _unexpected})
+    monkeypatch.setattr(storage_confined, "os", view)
+    monkeypatch.setattr(config, "_owner_home", _unexpected)
+    monkeypatch.setattr(config, "os", SimpleNamespace(getuid=_unexpected))
+    for load in (config.load_report_config, config.load_resolved_report):
+        for pin in ("/pinned-workspace", "invalid"):
+            with pytest.raises(config.ReportConfigRefusal, match="^unsupported_platform$") as refused:
+                load(pin, _READER, _HOST)
+            assert refused.value.code == "unsupported_platform"
+    assert not storage_confined.checked_read_supported()
+
+
+def test_owner_reports_recheck_access_after_repair(owner_config, monkeypatch):
+    source, workspace, _home = owner_config
+    pin = str(workspace)
+    supported = storage_confined.checked_read_supported
+    monkeypatch.setattr(storage_confined, "checked_read_supported", lambda: False)
+    _refuses("unsupported_platform", pin)
+    monkeypatch.setattr(storage_confined, "checked_read_supported", supported)
+    for path in (source, source.parent):
+        mode = path.stat().st_mode & 0o777
+        path.chmod(mode | 0o020)
+        try:
+            _refuses("unsafe_config", pin)
+            with pytest.raises(config.ReportConfigRefusal, match="^unsafe_config$"):
+                config.load_resolved_report(pin, _READER, _HOST)
+        finally:
+            path.chmod(mode)
+
+    barrier = Barrier(2, timeout=5)
+
+    def home():
+        barrier.wait()
+        return _home
+
+    monkeypatch.setattr(config, "_owner_home", home)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        loaded = pool.submit(config.load_report_config, pin, _READER, _HOST)
+        resolved = pool.submit(config.load_resolved_report, pin, _READER, _HOST)
+        record = loaded.result(timeout=10)
+        report = resolved.result(timeout=10)
+    assert report["status"] == "resolved"
+    assert report == capability.capability_report(record.document, vocabulary=record.vocabulary, hosts=record.hosts)
 
 
 def test_owner_declaration_refusals_offer_fixed_repairs(owner_config, monkeypatch):
