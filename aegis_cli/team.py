@@ -41,7 +41,7 @@ EXIT_USAGE = 2
 ACTIONS = ("claim", "renew", "transfer", "release", "gc", "list", "status", "metrics")
 CLAIM_REFUSALS = {reason: reason + ":" for reason in (
     "branch_changed", "lease_unavailable",
-    "absent", "expired", "legacy_paths", "overlap", "stale", "taken", "unreadable")}
+    "absent", "expired", "foreign", "legacy_paths", "overlap", "stale", "taken", "unreadable", "unresolved")}
 
 MODEL_REQUIRED = ("bindings", "policy", "history", "task_kind", "role_kind", "subject", "host_kinds")
 MODEL_OPTIONAL = ("intent", "author_family", "lane_family", "review_stage", "record")

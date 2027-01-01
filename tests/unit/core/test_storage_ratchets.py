@@ -164,6 +164,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_landing_runs.py", "_publish_marker"): "BL-16-L10 publishes one immutable 0o600 marker per reserved attempt through the descriptor-held state directory.",
     ("aegis_core/team_landing_runs.py", "_recover"): "BL-16-L10 provisions profile marker directories through confined storage after a fresh durable landing reservation.",
     ("aegis_core/team_landing_runs.py", "_withdrawal_record"): "BL-16-L10 persists an immutable 0o600 disposition bound to the exact landing reservation before issued withdrawal, using descriptor-relative confined storage in the private owner namespace.",
+    ("aegis_core/team_lease_cas.py", "_receipt_scratch"): "Private scratch folder outside the checkout for one receipt-bound lease write.",
     ("aegis_core/team_lease_custody.py", "_descriptor_binding"): "BL-16d: mkdir of fixed private 0700 lease scratch relative to held owner-checked Git common-dir descriptor; nofollow open and owner/type/mode validation precede use",
     ("aegis_core/team_lease_custody.py", "_pathname_binding"): "BL-16d: Windows fallback mkdir of the same fixed metadata scratch directory; owner/type/reparse checks where available, pathname race residual expressly authorized in round-5 platform ruling",
     ("aegis_core/team_mailbox_host_ports.py", "_status_common_links"): "GITSAFE-STATUS-FILTER-CONFIG-SNAPSHOT: create fixed-name links to held read-only Git data descriptors in the private status projection.",

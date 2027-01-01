@@ -1858,11 +1858,13 @@ _REFUSAL_BRANCH = "docs-work"
 
 
 def _core_lease_reasons():
-    """Every LeaseRefused reason literal in the core, the one refusal set."""
+    """Every lease reason literal in the core, the one refusal set.
+
+    A receipt-bound call raises team_lease_cas.Refused, and team.py passes its reason on at one place."""
     import ast
 
     root = Path(__file__).resolve().parents[3] / "aegis_core"
-    reasons = set()
+    reasons, forwarded = set(), []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -1870,12 +1872,20 @@ def _core_lease_reasons():
                 continue
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            if name != "LeaseRefused":
+            if name not in ("LeaseRefused", "Refused"):
                 continue
+            place = 1 if name == "LeaseRefused" else 0
             reason = None
-            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
-                if isinstance(node.args[1].value, str):
-                    reason = node.args[1].value
+            if len(node.args) > place:
+                # A choice between two texts counts as both.
+                given = node.args[place]
+                texts = [given.body, given.orelse] if isinstance(given, ast.IfExp) else [given]
+                if all(isinstance(text, ast.Constant) and isinstance(text.value, str) for text in texts):
+                    reasons.update(text.value for text in texts)
+                    continue
+                if name == "LeaseRefused" and ast.unparse(given) == "exc.reason":
+                    forwarded.append(path.relative_to(root).as_posix())
+                    continue
             for keyword in node.keywords:
                 if keyword.arg == "reason" and isinstance(keyword.value, ast.Constant):
                     if isinstance(keyword.value.value, str):
@@ -1883,6 +1893,7 @@ def _core_lease_reasons():
             if reason is None:
                 raise AssertionError(f"LeaseRefused reason is not a literal at {path}:{node.lineno}")
             reasons.add(reason)
+    assert forwarded == ["team.py"]
     return reasons
 
 
@@ -2026,6 +2037,8 @@ _LEASE_REFUSAL_CASES = (
     "absent", "branch_changed", "expired", "lease_unavailable", "legacy_paths",
     "overlap", "stale", "taken", "unreadable",
 )
+# Only a trusted core caller passes an attempt, so no command line reaches these.
+_ATTEMPT_ONLY_REASONS = ("foreign", "unresolved")
 
 
 def test_claim_refusal_text_is_the_core_reason_set():
@@ -2034,7 +2047,30 @@ def test_claim_refusal_text_is_the_core_reason_set():
     reasons = _core_lease_reasons()
     assert cli_team.CLAIM_REFUSALS == {reason: reason + ":" for reason in reasons}
     assert "legacy_paths" in reasons
-    assert set(_LEASE_REFUSAL_CASES) == reasons
+    assert set(_LEASE_REFUSAL_CASES) | set(_ATTEMPT_ONLY_REASONS) == reasons
+    assert not set(_LEASE_REFUSAL_CASES) & set(_ATTEMPT_ONLY_REASONS)
+
+
+@pytest.mark.parametrize("reason", _ATTEMPT_ONLY_REASONS)
+def test_attempt_refusal_keeps_its_text_at_the_cli(ws: Path, monkeypatch, reason):
+    """Text and JSON name the reason, the message and the next action of a receipt-bound refusal."""
+    from aegis_core import team_lease_cas
+
+    repo = _fresh_repo(ws, reason)
+    refused = team_lease_cas.Refused(reason, "b" * 40, request="request-1" if reason == "unresolved" else None)
+
+    def refuse(root, lane, *args, **kwargs):
+        raise team.LeaseRefused(refused.message, refused.reason, lane, refused.current, next_action=refused.action)
+
+    monkeypatch.setattr(team, "claim", refuse, raising=True)
+    argv = ["claim", "docs", "--paths", "docs/**", "--owner", "a@h"]
+    code, out, err = _invoke(repo, *argv)
+    assert code == 1 and err.splitlines() == [refused.message, refused.action], (out, err)
+    assert refused.message.startswith(reason + ":") and ("request-1" in err) is (reason == "unresolved")
+    code, out, err = _invoke(repo, *argv, "--json")
+    payload = json.loads(out)
+    assert (code, err, payload["reason"], payload["message"], payload["next_action"]) == (
+        1, "", reason, refused.message, refused.action)
 
 
 @pytest.mark.parametrize("reason", _LEASE_REFUSAL_CASES)
