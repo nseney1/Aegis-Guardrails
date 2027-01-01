@@ -10,7 +10,9 @@ rule into a system prompt, it returns only the rules for the changed files:
    plus the forbid_ast test-file policy aegis check enforces).
 3. Mandatory rules (gates and invariants, and rules declaring ``enforcement: gate``)
    come first but take at most MANDATORY_SLOT_CAP of the ``budget`` rule slots; the
-   rest go to advisory rules by ledger fitness (aegis_core.fitness). Mandatory rules
+   rest go to advisory rules by ledger fitness (aegis_core.fitness). Within a tier,
+   equal fitness favors an exact path, then the narrower matching pattern, then
+   more matched files, then the alphabetically earlier rule name. Mandatory rules
    that do not get a slot are listed in ``omitted_mandatory``, never dropped silently.
 4. The whole response is clamped to the token budget (AEGIS_MAX_JIT_TOKENS or
    ``.aegis/config.json`` jit.max_tokens): a rule that does not fit is omitted and
@@ -121,6 +123,7 @@ class _Match:
     rule: Rule
     files: Tuple[str, ...]
     exact: bool
+    width: int
     fitness: Fitness
 
 
@@ -258,7 +261,12 @@ def _match(rule: Rule, matched: Tuple[str, ...], fitness: Fitness) -> _Match:
         exact = any(normalize_path(p) == normalize_path(f) for p in rule.target_paths for f in matched)
     else:
         exact = rank_exact(matched)
-    return _Match(rule, matched, exact, fitness)
+    rank_width = getattr(rule, "rank_width", None)
+    if rank_width is None:
+        width = rule_match.widest_match(rule.target_paths, matched, rule_match.matches)
+    else:
+        width = rank_width(matched)
+    return _Match(rule, matched, exact, width, fitness)
 
 
 def _mandatory_tier(rule: Rule) -> int:
@@ -272,7 +280,7 @@ def _mandatory_tier(rule: Rule) -> int:
 def _rank(matches: List[_Match], mandatory: bool) -> List[_Match]:
     def key(m: _Match) -> tuple:
         tier = -_mandatory_tier(m.rule) if mandatory else 0
-        return (tier, -m.fitness.score, not m.exact, -len(m.files), m.rule.id)
+        return (tier, -m.fitness.score, not m.exact, -m.width, -len(m.files), m.rule.id)
 
     return sorted(matches, key=key)
 
@@ -638,7 +646,14 @@ def _cold_rules(rules: Tuple[Rule, ...], budget: ColdMatchBudget) -> Tuple[Rule,
         if not exact and skip_tests and rule_match.is_test_path(path):
             return False
         return any(evaluate(pattern, path, exact) for pattern in patterns)
-    return tuple(_ColdRule(**vars(replace(rule, meta={**rule.meta, "target_paths": targets[(rule.id, rule.path, rule.digest)][1]})), _match_path=applies) for rule in rules)
+    return tuple(
+        _ColdRule(
+            **vars(replace(rule, meta={**rule.meta, "target_paths": targets[(rule.id, rule.path, rule.digest)][1]})),
+            _match_path=applies,
+            _match_pattern=lambda pattern, path: evaluate(pattern, path, False),
+        )
+        for rule in rules
+    )
 
 
 # Titles are branch-local text that reaches an agent: only the first few are listed.
