@@ -35,6 +35,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -834,8 +835,10 @@ def _full_oid(value: object) -> str:
     return value
 
 
-def _hashed_blob(cwd: Path | str, data: bytes, write: bool) -> str:
-    return gitsafe_run.hashed_blob(cwd, data, write, runner=_out, hasher=blob_id, error=GitError)
+def _effect_runner(runner, effect_fds, worktree_root):
+    if (effect_fds is None) != (worktree_root is None) or (effect_fds is not None and gitsafe_run.strict_active()):
+        raise GitError("invalid effect custody", code="invalid_custody")
+    return runner if effect_fds is None else partial(runner, effect_fds=effect_fds, worktree_root=worktree_root)
 
 
 def blob_oid(cwd: Path | str, data: bytes) -> str:
@@ -844,16 +847,17 @@ def blob_oid(cwd: Path | str, data: bytes) -> str:
     A writer computes it first, so after an error it can tell whether a ref ended up
     holding its own blob (a lost acknowledgement). Raises GitError.
     """
-    return _hashed_blob(cwd, data, write=False)
+    return gitsafe_run.hashed_blob(cwd, data, False, runner=_out, hasher=blob_id, error=GitError)
 
 
-def write_blob(cwd: Path | str, data: bytes) -> str:
+def write_blob(cwd: Path | str, data: bytes, *, effect_fds=None, worktree_root=None) -> str:
     """Store ``data`` as a blob (``hash-object -w --stdin``) and return its object id.
 
     The bytes are stored as given (no filters or line-ending conversion). Raises GitError
     when git cannot store it (not a repository, git missing).
     """
-    return _hashed_blob(cwd, data, write=True)
+    runner = _effect_runner(_out, effect_fds, worktree_root)
+    return gitsafe_run.hashed_blob(cwd, data, True, runner=runner, hasher=blob_id, error=GitError)
 
 
 def _check_ref_name(cwd: Path | str, ref: object, what: str = "ref name") -> str:
@@ -942,7 +946,8 @@ def _never_writable(cwd: Path | str, ref: str, new: Optional[str]) -> Optional[s
     return None
 
 
-def update_ref(cwd: Path | str, ref: str, new: Optional[str], old: Optional[str], *, single_attempt: bool = False) -> Optional[str]:
+def update_ref(cwd: Path | str, ref: str, new: Optional[str], old: Optional[str], *, single_attempt: bool = False,
+               effect_fds=None, worktree_root=None) -> Optional[str]:
     """Compare-and-swap ``ref`` from ``old`` to ``new`` (object ids; None means absent).
 
     Custody/single_attempt returns updated or already; the legacy default returns None.
@@ -973,16 +978,16 @@ def update_ref(cwd: Path | str, ref: str, new: Optional[str], old: Optional[str]
     written), ValueError for a malformed object id or for ``new`` and ``old`` both None
     (an unconditional write is no CAS).
     """
+    runner = _effect_runner(run, effect_fds, worktree_root)
     gitsafe_run.validate_update_input(single_attempt, new, old, error=GitError)
     if gitsafe_run.strict_active():
         return gitsafe_run.lane_update_ref(cwd, ref, new, old)
-    if new is not None:
-        _full_oid(new)
-    if old is not None:
-        _full_oid(old)
-    if single_attempt or custody_active():
-        if not isinstance(ref, str) or not ref.startswith(_WRITABLE_REFS):
-            raise RefNameError("ref not allowed", code="ref_not_allowed")
+    for oid in (new, old):
+        if oid is not None:
+            _full_oid(oid)
+    once = single_attempt or effect_fds is not None or custody_active()
+    if once and (not isinstance(ref, str) or not ref.startswith(_WRITABLE_REFS)):
+        raise RefNameError("ref not allowed", code="ref_not_allowed")
     _check_ref_name(cwd, ref)
     if not ref.startswith(_WRITABLE_REFS):
         raise RefNameError(f"refusing to write {ref!r}: aegis writes only refs under {_WRITABLE_REFS}")
@@ -991,16 +996,11 @@ def update_ref(cwd: Path | str, ref: str, new: Optional[str], old: Optional[str]
         # compare it with the link's target. This read refuses a symbolic ref; one that
         # appears after it is replaced under --no-deref, never written through.
         read_ref(cwd, ref)
-    name = os.fsencode(ref)
-    if new is not None and old is not None:
-        command = b"update " + name + b"\0" + new.encode() + b"\0" + old.encode() + b"\0"
-    elif new is not None:
-        command = b"create " + name + b"\0" + new.encode() + b"\0"
-    else:
-        command = b"delete " + name + b"\0" + old.encode() + b"\0"  # type: ignore[union-attr]
+    verb = b"create " if old is None else b"delete " if new is None else b"update "
+    command = verb + os.fsencode(ref) + b"\0" + b"".join(oid.encode() + b"\0" for oid in (new, old) if oid is not None)
 
-    if single_attempt or custody_active():
-        return gitsafe_run.update_once(cwd, ref, new, old, command, runner=run,
+    if once:
+        return gitsafe_run.update_once(cwd, ref, new, old, command, runner=runner,
                                        observer=read_ref, error=GitError, conflict=RefConflict)
 
     delay = UPDATE_REF_BACKOFF_SECONDS
