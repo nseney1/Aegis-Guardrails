@@ -857,6 +857,8 @@ List insights with their top-3 neighbours or record a decision on some
 
 Report rule lint findings without changing rules
 
+Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated.
+
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `paths` | `[PATH ...]` | `[]` | Rule files or directories below .aegis/rules (default: all rules) |

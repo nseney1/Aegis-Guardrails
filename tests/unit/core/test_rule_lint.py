@@ -338,6 +338,23 @@ def test_lint_repository_corpus_matches_served_control_verdict(repository_guidan
     assert seen == set(rules)
 
 
+def test_lint_help_explains_report_only_status(capsys):
+    import argparse
+    from aegis_cli.rule import RuleCommand
+
+    parser = argparse.ArgumentParser()
+    RuleCommand().configure_parser(parser)
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(["lint", "--help"])
+    assert help_exit.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    description = "Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated."
+    assert description in help_text.split("positional arguments")[0]
+    with pytest.raises(SystemExit) as usage:
+        parser.parse_args(["lint", "--unknown-option"])
+    assert usage.value.code == 2
+
+
 def test_lint_withheld_guidance_cli_reports_fixed_refusal_and_next_action(tmp_path, monkeypatch, capsys):
     import argparse
     import json
@@ -349,17 +366,31 @@ def test_lint_withheld_guidance_cli_reports_fixed_refusal_and_next_action(tmp_pa
     monkeypatch.setattr(git_service, "changed_files", lambda *_a, **_k: [])
     parser = argparse.ArgumentParser()
     RuleCommand().configure_parser(parser)
-    args = parser.parse_args(["lint", LINT_PATH, "--json", "--workspace", str(root)])
-    assert run_rule(args) == 0
-    result = json.loads(capsys.readouterr().out)["results"][0]
-    assert result["ok"] is False
-    finding = next(f for f in result["findings"] if f["code"] == "withheld_guidance")
-    assert finding["check"] == 2
-    assert finding["next_action"] == "Remove control, format and surrogate characters from served guidance."
-    assert finding["message"] == "served guidance contains withheld control characters"
-    path.write_bytes(lint_bytes())
-    assert run_rule(args) == 0
-    assert json.loads(capsys.readouterr().out)["results"][0]["ok"] is True
+    argv = ["lint", LINT_PATH, "--workspace", str(root)]
+    action = "Remove control, format and surrogate characters from served guidance."
+    warning = {"check": 7, "code": "scan_simulation", "severity": "warning",
+               "message": "not evaluated: no changed files", "suggestions": []}
+    errors = [
+        {"check": 2, "code": "withheld_guidance", "severity": "error", "suggestions": [],
+         "message": "served guidance contains withheld control characters", "next_action": action},
+        {"check": 2, "code": "do_window", "severity": "error", "suggestions": [],
+         "message": "first Do instruction must fit the rendered 300-character Detail window"},
+    ]
+    for repaired in (False, True):
+        if repaired:
+            path.write_bytes(lint_bytes())
+        assert run_rule(parser.parse_args(argv + ["--json"])) == 0
+        assert json.loads(capsys.readouterr().out) == {"report_only": True, "results": [{
+            "path": LINT_PATH, "ok": repaired, "gate_hits": None, "checked_files": 0,
+            "findings": [warning] if repaired else errors + [warning],
+        }]}
+        assert run_rule(parser.parse_args(argv)) == 0
+        expected = "" if repaired else (
+            "  error withheld_guidance: served guidance contains withheld control characters\n"
+            f"    {action}\n"
+            "  error do_window: first Do instruction must fit the rendered 300-character Detail window\n")
+        assert capsys.readouterr().out == (
+            LINT_PATH + "\n" + expected + "  warning scan_simulation: not evaluated: no changed files\n")
 
 
 def test_lint_unaffected_findings_keep_their_public_shape():
@@ -1051,6 +1082,231 @@ def lint_root(tmp_path):
     return root
 
 
+def write_lint_candidate(root, name, data):
+    path = LINT_PATH.replace("sample", name)
+    (root / path).write_bytes(data.replace(b"id: sample", b"id: " + name.encode()))
+    return path
+
+
+def profiled_lint(root):
+    """Observe real operations even through imported aliases, without timing assertions."""
+    import cProfile
+    from collections import Counter
+
+    profile = cProfile.Profile()
+    results = profile.runcall(lint.lint_workspace, root)
+    counts = Counter()
+    for entry in profile.getstats():
+        if isinstance(entry.code, str):
+            continue
+        name = entry.code.co_name
+        if name == "sanitized" and Path(entry.code.co_filename).name != "slots.py":
+            continue
+        counts[name] += entry.callcount
+        if name == "_command_mappings":
+            counts["mapping_tokens"] += sum(call.callcount for call in entry.calls or ()
+                                            if getattr(call.code, "co_name", "") == "_command_model")
+    return results, counts
+
+
+def test_lint_extracts_each_matching_source_once_and_releases_tree(tmp_path, monkeypatch):
+    import weakref
+
+    root = lint_root(tmp_path)
+    data = lint_bytes(extra="forbid_ast:\n  calls: [eval]\n")
+    for name in ["sample"] + [f"gate{i}" for i in range(15)]:
+        write_lint_candidate(root, name, data)
+    (root / "src").mkdir()
+    paths = [f"src/f{i:02}.py" for i in range(32)]
+    for path in reversed(paths):
+        (root / path).write_bytes(b"eval('1')\n")
+    seen, trees = [], []
+    extract = lint.extract_normalized_ast
+
+    def observe(path, **kwargs):
+        assert not trees or trees[-1]() is None
+        seen.append(path)
+        tree = extract(path, **kwargs)
+        trees.append(weakref.ref(tree))
+        return tree
+
+    monkeypatch.setattr(lint, "extract_normalized_ast", observe)
+    results, counts = profiled_lint(root)
+    assert [(r.ok, r.gate_hits, r.checked_files) for r in results] == [(True, 32, 32)] * 16
+    assert (counts["_source_shape"], counts["decode_python_source"], len(seen)) == (1, 32, 32)
+    assert seen == paths and all(ref() is None for ref in trees)
+
+
+def test_lint_overlapping_gates_keep_order_and_late_extensions(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = lint_root(tmp_path)
+    monkeypatch.setattr(git_service, "changed_files", lambda *a, **k: [])
+    sources = {"src/z.go": b"", "src/README": b"", "src/c.py": b"print(1)",
+               "src/b.py": b"def (", "src/a.py": b"eval('1')"}
+    (root / "src").mkdir()
+    for path, raw in sources.items():
+        (root / path).write_bytes(raw)
+    expected = []
+    for name, target, call in (("alpha", "src/a.py", "eval"), ("beta", "src/c.py", "print"),
+                               ("sample", "src/**", "eval"), ("wide", "src/**", "print")):
+        data = lint_bytes(extra=f"forbid_ast:\n  calls: [{call}]\n").replace(b"src/**", target.encode())
+        path = write_lint_candidate(root, name, data)
+        expected.append(lint.lint_rule((root / path).read_bytes(), path, sources=sources))
+    results = lint.lint_workspace(root)
+    assert [(r.path, r.findings[:-1], r.gate_hits, r.checked_files) for r in results] == [
+        (r.path, r.findings[:-1], r.gate_hits, r.checked_files) for r in expected]
+    assert [(r.gate_hits, r.checked_files) for r in results] == [(1, 1), (1, 1), (None, 0), (None, 0)]
+    for row in results:
+        assert scan_simulation_row(row) == "not evaluated: no changed files"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lint.lint_workspace, [root] * 2, timeout=30)) == [results, results]
+    for row in results[2:]:
+        assert [f.code for f in row.findings] == ["source_unavailable", "dry_run_incomplete", "scan_simulation"]
+        assert row.findings[1].message == "gate dry run incomplete: 1 unevaluated file(s); extensions: .go"
+
+
+def test_lint_gate_failures_are_local_and_retry_cleanly(tmp_path, monkeypatch):
+    root = lint_root(tmp_path)
+    data = lint_bytes(extra="forbid_ast:\n  calls: [eval]\n")
+    for name in ("sample", "sibling"):
+        write_lint_candidate(root, name, data)
+    write_lint_candidate(root, "ungated", lint_bytes())
+    (root / "src").mkdir()
+    for name in "abc":
+        (root / f"src/{name}.py").write_bytes(b"eval('1')")
+    evaluate, extract = lint.evaluate_forbid_ast_structured, lint.extract_normalized_ast
+    calls = []
+
+    def fail_second(tree, spec, *, rule_id, source):
+        calls.append(rule_id)
+        if rule_id == "sample" and calls.count(rule_id) == 2:
+            raise ValueError("UNTRUSTED-DETAIL")
+        return evaluate(tree, spec, rule_id=rule_id, source=source)
+
+    def check(code, message, affected):
+        rows = lint.lint_workspace(root)
+        assert len(rows) == 3 and all(r.ok for r in rows)
+        assert [f.code for f in rows[-1].findings] == ["scan_simulation"]
+        for row in rows[:affected]:
+            assert (row.gate_hits, row.checked_files) == (None, 0)
+            assert row.findings[:-1] == (lint.LintFinding(6, code, "warning", "gate dry run not evaluated: " + message),)
+            assert row.findings[-1].code == "scan_simulation"
+        assert all((r.gate_hits, r.checked_files) == (3, 3) for r in rows[affected:2])
+
+    monkeypatch.setattr(lint, "evaluate_forbid_ast_structured", fail_second)
+    check("source_unavailable", "source could not be parsed", 1)
+    assert calls.count("sample") == 2 and calls.count("sibling") == 3
+    monkeypatch.setattr(lint, "evaluate_forbid_ast_structured", evaluate)
+    monkeypatch.setattr(lint, "extract_normalized_ast",
+                        lambda path, **kw: None if path == "src/b.py" else extract(path, **kw))
+    check("source_unavailable", "source snapshot unavailable or over limit", 2)
+    previous_limit = lint.MAX_SOURCE_FILES
+    monkeypatch.setattr(lint, "MAX_SOURCE_FILES", 2)
+    monkeypatch.setattr(lint, "extract_normalized_ast", lambda *a, **kw: pytest.fail("parsed refused snapshot"))
+    check("source_limit", "source capture refused", 2)
+    malformed = {"src/a.py": b"eval('1')", "zzz/../bad": b""}
+    for sources, reason in ((None, "no source snapshot"), (malformed, "source snapshot unavailable or over limit")):
+        row = lint.lint_rule(data, LINT_PATH, sources=sources)
+        assert (row.gate_hits, row.checked_files) == (None, 0)
+        assert row.findings[:-1] == (lint.LintFinding(6, "source_unavailable", "warning",
+                                                    "gate dry run not evaluated: " + reason),)
+    monkeypatch.setattr(lint, "MAX_SOURCE_FILES", previous_limit)
+    monkeypatch.setattr(lint, "extract_normalized_ast", extract)
+    assert lint.lint_rule(data, LINT_PATH, sources={"src/a.py": b"eval('1')"}).gate_hits == 1
+    check(None, None, 0)
+
+
+def test_lint_concurrent_command_roles_follow_served_fields_and_detail(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from aegis_core.guidance_projection import project_detail
+    from aegis_core.skills.slots import DEFAULT_SLOTS, SlotRegistry
+
+    root = lint_root(tmp_path)
+    monkeypatch.setattr(git_service, "changed_files", lambda *a, **k: ["src/a.py"])
+    body = "## Do\nUse ${SLOT.TEST_RUNNER}. Run `quartz check`.\n## Evidence\nRun `ember check`.\n"
+    (root / LINT_PATH).write_bytes(lint_bytes(body=body))
+    cases = {c.name: c.rule_bytes() for c in guidance_corpus()}
+
+    def check(command):
+        slots = {"TEST_RUNNER": command}
+        registry = SlotRegistry({**DEFAULT_SLOTS, **slots}).sanitized()
+        scanned = scan_service.scan(root, ["src/a.py"], registry=registry)
+        detail = project_detail(body, registry)
+        assert command in detail and "   Detail: " + detail + "\n" in scanned["guidance"]
+        row, = lint.lint_workspace(root, command_slots=slots)
+        assert scan_simulation_row(row) == "scan simulation: selected in all profiles"
+        expected = "concrete_command" if command == "quartz check" else "unmapped_command"
+        assert [f.code for f in row.findings] == [expected, "scan_simulation"]
+        assert row.ok is (expected == "unmapped_command")
+        for case in ("plain_format", "hypothesis_zwnj", "tags_zwnj", "prediction_evidence_only"):
+            result = lint.lint_rule(cases[case], LINT_PATH, command_slots=slots)
+            assert ("withheld_guidance" in lint_codes(result)) is (case != "prediction_evidence_only")
+        for prefix in ("", "  ", "> ", "- "):
+            data = lint_bytes(body=prefix + "## Do\nRead safely.\n")
+            assert ("do_window" in lint_codes(lint.lint_rule(data, LINT_PATH, command_slots=slots))) is bool(prefix)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(check, ["quartz check", "ember check"] * 3, timeout=30))
+
+
+def test_lint_role_refusals_precede_capture_but_follow_inventory(tmp_path, monkeypatch):
+    root = lint_root(tmp_path)
+    data = lint_bytes(extra="forbid_ast:\n  calls: [eval]\n")
+    write_lint_candidate(root, "sample", data)
+    write_lint_candidate(root, "eligible", data)
+    write_lint_candidate(root, "plain", lint_bytes())
+    write_lint_candidate(root, "rejected", data.replace(b"type: trap", b"type: contract"))
+    other = root / ".aegis/rules/contracts/sample.md"
+    other.parent.mkdir()
+    # An unterminated oversized header reserves the id without giving the
+    # loader a parsed duplicate. Inventory precedence must exclude both.
+    other.write_bytes(b"---\n" + b"x" * lint.MAX_RULE_BYTES)
+    (root / "src").mkdir()
+    (root / "src/a.py").write_bytes(b"eval('1')")
+    capture, evaluate = lint.capture_sources, lint.evaluate_forbid_ast_structured
+    captures, evaluated = [], []
+
+    def observe(root, rules, *a, **kw):
+        captures.append([r.id for r in rules])
+        return capture(root, rules, *a, **kw)
+
+    def record(*a, **kw):
+        evaluated.append(kw["rule_id"])
+        return evaluate(*a, **kw)
+
+    monkeypatch.setattr(lint, "capture_sources", observe)
+    monkeypatch.setattr(lint, "evaluate_forbid_ast_structured", record)
+    for value, code in ((None, "invalid_input"), ("x" * 4097, "too_large")):
+        rows = lint.lint_workspace(root, command_slots={"LINTER": value})
+        assert [[(f.check, f.code) for f in row.findings] for row in rows] == [
+            [(0, "too_large"), (1, "duplicate")], [(0, code)], [(0, code)], [(1, "loader")], [(1, "duplicate")]]
+        assert not captures and not evaluated
+    assert lint.lint_workspace(root)[1].gate_hits == 1
+    assert captures == [["eligible"]] and evaluated == ["eligible"]
+
+
+def test_lint_ungated_preparation_is_independent_of_rules_and_examples(tmp_path, monkeypatch):
+    from aegis_core.rule_lint_grammar import COMMAND_ROLES
+    from aegis_core.skills.slots import PLATFORM_SLOT_PROFILES
+
+    root = lint_root(tmp_path)
+    monkeypatch.setattr(git_service, "changed_files", lambda *a, **k: [])
+    profiles = len(PLATFORM_SLOT_PROFILES)
+    mapping_tokens = len(COMMAND_ROLES) + sum(len(p) for p in PLATFORM_SLOT_PROFILES.values())
+    for do in ("Read safely.", "Run `pytest -q` and run `ruff check`."):
+        for name in ["sample"] + [f"rule{i}" for i in range(127)]:
+            write_lint_candidate(root, name, lint_bytes(do=do))
+        rows, counts = profiled_lint(root)
+        assert len(rows) == 128
+        assert all(row.ok is (do == "Read safely.") for row in rows)
+        assert not any(counts[key] for key in ("capture_sources", "_source_shape", "decode_python_source",
+                                               "extract_normalized_ast", "evaluate_forbid_ast_structured"))
+        assert (counts["command_roles"], counts["_command_mappings"], counts["_command_prefixes"],
+                counts["mapping_tokens"], counts["sanitized"]) == (1, 1, 1, mapping_tokens, profiles)
+        assert (counts["_command_model"] > mapping_tokens) is (do != "Read safely.")
+
+
 def test_lint_workspace_unsupported_platform_is_reported(monkeypatch, tmp_path):
 
     monkeypatch.setattr(lint, "descriptor_supported", lambda: False)
@@ -1635,6 +1891,10 @@ def test_lint_documentation_does_not_block_supported_source_hit_counts(tmp_path)
     assert result.gate_hits == 1 and result.checked_files == 1
 
 
+def walk_os(walk):
+    return SimpleNamespace(**{**vars(os), "walk": walk})
+
+
 def test_lint_git_storage_does_not_consume_the_source_entry_quota(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1655,7 +1915,7 @@ def test_lint_git_storage_does_not_consume_the_source_entry_quota(tmp_path, monk
             walked[Path(folder).relative_to(root).as_posix()] = len(files)
             yield folder, dirs, files
 
-    monkeypatch.setattr(confinement, "os", SimpleNamespace(walk=counted_walk))
+    monkeypatch.setattr(confinement, "os", walk_os(counted_walk))
     assert lint.lint_workspace(root)[0].gate_hits == 1
     assert lint.lint_workspace(root)[0].gate_hits == 1
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1706,7 +1966,7 @@ def test_lint_git_pruning_keeps_listing_refusal_and_retry(tmp_path, monkeypatch)
             failed.append(True)
             kwargs["onerror"](PermissionError(13, "UNTRUSTED-DETAIL", str(root / "src")))
 
-    monkeypatch.setattr(confinement, "os", SimpleNamespace(walk=failing_walk))
+    monkeypatch.setattr(confinement, "os", walk_os(failing_walk))
     result = lint.lint_workspace(root)[0]
     assert result.ok and result.gate_hits is None
     assert "source_unavailable" in lint_codes(result)
@@ -1729,7 +1989,7 @@ def test_confined_walk_prunes_git_replaced_after_listing(tmp_path, monkeypatch):
                 (root / ".git" / "object.md").write_bytes(b"replacement object")
             yield folder, dirs, files
 
-    monkeypatch.setattr(confinement, "os", SimpleNamespace(walk=replacing_walk))
+    monkeypatch.setattr(confinement, "os", walk_os(replacing_walk))
     assert list(confinement.iter_confined_files(root, root, skip_root_git=True)) == [(root / "source.md", None)]
     assert walked == [root]
 
