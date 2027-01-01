@@ -616,9 +616,14 @@ def _approved_project(text):
     # in the release job. Reject escapes and multiline string lookalikes.
     if any(token in text for token in ("\\", '"""', "'''", "\x00")) or _LICENSE_CLASSIFIER.search(text):
         return False
-    approved = f'license = {{text = "{LICENSE_EXPRESSION}"}}'
+    approved = f'license = "{LICENSE_EXPRESSION}"'
     file_list = "license-files = [\n" + "".join(f'    "{name}",\n' for name in LICENSE_FILES) + "]"
-    text = ("\n" + text + "\n").replace("\n" + file_list + "\n", "\n", 1)
+    block = f"\n{approved}\n{file_list}\n"
+    text = "\n" + text + "\n"
+    if block not in text:
+        return False
+    # Leave the declaration in place for the table and uniqueness checks.
+    text = text.replace(block, f"\n{approved}\n", 1)
     project = found = False
     for line in text.split("\n"):
         stripped = line.strip()
