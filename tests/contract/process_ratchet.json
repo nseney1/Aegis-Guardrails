@@ -1,4 +1,5 @@
 {
+  "lookup:aegis_core/team_writer_rules.py:proof_facts:aegis_core.pathlookup.which": {"count": 1, "reason": "Measure required lock programs without starting them."},
   "lookup:aegis_core/ast/runner.py:_names_program:aegis_core.pathlookup.which": {
     "count": 1,
     "reason": "Existence probe; execution resolves the driver under its own policy."
