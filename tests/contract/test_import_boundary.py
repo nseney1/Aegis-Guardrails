@@ -215,6 +215,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_supervisor_start": 1,
     "aegis_core.team_templates": 0,
     "aegis_core.team_host_dialects": 0,
+    "aegis_core.team_host_events": 0,
     "aegis_core.team_host_plan": 0,
     "aegis_core.team_host_qualify": 0,
     "aegis_core.team_host_qualify_evidence": 0,
