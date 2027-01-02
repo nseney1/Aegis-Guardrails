@@ -14,6 +14,7 @@ import sys
 import time
 from threading import Barrier, local
 from types import SimpleNamespace
+from unittest.mock import patch
 import zlib
 
 import pytest
@@ -111,6 +112,27 @@ def test_legacy_measure_export_refusals(repo):
 @pytest.fixture
 def source():
     return source_module
+
+
+@pytest.fixture
+def supported_export():
+    if not source_module.descriptor_supported():
+        pytest.skip("requires sealed directory publication")
+
+
+@pytest.fixture
+def rejection_only(repo, service):
+    """Exercise validation with real descriptors, but never publish on this path."""
+    make_store(repo.path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a rejected tree reached publication")
+
+    with patch.object(source_module, "sys", SimpleNamespace(platform="linux")):
+        if not source_module.descriptor_supported():
+            pytest.skip("requires descriptor-relative export operations")
+        with patch.object(source_module, "os", _export_os(rename=unexpected)):
+            yield
 
 
 class GitReads:
@@ -339,6 +361,7 @@ def writable_exports(*targets):
             Path(current).chmod(0o700)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_missing_blob_retry_and_parity(source, repo, service):
     make_store(repo.path)
     api, reads = service
@@ -384,6 +407,72 @@ def test_unsupported_platform_has_typed_refusal(source, tmp_path, service, monke
     assert reads.commands == []
 
 
+@pytest.mark.parametrize("backend", ["native", "darwin", "unknown", "disabled"])
+def test_export_requires_sealed_publication(source, tmp_path, monkeypatch, backend):
+    if backend == "native":
+        operations = (storage_confined.descriptor_supported()
+                      and {os.readlink, os.rmdir, os.symlink} <= os.supports_dir_fd
+                      and os.scandir in os.supports_fd and hasattr(os, "fchmod") and hasattr(os, "O_NONBLOCK"))
+        assert source.descriptor_supported() is (sys.platform == "linux" and operations)
+        if source.descriptor_supported():
+            return
+    elif backend == "disabled":
+        monkeypatch.setattr(source_module, "descriptor_supported", lambda: False)
+    else:
+        monkeypatch.setattr(source_module, "sys", SimpleNamespace(platform=backend))
+
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append(True)
+        pytest.fail("used a port or opened the destination before admission")
+
+    api = source.JobSource(run=unexpected, object_read_argv=unexpected, object_read_env=unexpected,
+                           child_environment=unexpected, program=sys.executable)
+    monkeypatch.setattr(source_module, "open_directory", unexpected)
+    root = tmp_path.resolve()
+    existing = root / "occupied"
+    existing.mkdir()
+    sentinel = existing / "sentinel"
+    sentinel.write_bytes(b"keep")
+    alternate = root / "nested"
+    alternate.mkdir()
+
+    def inventory():
+        return {p: (s.st_dev, s.st_ino, s.st_mode, s.st_mtime_ns) for p in (root, *root.rglob("*"))
+                for s in (p.lstat(),)}
+
+    before = inventory()
+    cases = [(target, oid, stub) for target in (existing, root / "absent", alternate / "out")
+             for oid in ("a" * 40, "invalid") for stub in (False, True)]
+
+    def denied(case):
+        target, oid, stub = case
+        with refused(source, "unsupported_platform") as caught:
+            api.export_commit(root / "missing", oid, oid, target, stub)
+        assert caught.value.as_dict() == {
+            "status": "refused", "reason": "unsupported_platform", "code": 1,
+            "next_action": "Use a host with descriptor-relative no-follow operations.",
+        }
+        assert caught.value.path is None and caught.value.path_index is None
+
+    for case in cases:
+        denied(case)
+        denied(case)
+    ready = Barrier(2, timeout=5)
+
+    def concurrent(case):
+        ready.wait()
+        denied(case)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(concurrent, cases, timeout=10))
+    assert not calls
+    assert inventory() == before
+    assert sentinel.read_bytes() == b"keep"
+    assert not list(alternate.iterdir())
+
+
 def test_witness_qualifies_read_capabilities_independently_of_export(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -391,6 +480,7 @@ def test_witness_qualifies_read_capabilities_independently_of_export(source, rep
     assert api.uncommitted_content(repo.path)[1] == 0
     assert api.source_state(repo.path)["source_revision"] == repo.commit
     assert api.source_digest(repo.path)[1]["commit"] == repo.commit
+    assert api.refuse_paths_outside_commit(repo.path, repo.commit, ["dir/file"]) is None
     with refused(source, "unsupported_platform"):
         api.export_commit(repo.path, repo.commit, repo.tree, repo.parent / "output")
 
@@ -528,6 +618,7 @@ def test_submodule_scans_share_caller_deadline(source, tmp_path, monkeypatch):
         assert timely.result(timeout=10) is None
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_lost_blob_after_listing_has_no_partial_export(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _reads = service
@@ -554,6 +645,7 @@ def test_lost_blob_after_listing_has_no_partial_export(source, repo, service, mo
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_publishers_leave_one_complete_winner(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -587,6 +679,7 @@ def test_export_publishers_leave_one_complete_winner(source, repo, service, monk
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_symlink_escape_refusal_and_internal_link_parity(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -623,6 +716,7 @@ def test_symlink_escape_refusal_and_internal_link_parity(source, repo, service):
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_size_limit_precedes_batch_open(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, reads = service
@@ -652,6 +746,7 @@ def test_size_limit_precedes_batch_open(source, repo, service, monkeypatch):
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_measured_corrupt_object_refusal_and_recovery(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -672,6 +767,7 @@ def test_measured_corrupt_object_refusal_and_recovery(source, repo, service):
         writable_exports(legacy_target, target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_verifies_tree_identity_before_publication(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -703,6 +799,7 @@ def test_export_verifies_tree_identity_before_publication(source, repo, service)
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])
 def test_export_streams_blob_above_the_batch_without_holding_it(
         source, tmp_path, service, monkeypatch, object_format):
@@ -739,6 +836,7 @@ def test_export_streams_blob_above_the_batch_without_holding_it(
     assert ("stream_bounded_object", "blob", 1) in calls
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_public_reader_census_with_real_export(repo, service):
     from tests.unit.core.test_gitsafe import test_no_package_module_reaches_gitsafe_private_names as check_reader_census
 
@@ -753,6 +851,7 @@ def test_public_reader_census_with_real_export(repo, service):
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("rejection_only")
 def test_measured_outside_detour_refused(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -868,6 +967,7 @@ def _name_aliases(parent, first, second):
         shutil.rmtree(probe)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_uses_public_reader_batches_not_one_process_per_path(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -895,6 +995,7 @@ def test_export_uses_public_reader_batches_not_one_process_per_path(source, repo
     assert record["entries"] > len(blob_reads)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_blob_preflight_refuses_underreported_oversize_before_read(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -936,6 +1037,7 @@ def test_blob_preflight_refuses_underreported_oversize_before_read(source, repo,
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_corrupt_commit_is_refused_before_publication(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -957,6 +1059,7 @@ def test_corrupt_commit_is_refused_before_publication(source, repo, service):
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_case_folded_paths_are_refused_and_retry_exports(source, repo, service):
     """Directory spellings collide only when the destination reports one identity."""
     make_store(repo.path)
@@ -988,6 +1091,7 @@ def test_case_folded_paths_are_refused_and_retry_exports(source, repo, service):
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_case_insensitive_link_escape_is_refused(source, repo, service):
     """A case alias is an escaping link only when the destination equates the names."""
     make_store(repo.path)
@@ -1463,6 +1567,7 @@ def test_merge_preflight_tracks_distinct_paths_independently_across_threads(dist
             attempt.result(timeout=10)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service):
     """OUTPUT is a different path from output, including through a nested link."""
     make_store(repo.path)
@@ -1492,15 +1597,88 @@ def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service
         writable_exports(target)
 
 
-def _export_os(*, fstat=os.fstat, scandir=os.scandir, mkdir=os.mkdir, write=os.write):
+def _export_os(*, fstat=os.fstat, scandir=os.scandir, mkdir=os.mkdir, write=os.write,
+               rename=os.rename, rmdir=os.rmdir):
     return SimpleNamespace(
         O_RDONLY=os.O_RDONLY, O_WRONLY=os.O_WRONLY, O_DIRECTORY=os.O_DIRECTORY,
         O_NOFOLLOW=os.O_NOFOLLOW, O_CREAT=os.O_CREAT, O_EXCL=os.O_EXCL,
         path=os.path, fsencode=os.fsencode, fspath=os.fspath, open=os.open, close=os.close, write=write,
         stat=os.stat, fstat=fstat, scandir=scandir, mkdir=mkdir, fchmod=os.fchmod,
-        rename=os.rename, unlink=os.unlink, rmdir=os.rmdir)
+        O_NONBLOCK=os.O_NONBLOCK, readlink=os.readlink, symlink=os.symlink,
+        supports_dir_fd=os.supports_dir_fd | {rmdir}, supports_fd=os.supports_fd,
+        rename=rename, unlink=os.unlink, rmdir=rmdir)
 
 
+@pytest.mark.usefixtures("supported_export")
+@pytest.mark.parametrize("fail_removal", [False, True])
+def test_sealed_export_rename_failure_and_retry(source, repo, service, fail_removal):
+    make_store(repo.path)
+    api, _ = service
+    target = repo.parent / "output"
+    sentinel = repo.parent / "sentinel"
+    sentinel.write_bytes(b"untouched")
+    original = sentinel.stat()
+    before = set(repo.parent.iterdir())
+    files = [(b"nested/dir/plain", "100644", b"plain\n"), (b"run", "100755", b"run\n"),
+             (b"link", "120000", b"nested/dir/plain")]
+    commit, tree = _build_commit(repo.path, files)
+    stages = []
+
+    def check_modes(parent, name):
+        for part in ("", "/nested", "/nested/dir", "/run", "/.git", "/.git/refs", "/.git/objects"):
+            assert stat.S_IMODE(os.stat(name + part, dir_fd=parent, follow_symlinks=False).st_mode) == 0o555
+        for part in ("/nested/dir/plain", "/.git/HEAD", "/.git/config"):
+            assert stat.S_IMODE(os.stat(name + part, dir_fd=parent, follow_symlinks=False).st_mode) == 0o444
+        assert os.readlink(name + "/link", dir_fd=parent) == "nested/dir/plain"
+
+    def rename(stage, name, *, src_dir_fd, dst_dir_fd):
+        assert src_dir_fd == dst_dir_fd and name == target.name
+        assert os.path.samestat(os.fstat(dst_dir_fd), repo.parent.stat())
+        assert target.is_dir() and not list(target.iterdir())
+        check_modes(src_dir_fd, stage)
+        stages.append(repo.parent / stage)
+        if len(stages) == 1:
+            raise PermissionError(errno.EACCES, "private rename diagnostic")
+        os.rename(stage, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        check_modes(dst_dir_fd, name)
+
+    def rmdir(name, *, dir_fd):
+        if fail_removal and name == stages[0].name:
+            raise OSError(errno.EIO, "private removal diagnostic")
+        os.rmdir(name, dir_fd=dir_fd)
+
+    reason = "export_cleanup" if fail_removal else "export_io"
+    action = ("Inspect the owner-controlled export parent before retrying." if fail_removal
+              else "Restore the owner-controlled export parent and retry.")
+    try:
+        with patch.object(source_module, "os", _export_os(rename=rename, rmdir=rmdir)):
+            with refused(source, reason) as caught:
+                api.export_commit(repo.path, commit, tree, target, git_stub=True)
+            assert caught.value.as_dict() == {
+                "status": "refused", "code": 1, "reason": reason, "next_action": action}
+            assert len(stages) == 1
+            if fail_removal:
+                assert set(repo.parent.iterdir()) == before | {stages[0]}
+                stages[0].rmdir()
+            assert set(repo.parent.iterdir()) == before
+            assert os.path.samestat(original, sentinel.stat()) and sentinel.read_bytes() == b"untouched"
+            record = api.export_commit(repo.path, commit, tree, target, git_stub=True)
+            assert record == {"commit": commit, "tree": tree, "entries": len(files), "git_stub": True,
+                              "bytes": sum(len(data) for _, _, data in files)}
+            assert len(stages) == 2 and stages[0] != stages[1]
+            assert (target / "link").read_bytes() == (target / "nested/dir/plain").read_bytes() == b"plain\n"
+            assert (target / "run").read_bytes() == b"run\n"
+            assert (target / ".git/HEAD").read_bytes() == commit.encode() + b"\n"
+            assert set(repo.parent.iterdir()) == before | {target}
+            with refused(source, "export_exists"):
+                api.export_commit(repo.path, commit, tree, sentinel)
+            assert os.path.samestat(original, sentinel.stat()) and sentinel.stat().st_mode == original.st_mode
+            assert sentinel.read_bytes() == b"untouched" and set(repo.parent.iterdir()) == before | {target}
+    finally:
+        writable_exports(target, *stages)
+
+
+@pytest.mark.usefixtures("supported_export")
 @pytest.mark.parametrize("fault", ["fstat", "scandir"])
 def test_export_directory_observation_failure_refuses_then_retries(
         source, repo, service, monkeypatch, fault):
@@ -1537,6 +1715,7 @@ def test_export_directory_observation_failure_refuses_then_retries(
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 @pytest.mark.parametrize("git_stub", [False, True])
 def test_export_refuses_unowned_directory_identity_then_retries(
         source, repo, service, monkeypatch, git_stub):
@@ -1571,7 +1750,7 @@ def test_export_refuses_unowned_directory_identity_then_retries(
         writable_exports(target)
 
 
-def test_normalization_aliases_follow_destination_identity(source, repo, service):
+def test_normalization_aliases_follow_destination_identity(source, repo, service, request):
     """Composed and decomposed spellings collide only when the destination equates them."""
     make_store(repo.path)
     api, _ = service
@@ -1582,12 +1761,15 @@ def test_normalization_aliases_follow_destination_identity(source, repo, service
     ])
     target = repo.parent / "output"
     aliases = _name_aliases(repo.parent, composed.decode(), decomposed.decode())
+    publish = source.descriptor_supported()
+    if not publish:
+        request.getfixturevalue("rejection_only")
     try:
         if aliases:
             with refused(source, "unsafe_link"):
                 api.export_commit(repo.path, commit, tree, target)
             assert not target.exists()
-        else:
+        elif publish:
             assert api.export_commit(repo.path, commit, tree, target)["entries"] == 2
             assert os.readlink(target / "escape") == (decomposed + b"/../outside").decode()
     finally:
@@ -1599,12 +1781,14 @@ def test_normalization_aliases_follow_destination_identity(source, repo, service
         (decomposed + b"/b", "100644", b"b\n"),
     ])
     merged = _directory_aliases(repo.parent, composed.decode(), decomposed.decode())
+    if not (publish or aliases or merged):
+        pytest.skip("distinct spellings require sealed directory publication")
     try:
         if merged:
             with refused(source, "unsafe_tree"):
                 api.export_commit(repo.path, directories, directory_tree, target)
             assert not target.exists()
-        else:
+        elif publish:
             assert api.export_commit(repo.path, directories, directory_tree, target)["entries"] == 2
             assert (target / composed.decode() / "a").read_bytes() == b"a\n"
             assert (target / decomposed.decode() / "b").read_bytes() == b"b\n"
@@ -1643,7 +1827,8 @@ def test_corrupt_commit_is_refused_before_recipe_membership(source, repo, servic
         api.refuse_paths_outside_commit(repo.path, repo.commit, ["missing"])
 
 
-def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, service, monkeypatch):
+@pytest.mark.parametrize("disable_export", [False, True])
+def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, service, monkeypatch, disable_export):
     make_store(repo.path)
     api, _ = service
     foreign = repo.parent / "foreign"
@@ -1690,12 +1875,20 @@ def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, ser
         run=run, custody=custody, GitError=gitsafe.GitError,
         blob_sizes=blob_sizes, read_blobs=read_blobs, iter_objects=gitsafe.iter_objects,
         stream_bounded_object=stream_bounded_object))
+    if disable_export:
+        monkeypatch.setattr(source_module, "descriptor_supported", lambda: False)
+    publish = source.descriptor_supported()
     saved = os.environ.get("GIT_DIR")
     os.environ["GIT_DIR"] = str(foreign / ".git")
     target = repo.parent / "output"
     try:
-        assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
-        assert (target / "dir/file").read_bytes() == b"committed\n"
+        if publish:
+            assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
+            assert (target / "dir/file").read_bytes() == b"committed\n"
+        else:
+            with refused(source, "unsupported_platform"):
+                api.export_commit(repo.path, repo.commit, repo.tree, target)
+            assert not events and not target.exists()
         assert api.refuse_paths_outside_commit(repo.path, repo.commit, ["dir/file"]) is None
     finally:
         if saved is None:
@@ -1707,9 +1900,10 @@ def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, ser
     kinds = [(item[0], item[1]) for item in reader_events]
     assert ("blob_sizes", "commit") in kinds
     assert ("read_blobs", "commit") in kinds
-    assert ("blob_sizes", "blob") in kinds
-    assert ("read_blobs", "blob") in kinds
-    assert ("stream_bounded_object", "tree") in kinds
+    if publish:
+        assert ("blob_sizes", "blob") in kinds
+        assert ("read_blobs", "blob") in kinds
+        assert ("stream_bounded_object", "tree") in kinds
     held = [item[1] for item in events if item[0] == "custody"]
     limits = [item["stdout_limit"] for item in held]
     assert limits and all(type(limit) is int and 0 <= limit <= 134217728 for limit in limits)
@@ -1719,6 +1913,7 @@ def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, ser
     assert ("membership", "commit") in kinds
 
 
+@pytest.mark.usefixtures("supported_export")
 @pytest.mark.parametrize("planned", [True, False])
 def test_export_isolates_all_reader_children(source, repo, service, planned):
     make_store(repo.path)
@@ -1785,6 +1980,7 @@ def test_export_isolates_all_reader_children(source, repo, service, planned):
     assert stat.S_IMODE((target / "dir").stat().st_mode) == 0o700
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_deadline_covers_empty_files_repeated_links_and_directory_creation(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -1892,6 +2088,7 @@ def _no_published(parent, target):
     assert not list(parent.glob(".aegis-job-export-*"))
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_missing_folder_retries_after_the_object_returns(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -1915,6 +2112,7 @@ def test_export_missing_folder_retries_after_the_object_returns(source, repo, se
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_export_walk_accepts_old_modes_empty_and_merged_folders(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -1947,6 +2145,7 @@ def test_export_walk_accepts_old_modes_empty_and_merged_folders(source, repo, se
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("rejection_only")
 def test_export_walk_refuses_hostile_tree_records(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -1967,6 +2166,7 @@ def test_export_walk_refuses_hostile_tree_records(source, repo, service):
         assert not list(repo.parent.glob(".aegis-job-export-*")), name
 
 
+@pytest.mark.usefixtures("rejection_only")
 def test_export_walk_stops_repeated_folders_at_the_entry_limit(source, repo, service):
     make_store(repo.path)
     api, _ = service
@@ -2050,6 +2250,7 @@ def _cut_after_header(saved):
     raise AssertionError("cut compressed object is complete")
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_streamed_blob_damage_cut_and_broken_store_keep_their_reasons(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -2094,6 +2295,7 @@ def test_streamed_blob_damage_cut_and_broken_store_keep_their_reasons(source, re
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_streamed_reader_timeout_leaves_nothing_and_retries(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -2121,6 +2323,7 @@ def test_streamed_reader_timeout_leaves_nothing_and_retries(source, repo, servic
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_stream_sink_keeps_full_disk_and_deadline(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -2174,6 +2377,7 @@ def test_stream_sink_keeps_full_disk_and_deadline(source, repo, service, monkeyp
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_injected_sizes_honor_the_two_gibibyte_file_and_sum(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, _ = service
@@ -2237,6 +2441,7 @@ def test_injected_sizes_honor_the_two_gibibyte_file_and_sum(source, repo, servic
         writable_exports(target)
 
 
+@pytest.mark.usefixtures("supported_export")
 def test_concurrent_damaged_and_good_exports_publish_only_the_good_commit(source, repo, service):
     make_store(repo.path)
     api, _ = service
