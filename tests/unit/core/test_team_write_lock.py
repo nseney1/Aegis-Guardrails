@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
 """Public write-lock contract. The outside control uses only planted data."""
+import ctypes
+import threading
 import errno
 import io
 import json
@@ -45,6 +47,10 @@ def bubblewrap():
         pytest.skip("bubblewrap missing")
     if probe.returncode:
         pytest.skip("bubblewrap does not run here")
+    try:
+        lock.in_empty_ring(lambda: None)
+    except lock.LockRefusal:
+        pytest.skip("private session ring unavailable")
 
 
 needs_bubblewrap = pytest.mark.usefixtures("bubblewrap")
@@ -174,7 +180,7 @@ def test_answers(tmp_path):
 
 
 @pytest.fixture
-def stand_in(tmp_path, monkeypatch):
+def stand_in(tmp_path, monkeypatch, joins):
     def install(code):
         program = tmp_path / "bwrap"
         program.write_text("#!" + PYTHON + "\n" + code)
@@ -324,6 +330,7 @@ def test_directory_observation_errors(monkeypatch, rules, stand_in, tmp_path):
 
 def nothing_starts(monkeypatch, tmp_path):
     """Any launch fails the test, so a refusal is known to come before it."""
+    monkeypatch.setattr(lock, "ctypes", simulated_ring([]))
     monkeypatch.setattr(lock, "subprocess", SimpleNamespace(Popen=forbid_start, DEVNULL=-3, PIPE=-1))
     program = tmp_path / "bwrap"
     program.touch(mode=0o700)
@@ -867,3 +874,164 @@ def test_lock_killed(monkeypatch, rules, tmp_path):
     assert len(children) == 1
     time.sleep(1.1)
     assert not (tmp_path / "out/late").exists()
+
+
+def simulated_ring(calls, serial=1):
+    def syscall(*args):
+        calls.append((threading.current_thread(), args))
+        return serial
+    return SimpleNamespace(**{**vars(ctypes), "CDLL": lambda name, use_errno: SimpleNamespace(syscall=syscall)})
+
+
+@pytest.fixture
+def joins(monkeypatch):
+    calls = []
+    monkeypatch.setattr(lock, "ctypes", simulated_ring(calls))
+    return calls
+
+
+RING = "Check support for a private Linux session keyring."
+
+
+@LINUX
+def test_ring(joins, monkeypatch):
+    failure = RuntimeError("sentinel")
+    def fail():
+        raise failure
+    def check():
+        worker, args = joins[-1]
+        assert args == (250, 1, None) and threading.current_thread() is worker and not worker.daemon
+        return joins
+    assert lock.in_empty_ring(check) is joins
+    with pytest.raises(RuntimeError) as caught:
+        lock.in_empty_ring(fail)
+    assert caught.value is failure and len(joins) == 2 and joins[0][0] is not joins[1][0]
+    finished, release = threading.Event(), threading.Event()
+
+    class Interrupted(threading.Event):
+        def wait(self, timeout=None):
+            if not release.is_set():
+                release.set()
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+    monkeypatch.setattr(lock, "threading", SimpleNamespace(Thread=threading.Thread, Event=Interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        lock.in_empty_ring(lambda: release.wait(3) and finished.set())
+    assert finished.is_set() and all(not thread.is_alive() for thread, _ in joins)
+    for serial in (0, -1):
+        monkeypatch.setattr(lock, "ctypes", simulated_ring(joins, serial))
+        with pytest.raises(lock.LockRefusal) as error:
+            lock.in_empty_ring(forbid_start)
+        refusal(error, "keyring_unknown", RING)
+    monkeypatch.setattr(lock, "ctypes", simulated_ring(joins))
+    def refused():
+        with pytest.raises(lock.LockRefusal) as error:
+            lock.in_empty_ring(forbid_start)
+        refusal(error, "keyring_unknown", RING)
+    monkeypatch.setattr(lock, "ctypes", SimpleNamespace(**{**vars(ctypes), "sizeof": lambda _: 4}))
+    refused()
+    monkeypatch.setattr(lock, "ctypes", SimpleNamespace(**{**vars(ctypes), "CDLL": lambda *a, **kw: object()}))
+    refused()
+    monkeypatch.setattr(lock, "ctypes", simulated_ring(joins))
+    monkeypatch.setattr(lock, "sys", SimpleNamespace(platform="other"))
+    refused()
+    monkeypatch.setattr(lock, "sys", sys)
+    monkeypatch.setattr(lock, "threading", SimpleNamespace(Thread=lambda **kw: fail(), Event=threading.Event))
+    refused()
+
+
+@LINUX
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, OSError])
+def test_interrupted_thread_start(joins, monkeypatch, raised):
+    """A signal handler can raise inside start(), before or after the worker has begun."""
+    entered, waited, late = threading.Event(), threading.Event(), threading.Event()
+    ran, threads = [], []
+
+    class Waited(threading.Event):
+        def wait(self, timeout=None):
+            waited.set()
+            return super().wait(timeout)
+
+    class Begun(threading.Thread):
+        def start(self):
+            super().start()
+            assert entered.wait(10)
+            raise raised
+
+    class Late(threading.Thread):
+        def start(self):
+            threads.append(self)
+            super().start()
+            raise raised
+
+        def run(self):
+            assert late.wait(10)
+            super().run()
+
+    def call():
+        entered.set()
+        ran.append(waited.wait(10))
+
+    monkeypatch.setattr(lock, "threading", SimpleNamespace(Thread=Begun, Event=Waited))
+    with pytest.raises(raised):
+        lock.in_empty_ring(call)
+    assert ran == [True] and len(joins) == 1
+    monkeypatch.setattr(lock, "threading", SimpleNamespace(Thread=Late, Event=threading.Event))
+    with pytest.raises(lock.LockRefusal if raised is OSError else raised):
+        lock.in_empty_ring(lambda: ran.append("late"))
+    late.set()
+    threads[0].join(10)
+    assert not threads[0].is_alive() and ran == [True] and len(joins) == 1
+
+
+@LINUX
+def test_launch_thread(stand_in, joins, rules, monkeypatch):
+    seen = []
+    def start(*a, **kw):
+        seen.append(threading.current_thread())
+        return subprocess.Popen(*a, **kw)
+    monkeypatch.setattr(lock, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": start}))
+    monkeypatch.setattr(lock, "SYSTEM_PLACES", ())
+    stand_in(REPORT + "print(1)\nreport({'exit-code':0})")
+    sink = SimpleNamespace(write=lambda b: seen.append(threading.current_thread()) or len(b))
+    assert run(rules, output=sink, stop=lambda: seen.append(threading.current_thread())).exit == 0
+    assert len(seen) >= 3 and set(seen) == {joins[0][0]}
+    for diagnostic in (False, True):
+        stand_in(REPORT + ("if sys.argv[-1].endswith('/true'): report({'exit-code':0})\n" if diagnostic else "")
+                 + "raise SystemExit(1)")
+        with pytest.raises(lock.LockRefusal) as error:
+            run(rules)
+        assert error.value.reason == ("program_not_started" if diagnostic else "lock_unavailable")
+        assert seen[-2:] == [joins[-1][0]]*2
+    monkeypatch.setattr(lock, "ctypes", simulated_ring(joins, -1))
+    monkeypatch.setattr(lock, "subprocess", SimpleNamespace(Popen=forbid_start, DEVNULL=-3))
+    with pytest.raises(lock.LockRefusal) as error:
+        run(rules)
+    refusal(error, "keyring_unknown", RING)
+    assert len(joins) == 4
+
+
+@LINUX
+def test_disposable_ring():
+    def outer():
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+        syscall.restype = ctypes.c_long
+        ring = syscall(250, 0, -3, 0)
+        serial = syscall(248, b"user", b"synthetic-only", b"x", 1, -3)
+        if serial <= 0 or syscall(250, 5, serial, 0x3f000000):
+            pytest.skip("synthetic key unavailable")
+        def observe():
+            code = ("import ctypes; f=ctypes.CDLL(None).syscall; "
+                    "print(f(250,10,-3,b'user',b'synthetic-only',0),"
+                    f"f(250,11,{serial},None,0),f(250,0,-3,0))")
+            data = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, timeout=5, check=True)
+            return tuple(map(int, data.stdout.split()))
+        assert observe() == (serial, 1, ring)
+        name, read, inside = lock.in_empty_ring(observe)
+        assert name < 0 and read < 0 and inside > 0 and inside != ring
+        assert observe() == (serial, 1, ring)
+    try:
+        lock.in_empty_ring(outer)
+    except lock.LockRefusal as error:
+        refusal(SimpleNamespace(value=error), "keyring_unknown", RING)
+        pytest.skip("private session keyring unavailable")

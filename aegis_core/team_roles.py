@@ -11,6 +11,7 @@ from inspect import signature
 import json
 from types import MappingProxyType
 
+from aegis_core import team_provision_permissions as _permissions
 from aegis_core.primitives import json_preflight
 from aegis_core.team_mailbox_primitives import (
     MAX_BYTES as _TREE_LIMIT, MAX_JSON_DEPTH, MAX_JSON_NODES,
@@ -23,7 +24,8 @@ __all__ = [
     "SOURCE_VIEW_TOOLS", "WORKSPACE_TOOLS", "READ_TOOLS", "WRITE_TOOLS",
     "require", "fields", "text", "load_registry", "registry", "git_capabilities", "role_tables", "role_name",
     "actions", "lifecycle_connection", "decision_connection", "validate_role", "validate",
-    "role", "session_roles", "fixed_model_profile", "reader_shell_roles", "writer", "file_tools", "capability_vocabulary",
+    "role", "session_roles", "fixed_model_profile", "reader_shell_roles", "writer", "source_rights",
+    "file_tools", "capability_vocabulary",
     "require_file_tools", "workspace_tools", "lifecycle_tools", "decision_tools", "takes_board",
     "require_board", "source_views", "require_source_views", "require_independent_session", "team_kinds",
 ]
@@ -467,12 +469,14 @@ def _session_roles(snapshot):
     return tuple(sorted(name for name, entry in snapshot['roles'].items() if entry['endpoint'] is not None))
 
 
-def _file_tools(entry):
-    return (READ_TOOLS if 'source' in entry['reads'] else []) + (WRITE_TOOLS if 'source' in entry['writes'] else [])
+def _source_rights(entry):
+    """Membership is identical for checked lists and frozen registry tuples."""
+    return 'source' in entry['reads'], 'source' in entry['writes']
 
 
 def _source_views(entry):
-    return 'source' in entry['reads'] and 'source' not in entry['writes']
+    read, write = _source_rights(entry)
+    return read and not write
 
 
 @_operation(budget=True)
@@ -526,8 +530,8 @@ _ADAPTERS = frozenset({"mailbox", "decision"})
 _PROFILE_SOURCES = frozenset({"team", "fixed", "none"})
 # In the order the adapter offers them, which the generated profiles keep.
 WORKSPACE_TOOLS = ("workspace_capacity", "workspace_initiative", "workspace_path_overlap")
-READ_TOOLS = ["Read", "Glob", "Grep"]
-WRITE_TOOLS = ["Edit", "Write"]
+READ_TOOLS = _permissions.READ_TOOLS
+WRITE_TOOLS = _permissions.WRITE_TOOLS
 # The lifecycle tools a session's mailbox connection may carry.
 LIFECYCLE_TOOLS = ("router_status", "decider_record")
 # The read tools ROOT's decision adapter may offer beside root_decide, and what each reads. team_request reads the
@@ -762,19 +766,31 @@ def writer(entry):
 
 
 @_operation(budget=True)
-def file_tools(entry):
-    """Host file tools: reading source gives the read tools, and writing it adds the edit tools."""
+def source_rights(entry):
+    """Return the role's independent source read and write grants."""
     _groups(entry, 'reads', 'writes')
-    return _file_tools(entry)
+    return _source_rights(entry)
+
+
+@_operation(budget=True)
+def file_tools(entry):
+    """Return the default native file tools for this role."""
+    _groups(entry, 'reads', 'writes')
+    return _permissions.native_tools(_source_rights(entry))[0]
 
 
 @_operation()
 def require_file_tools(endpoint, kind, names):
     require(type(names) in (list, tuple, set, frozenset))
     key = _endpoint_key(endpoint, kind)
-    permitted = _file_tools(_entry(_snapshot(), key))
-    for tool in names:
-        require(type(tool) is str and tool in permitted, reason='not_permitted')
+    rights = _source_rights(_entry(_snapshot(), key))
+    try:
+        _permissions.native_tools(rights, names=names)
+        return
+    except _permissions.ToolRefusal as error:
+        reason = error.reason
+    # Raise outside the handler so the adapter refusal is never chained.
+    raise RoleRefusal(reason)
 
 
 @_operation(budget=True)

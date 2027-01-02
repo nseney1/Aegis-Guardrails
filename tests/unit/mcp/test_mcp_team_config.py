@@ -97,6 +97,55 @@ def test_real_profiles_match_cli_and_write_nothing(workspace, capsys):
     assert {path: path.read_bytes() for base in (root, home) for path in base.rglob("*") if path.is_file()} == before
 
 
+def test_host_weights_in_config_show(workspace, capsys):
+    require_descriptors()
+    root, _ = workspace
+    accounting = {"baseline_host": "lake.east", "weights": {
+        "elm": {"value": 0.25, "source": "measured 2026-01-05"}}}
+    document = {"version": 1, "preset": "ci-only", "model_settings": {
+        "hosts": {"lake.east": {"kind": "codex-cli"}, "elm": {"kind": "claude-code"},
+                  "reed": {"kind": "claude-code"}},
+        "roles": {"writer": {"hosts": ["elm", "reed"]}}, "accounting": accounting}}
+    expected = {
+        "baseline_host": "lake.east", "baseline_source": "profile",
+        "hosts": {
+            "elm": {"weight": 0.25, "origin": "host", "source": "measured 2026-01-05"},
+            "lake.east": {"weight": 1.0, "origin": "profile", "source": "profile"},
+            "reed": {"weight": "unknown", "origin": "unknown", "source": "unknown"},
+        },
+        "tiers": {},
+    }
+    args = argparse.Namespace(team_action="config", config_action="show", workspace=str(root), json=False)
+    token = "ghp_" + "B" * 20
+    for source in ("measured 2026-01-05", token):
+        accounting["weights"]["elm"]["source"] = source
+        write_profile(root, profile.REPO_PATH, document)
+        assert team.run_team(args) == 0
+        human = capsys.readouterr()
+        code, machine = cli(root, capsys)
+        result, actual = call()
+        assert human.err == "" and code == 0 and result["isError"] is False
+        assert token not in human.out + json.dumps(machine) + json.dumps(result)
+        for payload in (json.loads(human.out), machine, actual):
+            table = payload["effective_weights"]
+            if source == token:
+                assert table["hosts"]["elm"]["source"] != token
+            else:
+                assert table == expected
+
+    accounting["baseline_host"] = "gone"
+    write_profile(root, profile.REPO_PATH, document)
+    assert team.run_team(args) == 1
+    human = capsys.readouterr()
+    code, machine = cli(root, capsys)
+    result, actual = call()
+    assert code == 1 and result["isError"] is True
+    assert actual == machine and actual["reason"] == "undeclared baseline host"
+    assert actual["next_action"].startswith("Correct the indicated file or command-line layer, then retry.")
+    assert human.err == "refused: " + actual["reason"] + "\nnext_action: " + actual["next_action"] + "\n"
+    assert human.out == "" and "effective_weights" not in actual
+
+
 def test_missing_profiles_do_not_create_files(workspace, capsys):
     require_descriptors()
     root, home = workspace
