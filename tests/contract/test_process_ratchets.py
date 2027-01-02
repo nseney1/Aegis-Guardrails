@@ -26,6 +26,7 @@ POPEN_POSITIONAL_APIS = {"subprocess." + name for name in ("Popen", "run", "call
 # Coordinator ruling 2026-11-15T04:52:12Z: reviewed sites gate admission independently of resolver precision.
 SELECTOR_SITE_TABLE = (
     ('aegis_core/manager_runtime.py', '_serve', 'reviewed-dynamic', 'transfer fixed MCP bootstrap through checked generation descriptor'),
+    ('aegis_core/team_test_run.py', '<module>', 'escape', 'Supply the mailbox primitives module to Recipes for bounded validation. This binding starts no program.'),
     ('aegis_core/team_run_child.py', 'start_child', 'reviewed-dynamic', 'One explicit argv with final team environment, checked route and bounded capture or owned handle.'),
     ('aegis_core/team_host_dialects.py', 'command_matches', 'lexer-or-message', 'Recognize planned shell command wrappers in offline evidence analysis; no process is launched.'),
     ('aegis_core/team_write_lock.py', 'case_argv', 'reviewed-dynamic', 'Run fixed isolated Python probe code with cases passed separately as JSON.'),

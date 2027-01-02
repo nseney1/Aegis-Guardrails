@@ -134,6 +134,8 @@ class HostSpec:
     #: Top-level binary evidence key emitted by this host's Teams report producer.
     #: Empty means no producer. A producer declaration grants no qualification.
     team_report_producer: str = ""
+    #: Default accounting baseline when exactly one declared alias matches.
+    team_baseline: bool = False
 
 
 HOSTS: Tuple[HostSpec, ...] = (
@@ -168,6 +170,7 @@ HOSTS: Tuple[HostSpec, ...] = (
     ),
     HostSpec(
         id="claude-code",
+        team_baseline=True,
         billing_variables=_CLAUDE_BILLING,
         session_variable=_CLAUDE_SESSION_VARIABLE,
         session_markers=_CLAUDE_MARKERS,
