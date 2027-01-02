@@ -2073,6 +2073,8 @@ def test_numeric_schema_bounds_round_trip_through_provenance(path, bound, user_o
         dest.update(initial_s=1, max_s=86400)
     if path[-1] in profile.CAPACITY_DEFAULTS:
         dest.update(hold_pct=bound, route_pct=bound, flex_route_pct=bound)
+    if path[:3] == ("model_settings", "accounting", "weights"):
+        dest["source"] = "measured"
     dest[path[-1]] = bound
     result = profile.resolve(**{"user" if user_only else "repo": patch})
     profile.validate_resolved(result)
@@ -2349,7 +2351,14 @@ def test_display_preserves_valid_command_views_and_profile_body(kind):
         "schema": "aegis.team.config." + kind + "/v1", "status": "done",
         **(resolved if kind == "show" else {"profile": resolved["profile"]})}
     before = json.dumps(value)
-    assert profile.display_profile(value) == value
+    shown = profile.display_profile(value)
+    if kind == "show":
+        assert shown.pop("effective_weights") == {
+            "baseline_host": None, "baseline_source": "no_baseline",
+            "hosts": {"primary": {"weight": "unknown", "origin": "no_baseline", "source": "no baseline"}},
+            "tiers": {},
+        }
+    assert shown == value
     assert json.dumps(value) == before
 
 
