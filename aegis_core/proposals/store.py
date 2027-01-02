@@ -319,6 +319,14 @@ def _check_successor(parent, child):
         raise ProposalError("exists")
 
 
+def _check_place(proposals, public_reason):
+    """Proposal files determine the log, but cannot authorize publishing a reason."""
+    private = any(p.private for p in proposals)
+    if public_reason is not None and public_reason == private:
+        raise ProposalError("reason_place")
+    return private
+
+
 def _check_unchanged(directory, saved):
     """An editor takes no lock: never answer with a decision for a text that has gone."""
     for item in saved:
@@ -505,12 +513,15 @@ class ProposalStore:
             today = datetime.now(timezone.utc).date()
             return [self._entry(item, by_id[item.proposal.id], by_id, today) for item in saved]
 
-    def decision_targets(self, proposal_ids):
+    def decision_targets(self, proposal_ids, public_reason=None):
         """Resolve aliases and check the batch before publishing any resumed draft.
 
         The history is read once for the whole batch. Pass the digests of the
         result to ``decide``: a proposal file can change after this call.
+        Pass the intended reason destination here too, or None for no reason.
         """
+        if public_reason is not None and type(public_reason) is not bool:
+            raise ProposalError("reason")
         ids = bounded_tuple(proposal_ids, 64, checked_id)
         with self._session() as directory:
             names = {name[:-3] for name in _names(directory, ".md")}
@@ -529,6 +540,7 @@ class ProposalStore:
                     item = resolve(item.successor)
                     _check_successor(parent, item.stored.proposal)
                 targets[item.stored.proposal.id] = item
+            _check_place((item.stored.proposal for item in targets.values()), public_reason)
             expired = [item for item in targets.values() if item.until and item.state != "snoozed"]
             # With no new drafts, decide must get to reconcile an identical retry.
             if expired:
@@ -661,8 +673,11 @@ class ProposalStore:
             return self._write(directory, proposal, None)
 
     def decide(self, proposal_ids, *, decision, operation_id, reason=None, rule_id=None, rule_digest=None, until=None,
-               expected_digests=None):
+               expected_digests=None, public_reason=False):
         """Record one decision for all ids, or none. It names the digest of each text.
+
+        A reason is private unless the caller explicitly sets public_reason=True.
+        A mismatch with the batch's destination refuses as ``reason_place``.
 
         With ``expected_digests`` (one digest per id) it refuses as ``stale``
         when a proposal file is no longer the one that the caller resolved.
@@ -684,6 +699,8 @@ class ProposalStore:
             reason = clean_text(reason, 300)
             if len(reason) == 0:
                 raise ProposalError("reason")
+        if type(public_reason) is not bool or (public_reason and reason is None):
+            raise ProposalError("reason")
         if decision == "reject" and reason is None:
             raise ProposalError("reason")
         if rule_id is not None:
@@ -704,7 +721,7 @@ class ProposalStore:
             proposals = [item.proposal for item in saved]
             for p in proposals:
                 self._ancestry(directory, p)
-            private = any(p.private for p in proposals)
+            private = _check_place(proposals, public_reason if reason is not None else None)
             row = {"v": 1, "ts": utc_stamp(), "event": "proposal_decision" if private else "decision", "decision": decision,
                    "proposal_ids": list(ids), "revisions": {p.id: p.revision for p in proposals},
                    "digests": {item.proposal.id: item.digest for item in saved},
