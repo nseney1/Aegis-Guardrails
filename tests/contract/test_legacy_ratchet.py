@@ -59,16 +59,7 @@ EXEMPT_FILE_KEYS = frozenset({
     'tests/contract/legacy_ratchet.json',
     'tests/contract/public_names_4_3_3.json',
 })
-DEFERRED_COUNTS = {
-    '.aegis/rules/boundaries/boundary-' + REQUIRED_WORDS[3] + 's.md': (0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    '.aegis/rules/contracts/contract-integrity-index-canonical-form.md': (0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    '.gitignore': (19, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'MANIFEST.in': (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'NOTICE': (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/conftest.py': (3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/unit/cli/test_hook_run.py': (2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/unit/mcp/test_mcp_argument_values.py': (0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-}
+DEFERRED_COUNTS = {}
 ORDINARY_ENTRY_KEYS = frozenset({
     '05bee4e181f5978dcd3c5360cf6a6968a5c225b370e7d13cc9399ad54d6d2d93',
     '09af018d486302ef9ce9f48d54ecb2ce786215680459a819cff29569a512bd3c',
@@ -687,18 +678,24 @@ def test_exclusion_keys_can_only_shrink(category):
         check_exclusion_keys(data)
 
 
+def test_nothing_is_deferred_any_more():
+    assert _data()["deferred"] == {}
+    assert DEFERRED_COUNTS == {}
+
+
 def test_exemption_rules_and_deferred_counts_cannot_grow_in_json():
-    for mutation in ("pattern", "entry", "count"):
+    for mutation in ("pattern", "entry", "deferred"):
         data = _data()
         if mutation == "pattern":
             data["ordinary_patterns"].append("new phrase")
         elif mutation == "entry":
             data["ordinary_english"].append(dict(file="new.py", text=REQUIRED_WORDS[0], occurrence=0, counts={REQUIRED_WORDS[0]: 1}, reason="Unreviewed."))
         else:
-            rel = next(iter(data["deferred"]))
-            data["deferred"][rel]["counts"][REQUIRED_WORDS[0]] += 1
-        with pytest.raises(AssertionError, match="grew"):
+            data["deferred"]["README.md"] = {"counts": dict.fromkeys(REQUIRED_WORDS, 0)}
+        with pytest.raises(AssertionError, match="grew") as exc:
             check_exclusion_keys(data)
+        if mutation == "deferred":
+            exc.match("deferred keys grew")
 
 
 @pytest.mark.parametrize("mutation", ["section", "duplicate-history", "duplicate-note", "duplicate-English"])

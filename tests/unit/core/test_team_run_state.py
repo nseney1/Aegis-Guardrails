@@ -2,6 +2,7 @@
 """Checked run state, admission history and competing command writers."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from hashlib import sha256
 import errno
 import json
@@ -38,6 +39,11 @@ ACTIONS = {
     "history_unavailable": "Check the plan and evidence history.",
     "index_invalid": "Repair the evidence index from a trusted copy.",
     "state_write_failed": "Inspect the saved state before retrying.",
+    "old_run_path": "Keep both folders. Use a fresh run and fresh homes.",
+    "home_write_failed": "Keep the folder and inspect the owner mark.",
+    "step_uncertain": "Inspect durable records before continuing.",
+    "evidence_failed": "Inspect the evidence and index before retrying.",
+    "turn_log_failed": "Preserve the log and inspect the retained wake before retrying.",
 }
 
 
@@ -53,7 +59,8 @@ def assert_refusal(error, reason, place=STATE, record=True):
     assert isinstance(error, TeamRunRefusal)
     assert error.as_dict() == dict(status="refused", code=1, reason=reason, place=place, next_action=ACTIONS[reason])
     assert error.record_command is record
-    assert error.legacy_disposition == ("failed" if reason == "state_write_failed" else "refused")
+    failures = {"state_write_failed", "step_uncertain", "home_write_failed", "evidence_failed", "turn_log_failed"}
+    assert error.legacy_disposition == ("failed" if reason in failures else "refused")
     assert "untrusted" not in repr(error)
 
 
@@ -698,3 +705,452 @@ def test_state_lock_body(make, monkeypatch, failure, close_error):
     assert caught.value is error
     monkeypatch.setattr(S, "os", os)
     verify_retry(run, expected, count)
+
+
+@pytest.mark.parametrize("base, other", ((1, True), (1, 1.0), (0, False)))
+def test_init_expectation_sees_types(make, base, other):
+    run = make()
+    path, early = run.state_path, dict(admission=S.PRE_PROVISION)
+    first = dict(EARLY, steps={"probe": {"ok": base}})
+    changed = dict(EARLY, steps={"probe": {"ok": other}})
+    path.write_bytes(encoded(dict(init=first)))
+    with S.writer_lock(run.run, "init"):
+        S.update_state(run, slot="init", value=changed, expected_init=first, **early)
+        with refused("busy"):
+            S.update_state(run, slot="init", value=dict(first, pending="work"), expected_init=first, **early)
+        assert path.read_bytes() == encoded(dict(init=changed))
+        S.update_state(run, slot="init", value=dict(changed, pending="work"), expected_init=changed, **early)
+    assert path.read_bytes() == encoded(dict(init=dict(changed, pending="work")))
+
+
+def check_stamp(stamp):
+    assert len(stamp) == 27
+    datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def test_resume_all_homes(make):
+    run = make(CLAUDE)
+    alias = run.run.parent / "alias"
+    symlink_or_skip(run.run, alias, True)
+    run.document["run"] = str(alias)
+    first, last = run.checked_homes.values()
+    last.mkdir()
+    mark = last / homes.OWNER_MARK
+    mark.write_bytes(encoded(dict(run=str(alias), initiative=run.id)))
+    state = dict(init=dict(EARLY, steps={"codex-home": {}}))
+    run.state_path.write_bytes(encoded(state))
+    index = run.evidence / "index.json"
+    original = mark.read_bytes()
+    display = {str(alias): "old", str(run.run): "new"}.__getitem__
+    with S.writer_lock(run.run, "init"):
+        for operation in (S.check_resume, S.step_homes):
+            with pytest.raises(S.TeamStateRefusal) as caught:
+                operation(run, display=display)
+            assert_refusal(caught.value, "old_run_path", "", False)
+            assert caught.value.run_paths == ("old", "new")
+            assert not first.exists() and mark.read_bytes() == original
+            assert run.state_path.read_bytes() == encoded(state) and index.read_bytes() == encoded(INDEX)
+        for data, reason in ((None, "home_unmarked"), (b"{", "home_foreign"),
+                             (encoded(dict(run=str(alias), initiative="foreign")), "home_foreign")):
+            if data is None:
+                mark.unlink()
+            else:
+                mark.write_bytes(data)
+            with pytest.raises(homes.TeamHomeRefusal) as error:
+                S.step_homes(run, display=display)
+            assert error.value.reason == reason and not first.exists()
+
+
+def test_home_creation(make):
+    run = make(CLAUDE, False)
+    run.run.mkdir()
+    first, last = run.checked_homes.values()
+    alias = first.parent / "alias"
+    symlink_or_skip(first.parent, alias, True)
+    run.homes[CLAUDE] = alias / first.name
+    with S.writer_lock(run.run, "init"):
+        expected = {HOME_KEYS[CLAUDE]: str(first), HOME_KEYS[CODEX]: str(last)}
+        assert S.step_homes(run, display=str) == expected
+        for home in (first, last):
+            assert stat.S_IMODE(home.stat().st_mode) == 0o700
+            mark = home / homes.OWNER_MARK
+            stamp = json.loads(mark.read_bytes())["created_at"]
+            check_stamp(stamp)
+            assert mark.read_bytes() == encoded(dict(run=str(run.run), initiative=run.id, created_at=stamp))
+        before = [(p / homes.OWNER_MARK).stat() for p in (first, last)]
+        assert S.check_resume(run, display=str) is None
+        assert S.step_homes(run, display=str) == expected
+        assert before == [(p / homes.OWNER_MARK).stat() for p in (first, last)]
+
+
+def test_home_mode_without_nofollow_chmod(make, monkeypatch):
+    run = make()
+    home = run.checked_homes[CODEX]
+
+    def unsupported(path, mode, *, dir_fd=None, follow_symlinks=True):
+        raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
+
+    def inherited(name, mode, *, dir_fd=None):
+        os.mkdir(name, mode, dir_fd=dir_fd)
+        home.chmod(0o755)
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "chmod": unsupported, "mkdir": inherited}))
+    with S.writer_lock(run.run, "init"):
+        assert S.step_homes(run, display=str) == {HOME_KEYS[CODEX]: str(home)}
+        assert stat.S_IMODE(home.stat().st_mode) == 0o700
+        assert json.loads((home / homes.OWNER_MARK).read_bytes())["run"] == str(run.run)
+
+
+@pytest.mark.parametrize("call", ["mkdir", "open", "fchmod", "mark"])
+def test_failed_home_creation_can_be_repeated(make, monkeypatch, call):
+    if call == "mkdir" and not os.geteuid():
+        pytest.skip("root can open the folder")
+    run = make(CLAUDE)
+    first, last = run.checked_homes.values()
+    publish = S.write_atomic
+
+    def without_rights(name, mode, *, dir_fd=None):  # the mode that a umask of 0700 leaves
+        os.mkdir(name, mode, dir_fd=dir_fd)
+        first.chmod(0)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.EMFILE, "untrusted")
+
+    with S.writer_lock(run.run, "init"):
+        monkeypatch.setattr(S, "write_atomic", failing if call == "mark" else publish)
+        monkeypatch.setattr(S, "os", SimpleNamespace(**{
+            **vars(os), "mkdir": without_rights if call == "mkdir" else os.mkdir,
+            "open": failing if call == "open" else os.open, "fchmod": failing if call == "fchmod" else os.fchmod}))
+        with refused("home_write_failed", ""):
+            S.step_homes(run, display=str)
+        assert not first.exists() and not last.exists()
+        monkeypatch.setattr(S, "os", os)
+        monkeypatch.setattr(S, "write_atomic", publish)
+        S.step_homes(run, display=str)
+    for home in (first, last):
+        assert stat.S_IMODE(home.stat().st_mode) == 0o700 and (home / homes.OWNER_MARK).is_file()
+
+
+def test_home_exchanged_for_a_link(make, monkeypatch):
+    run = make()
+    home = run.checked_homes[CODEX]
+    other = run.run.parent / "other"
+    other.mkdir()
+    other.chmod(0o755)
+
+    def exchanged(name, mode, *, dir_fd=None):
+        symlink_or_skip(other, home, True)
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "mkdir": exchanged}))
+    with S.writer_lock(run.run, "init"):
+        with refused("home_write_failed", ""):
+            S.step_homes(run, display=str)
+    assert stat.S_IMODE(other.stat().st_mode) == 0o755 and not list(other.iterdir())
+
+
+def test_racing_mark(make, monkeypatch):
+    run = make()
+    home = run.checked_homes[CODEX]
+    mark = home / homes.OWNER_MARK
+
+    def race(*args, **kwargs):
+        os.fchmod(*args, **kwargs)
+        mark.write_bytes(b"peer")
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "fchmod": race}))
+    with S.writer_lock(run.run, "init"):
+        with refused("home_write_failed", ""):
+            S.step_homes(run, display=str)
+        assert mark.read_bytes() == b"peer"
+        with pytest.raises(homes.TeamHomeRefusal, match="home_foreign"):
+            S.step_homes(run, display=str)
+
+
+def test_once_interruption(make):
+    import fcntl
+    run = make()
+    run.state_path.write_bytes(encoded(dict(init=EARLY)))
+    calls = []
+
+    def interrupt():
+        calls.append(1)
+        assert S.current_state(run)["init"] == dict(EARLY, pending="work")
+        with (run.run / LOCK).open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise RuntimeError("interrupted")
+
+    with S.writer_lock(run.run, "init"):
+        with pytest.raises(RuntimeError, match="^interrupted$"):
+            S.once(run, "work", interrupt, admission=S.PRE_PROVISION)
+        for key in ("work", "other"):
+            with refused("step_uncertain", ""):
+                S.once(run, key, interrupt, admission=S.PRE_PROVISION)
+        for operation in (S.check_resume, S.step_homes):
+            with refused("step_uncertain", ""):
+                operation(run, display=str)
+        assert not run.checked_homes[CODEX].exists()
+        assert calls == [1] and run.state_path.read_bytes() == encoded(dict(init=dict(EARLY, pending="work")))
+
+
+@pytest.mark.parametrize("governed", [False, True])
+def test_once_completion(make, governed):
+    run = make()
+    path = run.state_path
+    init = dict(EARLY, steps={"provision": {}}, extra=1)
+    path.write_bytes(encoded(dict(init=init, peer=1)))
+    proof = issue(run) if governed else HISTORICAL
+    calls = []
+
+    def action():
+        calls.append(1)
+        path.write_bytes(encoded(dict(S.current_state(run), peer=2)))
+        return {"receipt": 5}
+
+    with S.writer_lock(run.run, "init"):
+        for _ in range(2):
+            assert S.once(run, "work", action, **proof) == {"receipt": 5}
+        assert calls == [1]
+        stamp = S.once(run, "stamp", lambda: None, **proof)
+        check_stamp(stamp["at"])
+        done = dict(work={"receipt": 5}, stamp=stamp)
+        assert path.read_bytes() == encoded(dict(init=dict(init, done=done), peer=2))
+
+        def compete_for_init():
+            state = S.current_state(run)
+            state["init"]["extra"] = True
+            path.write_bytes(encoded(state))
+
+        with refused("busy"):
+            S.once(run, "next", compete_for_init, **proof)
+        assert path.read_bytes() == encoded(dict(init=dict(init, done=done, extra=True, pending="next"), peer=2))
+        assert S.once(run, "work", action, **proof) == done["work"]
+        for bad in ({"steps": {}}, {"done": {}}, dict(init, done={"work": None})):
+            path.write_bytes(encoded(dict(init=bad)))
+            with refused("state_invalid"):
+                S.once(run, "work", action, **proof)
+        assert calls == [1]
+
+
+def test_default_python_recovery(make):
+    run = make()
+    suffix = ", then run init --continue; alternatively, restore team-state.json from a trusted backup"
+    assert S.default_python_recovery(run) == "set recipes.python explicitly" + suffix
+    run.recipes.touch()
+    assert S.default_python_recovery(run) == "set recipes.python to the python recorded in recipes.json" + suffix
+
+    def denied():
+        raise PermissionError("untrusted")
+
+    fake = SimpleNamespace(recipes=SimpleNamespace(is_file=denied))
+    assert S.default_python_recovery(fake) == "cannot inspect recipes.json; repair access to recipes.json" + suffix
+
+
+def test_atomic_and_hash(make, monkeypatch):
+    run = make()
+    path = run.run / "nested" / "dir" / "record"
+    with refused("state_unreadable", ""):
+        S.sha_file(path)
+    assert S.write_atomic(path, b"first", replace=False) is None
+    with refused("state_write_failed", ""):
+        S.write_atomic(path, b"second", replace=False)
+    assert S.sha_file(path) == sha256(b"first").hexdigest()
+    S.write_atomic(path, b"new")
+    count = descriptor_count()
+
+    def swap(fd, size):
+        path.rename(path.with_name("former"))
+        path.write_bytes(b"new")
+        return os.read(fd, size)
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "read": swap}))
+    with refused("busy", ""):
+        S.sha_file(path)
+    assert descriptor_count() == count
+    monkeypatch.setattr(S, "os", os)
+    assert S.sha_file(path) == sha256(b"new").hexdigest()
+    linked = run.run / "linked"
+    symlink_or_skip(path.parent, linked, True)
+    with refused("state_write_failed", ""):
+        S.write_atomic(linked / "record", b"bad")
+    with refused("state_unreadable", ""):
+        S.sha_file(linked / "record")
+    assert path.read_bytes() == b"new"
+
+
+def test_storage_unsupported(monkeypatch, tmp_path):
+    monkeypatch.setattr(S, "descriptor_supported", lambda: False)
+    path = tmp_path / "missing" / "file"
+    with refused("unsupported_platform", "", False):
+        S.write_atomic(path, b"new")
+    with refused("unsupported_platform", "", False):
+        S.sha_file(path)
+    assert not path.parent.exists()
+
+
+def test_evidence_receipts(make):
+    run = make(ready=False)
+    run.run.mkdir()
+    index = run.evidence / "index.json"
+    files = {}
+    for name, value in (("raw%2Fdata", b"\xff\0"), ("large", {"key": "x" * MAX_BYTES})):
+        path = run.evidence / name
+        raw = value if isinstance(value, bytes) else encoded(value)
+        digest = sha256(raw).hexdigest()
+        assert S.save(run, name, value) == {"path": str(path), "sha256": digest}
+        assert path.read_bytes() == raw
+        stamp = json.loads(index.read_bytes())["files"][name]["at"]
+        check_stamp(stamp)
+        files[name] = dict(sha256=digest, at=stamp)
+        assert index.read_bytes() == encoded(dict(INDEX, files=files))
+    index.write_bytes(encoded(dict(INDEX, files=files, extra=1)))
+    log = run.evidence / "log"
+    total = b""
+    for chunk, governed in ((b"\0one", False), (b"two\xff", True)):
+        total += chunk
+        assert S.publish_turn_log(run, "log", chunk, governed=governed) == log
+        assert log.read_bytes() == total and stat.S_IMODE(log.stat().st_mode) == 0o600
+        stamp = json.loads(index.read_bytes())["files"]["log"]["at"]
+        check_stamp(stamp)
+        files["log"] = dict(sha256=sha256(total).hexdigest(), at=stamp)
+        assert index.read_bytes() == encoded(dict(INDEX, files=files, extra=1))
+
+
+def test_evidence_overlap(make, monkeypatch):
+    run = make()
+    path = compete(monkeypatch, lambda: S.save(run, "first", b"a"),
+                   lambda: S.publish_turn_log(run, "next", b"b", governed=False))
+    assert path == run.evidence / "next"
+    files = json.loads((run.evidence / "index.json").read_bytes())["files"]
+    assert {k: v["sha256"] for k, v in files.items()} == {"first": sha256(b"a").hexdigest(),
+                                                         "next": sha256(b"b").hexdigest()}
+
+
+def test_evidence_refusals(make):
+    run = make(ready=False)
+    run.run.mkdir()
+    for name in ("", ".", "..", "a/b", "a\\b", "\0", "index.json", "é" * 128, None):
+        with refused("evidence_failed", ""):
+            S.save(run, name, b"bad")
+    with refused("evidence_failed", ""):
+        S.save(run, "file", {"bad": set()})
+    assert not run.evidence.exists()
+    run.evidence.mkdir()
+    index, path = run.evidence / "index.json", run.evidence / "log"
+    full = dict(INDEX, pad="")
+    full["pad"] = "x" * (MAX_BYTES - len(encoded(full)))
+    for raw in (b"{}", b"{", b'{"a":1,"a":2}', encoded(dict(INDEX, files=[])), encoded(dict(INDEX, schema="other")),
+                encoded(full), encoded(full) + b" "):
+        index.write_bytes(raw)
+        with refused("evidence_failed", ""):
+            S.publish_turn_log(run, "log", b"bad", governed=False)
+        with refused("evidence_failed", ""):
+            S.save(run, "log", b"bad")
+        assert not path.exists() and index.read_bytes() == raw
+    index.write_bytes(encoded(INDEX))
+    for name in ("../other", "index.json", "hard", "fifo", "link"):
+        if name == "hard":
+            os.link(index, run.evidence / name)
+        if name == "fifo":
+            os.mkfifo(run.evidence / name)
+        if name == "link":
+            symlink_or_skip(index, run.evidence / name)
+        with refused("evidence_failed", ""):
+            S.publish_turn_log(run, name, b"bad", governed=False)
+        assert index.read_bytes() == encoded(INDEX) and not (run.run / "other").exists()
+
+
+def test_short_append(make, monkeypatch):
+    run = make()
+
+    def short(fd, data):
+        return os.write(fd, data[:1])
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "write": short}))
+    assert S.publish_turn_log(run, "log", b"complete", governed=False).read_bytes() == b"complete"
+    for fault in ("zero", "owner"):
+        if fault == "zero":
+            monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "write": lambda fd, data: 0}))
+        else:
+            monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "getuid": lambda: os.getuid() + 1}))
+        with refused("evidence_failed", ""):
+            S.publish_turn_log(run, "log", b"bad", governed=False)
+        assert (run.evidence / "log").read_bytes() == b"complete"
+
+
+@pytest.mark.parametrize("governed", [False, True])
+@pytest.mark.parametrize("phase", ["append", "sync", "replace", "directory"])
+def test_log_failure(make, monkeypatch, governed, phase):
+    run = make()
+    index, path = run.evidence / "index.json", run.evidence / "log"
+    path.write_bytes(b"old")
+    count = descriptor_count()
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "untrusted")
+
+    def directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            full()
+        os.fsync(fd)
+
+    if phase == "append":
+        monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "write": full}))
+    elif phase == "sync":
+        monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "fsync": full}))
+    elif phase == "replace":
+        monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "replace": full}))
+    else:
+        monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "fsync": directory}))
+    with refused("turn_log_failed" if governed else "evidence_failed", ""):
+        S.publish_turn_log(run, "log", b"new", governed=governed)
+    assert descriptor_count() == count
+    assert path.read_bytes() == (b"old" if phase == "append" else b"oldnew")
+    if phase == "directory":
+        assert json.loads(index.read_bytes())["files"]["log"]["sha256"] == sha256(b"oldnew").hexdigest()
+    else:
+        assert index.read_bytes() == encoded(INDEX)
+    monkeypatch.setattr(S, "os", os)
+    monkeypatch.setattr(storage, "os", os)
+    assert S.save(run, "peer", b"ok")["sha256"] == sha256(b"ok").hexdigest()
+    assert path.read_bytes() == (b"old" if phase == "append" else b"oldnew")
+
+
+def test_lost_index_is_not_fresh(make, monkeypatch):
+    run = make()
+    index = run.evidence / "index.json"
+    moved = run.evidence / "former"
+    prior = encoded(dict(INDEX, files={"peer": {"extra": 1}}))
+    index.write_bytes(prior)
+
+    def detach(fd, size):
+        if not moved.exists():
+            index.rename(moved)
+        return os.read(fd, size)
+
+    monkeypatch.setattr(storage, "os", SimpleNamespace(**{**vars(os), "read": detach}))
+    with refused("evidence_failed", ""):
+        S.save(run, "new", b"new")
+    assert not index.exists() and not (run.evidence / "new").exists()
+    assert moved.read_bytes() == prior
+    moved.rename(index)
+    monkeypatch.setattr(storage, "os", os)
+    S.save(run, "new", b"new")
+    assert json.loads(index.read_bytes())["files"]["peer"] == {"extra": 1}
+
+
+def test_racing_folder(make, monkeypatch):
+    run = make()
+    home = run.checked_homes[CODEX]
+
+    def race(*args, **kwargs):
+        home.mkdir()
+        home.chmod(0o750)
+        os.mkdir(*args, **kwargs)
+
+    monkeypatch.setattr(S, "os", SimpleNamespace(**{**vars(os), "mkdir": race}))
+    with S.writer_lock(run.run, "init"):
+        with refused("home_write_failed", ""):
+            S.step_homes(run, display=str)
+        assert stat.S_IMODE(home.stat().st_mode) == 0o750 and not list(home.iterdir())
+        with pytest.raises(homes.TeamHomeRefusal, match="home_unmarked"):
+            S.check_resume(run, display=str)
