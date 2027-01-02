@@ -144,13 +144,12 @@ def _finite(literal: str) -> float:
     return value
 
 
-def strict_loads(text: Union[str, bytes]) -> Any:
-    """``json.loads`` that refuses a duplicate key (DuplicateKeyError), NaN and Infinity, and a
-    number that overflows to infinity (``1e999``, which json reads as inf without calling
-    parse_constant and which nothing can write back as JSON). The messages are fixed
-    (``duplicate key 'k'``, ``NaN is not allowed``): readers echo them in their refusals.
-    RecursionError passes through."""
-    return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_no_constant, parse_float=_finite)
+def strict_loads(text: Union[str, bytes], *, parse_int=None) -> Any:
+    """Refuse duplicate keys (DuplicateKeyError), NaN, Infinity and float overflow
+    (``1e999`` bypasses parse_constant). Keep messages fixed for readers that echo them.
+    RecursionError passes through. Callers may supply an integer token parser."""
+    return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_no_constant,
+                      parse_float=_finite, parse_int=parse_int)
 
 
 def _json_text(raw: Union[str, bytes], max_bytes: int) -> str:

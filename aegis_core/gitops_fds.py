@@ -19,7 +19,7 @@ import stat
 import sys
 import time
 
-from aegis_core import storage_confined
+from aegis_core import gitsafe_policy, storage_confined
 from aegis_core.errors import AegisError
 from aegis_core.storage_confined import ConfinedParent
 
@@ -318,12 +318,52 @@ def spawn_refusal(error, *, timeout=False, started=False):
                 if timeout or started else "Restore process resources; no effect process started.") from None
 
 
-def prepare_capture(argv, env, stdin, timeout, effect_fds, *, error, strict, cwd, roots=(), lane=None, base=None, grant=None, bind=None, worktree_root=None, custody_root=None, expected_dirs=None, scope=None, transport=None, kind="git"):
+def _check_leaf(parent, path, error):
+    """Recheck every retained ancestor around the no-follow absence observation."""
+    try:
+        parent.check()
+        try:
+            os.stat(os.path.basename(path), dir_fd=parent.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            parent.check()
+            return
+    except (OSError, ValueError):
+        refuse(error, "effect_command_refused")
+    refuse(error, "effect_command_refused")
+
+
+@contextmanager
+def _checkout_parent(directory, path, scratch, error):
+    try:
+        with storage_confined.open_directory(None, scratch, retain_ancestors=True) as private:
+            private.check()
+            _, _, owner, mode = private.observations[-1]
+            if owner != os.geteuid() or mode & 0o077:
+                refuse(error, "effect_command_refused")
+        with storage_confined.open_directory(None, directory, retain_ancestors=True) as parent:
+            _check_leaf(parent, path, error)
+            yield parent
+    except storage_confined.ConfinedFileError:
+        refuse(error, "effect_command_refused")
+
+
+def prepare_capture(argv, env, stdin, timeout, effect_fds, *, error, strict, cwd, roots=(), write_roots=(), lane=None, base=None, grant=None, bind=None, worktree_root=None, custody_root=None, expected_dirs=None, scope=None, transport=None, kind="git"):
     """Prepare custody before validation can discover/spawn other Git processes."""
     options = pass_through(effect_fds, error=error)
     effect_inputs(argv, stdin, timeout, effect_fds, error=error, transport=transport)
     validate_cwd(cwd, error=error)
-    _git_command(argv, error)
+    _, command = _git_command(argv, error)
+    if command == "worktree":
+        if (strict or lane is not None or custody_root is None or scope is not None or stdin is not None
+                or transport is None or type(env) is not transport.envelope_type or kind != "git"
+                or type(roots) not in (list, tuple) or len(roots) != 2):
+            refuse(error, "effect_command_refused")
+        directory = gitsafe_policy.checkout_destination(argv[-2], cwd, worktree_root, custody_root,
+                                                         write_roots, roots[-1], error)
+        if directory != str(roots[0]):
+            refuse(error, "effect_command_refused")
+        with _checkout_parent(directory, argv[-2], roots[-1], error):
+            pass
     prepared = effect_environment(env, cwd, error=error, roots=roots, base=base, worktree_root=worktree_root, custody_root=custody_root, expected_dirs=expected_dirs, scope=scope, transport=transport, kind=kind)
     if lane is None:
         transport.resolve({}, prepared, lambda effective: argv[0], error=error)
@@ -643,14 +683,19 @@ class _HolderProcess:
 
 
 @contextmanager
-def holder_recipe(argv, options, timeout, *, error, timeout_error, kind="git", transport=None, ssh_index=None):
+def holder_recipe(argv, options, timeout, *, error, timeout_error, kind="git", transport=None, ssh_index=None, checkout=None):
     """Own the status pipe on spawn failure as well as every collection path."""
     if transport is None:
         refuse(error, "effect_runner_refused")
     if not _HOLDER_SOURCE:
         refuse(error, "gh_spawn_failed" if kind == "gh" else "effect_command_refused")
     with ExitStack() as directories:
-        env = transport.environment(options["env"], profile="strict/effect", error=error)
+        pairs = tuple(x for value in _EFFECT_CONFIG for x in (gitsafe_policy.DEFAULT_HARDENING[0], value))
+        adding = kind == "git" and gitsafe_policy.checkout_command(argv, pairs)
+        if adding != (checkout is not None):
+            refuse(error, "effect_command_refused")
+        env = transport.environment(options["env"], profile="strict/effect", error=error,
+                                    base=gitsafe_policy.CHECKOUT_BASE if adding else None)
         program = transport.resolve({}, env, lambda effective: argv[0], error=error, stack=directories)
         interpreter = transport.resolve({}, env, lambda effective: sys.executable, error=error, stack=directories)
         pinned = [int(program.rsplit("/", 1)[1])]
@@ -693,6 +738,8 @@ def holder_recipe(argv, options, timeout, *, error, timeout_error, kind="git", t
                         _gh_process_error(error, "gh_transport_failed")
                     spawn_refusal(error, started=True)  # Lost acknowledgment: never a definite rejection.
                 return process
+            if adding:
+                _check_leaf(checkout, argv[-2], error)
             yield command, options, bind
         finally:
             if process is None:
@@ -755,7 +802,20 @@ def execute_effect(args, cwd, environ, env, hardening, policy, timeout, stdin, t
         return issue(cwd, policy.scratch, policy.services, effect_fds, environ=effective, worktree_root=effective.root, write_roots=write_roots).run(args, cwd, timeout,
             stdin, hardening, supplied, tty, stdout_limit=policy.stdout_limit, stderr_limit=policy.stderr_limit, effect_fds=effect_fds)
     argv = build(args, "git", hardening, policy)
-    _git_command(argv, error)
+    _, command = _git_command(argv, error)
+    if command == "worktree":
+        if (env is not None or environ is not None or tuple(hardening) != gitsafe_policy.DEFAULT_HARDENING
+                or len(args) != 9):
+            refuse(error, "effect_command_refused")
+        directory = gitsafe_policy.guard_worktree(argv, error, effect=True, policy=policy,
+            envelope=type(effective) is transport.envelope_type, cwd=cwd, worktree_root=worktree_root,
+            write_roots=write_roots, stdin=stdin, tty=tty)
+        with _checkout_parent(directory, argv[-2], policy.scratch, error) as parent:
+            argv[0] = effect_executable(effective, cwd, resolver=resolver, error=error, transport=transport)
+            _check_leaf(parent, argv[-2], error)
+            return observe(argv, cwd=cwd, env=effective, stdin=stdin, timeout=timeout, error=error,
+                           effect_fds=effect_fds, worktree_root=effective.root, _policy=policy,
+                           write_roots=(directory,), _checkout=parent)
     argv[0] = effect_executable(effective, cwd, resolver=resolver, error=error, transport=transport)
     if policy is not None:
         return observe(argv, cwd=cwd, env=effective, stdin=stdin, timeout=timeout, error=error, effect_fds=effect_fds, worktree_root=effective.root, _policy=policy)
@@ -870,6 +930,8 @@ def _git_command(argv, error):
                 "cat-file", "for-each-ref", "check-ref-format", "hash-object", "symbolic-ref", "update-ref",
                 "merge-tree", "read-tree", "checkout-index", "status", "write-tree",
                 "update-index", "commit-tree", "pack-objects", "unpack-objects", "push", "fetch", "config", "gc"}
+    if gitsafe_policy.checkout_command(argv):
+        return position, "worktree"
     if position >= len(argv) or argv[position] not in commands:
         refuse(error, "effect_command_refused")
     command = argv[position]

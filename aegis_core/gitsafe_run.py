@@ -644,7 +644,7 @@ def _capture_limits(policy, timeout, stdin, error):
             or not 0 < timeout <= 300 or not math.isfinite(timeout)):
         raise error("invalid custody capture", code="invalid_custody")
     if stdin is not None and (not isinstance(stdin, bytes) or len(stdin) > _MAX_INPUT): raise error("git custody input limit exceeded", code="git_input_limit")
-def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None, _stream_limit=None):
+def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _policy=None, _grant=None, effect_fds=None, _tty=False, write_roots=(), worktree_root=None, stdout_sink=None, _stream_limit=None, _checkout=None):
     replacement = _replacement_environment(env, allow=effect_fds is None and _lane is None and _policy is None, error=error)
     policy = _CUSTODY.get() if _policy is None else _policy
     if replacement is not None and _stream_limit is not None:
@@ -657,8 +657,11 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
         if not source_envelope: env = environment_layer(strict_environment(env, environ_type=_ENVIRON_TYPE), allowed=None, error=error, code="git_custody_refused", environ_type=_ENVIRON_TYPE)
     if effect_fds is not None:
         from aegis_core import gitops_fds
+        gitops_fds.pass_through(effect_fds, error=error)
+        gitsafe_policy.guard_worktree(argv, error, effect=True, policy=_policy, envelope=source_envelope, cwd=cwd, worktree_root=worktree_root, write_roots=write_roots, stdin=stdin, tty=_tty)
         if _lane is not None and _lane._lane_binding.worktree_root is None: gitops_fds.refuse(error, "effect_environment_unavailable")
-        argv, env, effect_kw, _lane, _grant = gitops_fds.prepare_capture(argv, env, stdin, timeout, effect_fds, error=error, strict=policy is not None and policy.strict_lane, cwd=cwd, worktree_root=_lane._lane_binding.worktree_root if _lane is not None else worktree_root, custody_root=policy.worktree_root if policy is not None else None, expected_dirs=(_lane._lane_binding.base["GIT_DIR"], str(_lane.paths()[0])) if _lane is not None else None, lane=_lane, grant=_grant, bind=lambda program, values: replace(_lane, _lane_binding=replace(_lane._lane_binding, program=program, effect_environment=values), effect_fds=effect_fds), base=BASE_ENV, roots=gitops_fds.bounded_roots(_lane._lane_binding.write_roots if _lane is not None else write_roots, scratch=policy.scratch if policy is not None else None, error=error), scope=policy.env if policy is not None and (_policy is None or not source_envelope) else None, transport=transport_services(), kind=policy.boundary if policy is not None else "git")
+        argv, env, effect_kw, _lane, _grant = gitops_fds.prepare_capture(argv, env, stdin, timeout, effect_fds, error=error, strict=policy is not None and policy.strict_lane, cwd=cwd, worktree_root=_lane._lane_binding.worktree_root if _lane is not None else worktree_root, custody_root=policy.worktree_root if policy is not None else None, expected_dirs=(_lane._lane_binding.base["GIT_DIR"], str(_lane.paths()[0])) if _lane is not None else None, lane=_lane, grant=_grant, bind=lambda program, values: replace(_lane, _lane_binding=replace(_lane._lane_binding, program=program, effect_environment=values), effect_fds=effect_fds), base=BASE_ENV, write_roots=write_roots, roots=gitops_fds.bounded_roots(_lane._lane_binding.write_roots if _lane is not None else write_roots, scratch=policy.scratch if policy is not None else None, error=error), scope=policy.env if policy is not None and (_policy is None or not source_envelope) else None, transport=transport_services(), kind=policy.boundary if policy is not None else "git")
+    elif _lane is None: gitsafe_policy.guard_worktree(argv, error)
     process, discovery_started, effect_deadline = None, False, time.monotonic() + timeout if effect_fds is not None else None
     try:
         if _lane is not None or policy is not None and policy.strict_lane:
@@ -692,7 +695,7 @@ def capture(argv, *, cwd, env, stdin, timeout, error=GitError, _lane=None, _poli
                 source.seek(0)
             if time.monotonic() >= deadline: raise error("git custody timed out", code="git_timeout")
             options = dict(cwd=str(cwd), env=env, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix")
-            launch, options, bind = stack.enter_context(gitops_fds.holder_recipe(argv, {**options, **effect_kw}, max(0, deadline - time.monotonic()), error=error, timeout_error=subprocess.TimeoutExpired, transport=transport_services(), ssh_index=ssh_index)) if effect_fds is not None else (argv, options, lambda p: p)
+            launch, options, bind = stack.enter_context(gitops_fds.holder_recipe(argv, {**options, **effect_kw}, max(0, deadline - time.monotonic()), error=error, timeout_error=subprocess.TimeoutExpired, transport=transport_services(), ssh_index=ssh_index, checkout=_checkout)) if effect_fds is not None else (argv, options, lambda p: p)
             if effect_fds is None and type(env) is Environment: options["executable"] = find_executable({}, env, lambda effective: argv[0], error=error, stack=stack)
             process = bind(subprocess.Popen(launch, **options))
             stdout, stderr = _collect(process, policy, deadline, error, stdout_sink)
@@ -731,7 +734,9 @@ def execute(args, cwd, *, executable, legacy_runner, error, environ, timeout, st
         _capture_limits(policy, timeout, stdin, GitError)
         return issue_runner(cwd, policy.scratch, services, effect_fds, environ=effective, worktree_root=worktree_root or policy.worktree_root, write_roots=write_roots).run(args, cwd, timeout, stdin, hardening,
             supplied, tty, stdout_limit=policy.stdout_limit, stderr_limit=policy.stderr_limit, effect_fds=effect_fds)
-    argv = _argv(args, executable(), hardening, policy)
+    argv = _argv(args, None, hardening, policy)
+    gitsafe_policy.guard_worktree(argv, error)
+    argv[0] = executable()
     if replacement is not None:
         return capture(argv, cwd=cwd, env=None, stdin=stdin, timeout=timeout, error=error)
     namespace = subprocess if legacy_namespace is None else legacy_namespace
