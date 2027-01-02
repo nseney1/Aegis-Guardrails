@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from aegis_cli.cli import main
+from aegis_cli import cli
 from aegis_core.workspace.base import Workspace
 
 
@@ -19,25 +21,25 @@ def initialized_ws(tmp_path: Path) -> Workspace:
     return Workspace(root=ws_dir)
 
 
-def _capture_execute(monkeypatch, command_cls):
-    """Replace a command's execute with a recorder; return the list of received args."""
+@contextmanager
+def _capture_execute(command_name):
+    """Record calls on the instance the CLI dispatches, including instance overrides."""
+    command = cli.get_default_registry().get(command_name)
     calls = []
 
-    def fake_execute(self, args):
+    def fake_execute(args):
         calls.append(args)
         return 0
 
-    monkeypatch.setattr(command_cls, "execute", fake_execute)
-    return calls
+    with patch.object(command, "execute", fake_execute):
+        yield calls
 
 
 class TestCliWorkspaceRootResolution:
-    def test_root_resolution_attaches_workspace_object(self, initialized_ws: Workspace, monkeypatch):
+    def test_root_resolution_attaches_workspace_object(self, initialized_ws: Workspace):
         """main() resolves target path into strongly-typed args.ws Workspace object."""
-        from aegis_cli.status import StatusCommand
-
-        calls = _capture_execute(monkeypatch, StatusCommand)
-        assert main(["status", "--workspace", str(initialized_ws.root)]) == 0
+        with _capture_execute("status") as calls:
+            assert cli.main(["status", "--workspace", str(initialized_ws.root)]) == 0
         assert len(calls) == 1
         args = calls[0]
         assert isinstance(args.ws, Workspace)
@@ -45,30 +47,26 @@ class TestCliWorkspaceRootResolution:
         assert args._project_root == initialized_ws.root
         assert args.workspace == str(initialized_ws.root)
 
-    def test_root_resolution_for_init_uninitialized_directory(self, tmp_path: Path, monkeypatch):
+    def test_root_resolution_for_init_uninitialized_directory(self, tmp_path: Path):
         """aegis init resolves via Workspace.for_init without requiring .aegis/rules/."""
-        from aegis_cli.init import InitCommand
-
         blank_dir = tmp_path / "blank_repo"
         blank_dir.mkdir()
-        calls = _capture_execute(monkeypatch, InitCommand)
-        assert main(["init", "--workspace", str(blank_dir), "--dry-run"]) == 0
+        with _capture_execute("init") as calls:
+            assert cli.main(["init", "--workspace", str(blank_dir), "--dry-run"]) == 0
         args = calls[0]
         assert isinstance(args.ws, Workspace)
         assert args.ws.root == blank_dir.resolve()
         assert not (args.ws.root / ".aegis" / "rules").exists()
 
-    def test_root_resolution_argument_precedence(self, tmp_path: Path, initialized_ws: Workspace, monkeypatch):
+    def test_root_resolution_argument_precedence(self, tmp_path: Path, initialized_ws: Workspace):
         """Workspace is resolved canonical via --workspace, and legacy --repo-root is rejected."""
-        from aegis_cli.check import CheckCommand
+        with _capture_execute("check") as calls:
+            assert cli.main(["check", "--workspace", str(initialized_ws.root), "--dry-run"]) == 0
+            assert calls[0].ws == initialized_ws
 
-        calls = _capture_execute(monkeypatch, CheckCommand)
-        assert main(["check", "--workspace", str(initialized_ws.root), "--dry-run"]) == 0
-        assert calls[0].ws == initialized_ws
-
-        # Legacy --repo-root is purged and rejected
-        with pytest.raises(SystemExit):
-            main(["check", "--repo-root", str(tmp_path)])
+            # Legacy --repo-root is purged and rejected
+            with pytest.raises(SystemExit):
+                cli.main(["check", "--repo-root", str(tmp_path)])
 
 
 class TestSubcommandDirectInvocationFallback:

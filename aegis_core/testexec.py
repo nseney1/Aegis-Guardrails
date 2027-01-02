@@ -26,7 +26,6 @@ import ntpath
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import stat
@@ -35,6 +34,7 @@ import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
+from aegis_core.argv import split_command
 from aegis_core.config import read_user_config
 from aegis_core.primitives import is_within
 from aegis_core.storage import read_tail_bytes
@@ -103,15 +103,18 @@ class TestsRun:
 # ── The command ──────────────────────────────────────────────────────────────
 
 def user_test_command(workspace: Path) -> Optional[List[str]]:
-    """``tests.command`` of the user-scope config as an argv list, or None when unset or unusable."""
+    """User-scope ``tests.command`` as argv, or None when unset or unusable.
+
+    A string with malformed quoting raises ``ValueError("invalid tests.command")``.
+    """
     raw = read_user_config(workspace)
     tests = raw.get("tests") if raw else None
     command = tests.get("command") if isinstance(tests, dict) else None
     if isinstance(command, str) and command.strip():
         try:
-            words = shlex.split(command, posix=os.name != "nt")
+            words = split_command(command)
         except ValueError:
-            return None
+            raise ValueError("invalid tests.command") from None
         return words or None
     if isinstance(command, list) and command and all(isinstance(w, str) and w for w in command):
         return list(command)
@@ -311,12 +314,16 @@ def _inspect_junit(path: Path) -> Optional[_JunitReport]:
             return None
         flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
-        with os.fdopen(os.open(path, flags), "rb") as source:
-            opened = os.fstat(source.fileno())
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
-                return None
-            raw = source.read(_MAX_JUNIT_BYTES + 1)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                opened = os.fstat(fd)
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
+                    return None
+                raw = source.read(_MAX_JUNIT_BYTES + 1)
+        finally:
+            os.close(fd)
         if len(raw) > _MAX_JUNIT_BYTES:
             return None
         parser = ET.XMLPullParser(events=("start", "end"))

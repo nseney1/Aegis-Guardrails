@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Optional, Tuple
 if TYPE_CHECKING:
     from aegis_cli.ui.theme import OutputContext
 
-__all__ = ["CommandCategory", "AegisCommand", "host_option", "unwritable"]
+__all__ = ["CommandCategory", "AegisCommand", "ParserActionError", "host_option", "unwritable"]
+
+
+class ParserActionError(ValueError):
+    """Structural refusal raised during CLI argument parsing."""
 
 
 def host_option(value: str):

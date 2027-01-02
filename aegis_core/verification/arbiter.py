@@ -10,6 +10,8 @@ The Arbiter answers three questions:
 """
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 from aegis_core.stats import wilson_ci
@@ -175,29 +177,92 @@ def _unverified_reasons(
     return tuple(reasons)
 
 
-# Lower-case substrings of a declared vendor or a host id. Multi-model hosts (cursor, copilot,
-# windsurf, kiro) map to nothing: their generating model, so their independence, is unknown.
-_VENDOR_KEYS = (
-    ("openai", "openai"), ("codex", "openai"),
-    ("anthropic", "anthropic"), ("claude", "anthropic"),
-    ("google", "google"), ("gemini", "google"), ("antigravity", "google"),
-)
+# A multi-company host such as Antigravity, Cursor or Copilot alone cannot
+# identify the company behind the model it served.
+_VENDOR_KEYS = {
+    "openai": "openai", "codex": "openai",
+    "anthropic": "anthropic", "claude": "anthropic",
+    "google": "google", "gemini": "google",
+    "xai": "xai", "grok": "xai",
+}
 
 
-def _vendor_of(label: Optional[str]) -> Optional[str]:
-    low = (label or "").strip().lower()
-    return next((vendor for key, vendor in _VENDOR_KEYS if low and key in low), None)
+def _vendor_of(label: Optional[str], provenance: Optional[ModelProvenance]) -> Optional[str]:
+    """Match an exact recorded family or the single company named in a label."""
+    if provenance is not None:
+        return _VENDOR_KEYS.get(provenance.family)
+    low = (label or "").lower()
+    matches = set()
+    for key, vendor in _VENDOR_KEYS.items():
+        if key not in low:
+            continue
+        # Allow version digits (grok4) while excluding ngrok and vertexai.
+        if vendor == "xai" and not re.search(rf"(?<![a-z0-9]){key}(?![a-z])", low):
+            continue
+        matches.add(vendor)
+    return matches.pop() if len(matches) == 1 else None
 
 
-def vendor_warning(declared: Optional[str], generator_label: Optional[str]) -> str:
-    """The T6 cross-vendor advisory: the user's declared arbiter vendor against the generating
-    host's label. '' when nothing is declared or the two differ."""
-    if not (declared or "").strip():
+@dataclass(frozen=True)
+class ModelProvenance:
+    """Caller-recorded family and model IDs, normalized without host inference.
+
+    Family uses MR-3's choice.family vocabulary (aegis_core.model_select), describing
+    the model's family, never the serving endpoint (vertex, openrouter or a proxy).
+    Each ID must be a nonblank string of at most 256 characters before and after
+    normalization (strip and casefold); otherwise construction
+    raises ValueError('invalid_model_provenance'). These are attribution, not authentication.
+    """
+
+    family: str
+    model: str
+
+    def __post_init__(self) -> None:
+        for name in ("family", "model"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not 0 < len(value) <= 256:
+                raise ValueError("invalid_model_provenance")
+            normalized = value.strip().casefold()
+            if not normalized or len(normalized) > 256:
+                raise ValueError("invalid_model_provenance")
+            object.__setattr__(self, name, normalized)
+
+
+def vendor_warning(
+    declared: Optional[str], generator_label: Optional[str], *,
+    reviewer_provenance: Optional[ModelProvenance] = None,
+    generator_provenance: Optional[ModelProvenance] = None,
+) -> str:
+    """The T6 advisory: resolve each side from its provenance, else its label.
+
+    With a reviewer declared, an unknown or ambiguous label on either side
+    leaves independence unverified. A lone recorded family must match a known
+    alias exactly. With two records, unlisted families keep their own identities.
+    A shared company, family or recorded model ID yields the same-vendor advisory.
+    The result never affects the verdict.
+    A non-ModelProvenance record raises ValueError('invalid_model_provenance').
+    RF-26b owns CLI wiring and adapter tolerance of that refusal to preserve Layer 1 status.
+    """
+    for record in (reviewer_provenance, generator_provenance):
+        if record is not None and not isinstance(record, ModelProvenance):
+            raise ValueError("invalid_model_provenance")
+    if reviewer_provenance is None and not (declared or "").strip():
         return ""
-    generator = _vendor_of(generator_label)
+    reviewer = _vendor_of(declared, reviewer_provenance)
+    generator = _vendor_of(generator_label, generator_provenance)
+    same_model = False
+    if reviewer_provenance is not None and generator_provenance is not None:
+        reviewer = reviewer or reviewer_provenance.family
+        generator = generator or generator_provenance.family
+        same_model = reviewer_provenance.model == generator_provenance.model
+    elif ((reviewer_provenance is not None and reviewer is None)
+          or (generator_provenance is not None and generator is None)):
+        return "Vendor independence unverified: explicit family is not a canonical vendor."
     if generator is None:
         return "Vendor independence unverified: generating host is unknown."
-    if _vendor_of(declared) == generator:
+    if reviewer is None:
+        return "Vendor independence unverified: the reviewing model's company is unknown."
+    if reviewer == generator or same_model:
         return "Same-vendor arbiter provides prompt isolation only, not model independence."
     return ""
 

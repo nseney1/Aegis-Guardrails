@@ -23,7 +23,9 @@ from typing import Any, Dict, List, Optional, Sequence
 from aegis_core import primitives
 from aegis_cli import sanitize_display
 from aegis_cli.base import CommandCategory, AegisCommand
+from aegis_cli.rule_lint_cmd import add_lint_parser, run_lint, workspace_refusal as lint_workspace_refusal
 from aegis_core.errors import WorkspaceNotFoundError
+from aegis_core.insights.records import DECISIONS
 from aegis_core.lifecycle.creation import MAX_RULE_BODY_BYTES, validate_rule_body
 from aegis_core.primitives import utc_stamp
 from aegis_core.taxonomy import CANONICAL_RULE_TYPES
@@ -53,6 +55,7 @@ def run_rule(args: argparse.Namespace) -> int:
         "list": _run_list, "create": _run_create, "promote": _run_promote,
         "demote": _run_demote, "archive": _run_archive, "export": _run_export,
         "import": _run_import, "insight": _run_insight, "adjudicate": _run_adjudicate,
+        "lint": lambda namespace: run_lint(namespace, _resolve_workspace_root),
     }
     if action not in handlers:
         print(f"Unknown rule subcommand: {action}", file=sys.stderr)
@@ -647,7 +650,7 @@ class RuleCommand(AegisCommand):
         for flag in ("--plain", "--json"):
             common.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
         common.add_argument("--workspace", type=str, default=argparse.SUPPRESS, action=_WorkspaceArg)
-        sub = parser.add_subparsers(dest="rule_action", metavar="ACTION")
+        sub = add_lint_parser(parser, common)
 
         p_list = sub.add_parser("list", parents=[common], help="List active rules and fitness metrics")
         p_list.add_argument("--type", choices=list(CANONICAL_RULE_TYPES), help="Filter by rule type")
@@ -721,7 +724,7 @@ class RuleCommand(AegisCommand):
 
         p_ins_rev = ins_sub.add_parser("review", parents=[common],
                                        help="List insights with their top-3 neighbours or record a decision on some")
-        p_ins_rev.add_argument("--decision", choices=["propose", "reject", "snooze", "merge-into-rule", "noise", "confirm"],
+        p_ins_rev.add_argument("--decision", choices=DECISIONS,
                                default=None, help="Record a review decision on the insights --insight names "
                                                   "(reject also needs --reason; confirm names unconfirmed suggestions)")
         p_ins_rev.add_argument("--insight", dest="insight_ids", action="append", default=None, metavar="ID",
@@ -750,6 +753,12 @@ class RuleCommand(AegisCommand):
         p_adj.add_argument("--line", type=int, default=None, help="Optional line number in --file")
         p_adj.add_argument("--session", default=None, help="Optional session identifier")
         p_adj.add_argument("--repo", default=None, help="Optional repository identifier")
+
+    def workspace_refusal(self, args: argparse.Namespace, exc: Exception):
+        """Report lint workspace failures; preserve the dispatcher policy otherwise."""
+        if getattr(args, "rule_action", None) == "lint":
+            return lint_workspace_refusal(args)
+        return None
 
     def execute(self, args: argparse.Namespace) -> int:
         return run_rule(args)
@@ -811,9 +820,58 @@ def _default_proposal_id(insight_ids: Sequence[str]) -> str:
     return "trap-" + hashlib.sha256("\n".join(sorted(set(insight_ids))).encode("utf-8")).hexdigest()[:8]
 
 
+_INSIGHT_APPROVAL_ACTIONS = {
+    "invalid_input": ("Provide a non-empty approval commit id and insight text.", False),
+    "unresolved": ("Check the approval commit argument and base reference.", False),
+    "unverifiable": ("Check Git and SSH signature verification, then retry verification.", False),
+    "no_allowed_signers": ("Add the signer to the base branch's allowed_signers.", False),
+    "untrusted_signature": ("Sign the approval with a key trusted by the base branch.", False),
+    "bad_signature": ("Configure a trusted SSH signing key, then create a new approval.", False),
+    "unsigned": ("Sign the approval commit with a trusted key.", True),
+    "no_trailer": ("Create an approval with the exact Aegis-Approve-Insight trailer shown below.", True),
+    "hash_mismatch": ("Create an approval for the exact insight text using the trailer shown below.", True),
+    "message_too_large": ("Create a shorter approval message using the trailer shown below.", True),
+    "message_line_too_long": ("Create an approval message with shorter lines using the trailer shown below.", True),
+    "multiple_trailers": ("Create an approval with exactly one Aegis-Approve-Insight trailer.", True),
+    "invalid_message_shape": ("Create an approval whose signed trailer value occupies one printable line.", True),
+    "accept_reserved": ("Remove the reserved Aegis-Accept line from the approval message.", True),
+}
+
+
+def _insight_recipe_applies(row: Dict[str, Any]) -> bool:
+    code = row.get("approval_code")
+    return row["level"] != "H" and (not code or _INSIGHT_APPROVAL_ACTIONS.get(code, ("", False))[1])
+
+
+def _print_added_insight(row: Dict[str, Any]) -> None:
+    print(f"Recorded insight {row['id']} (level={row['level']}, psrc={row['psrc']})")
+    if row.get("approval_code"):
+        code = row["approval_code"] if row["approval_code"] in _INSIGHT_APPROVAL_ACTIONS else "unverifiable"
+        print(f"Approval refused: {code}")
+        print(_INSIGHT_APPROVAL_ACTIONS[code][0])
+
+
+def _insight_approval_trailer(text: str) -> str:
+    from aegis_core.human_gate import INSIGHT_APPROVE_TRAILER, insight_text_hash
+    from aegis_core.insights.capture import CaptureRefusal
+
+    try:
+        return f"{INSIGHT_APPROVE_TRAILER}: {insight_text_hash(text)}"
+    except UnicodeError:
+        raise CaptureRefusal("invalid", "text") from None
+
+
+def _emit_insight_capture_error(args: argparse.Namespace, exc: Exception) -> int:
+    from aegis_core.git_path_codec import git_path_recovery
+    from aegis_core.insights.capture import capture_refusal_message
+
+    message = capture_refusal_message(exc) or git_path_recovery(exc)
+    return _emit_error(args, message or "capture_unavailable. Check insight storage and retry.")
+
+
 def _run_insight(args: argparse.Namespace) -> int:
     from aegis_core.insights import (
-        add_insight, measure_recurrence, record_decision, review_insights, write_proposal,
+        add_insight, measure_recurrence, record_decision, review_insights,
     )
     sub_action = getattr(args, "insight_action", None)
     use_json = bool(getattr(args, "json", False))
@@ -838,63 +896,62 @@ def _run_insight(args: argparse.Namespace) -> int:
 
     if sub_action == "add":
         root = _resolve_workspace_root(args)
+        text = getattr(args, "text", "")
         try:
+            trailer = _insight_approval_trailer(text)
             row = add_insight(
-                root, getattr(args, "text", ""), paths=getattr(args, "paths", None),
+                root, text, paths=getattr(args, "paths", None),
                 kind=getattr(args, "kind", None), commit=getattr(args, "commit", None),
                 base_ref=getattr(args, "base_ref", None),
             )
         except Exception as exc:
-            return _emit_error(args, str(exc))
-        from aegis_core.human_gate import INSIGHT_APPROVE_TRAILER, insight_text_hash
+            return _emit_insight_capture_error(args, exc)
 
-        trailer = f"{INSIGHT_APPROVE_TRAILER}: {insight_text_hash(getattr(args, 'text', ''))}"
         if use_json:
             print(json.dumps({**row, "approval_trailer": trailer}, indent=2))
         else:
-            print(f"Recorded insight {row['id']} (level={row['level']}, psrc={row['psrc']})")
-            if row["level"] != "H":
-                print(f"To record it at level H, sign a commit carrying this trailer, then re-run with --commit SHA:\n  {trailer}")
+            _print_added_insight(row)
+            if _insight_recipe_applies(row):
+                print(f'To record it at level H, run this command, then re-run with --commit SHA:\n  git -c core.hooksPath={os.devnull} commit -S --allow-empty --only -m "chore: approve insight" -m "{trailer}"')
         return 0
 
     if sub_action == "review":
-        root = _resolve_workspace_root(args)
-        decision = getattr(args, "decision", None)
-        ids = list(dict.fromkeys(getattr(args, "insight_ids", None) or []))
-        if decision and not ids:
-            return _usage_error(args, f"--decision {decision} needs --insight ID")
-        if decision == "reject" and not (getattr(args, "reason", None) or "").strip():
-            return _usage_error(args, "--decision reject needs --reason")
-        rev = review_insights(root)
+        from aegis_core.insights.review import bounded_review_ids, review_identity_advice, review_refusal_message
+
+        try:
+            root = _resolve_workspace_root(args)
+            decision = getattr(args, "decision", None)
+            ids = bounded_review_ids(getattr(args, "insight_ids", None) or []) if decision else []
+            if decision and not ids:
+                return _usage_error(args, f"--decision {decision} needs --insight ID")
+            if decision == "reject" and not (getattr(args, "reason", None) or "").strip():
+                return _usage_error(args, "--decision reject needs --reason")
+            rev = review_insights(root)
+        except Exception as exc:
+            return _emit_error(args, review_refusal_message(exc))
         if decision:
             if decision == "confirm":
-                one, many = "an unconfirmed suggestion", "unconfirmed suggestions"
-                valid = [str(s.get("id")) for s in rev["suggestions"]]
+                subject, label = "an unconfirmed suggestion", "unconfirmed suggestions"
+                groups = (rev["suggestions"],)
             else:
-                one, many = "a counted insight", "counted insights"
-                valid = [e["id"] for e in rev["insights"] + rev["suppressed"]]
-            unknown = [i for i in ids if i not in valid]
-            if unknown:
-                return _emit_error(args, f"not {one}: {sanitize_display(', '.join(unknown))}; "
-                                         f"{many}: {sanitize_display(', '.join(valid), 400) or 'none'}")
+                subject, label = "a counted insight", "counted insights"
+                groups = (rev["insights"], rev["suppressed"])
+            if set(ids).difference(str(row.get("id")) for group in groups for row in group):
+                return _emit_error(args, review_identity_advice(f"not {subject}", label=label, groups=groups))
             try:
-                proposal_path = None
-                # A propose row hides its insights, so it is written only once the proposal exists.
+                # The decision validates before publication and hides insights after publication.
+                proposal_id, summary = None, None
+
                 if decision == "propose":
-                    prop_id = getattr(args, "proposal_id", None) or _default_proposal_id(ids)
+                    proposal_id = getattr(args, "proposal_id", None) or _default_proposal_id(ids)
                     summary = getattr(args, "summary", None)
-                    proposal_path = str(write_proposal(
-                        root, proposal_id=prop_id, insight_ids=ids, summary_bullets=[summary] if summary else [],
-                        kind=getattr(args, "kind", None),
-                    ))
                 dec_row = record_decision(
                     root, decision=decision, insight_ids=ids, kind=getattr(args, "kind", None),
                     reason=getattr(args, "reason", None), rule_id=getattr(args, "rule_id", None),
+                    proposal_id=proposal_id, summary_bullets=[summary] if summary else [],
                 )
-                if proposal_path is not None:
-                    dec_row["proposal_path"] = proposal_path
             except Exception as exc:
-                return _emit_error(args, str(exc))
+                return _emit_error(args, review_refusal_message(exc))
             print(json.dumps(dec_row, indent=2) if use_json else f"Recorded decision '{decision}' for {', '.join(ids)}")
             return 0
 
@@ -902,7 +959,8 @@ def _run_insight(args: argparse.Namespace) -> int:
             try:
                 rev["recurrence"] = measure_recurrence(root, rule_id)
             except Exception as exc:
-                return _emit_error(args, str(exc))
+                message = review_identity_advice("unknown rule") if type(exc) is ValueError else review_refusal_message(exc)
+                return _emit_error(args, message)
         if use_json:
             print(json.dumps(rev, indent=2))
         else:

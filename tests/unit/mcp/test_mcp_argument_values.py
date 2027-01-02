@@ -137,9 +137,10 @@ def test_report_strings_are_capped_at_their_published_max_length(ws, field):
     ("aegis_create_rule", {"description": "no secrets in logs"}),
 ])
 def test_rule_type_outside_the_canonical_six_is_rejected(ws, tool, args):
-    assert execute_tool(tool, {"workspace": str(ws), "rule_type": "wall", **args}) == {
+    rule_type = "unknown"
+    assert execute_tool(tool, {"workspace": str(ws), "rule_type": rule_type, **args}) == {
         "status": "FAIL",
-        "error": f"Invalid 'rule_type': 'wall'. Expected one of {list(CANONICAL_RULE_TYPES)}.",
+        "error": f"Invalid 'rule_type': {rule_type!r}. Expected one of {list(CANONICAL_RULE_TYPES)}.",
     }
 
 

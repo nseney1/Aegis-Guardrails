@@ -7,6 +7,8 @@ import sys
 import pytest
 
 from tests.unit.core import test_language_tests
+# The coordinator's report selection includes this file as the entry point for the matrix.
+from tests.unit.core.test_confined_read import test_bounded_readers_release_descriptors  # noqa: F401
 
 project = test_language_tests.project
 

@@ -33,22 +33,51 @@ import os
 from pathlib import Path
 import posixpath
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 __all__ = [
+    "LeaseGlob",
+    "LeaseGlobError",
+    "require_rule_glob",
     "credit_weights",
     "split_credit",
     "first_match",
+    "fixed_width",
     "is_test_path",
     "matches",
     "matching_files",
     "may_overlap",
     "normalize_path",
     "sets_overlap",
+    "widest_match",
     "workspace_files",
 ]
 
 Patterns = Union[str, Iterable[object], None]
+
+
+class LeaseGlob(str):
+    """Lease provenance, with ordinary string equality and wire representation.
+
+    Defined in the parser's dependency layer to avoid an import cycle. Only
+    team_paths decides lease containment and overlap semantics.
+    """
+
+    __slots__ = ()
+
+
+class LeaseGlobError(TypeError):
+    """Fixed internal refusal: a lease glob reached a rule-only API."""
+
+    def __init__(self) -> None:
+        super().__init__("lease globs cannot use rule matching")
+
+
+def require_rule_glob(glob: object) -> None:
+    """Refuse lease provenance before rule normalization can erase its anchor."""
+    if isinstance(glob, LeaseGlob):
+        raise LeaseGlobError()
+
 
 _TEST_SUFFIXES = ("_test.py", "_test.go") + tuple(
     f".{kind}.{extension}"
@@ -85,6 +114,7 @@ def _tokens(pattern: str) -> List[str]:
     """The pattern as wildcards (_STAR, _DSTAR) and one-character regex atoms."""
     out: List[str] = []
     i, n = 0, len(pattern)
+    last = pattern.rfind("]")  # No later "[" opens a class: without this each one reads the rest again.
     while i < n:
         if pattern.startswith("**/", i):
             out.append(_DSTAR)
@@ -106,9 +136,8 @@ def _tokens(pattern: str) -> List[str]:
                 j += 1
             if j < n and pattern[j] == "]":
                 j += 1
-            while j < n and pattern[j] != "]":
-                j += 1
-            if j < n:
+            if j <= last:
+                j = pattern.index("]", j)
                 body = pattern[i + 1:j]
                 piece = _class(body) if body not in ("", "!") else ("(?!)" if not body else ".")
                 try:
@@ -221,6 +250,7 @@ def _glob_match(glob: _Glob, text: str) -> bool:
 
 def matches(pattern: str, path: str) -> bool:
     """Whether target_paths ``pattern`` applies to the workspace-relative ``path``."""
+    require_rule_glob(pattern)
     if not isinstance(pattern, str) or not isinstance(path, str):
         return False
     pat, rel = normalize_path(pattern), normalize_path(path)
@@ -238,6 +268,7 @@ _WILDCARD = re.compile(r"[*?\[]")
 def _literal_prefix(glob: object) -> Optional[str]:
     """The text every path ``glob`` matches starts with, casefolded; None when ``glob``
     matches nothing (not a string, or empty after normalizing)."""
+    require_rule_glob(glob)
     if not isinstance(glob, str):
         return None
     pattern = normalize_path(glob)
@@ -276,8 +307,12 @@ def _as_list(patterns: Patterns) -> List[object]:
     if patterns is None:
         return []
     if isinstance(patterns, str):
+        require_rule_glob(patterns)
         return [patterns]
-    return list(patterns)
+    out = list(patterns)
+    for pattern in out:
+        require_rule_glob(pattern)
+    return out
 
 
 def first_match(patterns: Patterns, path: str) -> Optional[str]:
@@ -286,6 +321,32 @@ def first_match(patterns: Patterns, path: str) -> Optional[str]:
         if isinstance(pattern, str) and matches(pattern, path):
             return pattern
     return None
+
+
+def fixed_width(pattern: str) -> int:
+    """Count the literal path characters fixed by a target pattern."""
+    require_rule_glob(pattern)
+    return sum(
+        token not in (_STAR, _DSTAR, ".", "(?!)") and not token.startswith("[")
+        for token in _tokens(normalize_path(pattern))
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _by_width(patterns: Tuple[str, ...]) -> Tuple[Tuple[int, str], ...]:
+    """Each pattern once with its negative width, widest first. Kept: one scan or simulation asks often."""
+    return tuple(sorted((-fixed_width(p), p) for p in set(patterns)))
+
+
+def widest_match(patterns: Patterns, files: Iterable[str],
+                 match: Optional[Callable[[str, str], bool]] = None) -> int:
+    """Return the greatest fixed width of any matching pattern, or zero."""
+    check = matches if match is None else match
+    paths = tuple(files)
+    for negative_width, pattern in _by_width(tuple(p for p in _as_list(patterns) if isinstance(p, str))):
+        if any(check(pattern, path) for path in paths):
+            return -negative_width
+    return 0
 
 
 def _unique(files: Iterable[str]) -> List[str]:

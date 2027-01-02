@@ -63,15 +63,19 @@ def read_runtime_report(path: Path) -> str:
                 or getattr(info, "st_file_attributes", 0) & 0x400):
             raise RuntimeUnavailable("output_too_large" if info.st_size > _MAX_REPORT else "report_unsafe", path.name)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                    or getattr(opened, "st_file_attributes", 0) & 0x400
-                    or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)):
-                raise RuntimeUnavailable("report_unsafe", path.name)
-            if opened.st_size > _MAX_REPORT:
-                raise RuntimeUnavailable("output_too_large", path.name)
-            raw = stream.read(_MAX_REPORT + 1)
+        fd = os.open(path, flags)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                opened = os.fstat(fd)
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or getattr(opened, "st_file_attributes", 0) & 0x400
+                        or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino)):
+                    raise RuntimeUnavailable("report_unsafe", path.name)
+                if opened.st_size > _MAX_REPORT:
+                    raise RuntimeUnavailable("output_too_large", path.name)
+                raw = stream.read(_MAX_REPORT + 1)
+        finally:
+            os.close(fd)
         if len(raw) > _MAX_REPORT:
             raise RuntimeUnavailable("output_too_large", path.name)
         return raw.decode("utf-8")

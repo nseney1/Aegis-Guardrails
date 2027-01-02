@@ -714,13 +714,17 @@ class TestVendorAdvisory:
     @pytest.mark.parametrize("declared,client,want", [
         ("claude", "claude-code", SAME),
         ("anthropic", "claude-code", SAME),
-        ("google", "antigravity", SAME),
+        ("google", "antigravity", UNKNOWN),
         ("openai", "codex-cli", SAME),
         ("gemini", "claude-code", ""),
+        ("grok", "grok-build", SAME),
+        ("grok", "claude-code", ""),
+        ("unlisted-lab", "claude-code", "Vendor independence unverified: the reviewing model's company is unknown."),
         ("gemini", None, UNKNOWN),
         ("claude", "cursor", UNKNOWN),
         (None, "claude-code", ""),
-    ], ids=["claude", "anthropic", "google", "openai", "cross", "no-host", "multi-model-host", "undeclared"])
+    ], ids=["claude", "anthropic", "google", "openai", "cross", "grok", "grok-cross", "unlisted",
+            "no-host", "multi-model-host", "undeclared"])
     def test_the_advisory_compares_the_declared_vendor_with_the_host(self, ws, llm, monkeypatch, capsys,
                                                                      declared, client, want):
         config = json.dumps({"arbiter_vendor": declared}) if declared else None

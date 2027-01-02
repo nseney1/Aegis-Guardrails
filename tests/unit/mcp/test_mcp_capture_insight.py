@@ -7,11 +7,15 @@ import sys
 
 import pytest
 
+from aegis_core import git_path_codec, gitsafe
 import aegis_core.insights as insights_mod
-from aegis_core.insights import read_insight_rows, record_hook_prompt, review_insights
+from aegis_core.insights import keys, read_insight_rows, record_hook_prompt, review_insights
+from aegis_core.workspace.layout import UserLayout
 import aegis_mcp.server as server
 from aegis_mcp.registry import TOOL_DEFINITIONS
 from aegis_mcp.tools import execute_tool, is_known_tool
+from tests.conftest import symlink_or_skip
+from tests.helpers_checkmodes import git
 
 
 def _make_workspace(path: Path) -> Path:
@@ -143,6 +147,99 @@ def _capture(ws: Path, quote: str, session=None, **extra):
     if session is not None:
         args["_session"] = session
     return execute_tool("aegis_capture_insight", args)
+
+
+@pytest.mark.parametrize("source, advice", [
+    ("query", "Git path query refused. Check the selected checkout and retry."),
+    ("gitfile", "Git gitfile refused. Restore the worktree's .git file and retry."),
+    ("commondir", "Git commondir refused. Restore the worktree's commondir file and retry."),
+], ids=["query", "gitfile", "commondir"])
+def test_capture_git_path_refusal_and_repair(tmp_path, fake_home, monkeypatch, source, advice):
+    if source != "query" and not git_path_codec.descriptor_supported():
+        pytest.skip("requires descriptor-based marker reads")
+    ws, admin = tmp_path / "workspace", tmp_path / "admin"
+    monkeypatch.setattr(UserLayout, "current", classmethod(lambda cls: cls(fake_home)))
+    (ws / ".aegis" / "rules").mkdir(parents=True)
+    git(ws, "init", "-q", "--separate-git-dir", str(admin))
+    marker = admin / "commondir" if source == "commondir" else ws / ".git"
+    repaired = None if source == "commondir" else marker.read_bytes()
+    original = gitsafe.run
+    if source == "query":
+        marker.write_bytes(b"standalone fallback\n")
+
+        def malformed_output(args, *positional, **kwargs):
+            if args[:1] == ["rev-parse"]:
+                return subprocess.CompletedProcess(args, 0, b"private-query-path\0\n", b"private-detail")
+            return original(args, *positional, **kwargs)
+
+        monkeypatch.setattr(gitsafe, "run", malformed_output)
+    else:
+        prefix = b"gitdir: " if source == "gitfile" else b""
+        marker.write_bytes(prefix + b"private-metadata-path\nprivate-payload\n")
+
+    for _ in range(2):
+        assert _capture(ws, "Check both query status and output framing.", paths=["src.py"]) == {
+            "status": "FAIL", "error": f"Failed to capture insight: {advice}",
+        }
+    assert not list(fake_home.rglob("*.jsonl"))
+
+    if source == "query":
+        monkeypatch.setattr(gitsafe, "run", original)
+        # Non-gitfile bytes still allow the existing standalone identity fallback.
+        assert _capture(ws, "Check standalone identity fallback.", paths=["src.py"])["status"] == "OK"
+        assert len(read_insight_rows(ws, home=fake_home)) == 1
+    if repaired is None:
+        marker.unlink()
+    else:
+        marker.write_bytes(repaired)
+    assert _capture(ws, "Check recovery after Git path repair.", paths=["src.py"])["status"] == "OK"
+    assert len(read_insight_rows(ws, home=fake_home)) == 1
+
+
+@pytest.mark.parametrize("case", ["oversize-gitfile", "gitfile-loop", "commondir-loop"])
+def test_capture_preserves_source_when_git_metadata_cannot_be_read(tmp_path, fake_home, monkeypatch, case):
+    if not git_path_codec.descriptor_supported():
+        pytest.skip("requires descriptor-based marker reads")
+    ws, admin = tmp_path / "workspace", tmp_path / "admin"
+    monkeypatch.setattr(UserLayout, "current", classmethod(lambda cls: cls(fake_home)))
+    (ws / ".aegis" / "rules").mkdir(parents=True)
+    git(ws, "init", "-q", "--separate-git-dir", str(admin))
+    gitfile, commondir = ws / ".git", admin / "commondir"
+    original = gitfile.read_bytes()
+    advice = "Git gitfile refused. Restore the worktree's .git file and retry."
+    source = "gitfile"
+    if case == "oversize-gitfile":
+        prefix = b"gitdir: "
+        gitfile.write_bytes(prefix + b"p" * (git_path_codec.MAX_PATH_BYTES - len(prefix)) + b"\n")
+        code, message = "git_path_limit", "Git path output exceeds its byte limit."
+    else:
+        code, message = "git_path_unavailable", "Git metadata path is unavailable."
+        if case == "gitfile-loop":
+            symlink_or_skip("private-loop", ws / "private-loop", target_is_directory=True)
+            gitfile.write_bytes(b"gitdir: private-loop\n")
+        else:
+            loop = admin / "private-loop"
+            symlink_or_skip(loop.name, loop, target_is_directory=True)
+            try:
+                loop.resolve()
+            except (OSError, RuntimeError):
+                commondir.write_bytes(b"private-loop\n")
+            else:
+                pytest.skip("non-strict path resolution does not raise on this link loop")
+            source = "commondir"
+            advice = "Git commondir refused. Restore the worktree's commondir file and retry."
+
+    with pytest.raises(gitsafe.GitError) as caught:
+        keys.insight_workspace_id(ws)
+    assert (caught.value.code, str(caught.value), caught.value.git_path_source) == (code, message, source)
+    result = _capture(ws, "Check Git metadata recovery.", paths=["src.py"])
+    assert result == {"status": "FAIL", "error": f"Failed to capture insight: {advice}"}
+    assert not list(fake_home.rglob("*.jsonl"))
+
+    gitfile.write_bytes(original)
+    if case == "commondir-loop":
+        commondir.unlink()
+    assert _capture(ws, "Check Git metadata recovery.", paths=["src.py"])["status"] == "OK"
 
 
 def test_the_session_cap_refuses_the_next_capture_and_writes_nothing(bounded, monkeypatch):

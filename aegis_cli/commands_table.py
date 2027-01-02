@@ -44,7 +44,6 @@ REMOVED_COMMANDS: Dict[str, str] = {
     "hook pre-commit": "use aegis check --hook",
     "hook pre-invocation": _HOST_HOOK,
     "hook governance-monitor": _HOST_HOOK,
-    "hook immune-init": _HOST_HOOK,
     "hook session-close": _HOST_HOOK,
     "hook stop": _HOST_HOOK,
     "hook post-session": _HOST_HOOK,

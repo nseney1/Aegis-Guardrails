@@ -117,22 +117,26 @@ def _locate(root: Path) -> Tuple[Path, Path, Path]:
     dotgit = top / ".git"
     if dotgit.is_dir():
         gitdir = dotgit
-    elif dotgit.is_file():
-        first = dotgit.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
-        if not first or not first[0].startswith("gitdir:"):
-            raise TreeError(f"{dotgit} is not a gitdir file")
-        gitdir = Path(first[0][len("gitdir:"):].strip())
+    elif os.path.lexists(dotgit):
+        from aegis_core.git_path_codec import path_text, read_marker
+
+        raw, parent = read_marker(dotgit, checkout=top)
+        gitdir = Path(path_text(raw, gitfile=True))
         if not gitdir.is_absolute():
-            gitdir = top / gitdir
+            gitdir = parent / gitdir
     else:
         raise TreeError(f"{top} has no .git: the work tree's git directory cannot be resolved")
-    gitdir = Path(os.path.realpath(gitdir))
-    common = gitdir
     pointer = gitdir / "commondir"
-    if pointer.is_file():
-        text = pointer.read_text(encoding="utf-8", errors="replace").strip()
-        common = Path(os.path.realpath(gitdir / text if not os.path.isabs(text) else text))
-    return top, gitdir, common / "objects"
+    if gitdir != dotgit or os.path.lexists(pointer):
+        from aegis_core.git_path_codec import path_text, read_marker
+
+        raw, resolved_gitdir = read_marker(pointer, checkout=top, missing_ok=True)
+        if raw is not None:
+            common = Path(os.path.realpath(resolved_gitdir / path_text(raw, record=True)))
+            return top, resolved_gitdir, common / "objects"
+    else:
+        resolved_gitdir = Path(os.path.realpath(gitdir))
+    return top, resolved_gitdir, resolved_gitdir / "objects"
 
 
 _CONFIG_SCOPES = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
@@ -420,7 +424,12 @@ def bind(root: object) -> Iterator[BoundTree]:
     Raises TreeError when git or the work tree cannot be used at all; every ordinary reason for
     having no tree (a hidden change, an empty read) is a ``TreeBinding`` with status ``unbindable``.
     """
-    top, gitdir, objects = _locate(Path(os.fspath(root)).resolve())
+    try:
+        top, gitdir, objects = _locate(Path(os.fspath(root)).resolve())
+    except gitsafe.GitError as exc:
+        raise TreeError(str(exc), code=exc.code) from None
+    except (OSError, RuntimeError, ValueError):
+        raise TreeError("Git metadata path is unavailable.", code="git_path_unavailable") from None
     temp = Path(tempfile.mkdtemp(prefix="aegis-tree-"))
     try:
         os.chmod(temp, 0o700)

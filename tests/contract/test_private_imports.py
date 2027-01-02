@@ -7,7 +7,8 @@ import sys
 
 import pytest
 
-from tests.contract.test_process_ratchets import module_trees, ScopedNames, import_bindings
+from tests.contract.test_process_ratchets import ScopedNames, census_nodes, import_bindings, module_trees
+from tests.helpers_census_cache import CensusSourceCache
 
 REPO = Path(__file__).resolve().parents[2]
 PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1,
@@ -52,7 +53,6 @@ PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._Finding': 1,
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._HookStatus': 1,
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._Instructions': 1,
- 'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._LEGACY_ENTRY': 2,
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._READS_AGENTS_OVERRIDE': 2,
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._REGISTRY_BOUND': 3,
  'aegis_cli/doctor_findings.py:aegis_cli.doctor_base._TRUNCATES_TAIL': 1,
@@ -100,7 +100,6 @@ PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1
  'aegis_cli/hooks/registrar.py:aegis_cli.install_hosts._replace': 2,
  'aegis_cli/hooks/registrar.py:aegis_cli.install_hosts._writable_dir': 1,
  'aegis_cli/init.py:aegis_cli.hooks._AEGIS_HOOK_START': 1,
- 'aegis_cli/init.py:aegis_cli.hooks._SOMA_HOOK_START': 1,
  'aegis_cli/init.py:aegis_cli.hooks.management._replace_hook_block': 2,
  'aegis_cli/init.py:aegis_cli.init_views._home_label': 1,
  'aegis_cli/init.py:aegis_cli.init_views._print_actions': 1,
@@ -134,6 +133,7 @@ PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1
  'aegis_core/command_safety/guard.py:aegis_core.command_safety.lexer._split_heredocs': 1,
  'aegis_core/command_safety/guard.py:aegis_core.command_safety.lexer._writes_a_device': 1,
  'aegis_core/fitness.py:aegis_core.stats._num': 1,
+ 'aegis_core/gitsafe.py:aegis_core.gitsafe_run._LaneServices': 2,
  'aegis_core/insights/capture.py:aegis_core.insights.keys._append_user_insights': 1,
  'aegis_core/insights/capture.py:aegis_core.insights.keys._ensure_hs': 1,
  'aegis_core/insights/capture.py:aegis_core.insights.keys._ensure_private_dir': 1,
@@ -149,7 +149,6 @@ PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1
  'aegis_core/insights/review.py:aegis_core.insights.capture._row_source': 1,
  'aegis_core/insights/review.py:aegis_core.insights.keys._append_user_insights': 1,
  'aegis_core/lifecycle/promotion.py:aegis_core.lifecycle.parsers._transform_frontmatter_type': 1,
- 'aegis_core/migrate.py:aegis_core.config._read_json': 1,
  'aegis_core/rule_integrity.py:aegis_core.ast.schema._normalize_ast_token': 2,
  'aegis_core/storage.py:aegis_core.atomicio._O_CLOEXEC': 1,
  'aegis_core/storage.py:aegis_core.atomicio._O_NOFOLLOW': 1,
@@ -162,7 +161,6 @@ PRIVATE_IMPORTS = {'aegis_cli/check.py:aegis_cli.verify._append_step_summary': 1
  'aegis_core/storage.py:aegis_core.atomicio._write_all': 1,
  'aegis_core/verification/security_pack.py:aegis_core.ast.policy._new_findings': 1,
  'aegis_core/workspace/base.py:aegis_core.workspace.hooks._find_git_dirs': 1,
- 'aegis_core/yaml_engine/frontmatter.py:aegis_core.yaml_engine.parser._CLOSING_DELIM_RE': 1,
  'aegis_core/yaml_engine/serializer.py:aegis_core.yaml_engine.parser._BOOL_FALSE': 1,
  'aegis_core/yaml_engine/serializer.py:aegis_core.yaml_engine.parser._BOOL_TRUE': 1,
  'aegis_core/yaml_engine/serializer.py:aegis_core.yaml_engine.parser._FLOAT_RE': 1,
@@ -184,13 +182,13 @@ def test_private_imports_count_imports_alias_attributes_and_skip_reexports(tmp_p
     assert found == ["aegis_core/new.py:aegis_core.config._is_within", "aegis_core/new.py:aegis_core.config._read_capped"]
 
 
-def private_imports(root, locations=False):
+def private_imports(root, locations=False, *, source_cache=None):
     found = []
-    for rel, tree in module_trees(root):
+    for rel, tree in module_trees(root, source_cache=source_cache):
         resolver = ScopedNames(tree, rel)
         own = rel.removesuffix(".py").replace("/", ".")
         package = own.rsplit(".", 1)[0]
-        for node in ast.walk(tree):
+        for node in census_nodes(tree):
             names = []
             if isinstance(node, ast.ImportFrom):
                 names = [import_bindings(node, rel)[a.asname or a.name] for a in node.names if a.name.startswith("_") and not a.name.startswith("__")]
@@ -247,3 +245,48 @@ def test_private_aliases_do_not_leak_between_sibling_scopes(tmp_path, reverse):
               "def decode():\n    import json as backend\n    backend._decoder('x')\n"]
     (package / "probe.py").write_text("\n".join(reversed(pieces) if reverse else pieces), encoding="utf-8")
     assert private_imports(tmp_path) == ["aegis_core/probe.py:aegis_core.config._read_capped"]
+
+
+def test_private_import_census_cached_uncached_parity(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    label = "aegis_core/probe.py"
+    path = tmp_path / label
+    path.parent.mkdir()
+    original = b"from aegis_core.config import _is_within\n"
+    changed = b"from aegis_core.config import _read_capped\n"
+    cache = CensusSourceCache()
+    uncached = CensusSourceCache(max_entries=0)
+
+    def scan(source_cache):
+        return private_imports(tmp_path, locations=True, source_cache=source_cache)
+
+    path.write_bytes(original)
+    expected = [label + ":1:aegis_core.config._is_within"]
+    assert scan(cache) == scan(cache) == scan(uncached) == expected
+    path.write_bytes(original.replace(b"\n", b"\r\n"))
+    assert scan(cache) == scan(uncached) == expected
+    path.write_bytes(changed)
+    expected = [label + ":1:aegis_core.config._read_capped"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(scan, source_cache) for source_cache in (cache, cache, uncached)]
+        assert [future.result(timeout=30) for future in futures] == [expected] * 3
+
+    path.write_bytes(b"from aegis_core.config import (\n")
+    for source_cache in (cache, uncached):
+        with pytest.raises(SyntaxError) as exc:
+            scan(source_cache)
+        assert exc.value.filename == label
+
+    source_limit = 2 * 1024 * 1024
+    path.write_bytes(changed + b"#" + b"x" * (source_limit - len(changed) - 1))
+    assert scan(cache) == scan(uncached) == expected
+    with path.open("ab") as stream:
+        stream.write(b"x")
+    loose_tree = cache.read(path, label, allow_oversize=True)
+    assert cache.read(path, label, allow_oversize=True) is not loose_tree
+    for source_cache in (cache, uncached):
+        with pytest.raises(ValueError, match="^process census: source file size limit$"):
+            scan(source_cache)
+    path.write_bytes(changed)
+    assert scan(cache) == scan(uncached) == expected

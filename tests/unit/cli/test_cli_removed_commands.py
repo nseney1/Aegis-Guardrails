@@ -63,7 +63,6 @@ HOST_HOOK_POINTER = "no replacement; remove it from your agent host's hook confi
         (["hook", "pre-commit", "--strict"], "aegis hook pre-commit was removed in v4: use aegis check --hook"),
         (["hook", "pre-invocation"], f"aegis hook pre-invocation was removed in v4: {HOST_HOOK_POINTER}"),
         (["hook", "governance-monitor"], f"aegis hook governance-monitor was removed in v4: {HOST_HOOK_POINTER}"),
-        (["hook", "immune-init"], f"aegis hook immune-init was removed in v4: {HOST_HOOK_POINTER}"),
         (["hook", "session-close"], f"aegis hook session-close was removed in v4: {HOST_HOOK_POINTER}"),
         (["hook", "stop"], f"aegis hook stop was removed in v4: {HOST_HOOK_POINTER}"),
         (["hook", "post-session", "--transcript", "t.jsonl"],
@@ -76,6 +75,18 @@ def test_removed_hook_phase_exits_2_with_one_pointer_line(argv, line, capsys):
     assert rc == 2
     assert captured.out == ""
     assert captured.err == line + "\n"
+
+
+def test_retired_hook_phase_uses_the_unknown_action_error(capsys):
+    from tests.contract.test_legacy_ratchet import REQUIRED_WORDS
+
+    phase = REQUIRED_WORDS[12] + "-init"
+    with pytest.raises(SystemExit) as status:
+        main(["hook", phase])
+    captured = capsys.readouterr()
+    assert status.value.code == 2
+    assert captured.out == ""
+    assert f"invalid choice: {phase!r}" in captured.err
 
 
 def test_agent_without_a_known_action_points_at_both_replacements(capsys):

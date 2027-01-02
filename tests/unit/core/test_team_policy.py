@@ -128,6 +128,37 @@ def test_a_lane_name_outside_the_grammar_is_refused_without_echoing_it(name: str
     assert _refused(data) == "team.json: lanes entry 2 has a name outside [a-z0-9][a-z0-9._-]{0,62}"
 
 
+@pytest.mark.parametrize("label, refused", [
+    ("qmxza-kwfve-trjpi-dhnlo-gbcsu", False),
+    ("bcda-efgh-ijkl-mnop-qrsu", False),
+    ("bacd_fegh_jikl_monp_qurs", False),
+    ("01234.56789_abcde-f0123", True),
+    ("0123456789abcdef" * 2, True),
+    pytest.param("0123456789abcdee" * 2, True, id="repeated-missing-digit"),
+    pytest.param("9c71d5e480a2d6b37e2a9517c0d4e8b6", True, id="mixed-missing-digit"),
+    ("fix-qml-and-web-proxy-123", False),
+    ("update-python39-xml-bridge", False),
+    ("update-python39-src-checks", False),
+    ("tokenizer", False),
+])
+def test_configured_label_admission_is_fixed_and_read_only(tmp_path, label, refused):
+    policy_path = tmp_path / team.TEAM_FILE
+    policy_path.parent.mkdir()
+    for existing in ({}, {"docs": ["docs/**"]}):
+        lanes = {**existing, label: ["src/**"]}
+        data = json.dumps({"v": 1, "lanes": lanes}).encode()
+        policy_path.write_bytes(data)
+        for read in (lambda: team.parse_team(data), lambda: team.load_team(tmp_path)):
+            if refused:
+                with pytest.raises(team.TeamFileError, match=r"\Ateam\.json: opaque_label\Z") as caught:
+                    read()
+                assert caught.value.reason == "opaque_label"
+            else:
+                assert dict(read().lanes) == {key: tuple(globs) for key, globs in lanes.items()}
+        assert policy_path.read_bytes() == data
+        assert set(policy_path.parent.iterdir()) == {policy_path}
+
+
 # ── Lane names ───────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("name", ["docs", "a", "0", "d1-team", "v4.1_x", "a" * 63, "a.b-c_d"])
@@ -227,6 +258,51 @@ def repo(tmp_path: Path) -> Path:
 
 
 @needs_git
+@pytest.mark.parametrize("key,reason", [
+    pytest.param("9a71a5a480a2a6a37a2a9517a0a4a8a6", "opaque_label", id="reduced-alphabet"),
+    pytest.param("qmxza-kwfve-trjpi-248976", None, id="split-decimal-tail"),
+    pytest.param("review-qmx-zak-wfv-etr-jpi-248976", None, id="regrouped-split-tail"),
+    pytest.param("01234.56789_abcde-f0123", "opaque_label", id="joined-hex"),
+    pytest.param("0" * 19, None, id="hex-19"),
+    pytest.param("0" * 20, "opaque_label", id="hex-20"),
+    pytest.param("qmxzkwfve-trjpidhngb", None, id="dash-boundary"),
+    pytest.param("qmxzkwfvetrjpidhngbcsu", "opaque_label", id="flat-20"),
+    pytest.param("qmxzkwfve.trjpidhngb", None, id="joined-19"),
+    pytest.param("fix-qml-and-web-proxy-v123", None, id="version-ticket"),
+    pytest.param("update-python39-schema", None, id="schema"),
+    pytest.param("update-python39-scripts", None, id="scripts"),
+    pytest.param("fix-QML-and-web-proxy-123", "grammar", id="uppercase-key"),
+    pytest.param("qmxzkwfve+trjpidhngb", "grammar", id="base64-punctuation"),
+    pytest.param("x" * 63, None, id="lane-63"),
+    pytest.param("x" * 64, "grammar", id="lane-64"),
+])
+def test_shape(repo, key, reason):
+    policy_path = repo / team.TEAM_FILE
+    for existing in ({}, {"docs": ["docs/**"]}):
+        lanes = {**existing, key: ["src/**"]}
+        data = json.dumps({"v": 1, "lanes": lanes}).encode()
+        policy_path.write_bytes(data)
+        _git(repo, "commit", "-q", "-am", "policy input")
+        tip = _git(repo, "rev-parse", "HEAD").strip()
+        before = _git(repo, "count-objects"), _git(repo, "status", "--porcelain")
+        for read in (lambda: team.parse_team(data), lambda: team.load_team(repo),
+                     lambda: team.load_team_at(repo, tip)):
+            if reason is None:
+                assert dict(read().lanes) == {name: tuple(globs) for name, globs in lanes.items()}
+            else:
+                diagnostic = reason if reason != "grammar" else (
+                    f"lanes entry {len(lanes)} has a name outside {team.LANE_GRAMMAR}")
+                with pytest.raises(team.TeamFileError) as caught:
+                    read()
+                assert caught.value.reason == diagnostic
+                assert str(caught.value) == f"team.json: {diagnostic}"
+                assert key not in str(caught.value)
+        assert policy_path.read_bytes() == data
+        assert _git(repo, "rev-parse", "HEAD").strip() == tip
+        assert (_git(repo, "count-objects"), _git(repo, "status", "--porcelain")) == before
+
+
+@needs_git
 def test_load_team_at_reads_the_commit_not_the_working_tree(repo: Path):
     (repo / ".aegis" / "team.json").write_bytes(b'{"v":1,"shared":["edited.md"]}')
     assert team.load_team_at(repo, "main").shared == ("CHANGELOG.md",)
@@ -240,6 +316,20 @@ def test_load_team_at_reads_the_named_commit(repo: Path):
     _git(repo, "commit", "-q", "-am", "second")
     assert team.load_team_at(repo, first).shared == ("CHANGELOG.md",)
     assert team.load_team_at(repo, "HEAD").shared == ("second.md",)
+
+
+@needs_git
+def test_load_team_at_refuses_an_opaque_configured_label(repo: Path):
+    name = "0123456789abcdef" * 2
+    data = json.dumps({"v": 1, "lanes": {name: []}}).encode()
+    (repo / team.TEAM_FILE).write_bytes(data)
+    _git(repo, "commit", "-q", "-am", "opaque configured lane")
+    tip = _git(repo, "rev-parse", "HEAD").strip()
+    with pytest.raises(team.TeamFileError, match=r"\Ateam\.json: opaque_label\Z") as caught:
+        team.load_team_at(repo, tip)
+    assert caught.value.reason == "opaque_label"
+    assert _git(repo, "rev-parse", "HEAD").strip() == tip
+    assert (repo / team.TEAM_FILE).read_bytes() == data
 
 
 @needs_git

@@ -136,7 +136,9 @@ def create_default_registry() -> CommandRegistry:
     from aegis_cli.hooks import HookCommand
     from aegis_cli.init import InitCommand
     from aegis_cli.migrate import MigrateCommand
+    from aegis_cli.msg import MsgCommand
     from aegis_cli.package import PackageCommand
+    from aegis_cli.proposal import ProposalCommand
     from aegis_cli.rule import RuleCommand
     from aegis_cli.scan import ScanCommand
     from aegis_cli.skills_sync import SkillsCommand
@@ -144,6 +146,7 @@ def create_default_registry() -> CommandRegistry:
     from aegis_cli.sync import SyncCommand
     from aegis_cli.team import TeamCommand
     from aegis_cli.uninstall import UninstallCommand
+    from aegis_cli.workspace import WorkspaceCommand
 
     for cmd_cls in (
         InitCommand,
@@ -155,12 +158,15 @@ def create_default_registry() -> CommandRegistry:
         ScanCommand,
         StatusCommand,
         RuleCommand,
+        ProposalCommand,
         SyncCommand,
         HookCommand,
         TeamCommand,
         SkillsCommand,
         BenchmarkCommand,
         PackageCommand,
+        WorkspaceCommand,
+        MsgCommand,
     ):
         reg.register(cmd_cls)
 
