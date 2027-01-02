@@ -11,21 +11,23 @@ The caller supplies the trusted, physical workspace root, shared by its lanes.
 
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
 import re
-from stat import S_ISDIR, S_ISREG
+from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 
 from aegis_core import primitives, storage, team_queue
 from aegis_core.errors import AegisError, LockTimeoutError
 from aegis_core.merge_queue_types import Review
 from aegis_core.storage import confined_file
+from aegis_core.storage_confined import ConfinedFile
 from aegis_core.team_landing_registry import LandingProof
 from aegis_core.team_review import FormalReviewRound
 from aegis_core.workspace.layout import WorkspaceLayout
 
-__all__ = ["descriptor_supported", "finalize", "reserve", "status"]
+__all__ = ["descriptor_supported", "finalize", "metadata_preflight", "reserve", "status"]
 
 _LIMIT = 256
 _MAX_BYTES = 1024 * 1024
@@ -49,6 +51,11 @@ _ARCHIVE = {"version", "previous", "receipts"}
 _ARCHIVE_DIR = "landing-archive"
 _EFFECT_IDS = {"before_oid", "after_oid", "journal_request_id", "marker_attempt_id"}
 _RESOLVED = {"done", "not_applied", "set_aside"}
+_MAX_GENERATION_PATH = 1024
+_MAX_GENERATION_DEPTH = 32
+_MAX_GENERATION_ENTRIES = 16 * _LIMIT
+_MAX_GENERATION_BYTES = 16 * _MAX_BYTES
+_PREFLIGHT_DISPLAY_LIMIT = 256
 _ACTIONS = {
     "invalid_arguments": "aegis team land status",
     "multiline_value": "aegis team land status",
@@ -60,6 +67,15 @@ _ACTIONS = {
     "state_unavailable": "aegis team land status",
     "landing_lock_timeout": "aegis team land status",
     "checkpoint_missing": "aegis team land status",
+    "generation_drift": "Refresh the active generation evidence and retry preflight.",
+    "byte_drift": "Refresh the approved byte manifest and retry preflight.",
+    "mode_mismatch": "Reconcile the observed mode with the approved manifest.",
+    "missing_entry": "Restore the declared resource and retry preflight.",
+    "undeclared_writable": "Reconcile the writable resource with the approved manifest.",
+    "unreadable_resource": "Restore access to the resource and retry preflight.",
+    "unsafe_entry": "Restore a regular file or physical directory and retry preflight.",
+    "preflight_limit": "Reduce the generation or manifest to the preflight limits.",
+    "receipt_conflict": "Use the original generation and manifest or record fresh preflight evidence.",
 }
 
 
@@ -607,3 +623,265 @@ def _status(layout, committed, checkpoint):
 def status(root, *, checkpoint=None):
     """Read the live reservation or one exact checkpoint without writing."""
     return _call(root, _status, checkpoint)
+
+
+class _PreflightHold(ValueError):
+    def __init__(self, reason, path=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.path = path
+
+
+def _generation_path(value):
+    spelling = str(value) if isinstance(value, Path) else value
+    if (type(spelling) is not str or not 0 < len(spelling) <= _MAX_GENERATION_PATH
+            or not spelling.isprintable() or not team_queue.valid_workspace_spelling(spelling)
+            or len(os.fsencode(spelling)) > _MAX_GENERATION_PATH):
+        raise _PreflightHold("invalid_arguments")
+    path = Path(spelling)
+    if not path.is_absolute() or len(path.parts) > _MAX_GENERATION_DEPTH:
+        raise _PreflightHold("invalid_arguments")
+    return path
+
+
+def _approved_manifest(manifest):
+    if type(manifest) is not dict or not manifest:
+        raise _PreflightHold("invalid_arguments")
+    if len(manifest) > _LIMIT:
+        raise _PreflightHold("preflight_limit")
+    approved = {}
+    for name, row in manifest.items():
+        if (type(name) is not str or not 0 < len(name) <= _MAX_GENERATION_PATH
+                or not name.isprintable() or "\\" in name or len(os.fsencode(name)) > _MAX_GENERATION_PATH):
+            raise _PreflightHold("invalid_arguments")
+        parts = name.split("/")
+        if (len(parts) > _MAX_GENERATION_DEPTH
+                or any(part in ("", ".", "..") or len(os.fsencode(part)) > 255 for part in parts)
+                or type(row) not in (tuple, list) or len(row) != 2
+                or not _hex(row[0]) or type(row[1]) is not int or not 0 <= row[1] <= 0o7777):
+            raise _PreflightHold("invalid_arguments", name)
+        if len(approved) == _LIMIT:
+            raise _PreflightHold("preflight_limit")
+        approved[name] = tuple(row)
+    return approved
+
+
+def _entry_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def _preflight_resource(path, *, missing="unreadable_resource"):
+    try:
+        yield
+    except storage.ConfinedFileError as error:
+        reason = {"changed": "generation_drift", "missing": missing, "too_large": "preflight_limit",
+                  "unsupported": "unsupported_platform", "unsafe": "unsafe_entry"}
+        raise _PreflightHold(reason.get(error.reason, "unreadable_resource"), path) from None
+    except FileNotFoundError:
+        raise _PreflightHold(missing, path) from None
+    except OSError:
+        raise _PreflightHold("unreadable_resource", path) from None
+
+
+@contextmanager
+def _generation_directory(root, parts=()):
+    # The leaf is never opened. Confined storage holds its physical parent
+    # for enumeration and for the checked reads that borrow that descriptor.
+    with confined_file(root, (*parts, "generation-entry")) as directory:
+        yield directory
+
+
+def _public_link_stamp(parent, link, root, *, expected=None):
+    label = str(link)
+    with _preflight_resource(label, missing="generation_drift" if expected else "unreadable_resource"):
+        if expected is not None:
+            with _generation_directory(link.parent) as current:
+                if _parent_identity(current) != _parent_identity(parent):
+                    raise _PreflightHold("generation_drift", label)
+        info = os.stat(link.name, dir_fd=parent.parent_fd, follow_symlinks=False)
+        stamp = _entry_stamp(info)
+        if not S_ISLNK(info.st_mode) or (expected is not None and stamp != expected):
+            raise _PreflightHold("generation_drift", label)
+        if info.st_size > _MAX_GENERATION_PATH:
+            raise _PreflightHold("preflight_limit", label)
+        target = os.readlink(link.name, dir_fd=parent.parent_fd)
+        if len(os.fsencode(target)) > _MAX_GENERATION_PATH:
+            raise _PreflightHold("preflight_limit", label)
+        # A direct absolute or relative pointer can be proved against the
+        # held spellings. Do not collapse arbitrary intermediate '..' hops.
+        if (Path(target) not in (root, Path(os.path.relpath(root, link.parent)))
+                or _entry_stamp(os.stat(link.name, dir_fd=parent.parent_fd, follow_symlinks=False)) != stamp):
+            raise _PreflightHold("generation_drift", label)
+        return stamp
+
+
+def _readable(parent, name, info, owner):
+    # Bits first: a privileged caller, who can read everything, gets the answer of the generation's owner.
+    # Then the access of the credentials that open files, which are not the real ones in a set-user-ID process.
+    rights = os.R_OK | os.X_OK if S_ISDIR(info.st_mode) else os.R_OK
+    needed = rights << 6 if info.st_uid == owner else rights
+    return info.st_mode & needed == needed and os.access(name, rights, dir_fd=parent, effective_ids=True)
+
+
+class _GenerationScan:
+    def __init__(self, root, approved, owner, previous=None):
+        self.root = root
+        self.approved = approved
+        self.owner = owner
+        self.previous = previous
+        self.stamps = {}
+        self.observed = {}
+        self.remaining = _MAX_GENERATION_BYTES
+
+    def walk(self, directory, parts=()):
+        label = "/".join(parts) if parts else str(self.root)
+        with _preflight_resource(label):
+            info = directory.parent_stat()
+            if info.st_mode & 0o500 != 0o500:
+                raise _PreflightHold("unreadable_resource", label)
+            before = _entry_stamp(info)
+            budget = _MAX_GENERATION_ENTRIES - len(self.stamps)
+            with os.scandir(directory.parent_fd) as entries:
+                names = [child.name for child in itertools.islice(entries, budget + 1)]
+            if len(names) > budget:
+                raise _PreflightHold("preflight_limit", label)
+            for name in sorted(names, key=os.fsencode):
+                self.entry(directory.parent_fd, parts, name)
+            if _entry_stamp(directory.parent_stat()) != before:
+                raise _PreflightHold("generation_drift", label)
+
+    def entry(self, parent, parts, name):
+        if (len(self.stamps) == _MAX_GENERATION_ENTRIES
+                or sum(map(len, parts)) + len(parts) + len(name) > _MAX_GENERATION_PATH):
+            raise _PreflightHold("preflight_limit", name)
+        path = "/".join((*parts, name))
+        if len(os.fsencode(path)) > _MAX_GENERATION_PATH:
+            raise _PreflightHold("preflight_limit", path)
+        if path in self.stamps:
+            raise _PreflightHold("generation_drift", path)
+        with _preflight_resource(path, missing="generation_drift"):
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            stamp = _entry_stamp(info)
+            if self.previous is not None and self.previous.get(path) != stamp:
+                raise _PreflightHold("generation_drift", path)
+            self.stamps[path] = stamp
+            declared = self.approved.get(path)
+            if declared is not None:
+                if not S_ISREG(info.st_mode):
+                    raise _PreflightHold("unsafe_entry", path)
+                if self.previous is None:
+                    self.read(parent, name, path, info, declared)
+            elif not (S_ISDIR(info.st_mode) or S_ISREG(info.st_mode)):
+                raise _PreflightHold("unsafe_entry", path)
+            elif info.st_mode & 0o222:
+                raise _PreflightHold("undeclared_writable", path)
+            elif not _readable(parent, name, info, self.owner):
+                raise _PreflightHold("unreadable_resource", path)
+            elif S_ISDIR(info.st_mode):
+                self.descend(parent, (*parts, name), path, stamp)
+
+    def descend(self, parent, parts, path, stamp):
+        if len(parts) >= _MAX_GENERATION_DEPTH:
+            raise _PreflightHold("preflight_limit", path)
+        # Compare the reopened child to the entry of the borrowed parent
+        # before reading anything through it, and repeat after enumeration.
+        with _generation_directory(self.root, parts) as child:
+            if _entry_stamp(child.parent_stat()) != stamp:
+                raise _PreflightHold("generation_drift", path)
+            self.walk(child, parts)
+            if _entry_stamp(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)) != stamp:
+                raise _PreflightHold("generation_drift", path)
+
+    def read(self, parent, name, path, info, declared):
+        digest, mode = declared
+        actual_mode = S_IMODE(info.st_mode)
+        if mode != actual_mode:
+            raise _PreflightHold("mode_mismatch", path)
+        if not _readable(parent, name, info, self.owner):
+            raise _PreflightHold("unreadable_resource", path)
+        maximum = min(self.remaining, _MAX_BYTES)
+        # Do not pass an exhausted zero budget to the shared checked reader.
+        if info.st_size > maximum:
+            raise _PreflightHold("preflight_limit", path)
+        raw, observed = ConfinedFile(parent, name).read_checked(max(1, maximum), expected=info)
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual != digest:
+            raise _PreflightHold("byte_drift", path)
+        self.remaining -= len(raw)
+        self.observed[path] = (actual, S_IMODE(observed.st_mode))
+
+
+def _generation_evidence(root, link, approved):
+    with ExitStack() as stack, _preflight_resource(str(root)):
+        directory = stack.enter_context(_generation_directory(root))
+        identity = directory.parent_stat()
+        if link is not None:
+            with _preflight_resource(str(link)):
+                parent = stack.enter_context(_generation_directory(link.parent))
+            pointer = _public_link_stamp(parent, link, root)
+        scan = _GenerationScan(root, approved, identity.st_uid)
+        scan.walk(directory)
+        missing = approved.keys() - scan.observed.keys()
+        if missing:
+            raise _PreflightHold("missing_entry", min(missing))
+        check = _GenerationScan(root, approved, identity.st_uid, scan.stamps)
+        check.walk(directory)
+        missing = scan.stamps.keys() - check.stamps.keys()
+        if missing:
+            raise _PreflightHold("generation_drift", min(missing))
+        with _generation_directory(root) as current:
+            if _entry_stamp(current.parent_stat()) != _entry_stamp(identity):
+                raise _PreflightHold("generation_drift", str(root))
+        if link is not None:
+            _public_link_stamp(parent, link, root, expected=pointer)
+        return {
+            "version": 1, "device": identity.st_dev, "inode": identity.st_ino,
+            "link_sha256": None if link is None else hashlib.sha256(os.fsencode(link)).hexdigest(),
+            "manifest_sha256": hashlib.sha256(_encode(approved)).hexdigest(),
+            "observed_sha256": hashlib.sha256(_encode(scan.observed)).hexdigest(),
+        }
+
+
+def _preflight_replay(receipt, observed, root):
+    if receipt is None:
+        return
+    if (type(receipt) is not dict or len(receipt) != len(observed)
+            or any(type(key) is not str or len(key) > _MAX_TEXT for key in receipt)
+            or receipt.keys() != observed.keys()):
+        raise _PreflightHold("receipt_conflict", str(root))
+    for key, value in observed.items():
+        prior = receipt[key]
+        if (type(prior) is not type(value) or (type(prior) is str and not _hex(prior)) or prior != value):
+            raise _PreflightHold("receipt_conflict", str(root))
+
+
+def metadata_preflight(generation_root, *, manifest, public_link=None, receipt=None):
+    """Return PASS evidence for an owner-supplied generation and approved file pins.
+
+    Supply the physical absolute root, an optional direct public symlink,
+    and a dictionary of relative file names to (SHA-256, original mode).
+    A supplied receipt is checked against fresh evidence. This service
+    reads the generation and returns evidence for the caller to retain.
+    """
+    try:
+        if (not descriptor_supported() or "scandir" not in {func.__name__ for func in os.supports_fd}
+                or "access" not in {func.__name__ for func in os.supports_effective_ids}
+                or (public_link is not None
+                    and "readlink" not in {func.__name__ for func in os.supports_dir_fd})):
+            raise _PreflightHold("unsupported_platform")
+        root = _generation_path(generation_root)
+        link = None if public_link is None else _generation_path(public_link)
+        approved = _approved_manifest(manifest)
+        observed = _generation_evidence(root, link, approved)
+        _preflight_replay(receipt, observed, root)
+        return _result("pass", receipt=observed)
+    except _PreflightHold as error:
+        label = error.path
+        if label is not None:
+            canonical = primitives.sanitize_display(label, max_len=None)
+            label = primitives.redact_display_secrets(canonical, limit=len(canonical))[:_PREFLIGHT_DISPLAY_LIMIT]
+        return _result("hold", reason=error.reason, path=label)
+    except (OSError, ValueError, RuntimeError):
+        return _result("hold", reason="state_unavailable", path=None)
