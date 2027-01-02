@@ -299,6 +299,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_profile_schema": 0,
     "aegis_core.team_provision_bindings": 1,
     "aegis_core.team_provision_generation": 0,
+    "aegis_core.team_provision_permissions": 0,
     "aegis_core.team_publish": 2,
     "aegis_core.team_qualify": 0,
     "aegis_core.team_queue": 2,
