@@ -25,7 +25,7 @@ import zipfile
 import zlib
 
 from aegis_core import gitsafe, pathlookup, team_git
-from aegis_core.config import manager_registration_env
+from aegis_core.config import ENV_WORKSPACE, env_manager_registration, manager_registration_env
 from aegis_core.guidance_projection import project_diagnostic
 from aegis_core.primitives import json_preflight, strict_loads
 from aegis_core.storage_confined import ConfinedFileError, confined_file, open_directory
@@ -939,27 +939,54 @@ def verify_pin(*, source, commit, artifact_root, output_root, python=None):
     """Verify the current pin and repeat its manager tools/list smoke."""
     with _verified_pin(source, commit, artifact_root, output_root, python) as (report, _):
         return report
+def _serve(*, source, commit, artifact_root, output_root, python, site):
+    selection = env_manager_registration(os.environ)
+    _require(selection and ENV_WORKSPACE not in os.environ and _matches(selection[1], _DIGEST)
+             and _matches(commit, _OID), "invalid_input")
+    for name in (selection[0], site, python, source, artifact_root, output_root):
+        _require(_path(name).anchor != "//", "invalid_input")
+    env = dict(manager_registration_env(*selection), PATH=os.defpath, LC_ALL="C")
+    with _verified_pin(source, commit, artifact_root, output_root, python) as (report, launch):
+        verified_site = str(Path(report["import_origins"]["aegis_mcp"]).parent.parent)
+        _require(site == verified_site, "install_mismatch")
+        with launch.open() as fd:
+            try:
+                os.execve(f"/proc/self/fd/{fd}", launch.base.command(_MCP_BOOT, verified_site), env)
+            except OSError:
+                raise RuntimeRefusal("runtime_io") from None
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         raise RuntimeRefusal("invalid_input")
 def main(argv=None):
-    """Print a single JSON report or refusal and return the process exit code."""
+    """Report build or verification results, or transfer stdio to the verified manager."""
+    argv = sys.argv[1:] if argv is None else argv
+    serving = bool(argv) and argv[0] == "serve"
     parser = _Parser(prog="python -m aegis_core.manager_runtime", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("build", "verify"):
+    for operation in ("build", "verify", "serve"):
         command = commands.add_parser(operation, allow_abbrev=False)
         for argument in ("source", "commit", "artifact-root", "output-root"):
             command.add_argument("--" + argument, required=True)
         if operation == "build":
             command.add_argument("--build-python", required=True)
         else:
-            command.add_argument("--python")
+            command.add_argument("--python", required=operation == "serve")
+            if operation == "serve":
+                command.add_argument("--site", required=True)
     try:
+        if serving and not (len(argv) == 2 and argv[1] in ("-h", "--help")):
+            # One separate value per required option, with no repeated or inline options.
+            _require(len(argv) == 13 and all(type(arg) is str and 0 < len(arg) <= _PATH_LIMIT for arg in argv)
+                     and all(arg.startswith("--") and arg != "--help" and "=" not in arg for arg in argv[1::2])
+                     and all(not arg.startswith("-") for arg in argv[2::2]), "invalid_input")
         args = vars(parser.parse_args(argv))
         operation = args.pop("operation")
+        if operation == "serve":
+            _require(sys.flags.isolated and sys.dont_write_bytecode, "invalid_input")
+            return _serve(**args)
         report = build_pin(**args) if operation == "build" else verify_pin(**args)
     except RuntimeRefusal as error:
-        print(json.dumps(error.as_dict(), sort_keys=True))
+        print(json.dumps(error.as_dict(), sort_keys=True), file=sys.stderr if serving else sys.stdout)
         return 1
     print(json.dumps(report, sort_keys=True))
     return 0
