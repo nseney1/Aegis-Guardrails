@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, closing
 from collections.abc import Mapping
 from dataclasses import dataclass
+import ctypes
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import select
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -27,7 +29,7 @@ from aegis_core.primitives import json_preflight, strict_loads
 from aegis_core.team_isolation_mounts import secret_names
 
 __all__ = ["LockRules", "LockedRun", "LockRefusal", "descriptor_supported", "login_places",
-           "run_locked", "Case", "case_argv", "case_results"]
+           "run_locked", "Case", "case_argv", "case_results", "in_empty_ring"]
 
 STOP_SECONDS = 10.0
 # For all places of one run together. A desktop system folder holds about 700,000 entries, one second of work.
@@ -40,6 +42,7 @@ SYSTEM_PLACES = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
                  *("/etc/" + name for name in ETC))
 RESERVED = ("/proc", "/dev", "/tmp", "/var/tmp")
 _ADVICE = {
+    "keyring_unknown": "Check support for a private Linux session keyring.",
     "unsupported_platform": "Aegis runs tests only on Linux in this version. Run them on a Linux computer.",
     "lock_program_missing": "Install bubblewrap (bwrap) and retry.",
     "lock_unavailable": "Allow unprivileged user namespaces for bubblewrap, then retry.",
@@ -419,9 +422,78 @@ def _start(view, argv, env, timeout, output, limit, stop_asked):
         return result, process.returncode if watch.ended is None else None
 
 
+_SYS_KEYCTL = 250
+_KEYCTL_JOIN_SESSION_KEYRING = 1
+
+
+def _join_ring():
+    try:
+        if (sys.platform == "linux" and os.uname().machine == "x86_64"
+                and ctypes.sizeof(ctypes.c_void_p) == ctypes.sizeof(ctypes.c_long) == 8):
+            syscall = ctypes.CDLL(None, use_errno=True).syscall
+            syscall.restype = ctypes.c_long
+            if syscall(_SYS_KEYCTL, _KEYCTL_JOIN_SESSION_KEYRING, None) > 0:
+                return
+    except Exception:
+        pass
+    raise LockRefusal("keyring_unknown") from None
+
+
+def in_empty_ring(call):
+    """Run once on a fresh thread with its own anonymous Linux session keyring."""
+    values, errors, order = [], [], []
+
+    def first(who):
+        order.append(who)
+        return order[0] == who
+
+    def work():
+        try:
+            if first("worker"):
+                _join_ring()
+                values.append(call())
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            done.set()
+
+    interrupted = None
+    try:
+        done = threading.Event()
+        worker = threading.Thread(target=work, daemon=False)
+        worker.start()
+    except BaseException as error:
+        # A signal handler can raise inside start() although the thread runs. Whoever is first decides:
+        # a worker that comes second does nothing, and a call that has begun is waited for.
+        if first("caller"):
+            if isinstance(error, Exception):
+                raise LockRefusal("keyring_unknown") from None
+            raise
+        interrupted = error
+    # An interrupted join can mark a running worker stopped (bpo-45274).
+    while True:
+        try:
+            if done.wait():
+                break
+        except BaseException as error:
+            if interrupted is None:
+                interrupted = error
+    try:
+        worker.join()
+    except Exception:
+        if interrupted is None:
+            raise LockRefusal("keyring_unknown") from None
+    if interrupted is not None:
+        raise interrupted
+    if errors:
+        raise errors[0]
+    return values[0]
+
+
 def run_locked(rules, argv, env, *, timeout, output, output_limit, stop_asked=None) -> LockedRun:
     """Wait in the launching thread: --die-with-parent depends on its lifetime.
 
+    Output and stop callbacks run on the private keyring worker.
     Supply the whole environment and an unbuffered binary output stream. The
     caller owns the stream and the configured mount roots throughout setup.
     ``timeout`` begins with the launch. The look-through before it ends at MAX_ENTRIES.
@@ -431,6 +503,10 @@ def run_locked(rules, argv, env, *, timeout, output, output_limit, stop_asked=No
         raise LockRefusal("unsupported_platform")
     _validate(rules, argv, env, timeout, output_limit)
     view = _view(rules)
+    return in_empty_ring(lambda: _run(view, argv, env, timeout, output, output_limit, stop_asked))
+
+
+def _run(view, argv, env, timeout, output, output_limit, stop_asked):
     result, status = _start(view, argv, env, timeout, output, output_limit, stop_asked)
     if result.exit is None and status is not None and status > 0:
         probe = "/usr/bin/true" if os.path.isfile("/usr/bin/true") else "/bin/true"

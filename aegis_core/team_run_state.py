@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private team state. Command exclusion encloses work, state exclusion encloses one publication."""
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import errno
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import stat
+import sys
 
 from aegis_core.primitives import json_preflight
 from aegis_core.storage_confined import ConfinedFile, ConfinedFileError, confined_file, descriptor_supported, open_directory
@@ -14,15 +16,20 @@ from aegis_core.team_host_registry import CODEX, HOST_KINDS, TEAM_HOSTS
 from aegis_core.team_mailbox_primitives import (
     MAX_BYTES, MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_NODES, bounded_tree, strict_json,
 )
-from aegis_core.team_run_config import HOME_KEYS, TeamRunRefusal
-from aegis_core.team_run_homes import revalidate_homes, revalidate_run
+from aegis_core.team_run_config import HOME_KEYS, TeamRunRefusal, parse_object, read_file
+from aegis_core.team_run_homes import OWNER_MARK, ownership, revalidate_homes, revalidate_run
+from aegis_core.team_workspace_store import timestamp
 
 __all__ = ["TeamStateRefusal", "PROVEN_ABSENT", "PRE_PROVISION", "as_json", "custody", "load_state", "current_state",
-           "init_complete", "require_init", "writer_lock", "state_lock", "save_state", "update_state", "require_owner_plan"]
+           "init_complete", "require_init", "writer_lock", "state_lock", "save_state", "update_state", "require_owner_plan",
+           "check_resume", "step_homes", "once", "default_python_recovery", "sha_file", "write_atomic",
+           "save", "publish_turn_log"]
 
 PROVEN_ABSENT, PRE_PROVISION = object(), object()
 _STATE, _LOCK = "team-state.json", ".state.lock"
 _HISTORY = "history_unavailable"
+_INDEX_SCHEMA = "aegis.team-evidence-index/v1"
+_FAILED = {"state_write_failed", "home_write_failed", "step_uncertain", "evidence_failed", "turn_log_failed"}
 
 
 class TeamStateRefusal(TeamRunRefusal):
@@ -40,6 +47,11 @@ class TeamStateRefusal(TeamRunRefusal):
         "history_unavailable": "Check the plan and evidence history.",
         "index_invalid": "Repair the evidence index from a trusted copy.",
         "state_write_failed": "Inspect the saved state before retrying.",
+    "old_run_path": "Keep both folders. Use a fresh run and fresh homes.",
+    "home_write_failed": "Keep the folder and inspect the owner mark.",
+    "step_uncertain": "Inspect durable records before continuing.",
+    "evidence_failed": "Inspect the evidence and index before retrying.",
+    "turn_log_failed": "Preserve the log and inspect the retained wake before retrying.",
     }
 
     def __init__(self, reason, place="", *, record_command=True, legacy_disposition="refused"):
@@ -49,7 +61,7 @@ class TeamStateRefusal(TeamRunRefusal):
 
 
 def _refuse(reason, place=_STATE, record=True):
-    disposition = "failed" if reason == "state_write_failed" else "refused"
+    disposition = "failed" if reason in _FAILED else "refused"
     raise TeamStateRefusal(reason, place, record_command=record, legacy_disposition=disposition) from None
 
 
@@ -317,8 +329,7 @@ def _absence(run, issued):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 _refuse("index_invalid", PLAN_FILE)
         raise
-    if (type(index) is not dict or index.get("schema") != "aegis.team-evidence-index/v1"
-            or type(index.get("files")) is not dict):
+    if not _valid_index(index):
         _refuse(_HISTORY, PLAN_FILE, False)
     if issued or PLAN_FILE in index["files"] or optional(run.evidence, PLAN_FILE) is not None:
         _refuse("plan_missing", PLAN_FILE, False)
@@ -412,7 +423,7 @@ def _arguments(run, slot, value, admission, front, kind, expected):
 
 def _transition(state, value, expected, admission):
     old = state["init"]
-    if old != expected:
+    if as_json(old) != as_json(expected):  # Python calls 1, 1.0 and True equal
         _refuse("busy")
     if _teardown(state):
         _refuse("teardown_started")
@@ -467,3 +478,272 @@ def update_state(run, *, slot, value, admission, front_door_host=None, kind=None
                 state["host_plan_issued"] = True
         _publish(run, transaction, state, replace=True)
         return state
+
+
+def default_python_recovery(run):
+    try:
+        recipes_exist = run.recipes.is_file()
+    except OSError:
+        return ("cannot inspect recipes.json; repair access to recipes.json, then run init --continue; "
+                "alternatively, restore team-state.json from a trusted backup")
+    setting = ("set recipes.python to the python recorded in recipes.json" if recipes_exist else
+               "set recipes.python explicitly")
+    return setting + ", then run init --continue; alternatively, restore team-state.json from a trusted backup"
+
+
+def once(run, key, action, *, admission, front_door_host=None):
+    """The command lock spans the action. Each state lock spans only one commit."""
+    init = current_state(run)["init"]
+    if not {"steps", "done"} <= init.keys():
+        _refuse("state_invalid")
+    if type(key) is not str or not key:
+        _invalid()
+    if key in init["done"]:
+        result = init["done"][key]
+        if type(result) is not dict:
+            _refuse("state_invalid")
+        return result
+    if init.get("pending"):
+        _refuse("step_uncertain", "")
+    proof = dict(slot="init", admission=admission, front_door_host=front_door_host)
+    intent = update_state(run, value=dict(init, pending=key), expected_init=init, **proof)["init"]
+    result = action()
+    if not isinstance(result, dict):
+        result = {"at": timestamp()}
+    completed = dict(intent, done={**intent["done"], key: result})
+    del completed["pending"]
+    update_state(run, value=completed, expected_init=intent, **proof)
+    return result
+
+
+@contextmanager
+def _file_errors(reason):
+    with _errors(reason, "", True):
+        if not descriptor_supported():
+            _refuse("unsupported_platform", "", False)
+        try:
+            yield
+        except ConfinedFileError as error:
+            if error.reason == "unsupported":
+                _refuse("unsupported_platform", "", False)
+            _refuse("busy" if error.reason == "changed" else reason, "")
+
+
+@contextmanager
+def _effect_errors(reason):
+    with _errors(reason, "", True):
+        try:
+            yield
+        except TeamStateRefusal as error:
+            if error.reason not in ("state_invalid", "state_write_failed", "state_unreadable", "busy"):
+                raise
+            _refuse(reason, "")
+
+
+def _destination(path):
+    # Choose an existing root. Only the no-follow walk may open or create anything.
+    if not path.is_absolute() or not path.name:
+        raise ConfinedFileError("invalid_path")
+    root = path.parent
+    while root != root.parent:
+        try:
+            root.lstat()
+            break
+        except FileNotFoundError:
+            root = root.parent
+    return confined_file(root, path.relative_to(root).parts, create_parents=True)
+
+
+def write_atomic(path, raw, *, replace=True):
+    with _file_errors("state_write_failed"), _destination(path) as handle:
+        handle.publish_bytes(raw, replace=replace)
+
+
+def _generation(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def sha_file(path):
+    digest = sha256()
+    with _file_errors("state_unreadable"), run_directory(path.parent) as parent:
+        parent.check()
+        initial = os.stat(path.name, dir_fd=parent.fd, follow_symlinks=False)
+        if not stat.S_ISREG(initial.st_mode):
+            _refuse("state_unreadable", "")
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent.fd)
+            try:
+                if _generation(os.fstat(fd)) != _generation(initial):
+                    _refuse("busy", "")
+                remaining = initial.st_size
+                while remaining:
+                    data = os.read(fd, min(remaining, 1 << 20))
+                    if not data:
+                        _refuse("busy", "")
+                    digest.update(data)
+                    remaining -= len(data)
+                named = os.stat(path.name, dir_fd=parent.fd, follow_symlinks=False)
+                if not _generation(named) == _generation(initial) == _generation(os.fstat(fd)):
+                    _refuse("busy", "")
+                parent.check()
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            _refuse("busy", "")
+    return digest.hexdigest()
+
+
+def _check_mark(run, kind, display):
+    try:
+        ownership(run, kind)
+    except TeamRunRefusal as foreign:
+        if foreign.reason != "home_foreign":
+            raise
+        field = HOME_KEYS[kind]
+        try:
+            mark = parse_object(read_file(run.checked_homes[kind] / OWNER_MARK, field), field)
+        except TeamRunRefusal as error:
+            if error.reason in ("invalid_json", "file_too_large"):
+                raise foreign from None
+            raise
+        configured = str(Path(run.document["run"]))
+        if configured != str(run.run) and mark.get("initiative") == run.id and mark.get("run") == configured:
+            error = TeamStateRefusal("old_run_path", "", record_command=False)
+            error.run_paths = (display(configured), display(str(run.run)))
+            raise error from None
+        raise
+
+
+def _resume(run, display):
+    if not descriptor_supported():
+        _refuse("unsupported_platform", "", False)
+    revalidate_run(run)
+    revalidate_homes(run)
+    state = load_state(run)
+    if state is not None and state["init"].get("pending"):
+        _refuse("step_uncertain", "")
+    missing = []
+    for kind, home in run.checked_homes.items():
+        if run.uses(kind):
+            with _errors("home_write_failed", "", True):
+                try:
+                    home.lstat()
+                except FileNotFoundError:
+                    missing.append(home)
+                else:
+                    _check_mark(run, kind, display)
+    return missing
+
+
+def check_resume(run, *, display):
+    """Under init exclusion, check even homes of previously completed steps."""
+    _resume(run, display)
+
+
+def step_homes(run, *, display):
+    missing = _resume(run, display)
+    with _effect_errors("home_write_failed"):
+        for home in missing:
+            mark = as_json(dict(run=str(run.run), initiative=run.id, created_at=timestamp()))
+            with _destination(home) as target:
+                os.mkdir(home.name, 0o700, dir_fd=target.parent_fd)
+                try:
+                    # chmod with follow_symlinks=False is refused on some systems, when the folder already exists.
+                    fd = os.open(home.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 dir_fd=target.parent_fd)
+                    try:
+                        os.fchmod(fd, 0o700)
+                    finally:
+                        os.close(fd)
+                    write_atomic(home / OWNER_MARK, mark, replace=False)
+                except BaseException:
+                    # An empty home without a mark would stop every later start. One with content stays.
+                    with suppress(OSError):
+                        os.rmdir(home.name, dir_fd=target.parent_fd)
+                    raise
+    return {HOME_KEYS[k]: str(home) for k, home in run.checked_homes.items() if run.uses(k)}
+
+
+def _valid_index(index):
+    return type(index) is dict and index.get("schema") == _INDEX_SCHEMA and type(index.get("files")) is dict
+
+
+def _read_index(handle):
+    # A "missing" from the final name check of read_checked is not a fresh index.
+    try:
+        existing = os.stat("index.json", dir_fd=handle.parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"schema": _INDEX_SCHEMA, "files": {}}, False
+    raw = handle.read_checked(MAX_BYTES, expected=existing)[0]
+    index = strict_json(raw)
+    if not _valid_index(index):
+        raise ValueError
+    return index, True
+
+
+def _evidence_path(run, name):
+    if not descriptor_supported():
+        _refuse("unsupported_platform", "", False)
+    # Use the storage leaf contract before creating even the evidence directory.
+    with confined_file(run.run, (name,)):
+        if name == "index.json":
+            raise ValueError
+        return run.evidence / name
+
+
+@contextmanager
+def _evidence(run, path):
+    with writer_lock(run.evidence), confined_file(run.evidence, ("index.json",)) as handle:
+        index, replace = _read_index(handle)
+        row = {"sha256": "0" * 64, "at": timestamp()}
+        index["files"][path.name] = row
+        as_json(index)  # Reserve the exact encoded width before touching data.
+        yield row
+        row["sha256"] = sha_file(path)
+        handle.publish_bytes(as_json(index), replace=replace)
+
+
+def save(run, name, value):
+    with _effect_errors("evidence_failed"):
+        path = _evidence_path(run, name)
+        if type(value) is bytes:
+            raw = value
+        else:
+            # Payloads may exceed the state budget. Bound the tree before measuring its ASCII encoding.
+            bounded_tree(value, limit=sys.maxsize, ascii_strings=True)
+            encoder = json.JSONEncoder(indent=1, sort_keys=True, allow_nan=False)
+            raw = as_json(value, limit=1 + sum(len(part) for part in encoder.iterencode(value)))
+        with confined_file(run.run, (run.evidence.name, "index.json"), create_parents=True):
+            pass
+        with _evidence(run, path) as row:
+            write_atomic(path, raw)
+        return {"path": str(path), "sha256": row["sha256"]}
+
+
+def publish_turn_log(run, name, raw, *, governed):
+    with _effect_errors("turn_log_failed" if governed else "evidence_failed"):
+        path = _evidence_path(run, name)
+        if type(raw) is not bytes:
+            raise ValueError
+        with _evidence(run, path), run_directory(run.evidence) as parent:
+            parent.check()
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_APPEND | os.O_CREAT,
+                         0o600, dir_fd=parent.fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise ValueError
+                view = memoryview(raw)
+                while view:
+                    count = os.write(fd, view)
+                    if count <= 0:
+                        raise ValueError
+                    view = view[count:]
+                os.fsync(fd)
+                parent.check()
+                if not os.path.samestat(info, os.stat(name, dir_fd=parent.fd, follow_symlinks=False)):
+                    raise ValueError
+            finally:
+                os.close(fd)
+        return path
