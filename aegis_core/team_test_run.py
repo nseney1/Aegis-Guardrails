@@ -13,12 +13,12 @@ from xml.etree import ElementTree
 from aegis_core import atomicio, kernel_identity, primitives, storage, storage_confined, testexec
 from aegis_core import team_mailbox_primitives as mailbox, team_test_copy, team_write_lock as lock
 from aegis_core.diagnostic_messages import receipt_value
-from aegis_core.errors import LockTimeoutError
+from aegis_core.errors import LockTimeoutError, PathTraversalError
 from aegis_core.redaction import redact_insight_text
 from aegis_core.team_jobs_recipes import JobRecipesRefusal, MAX_JUNIT_BYTES, MAX_PATHS, Recipes
 from aegis_core.workspace.layout import UserLayout
 
-__all__ = ["run_exact", "ExactRunRefusal", "RECIPES", "START_SCHEMA", "RESULT_SCHEMA",
+__all__ = ["run_exact", "status", "ask_stop", "ExactRunRefusal", "RECIPES", "START_SCHEMA", "RESULT_SCHEMA",
            "OUTPUT_LIMIT", "RESULT_LIMIT"]
 
 RECIPES = Recipes(mailbox_helpers=mailbox)
@@ -32,6 +32,9 @@ _ACTIONS = {
     "folder_unsafe": "Choose a folder outside the worktree whose parent exists and has no link in its path.",
     "folder_unusable": "Give your account the right to write in this folder, then retry.",
     "run_exists": "Use a new folder for each run; a run is never repeated under its name.",
+    "run_missing": "Name the folder of a run that exists.",
+    "record_invalid": "Look at the files of this run; a record is damaged.",
+    "run_busy": "This run is being finished or removed; ask again in a moment.",
     "disk_low": "Free disk space, or lower min_free_gigabytes, then retry.",
     "no_free_place": "Wait until another test run has ended, then retry.",
     "places_invalid": "Set between 1 and 64 places.",
@@ -523,3 +526,104 @@ def run_exact(checkout, folder, recipes_path, recipe, *, tests=(), commit=None, 
         if executing:
             raise
         raise ExactRunRefusal("folder_unusable", place=getattr(error, "filename", None) or folder) from None
+
+
+def _valid_start(record):
+    runner = record.get("runner")
+    fields = {"pid": int, "start_ticks": int, "boot_id": str, "pid_namespace": str}
+    return (record.get("schema") == START_SCHEMA and type(record.get("tests")) is list
+            and all(type(record.get(key)) is str and record[key] for key in ("recipe", "recipes_sha256", "started_at"))
+            and type(runner) is dict and runner.keys() == fields.keys()
+            and all(type(runner[key]) is kind for key, kind in fields.items()))
+
+
+def _valid_result(record, start):
+    evidence = ("aggregate", "skip_details")
+    return (record.get("schema") == RESULT_SCHEMA and record.get("state") in ("passed", "failed", "unproven")
+            and all(record.get(key) == start[key] for key in ("recipe", "recipes_sha256", "tests", "started_at"))
+            and (not any(key in record for key in evidence)
+                 or all(type(record.get(key)) is dict and record[key] for key in evidence)))
+
+
+def _record(folder, anchor, start=None):
+    name = "start.json" if start is None else "result.json"
+    try:
+        handle = storage_confined.ConfinedFile(anchor.fd, name)
+        raw, _ = handle.read_checked(RESULT_LIMIT, owner_uid=os.getuid())
+        record = mailbox.strict_json(raw, limit=RESULT_LIMIT)
+        if type(record) is dict and (_valid_start(record) if start is None else _valid_result(record, start)):
+            return record
+    except storage_confined.ConfinedFileError as error:
+        if error.reason == "missing":
+            if start is not None:
+                return None
+            raise ExactRunRefusal("run_missing", place=folder) from None
+    except (OSError, ValueError):
+        pass
+    raise ExactRunRefusal("record_invalid", place=folder / name)
+
+
+@contextmanager
+def _run_folder(folder):
+    if not lock.descriptor_supported():
+        raise ExactRunRefusal("unsupported_platform", next_action=lock.LockRefusal("unsupported_platform").next_action)
+    try:
+        # The confined walk checks length, absolute spelling and traversal before opening anything.
+        with storage_confined.open_directory(None, folder, retain_ancestors=True) as anchor:
+            folder = Path(folder)
+            start = _record(folder, anchor)
+            anchor.check()
+            yield folder, anchor, start
+            anchor.check()
+    except ExactRunRefusal:
+        raise
+    except storage_confined.ConfinedFileError as error:
+        reason = {"missing": "run_missing", "io": "folder_unusable"}.get(error.reason, "folder_unsafe")
+        raise ExactRunRefusal(reason, place=folder) from None
+    except kernel_identity.IdentityError as error:
+        reason = "run_busy" if error.reason == "locked" else "folder_unusable"
+        raise ExactRunRefusal(reason, place=folder) from None
+    except PathTraversalError:
+        raise ExactRunRefusal("folder_unsafe", place=folder) from None
+    except FileNotFoundError:
+        raise ExactRunRefusal("run_missing", place=folder) from None
+    except (OSError, ValueError):
+        raise ExactRunRefusal("folder_unusable", place=folder) from None
+
+
+def _runner_state(runner):
+    try:
+        scope = kernel_identity.scope()
+        if scope["boot_id"] != runner["boot_id"]:
+            return "gone"
+        if scope["pid_namespace"] != runner["pid_namespace"]:
+            return "unknown"
+        current = kernel_identity.process_identity(runner["pid"])
+    except kernel_identity.IdentityError:
+        return "unknown"
+    return "alive" if current == {key: runner[key] for key in ("pid", "start_ticks")} else "gone"
+
+
+def status(folder) -> dict:
+    """Observe the runner first so a result published during the lookup still counts."""
+    with _run_folder(folder) as (folder, anchor, start):
+        runner = _runner_state(start["runner"])
+        result = _record(folder, anchor, start)
+        if result is None:
+            state = "running" if runner == "alive" else "unproven"
+        else:
+            state = "unproven" if result["state"] == "unproven" else "finished"
+        return dict(state=state, runner=runner, start=start, result=result)
+
+
+def ask_stop(folder) -> None:
+    """Request withdrawal under the publication lock. Check status for proof of completion."""
+    with _run_folder(folder) as (folder, original, start), _guard(folder) as anchor:
+        if anchor.identity != original.identity or _record(folder, anchor) != start:
+            raise ExactRunRefusal("folder_unsafe", place=folder)
+        try:
+            os.stat("result.json", dir_fd=anchor.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            anchor.check()
+            # Give the path-only creator the locked directory even if an ancestor moves.
+            atomicio.create_private_file(Path(f"/proc/self/fd/{anchor.fd}") / "stop", b"")

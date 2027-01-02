@@ -1019,3 +1019,346 @@ def test_disk_full(project, monkeypatch, target):
         assert not saved.exists()
     else:
         assert json.loads(saved.read_bytes()) == result
+
+
+MISSING = "Name the folder of a run that exists."
+DAMAGED = "Look at the files of this run; a record is damaged."
+BUSY = "This run is being finished or removed; ask again in a moment."
+
+
+def test_query_platform_first(monkeypatch):
+    monkeypatch.setattr(lock, "descriptor_supported", lambda: False)
+    for query in (team_test_run.status, team_test_run.ask_stop):
+        refusal(lambda: query("relative"), "unsupported_platform", UNSUPPORTED)
+
+
+@pytest.fixture
+def records(project, monkeypatch):
+    monkeypatch.setattr(lock, "run_locked", success)
+    result = run(project, evidence=lambda *_: dict(aggregate={"total": 1}, skip_details={"items": []}))
+    passed(result)
+    folder = project.folder
+    start = json.loads((folder / "start.json").read_bytes())
+    (folder / "result.json").unlink()
+    return folder, start, result
+
+
+def publish(folder, result):
+    atomicio.atomic_write_bytes(folder / "result.json", json.dumps(result).encode(), mode=0o600)
+
+
+def contents(folder):
+    return {p.name: (p.lstat().st_ino, p.read_bytes() if not p.is_symlink() else os.readlink(p))
+            for p in folder.iterdir()}
+
+
+def test_runner_proof(records):
+    folder, start, result = records
+    runner = start["runner"]
+    identity = kernel_identity.process_identity
+    for change, lookup, expected in (
+        ({}, identity, "alive"),
+        (dict(boot_id="other"), identity, "gone"),
+        (dict(pid_namespace="other"), identity, "unknown"),
+        (dict(start_ticks=runner["start_ticks"] + 1), identity, "gone"),
+        ({}, kernel_identity.IdentityError("unavailable"), "unknown"),
+    ):
+        current = dict(start, runner=dict(runner, **change))
+        (folder / "start.json").write_text(json.dumps(current), encoding="utf-8")
+        with patch.object(kernel_identity, "process_identity", side_effect=lookup):
+            state = "running" if expected == "alive" else "unproven"
+            assert team_test_run.status(str(folder)) == dict(state=state, runner=expected, start=current, result=None)
+            for outcome in ("passed", "failed", "unproven"):
+                saved = dict(result, state=outcome)
+                publish(folder, saved)
+                state = "unproven" if outcome == "unproven" else "finished"
+                assert team_test_run.status(folder) == dict(state=state, runner=expected, start=current, result=saved)
+            (folder / "result.json").unlink()
+
+
+def test_finish_during_lookup(records, monkeypatch):
+    folder, start, result = records
+
+    def ended(pid):
+        publish(folder, result)
+        return None
+
+    monkeypatch.setattr(kernel_identity, "process_identity", ended)
+    assert team_test_run.status(folder) == dict(state="finished", runner="gone", start=start, result=result)
+
+
+def test_query_refusals(records):
+    folder, start, result = records
+    path = folder / "start.json"
+    link = folder.parent / "alias"
+    symlink_or_skip(folder.parent, link, target_is_directory=True)
+    empty = folder.parent / "empty"
+    empty.mkdir()
+
+    def both(target, reason, action, place):
+        before = contents(folder)
+        for query in (team_test_run.status, team_test_run.ask_stop):
+            refusal(lambda: query(target), reason, action, place)
+            assert contents(folder) == before
+
+    for target in (folder / "absent", empty):
+        both(target, "run_missing", MISSING, target)
+    assert not list(empty.iterdir())
+    # Storage bounds the original spelling, before repeated separators can disappear.
+    for target in (Path("relative"), folder / "../other", link / folder.name, "/" * 32768 + str(folder)):
+        both(target, "folder_unsafe", UNSAFE, target)
+    with patch.object(team_test_run.storage_confined, "open_directory", side_effect=PermissionError()):
+        both(folder, "folder_unusable", UNUSABLE, folder)
+    path.unlink()
+    symlink_or_skip(folder / "output.log", path)
+    both(folder, "record_invalid", DAMAGED, path)
+    path.unlink()
+    path.write_text(json.dumps(start), encoding="utf-8")
+    path.chmod(0o644)
+    both(folder, "record_invalid", DAMAGED, path)
+    path.chmod(0o600)
+    invalid = [b"{", b"[]", b'{"schema":1,"schema":2}', json.dumps(start).encode().ljust(262145)]
+    for data in invalid:
+        path.write_bytes(data)
+        both(folder, "record_invalid", DAMAGED, path)
+    for change in (dict(pid=True), dict(start_ticks=False), dict(boot_id=0), dict(pid_namespace=[]), dict(extra=1)):
+        path.write_text(json.dumps(dict(start, runner=dict(start["runner"], **change))), encoding="utf-8")
+        both(folder, "record_invalid", DAMAGED, path)
+    for key in start:
+        path.write_text(json.dumps({k: v for k, v in start.items() if k != key}), encoding="utf-8")
+        both(folder, "record_invalid", DAMAGED, path)
+    for change in (dict(schema="other"), dict(tests=None), dict(recipe=1), dict(started_at=[]), dict(recipes_sha256={})):
+        path.write_text(json.dumps(dict(start, **change)), encoding="utf-8")
+        both(folder, "record_invalid", DAMAGED, path)
+    path.write_text(json.dumps(start), encoding="utf-8")
+    assert team_test_run.status(folder)["state"] == "running"
+
+
+def test_result_refusals(records):
+    folder, start, result = records
+    path = folder / "result.json"
+    bad = [b"{", b"null", json.dumps(result).encode().ljust(262145)]
+    for field in ("aggregate", "skip_details"):
+        bad.append(json.dumps({k: v for k, v in result.items() if k != field}).encode())
+        for value in ({}, [1], None):
+            bad.append(json.dumps(dict(result, **{field: value})).encode())
+    for key in ("schema", "state", "recipe", "recipes_sha256", "tests", "started_at"):
+        bad.append(json.dumps(dict(result, **{key: ["other"] if key == "tests" else "other"})).encode())
+    for data in bad:
+        atomicio.atomic_write_bytes(path, data, mode=0o600)
+        before = contents(folder)
+        refusal(lambda: team_test_run.status(folder), "record_invalid", DAMAGED, path)
+        assert team_test_run.ask_stop(folder) is None and contents(folder) == before
+    path.chmod(0)
+    team_test_run.ask_stop(folder)
+    assert not (folder / "stop").exists()
+    publish(folder, result)
+    assert team_test_run.status(folder)["result"] == result
+
+
+def test_stop_idempotent(records):
+    folder, start, result = records
+    before = contents(folder)
+    publish(folder, result)
+    finished = contents(folder)
+    assert team_test_run.ask_stop(folder) is None and contents(folder) == finished
+    (folder / "result.json").unlink()
+    assert team_test_run.ask_stop(str(folder)) is None
+    marked = contents(folder)
+    stop = folder / "stop"
+    assert marked == dict(before, stop=(stop.stat().st_ino, b""))
+    assert stop.stat().st_mode & 0o777 == 0o600
+    assert team_test_run.ask_stop(folder) is None and contents(folder) == marked
+
+
+def test_stop_guard(records, monkeypatch):
+    folder, start, result = records
+    monkeypatch.setattr(lock, "STOP_SECONDS", 0.05)
+    with team_test_run.storage_confined.open_directory(None, folder) as anchor:
+        with kernel_identity.owner_directory_lock(anchor.fd):
+            assert team_test_run.status(folder)["state"] == "running"
+            refusal(lambda: team_test_run.ask_stop(folder), "run_busy", BUSY, folder)
+    stop = folder / "stop"
+    assert not stop.exists()
+    symlink_or_skip(folder / "start.json", stop)
+    refusal(lambda: team_test_run.ask_stop(folder), "folder_unsafe", UNSAFE, folder)
+    stop.unlink()
+    stop.mkdir()
+    refusal(lambda: team_test_run.ask_stop(folder), "folder_unsafe", UNSAFE, folder)
+    stop.rmdir()
+    with patch.object(atomicio, "create_private_file", side_effect=OSError("private")):
+        refusal(lambda: team_test_run.ask_stop(folder), "folder_unusable", UNUSABLE, folder)
+    team_test_run.ask_stop(folder)
+    assert stop.read_bytes() == b""
+
+
+def test_stop_during_removal(project, monkeypatch):
+    waiting = Event()
+    owner_lock = kernel_identity.owner_directory_lock
+    remove = os.unlink
+    with ThreadPoolExecutor(1) as pool:
+        requests = []
+
+        def contend(fd):
+            waiting.set()
+            return owner_lock(fd)
+
+        def unlink(name, *, dir_fd):
+            if name == "start.json":
+                monkeypatch.setattr(kernel_identity, "owner_directory_lock", contend)
+                requests.append(pool.submit(team_test_run.ask_stop, project.folder))
+                assert waiting.wait(2)
+            remove(name, dir_fd=dir_fd)
+
+        monkeypatch.setattr(team_test_run, "os", SimpleNamespace(**{**vars(os), "unlink": unlink}))
+        refusal(lambda: run(project, stop_asked=lambda: True), "stop_asked", WITHDRAWN, project.folder)
+        refusal(lambda: requests[0].result(timeout=2), "run_missing", MISSING, project.folder)
+    assert not project.folder.exists()
+
+
+def test_stop_rechecks_start(records, monkeypatch):
+    folder, start, result = records
+    owner_lock = kernel_identity.owner_directory_lock
+    path = folder / "start.json"
+
+    def changed(fd):
+        path.write_bytes(b"{")
+        return owner_lock(fd)
+
+    monkeypatch.setattr(kernel_identity, "owner_directory_lock", changed)
+    refusal(lambda: team_test_run.ask_stop(folder), "record_invalid", DAMAGED, path)
+    assert not (folder / "stop").exists()
+
+    def moved(fd):
+        folder.rename(folder.with_name("old"))
+        folder.mkdir()
+        atomicio.create_private_file(path, json.dumps(start).encode())
+        return owner_lock(fd)
+
+    path.write_text(json.dumps(start), encoding="utf-8")
+    monkeypatch.setattr(kernel_identity, "owner_directory_lock", moved)
+    refusal(lambda: team_test_run.ask_stop(folder), "folder_unsafe", UNSAFE, folder)
+    assert not (folder / "stop").exists()
+
+
+def test_status_at_publication(project, monkeypatch):
+    observed = []
+
+    def replace(src, dst):
+        if Path(dst).name == "result.json":
+            observed.append(team_test_run.status(project.folder))
+            os.replace(src, dst)
+            observed.append(team_test_run.status(project.folder))
+        else:
+            os.replace(src, dst)
+
+    monkeypatch.setattr(atomicio, "os", SimpleNamespace(**{**vars(os), "replace": replace}))
+    monkeypatch.setattr(lock, "run_locked", success)
+    result = run(project)
+    passed(result)
+    assert [(row["state"], row["result"]) for row in observed] == [("running", None), ("finished", result)]
+
+
+def test_stop_before_step(project, attempts):
+    copy = team_test_copy.copy_exact
+
+    def withdraw(*args, **kwargs):
+        team_test_run.ask_stop(project.folder)
+        return copy(*args, **kwargs)
+
+    with patch.object(team_test_copy, "copy_exact", withdraw):
+        attempts(lambda: run(project), "stop_asked", WITHDRAWN, project.folder)
+    retry(project, "withdrawn")
+
+
+def observe_child(repo, mode):
+    repo.settings.write_text(json.dumps(repo.cfg), encoding="utf-8")
+    child = """
+from functools import partial
+from pathlib import Path
+import errno, json, sys
+from aegis_core import atomicio, team_test_run, team_write_lock as lock
+checkout, folder, settings, places = map(Path, sys.argv[1:5])
+mode = sys.argv[5]
+lock.SYSTEM_PLACES = tuple(json.loads(sys.argv[6]))
+lock.login_places = partial(lock.login_places, homes=[Path.home()])
+def ready():
+    print("ready", flush=True)
+    assert sys.stdin.read(1) == "x"
+def full(*args, **kwargs):
+    raise OSError(errno.ENOSPC, "no space")
+def step(*args, stop_asked, output, **kwargs):
+    output.write(b"step")
+    if mode != "full":
+        stop_asked()
+    return lock.LockedRun(0, "exited", 1, 4, True, True)
+def poll():
+    if (folder / "output.log").stat().st_size:
+        if mode == "runtime":
+            raise RuntimeError("during step")
+        if mode == "interrupt":
+            raise KeyboardInterrupt("during step")
+        ready()
+    return False
+if mode != "real":
+    lock.run_locked = step
+if mode == "full":
+    atomicio.atomic_write_bytes = full
+try:
+    result = team_test_run.run_exact(checkout, folder, settings, "local", places_folder=places, stop_asked=poll)
+except (RuntimeError, KeyboardInterrupt) as fault:
+    assert type(fault) is {"runtime": RuntimeError, "interrupt": KeyboardInterrupt}[mode]
+    assert str(fault) == "during step"
+    ready()
+else:
+    if mode == "full":
+        assert (result["state"], result["reason"]) == ("unproven", "output_unwritable")
+        ready()
+    else:
+        assert mode == "real" and result["reason"] == "stop_asked"
+"""
+    with subprocess.Popen([sys.executable, "-B", "-c", child, str(repo.path), str(repo.folder), str(repo.settings),
+                           str(repo.places), mode, json.dumps(RUNTIME)], cwd=Path(__file__).resolve().parents[3],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            assert select.select([process.stdout], [], [], 10)[0]
+            assert process.stdout.readline() == b"ready\n"
+            info = team_test_run.status(repo.folder)
+            assert (info["state"], info["runner"], info["result"]) == ("running", "alive", None)
+            if mode == "kill":
+                pidfd = os.pidfd_open(process.pid)
+                try:
+                    process.kill()
+                    assert select.select([pidfd], [], [], 2)[0]
+                finally:
+                    os.close(pidfd)
+                assert team_test_run.status(repo.folder) == dict(info, state="unproven", runner="gone")
+            else:
+                if mode == "real":
+                    team_test_run.ask_stop(repo.folder)
+                process.stdin.write(b"x")
+                process.stdin.flush()
+            assert process.wait(timeout=10 if mode == "real" else 2) == (-9 if mode == "kill" else 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=2)
+    return team_test_run.status(repo.folder)
+
+
+@pytest.mark.parametrize("mode", ["kill", "full", "runtime", "interrupt"])
+def test_abandoned_run(project, mode):
+    info = observe_child(project, mode)
+    assert (info["state"], info["runner"], info["result"]) == ("unproven", "gone", None)
+    team_test_run.ask_stop(project.folder)
+    assert (project.folder / "stop").read_bytes() == b""
+    assert team_test_run.status(project.folder) == info
+
+
+def test_stop_from_another_process(real):
+    real.plan["steps"] = [["$python", "-c", "import signal\nprint('step', flush=True)\nsignal.pause()"]]
+    info = observe_child(real, "real")
+    assert (info["state"], info["runner"]) == ("finished", "gone")
+    result = info["result"]
+    assert (result["state"], result["reason"], result["stopped"]) == ("failed", "stop_asked", True)
+    assert result["steps"][-1]["processes_gone"] and result["steps"][-1]["output_closed"]
