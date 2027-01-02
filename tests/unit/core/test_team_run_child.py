@@ -59,10 +59,11 @@ def case(tmp_path, monkeypatch):
 @contextmanager
 def refused(reason, place=""):
     with pytest.raises(TeamRunRefusal) as caught:
-        yield
+        yield caught
     error = caught.value
     assert error.as_dict() == dict(status="refused", reason=reason, place=place, code=1, next_action=error.next_action)
-    actions = {"plan_unknown": "Verify plan history before launch.", "invalid_start": "Check the launch request and its limits.",
+    actions = {"child_event": "Discard the turn and check the first event.",
+               "plan_unknown": "Verify plan history before launch.", "invalid_start": "Check the launch request and its limits.",
                "unsupported_start": "Select an available start mode for this host.",
                "child_environment": "Check the run environment and program path.",
                "unsupported_platform": "Use a platform supporting the requested process controls.",
@@ -440,3 +441,110 @@ def test_git_errors(clone, monkeypatch):
             ("", 2, 1, b"", "clone_root"), ("", 0, 2, clone.tree.encode(), "git_failed"), ("", 0, 1, b"x", "git_failed"), ("", 0, 1, b"\xff", "git_failed")):
         with refused(reason, "project" if top else ""):
             child.preconditions(run, timeout=2, **clone.options)
+
+
+def test_first_line(case, monkeypatch):
+    code = ("import sys; print('err', file=sys.stderr); sys.stdout.buffer.write("
+            "b'\\xff\\r\\r\\nlater'+sys.stdin.buffer.read()); sys.exit(6)")
+    seen = []
+    for route, chunk, checking in product(("tool", "package", "adapter", "status", "approval", "turn", "refresh"),
+                                          (1, 65536), (False, True)):
+        data = b"x" if route in ("tool", "adapter", "turn") else None
+        kind = None if route in ("tool", "package", "adapter") else registry.CODEX
+        seen.clear()
+        check = (lambda line: seen.append(line) is None) if checking else None
+        result = launch(case, code, policy(route, kind, chunk_bytes=chunk), input_bytes=data, first_line=check)
+        assert result == child.ChildResult(6, b"\xff\r\r\nlater" + (data or b""), b"err\n")
+        assert seen == ([b"\xff\r"] if checking else [])
+    with case.run.log_path.open("wb") as log:
+        monkeypatch.setattr(child, "subprocess", SimpleNamespace(Popen=lambda *a, **k: pytest.fail("spawn")))
+        for route in ("tool", "interactive", "loop", "git"):
+            with refused("invalid_start"):
+                launch(case, "", policy(route, registry.CODEX if route == "interactive" else None),
+                       log=log if route == "loop" else None, first_line=1 if route == "tool" else bool)
+
+
+def test_event_limits(case):
+    cap = registry.MAX_EVENT_BYTES
+    seen = []
+    def check(line):
+        seen.append(line)
+        return True
+    for size in (1, cap):
+        code = f"import sys; sys.stdout.buffer.write(b'x'*{size-1}+b'\\n')"
+        assert launch(case, code, policy(max_bytes=size), first_line=check).stdout == b"x"*(size-1)+b"\n"
+        assert seen.pop() == b"x"*(size-1)
+    for code, limit, reason in [
+        ("", cap, "child_event"), ("os.write(2,b'x\\n')", cap, "child_event"),
+        ("os.write(1,b'partial')", cap, "child_event"),
+        ("os.close(1); time.sleep(6)", cap, "child_event"),
+        (f"os.write(1,b'x'*{cap})", cap, "child_event"),
+        (f"os.write(1,b'x'*{cap}+b'\\n')", cap+1, "child_event"),
+        ("os.write(1,b'xx\\n')", 2, "child_limit"), ("time.sleep(6)", cap, "child_timeout"),
+    ]:
+        with refused(reason) as caught:
+            launch(case, "import os,time; "+code,
+                   policy(timeout=1 if reason == "child_timeout" else 30, max_bytes=limit), first_line=check)
+        assert type(caught.value.returncode) is int and not seen
+
+
+def test_event_duplex(case):
+    marker = case.root / "accepted"
+    code = ("import os,time,sys; assert os.read(0,1)==b'a'; print('go',flush=True); end=time.monotonic()+3\n"
+            "while not os.path.exists(sys.argv[1]) and time.monotonic()<end: time.sleep(.01)\n"
+            "assert os.path.exists(sys.argv[1]); sys.stdout.buffer.write(sys.stdin.buffer.read())")
+    rest = b"z"*400000
+    assert launch(case, code, args=(str(marker),), input_bytes=b"a"+rest,
+                  first_line=lambda line: line == b"go" and marker.touch() is None) == child.ChildResult(0, b"go\n"+rest, b"")
+    for accepted in (False, True):
+        calls = []
+        with refused("child_limit" if accepted else "child_event") as caught:
+            launch(case, "import os; os.write(1,b'x\\ny')", policy(max_bytes=2),
+                   first_line=lambda line: calls.append(line) or accepted)
+        assert calls == [b"x"] and type(caught.value.returncode) is int
+
+
+@pytest.mark.parametrize("answer", [False, 1, None, RuntimeError, BlockingIOError, BrokenPipeError])
+def test_event_stop(case, answer):
+    import select
+    if not hasattr(os, "pidfd_open") or not hasattr(os, "fork"):
+        pytest.skip("needs pidfd and fork")
+    code = ("import os,time; leader=os.getpid()\nif not os.fork():\n"
+            " print(leader,os.getpid(),'EXTRA',flush=True)\ntime.sleep(6)")
+    held = []
+    def reject(line):
+        leader, peer, _ = line.split()
+        held.extend([int(leader), os.pidfd_open(int(peer))])
+        if isinstance(answer, type):
+            raise answer("EXTRA")
+        return answer
+    try:
+        with refused("child_event") as caught:
+            launch(case, code, first_line=reject)
+        error = caught.value
+        assert type(error) is child.TeamChildRefusal and error.returncode == -9
+        assert error.__context__ is error.__cause__ is None and "EXTRA" not in repr(error)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(held[0], os.WNOHANG)
+        assert select.select([held[1]], [], [], 2)[0]
+    finally:
+        if held:
+            os.close(held[1])
+
+
+def test_event_cleanup(case, monkeypatch):
+    def failed(pid, sig):
+        os.killpg(pid, sig)
+        raise OSError("EXTRA")
+    def broken(*args):
+        raise RuntimeError("EXTRA")
+    for boundary in (SimpleNamespace(**{**vars(os), "read": broken}),
+                     SimpleNamespace(**{**vars(os), "killpg": failed})):
+        monkeypatch.setattr(child, "os", boundary)
+        with refused("child_io") as caught:
+            launch(case, "import time; print('EXTRA',flush=True); time.sleep(6)", first_line=lambda line: False)
+        assert caught.value.returncode == -9
+    monkeypatch.setattr(child, "os", os)
+    with refused("child_event") as caught:
+        launch(case, "raise SystemExit(7)", first_line=bool)
+    assert caught.value.returncode == 7
