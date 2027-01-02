@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
 """Exact proposal and coordinator decision recovery through the public API."""
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import storage_confined, team_delivery_handoff, team_lane_journal, team_profile
+from aegis_core import storage_confined, team, team_delivery_handoff, team_lane_journal, team_profile
 from aegis_core.team_landing_registry import RegistryRow
 
 ATTEMPT = "a" * 64
@@ -507,3 +508,436 @@ def test_precedence(service, tmp_path, runtime):
     refused(propose(service, runtime, stale), STALE)
     refused(propose(service, runtime, dict(malformed, raw=b"corrupt")), "handoff_mismatch")
     assert path.read_bytes() == original
+
+
+UNPROVED = "registry_unproved"
+CONFLICT = "registry_lease_conflict"
+DESYNC = "registry_desync"
+ACTIONS[UNPROVED] = "Obtain application evidence."
+
+
+def run_registry(operation, runtime, root, facts, result, **changes):
+    args = dict(current=lambda: deepcopy(facts), expected_digest=result.digest,
+                expected_generation=result.generation)
+    return operation(runtime, root, **{**args, **changes})
+
+
+def authorize(service, runtime, facts, *, written=False):
+    first = propose(service, runtime, facts)
+    assert first.state == "proposed"
+    if written:
+        facts["policy"] = grant(first)
+    approved = approve(service, runtime, facts, first, None if written else "lead")
+    assert approved.state == "approved"
+    facts.update(leases=team.LeaseSet(), now=100, authorization=(
+        "lead", facts["authority_revision"], facts["claim_revision"], facts["attempt_key"],
+        approved.digest, approved.generation, facts["checkout_id"],
+        tuple((row.path, row.key, row.operation) for row in approved.rows)))
+    return approved
+
+
+def prepared(service, runtime, tmp_path, *, written=False, mode=0o751):
+    facts = evidence(tmp_path, [SET, ADD, SET])
+    root = tmp_path / facts["lane"]
+    table = root / MARKED
+    table.parent.mkdir()
+    table.write_bytes(BASE)
+    table.chmod(mode)
+    return root, facts, authorize(service, runtime, facts, written=written)
+
+
+def snapshot(*paths):
+    return [(p.stat().st_ino, stat.S_IMODE(p.stat().st_mode), p.read_bytes()) if p.exists() else None
+            for p in paths]
+
+
+def test_application_empty(service, tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    blank = service.RegistryResult("empty")
+    monkeypatch.setattr(storage_confined, "descriptor_supported", lambda: False)
+    for operation in (service.apply_registry, service.verify_registry):
+        for empty in (True, False):
+            facts = evidence(tmp_path, [], empty=empty)
+            assert run_registry(operation, missing, tmp_path, facts, blank) == blank
+            refused(run_registry(operation, missing, tmp_path, facts, blank, expected_digest="x"), STALE)
+        refused(run_registry(operation, missing, tmp_path, evidence(tmp_path), blank), UNAVAILABLE)
+    refused(run_registry(service.apply_registry, missing, tmp_path, facts, blank, dry_run=0), STALE)
+    assert not missing.exists()
+
+
+def test_application_order(service, runtime, tmp_path):
+    facts = evidence(tmp_path)
+    root = tmp_path / "beta"
+    blank = service.RegistryResult("empty")
+    for step, reason in enumerate((UNPROVED, WAIT, STALE)):
+        if step == 1:
+            first = propose(service, runtime, facts)
+        if step == 2:
+            blank = approve(service, runtime, facts, first)
+        for operation in (service.apply_registry, service.verify_registry):
+            refused(run_registry(operation, runtime, root, facts, blank), reason)
+
+
+def test_application_authority(service, runtime, tmp_path):
+    import fcntl
+
+    root, facts, approval = prepared(service, runtime, tmp_path, written=True)
+    apply = partial(run_registry, service.apply_registry, runtime, root)
+    path = record_path(runtime)
+    original = snapshot(path, root / MARKED, root / WHOLE)
+    with storage_confined.open_directory(None, runtime) as anchor:
+        fcntl.flock(anchor.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused(apply(facts, approval), "registry_busy")
+    grant_key = facts["authorization"]
+    for change in (dict(policy=None), dict(claim_revision="9" * 64), dict(authority_revision="8" * 64),
+                   dict(bases={**facts["bases"], MARKED: ("100755", OUTPUT)}),
+                   dict(authorization=grant_key[:-1] + (grant_key[-1][:2],)),
+                   dict(authorization=grant_key[:-1] + (list(grant_key[-1]),)),
+                   dict(authorization=grant_key[:3] + ("f" * 64,) + grant_key[4:])):
+        refused(apply(dict(facts, **change), approval), STALE)
+    for change in (dict(expected_generation="1" * 64), dict(expected_digest="0" * 64), dict(dry_run=1)):
+        refused(apply(facts, approval, **change), STALE)
+    for changed in (None, dict(facts, authorization=None), dict(facts, policy=None)):
+        calls = iter((facts, changed))
+        refused(apply(facts, approval, current=lambda: next(calls), dry_run=True), STALE)
+    assert snapshot(path, root / MARKED, root / WHOLE) == original
+    path.write_bytes(b"null")
+    refused(apply(facts, approval), INVALID)
+    path.write_bytes(original[0][2])
+    assert apply(facts, approval).state == "applied"
+    record = json.loads(path.read_bytes())
+    del record["checksum"]
+    for change in (dict(done=True), dict(done=-1), dict(done=1), dict(done=3), dict(state="applying"),
+                   dict(done=True, state="applying"), dict(done=False, state="applying"),
+                   dict(extra=0), dict(checkout_id=[False, 1]), dict(modes=[0o644, 0o644]),
+                   dict(modes=[0o751, 0o664]), dict(modes=[True, 0o644]), dict(modes=[])):
+        bad = dict(record, **change)
+        path.write_bytes(canonical(dict(bad, checksum=digest(canonical(bad)))))
+        refused(apply(facts, approval), INVALID)
+    bad = dict(record, checkout_id=[1, 2])
+    path.write_bytes(canonical(dict(bad, checksum=digest(canonical(bad)))))
+    refused(apply(facts, approval), STALE)
+
+
+def test_application_leases(service, runtime, tmp_path):
+    key = "gh" + "p_" + "a" * 36
+    facts = evidence(tmp_path, [dict(ADD, key=key)])
+    approval = authorize(service, runtime, facts)
+    root = tmp_path / "beta"
+    apply = partial(run_registry, service.apply_registry, runtime, root)
+    lease = team.Lease("beta", "writer", "lake", "claim", 1, None, ("/cat*",), 90, 20, "a" * 40)
+    before = snapshot(record_path(runtime), root / WHOLE)
+    for change in (dict(leases=None), dict(leases=team.LeaseSet([])), dict(leases=team.LeaseSet((None,))),
+                   dict(now=None), dict(now=True), dict(now=-1), dict(leases=team.LeaseSet((lease,))),
+                   dict(leases=team.LeaseSet(unreadable=(team.Unreadable("beta", "ref", "oid", "bad"),))),
+                   dict(now=110, leases=team.LeaseSet((replace(lease, branch="branch"),)))):
+        refused(apply(dict(facts, **change), approval), CONFLICT,
+                "Resolve the conflicting lease. beta/catalog/[REDACTED]")
+    assert snapshot(record_path(runtime), root / WHOLE) == before
+    facts.update(now=110, leases=team.LeaseSet((lease,)))
+
+    def advancing():
+        facts["now"] += 1
+        return facts.copy()
+
+    assert apply(facts, approval, current=advancing).state == "applied"
+
+
+def test_application_replay(service, runtime, tmp_path):
+    root, facts, approved = prepared(service, runtime, tmp_path)
+    original = deepcopy(facts)
+    paths = record_path(runtime), root / MARKED, root / WHOLE
+    apply = partial(run_registry, service.apply_registry, runtime, root, facts, approved)
+    verify = partial(run_registry, service.verify_registry, runtime, root, facts, approved)
+    before = snapshot(*paths)
+    refused(verify(), UNPROVED)
+    assert apply(dry_run=True) == service.RegistryResult("preview")
+    assert snapshot(*paths) == before
+    assert apply() == replace(approved, state="applied")
+    after = snapshot(*paths)
+    assert verify() == replace(approved, state="verified")
+    assert apply() == replace(approved, state="applied")
+    assert propose(service, runtime, facts) == approve(service, runtime, facts, approved) == approved
+    assert propose(service, runtime, facts, dry_run=True) == replace(approved, state="preview")
+    assert approve(service, runtime, facts, approved, dry_run=True) == replace(approved, state="preview")
+    assert snapshot(*paths) == after and facts == original
+    paths[1].write_bytes(BASE)
+    for operation in (verify, apply):
+        refused(operation(), DESYNC, "Ask the coordinator to reconcile. beta/docs/index/x")
+    assert snapshot(*paths)[0] == after[0] and paths[1].read_bytes() == BASE
+
+
+@pytest.mark.parametrize("mode,other", [(0o644, 0o664), (0o664, 0o644), (0o755, 0o775), (0o775, 0o755)])
+def test_application_modes(service, runtime, tmp_path, mode, other):
+    facts = evidence(tmp_path, [SET, REMOVE])
+    root = tmp_path / "beta"
+    marked, whole = root / MARKED, root / WHOLE
+    marked.parent.mkdir()
+    raw = b"head\r\n" + BASE + b"\r\n\xfe"
+    marked.write_bytes(raw)
+    marked.chmod(mode)
+    facts["bases"][MARKED] = ("100755" if mode & 0o100 else "100644", raw)
+    if mode & 0o100:
+        whole.write_bytes(b"b\told\n")
+        facts["bases"][WHOLE] = ("100644", whole.read_bytes())
+    approved = authorize(service, runtime, facts)
+    assert run_registry(service.apply_registry, runtime, root, facts, approved).state == "applied"
+    assert marked.read_bytes() == raw.replace(b"old", b"new")
+    assert stat.S_IMODE(marked.stat().st_mode) == mode
+    assert (whole.read_bytes() if whole.exists() else None) == (b"" if mode & 0o100 else None)
+    marked.chmod(other)
+    before = snapshot(marked, whole, record_path(runtime))
+    assert run_registry(service.verify_registry, runtime, root, facts, approved).state == "verified"
+    assert snapshot(marked, whole, record_path(runtime)) == before
+
+
+def test_application_custody(service, runtime, tmp_path):
+    from conftest import symlink_or_skip
+
+    root, facts, approved = prepared(service, runtime, tmp_path)
+    table, whole, path = root / MARKED, root / WHOLE, record_path(runtime)
+    original = snapshot(path)
+    apply = partial(run_registry, service.apply_registry, runtime, root, facts, approved)
+    action = "Ask the coordinator to reconcile. beta/docs/index/x"
+    refused(run_registry(service.apply_registry, runtime, tmp_path, facts, approved), DESYNC, action)
+    other = tmp_path / "other"
+    (other / MARKED).parent.mkdir(parents=True)
+    (other / MARKED).write_bytes(BASE)
+    (other / MARKED).chmod(0o751)
+    refused(run_registry(service.apply_registry, runtime, other, facts, approved, dry_run=True), DESYNC, action)
+    whole.write_bytes(b"foreign")
+    refused(apply(), DESYNC, "Ask the coordinator to reconcile. beta/catalog/b")
+    whole.unlink()
+    for mode in (0, 0o200):
+        table.chmod(mode)
+        refused(apply(), UNAVAILABLE)
+    table.chmod(0o751)
+    os.link(table, whole)
+    refused(apply(), DESYNC, action)
+    whole.unlink()
+    symlink_or_skip(table, whole)
+    refused(apply(), DESYNC, "Ask the coordinator to reconcile. beta/catalog/b")
+    whole.unlink()
+    old = root / "old"
+    table.parent.rename(old)
+    refused(apply(), DESYNC, action)
+    symlink_or_skip(old, table.parent, target_is_directory=True)
+    refused(apply(), DESYNC, action)
+    table.parent.unlink()
+    old.rename(table.parent)
+    calls = []
+
+    def swap():
+        if calls:
+            table.parent.rename(old)
+            table.parent.mkdir()
+            table.write_bytes(BASE)
+            table.chmod(0o751)
+        calls.append(1)
+        return deepcopy(facts)
+
+    refused(apply(current=swap), DESYNC, action)
+    assert snapshot(path) == original and table.read_bytes() == BASE and not whole.exists()
+    assert apply().state == "applied"
+    table.chmod(0o771)
+    refused(apply(), DESYNC, action)
+
+
+@pytest.mark.parametrize("stop,done", [(1, 0), (2, 0), (3, 1), (4, 1), (5, 2)])
+def test_application_resume(service, runtime, tmp_path, monkeypatch, stop, done):
+    root, facts, approved = prepared(service, runtime, tmp_path)
+    marked, whole, path = root / MARKED, root / WHOLE, record_path(runtime)
+    apply = partial(run_registry, service.apply_registry, runtime, root, facts, approved)
+    verify = partial(run_registry, service.verify_registry, runtime, root, facts, approved)
+    flushed = []
+
+    def interrupt(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            flushed.append(fd)
+            if len(flushed) == stop:
+                raise OSError("uncertain")
+        os.fsync(fd)
+
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(os), "fsync": interrupt}))
+    refused(apply(), UNAVAILABLE)
+    monkeypatch.setattr(storage_confined, "os", os)
+    record = json.loads(path.read_bytes())
+    assert record["schema"] == "lane-registry-application-v1"
+    assert record["state"] == ("applied" if done == 2 else "applying")
+    assert record["done"] == done and record["modes"] == [0o751, 0o644]
+    assert marked.read_bytes() == (BASE if stop == 1 else OUTPUT)
+    assert whole.exists() == (stop >= 4)
+    before = snapshot(marked, whole, path)
+    if done < 2:
+        refused(verify(), UNPROVED)
+    assert propose(service, runtime, facts) == approve(service, runtime, facts, approved) == approved
+    assert snapshot(marked, whole, path) == before
+    assert apply() == replace(approved, state="applied")
+    assert verify() == replace(approved, state="verified")
+    after = snapshot(marked, whole, path)
+    assert after[0][1:] == (0o751, OUTPUT) and after[1][1:] == (0o644, "b\té\n".encode())
+    for index, threshold in enumerate((2, 4, 5)):
+        if stop >= threshold:
+            assert after[index] == before[index]
+
+
+def test_application_landing(service, runtime, tmp_path):
+    from shutil import which
+    from aegis_core import team_landing_registry as landing
+    from aegis_core.merge_queue_types import Review
+    from tests.helpers_team_git import IDENTITY, make_store, owned_git
+
+    if which("git") is None:
+        pytest.skip("needs git")
+    proofs = []
+    for lane, key, rows in (("beta", ATTEMPT, [SET, ADD, dict(SET, key="y")]),
+                            ("gamma", "e" * 64, [dict(ADD, path="other")])):
+        facts = evidence(tmp_path, rows if lane == "beta" else [ADD], key=key, lane=lane)
+        if lane == "gamma":
+            policy = facts["landing"]
+            policy["registries"] = [dict(policy["registries"][0], path="other")]
+            facts["bases"] = {"other": (None, None)}
+            data = json.loads(json.loads(facts["raw"])["text"])
+            data["registry_proposals"] = rows
+            facts["raw"] = team_delivery_handoff.encode_declarations(key, 2, data, landing=policy)
+            facts["writer"]["handoff_sha256"] = digest(facts["raw"])
+        root = tmp_path / lane
+        git = partial(owned_git, root)
+        git("init", "-q", "-b", "stable")
+        if lane == "beta":
+            (root / MARKED).parent.mkdir()
+            (root / MARKED).write_bytes(BASE)
+            (root / MARKED).chmod(0o755)
+        git("add", ".")
+        git("commit", "--allow-empty", "-qm", "base")
+        base = git("rev-parse", "HEAD").decode().strip()
+        git("checkout", "-qb", "reviewed")
+        approval = authorize(service, runtime, facts)
+        result = run_registry(service.apply_registry, runtime, root, facts, approval)
+        assert result.rows == tuple(RegistryRow(**row) for row in rows)
+        git("add", ".")
+        git("commit", "-qm", "reviewed")
+        head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode().split()
+        proofs.append((root, facts, approval, base, head, tree))
+    for root, facts, approval, base, head, tree in proofs:
+        verified = run_registry(service.verify_registry, runtime, root, facts, approval)
+        assert verified == replace(approval, state="verified")
+        inputs = dict(landing=facts["landing"], rows=verified.rows, reviews=(Review("review", head, tree, "ACCEPT", True),))
+        with make_store(root) as store:
+            proof = landing.build_candidate(store, identity=IDENTITY, reviewed_base=base, target_oid=base,
+                                            reviewed_head=head, attempt_id="attempt", **inputs)
+            assert proof.rows == verified.rows
+            assert landing.recompute_proof(store, proof, **inputs) == proof
+
+
+def test_application_rechecks(service, runtime, tmp_path):
+    root, facts, approved = prepared(service, runtime, tmp_path)
+    marked, whole, path = root / MARKED, root / WHOLE, record_path(runtime)
+    apply = partial(run_registry, service.apply_registry, runtime, root, facts, approved)
+    first = snapshot(path, marked, whole)
+
+    def replace_same(target):
+        other = tmp_path / "replacement"
+        other.write_bytes(target.read_bytes())
+        other.chmod(stat.S_IMODE(target.stat().st_mode))
+        other.replace(target)
+        return facts
+
+    for target, reason in ((path, UNAVAILABLE), (marked, DESYNC)):
+        calls = iter((lambda: facts, lambda: replace_same(target)))
+        refused(apply(current=lambda: next(calls)()), reason,
+                "Ask the coordinator to reconcile. beta/docs/index/x" if target == marked else None)
+    assert path.read_bytes() == first[0][2] and marked.read_bytes() == BASE and not whole.exists()
+
+    def revoke():
+        if json.loads(path.read_bytes())["state"] == "applying":
+            return dict(facts, authorization=None)
+        return facts
+
+    refused(apply(current=revoke), STALE)
+    assert json.loads(path.read_bytes())["done"] == 0 and marked.read_bytes() == BASE
+
+    def conflict():
+        if marked.read_bytes() == OUTPUT:
+            return dict(facts, leases=None)
+        return facts
+
+    refused(apply(current=conflict), CONFLICT, "Resolve the conflicting lease. beta/docs/index/x")
+    assert json.loads(path.read_bytes())["done"] == 0 and not whole.exists()
+
+    def lose_final():
+        return None if json.loads(path.read_bytes())["state"] == "applied" else facts
+
+    refused(apply(current=lose_final), STALE)
+    final = snapshot(path, marked, whole)
+    assert apply() == replace(approved, state="applied")
+    assert snapshot(path, marked, whole) == final
+
+
+def test_application_exact_output(service, runtime, tmp_path, monkeypatch):
+    root, facts, approved = prepared(service, runtime, tmp_path)
+    path = record_path(runtime)
+    marked, whole = root / MARKED, root / WHOLE
+    marked.write_bytes(OUTPUT)
+    whole.write_bytes("b\té\n".encode())
+    before = snapshot(marked, whole)
+    states = []
+
+    def observe():
+        record = json.loads(path.read_bytes())
+        states.append((record["state"], record.get("done")))
+        return facts
+
+    assert run_registry(service.apply_registry, runtime, root, facts, approved, current=observe).state == "applied"
+    assert ("applying", 0) in states and ("applying", 1) in states and ("applied", 2) in states
+    assert snapshot(marked, whole) == before
+    directory = marked.parent.stat()
+
+    def fail_close(fd):
+        same = os.path.samestat(os.fstat(fd), directory)
+        os.close(fd)
+        if same:
+            raise OSError("cleanup failed")
+
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(os), "close": fail_close}))
+    refused(run_registry(service.verify_registry, runtime, root, facts, approved), UNAVAILABLE)
+    monkeypatch.setattr(storage_confined, "os", os)
+    assert run_registry(service.verify_registry, runtime, root, facts, approved).state == "verified"
+
+
+def test_application_bounds(service, runtime, tmp_path):
+    facts = evidence(tmp_path, [ADD])
+    root = tmp_path / "beta"
+    facts["checkout_id"] = (10 ** 5000, 0)
+    approval = authorize(service, runtime, facts)
+    # A different live root must refuse before any prospective progress encoding.
+    refused(run_registry(service.apply_registry, runtime, root, facts, approval), DESYNC,
+            "Ask the coordinator to reconcile. beta/catalog/b")
+    facts["checkout_id"] = (root.stat().st_dev, root.stat().st_ino)
+    facts["authorization"] = facts["authorization"][:6] + (facts["checkout_id"], facts["authorization"][-1])
+    table = root / WHOLE
+    for raw in (b"x" * 1048577, b"b\t\xc3\xa9\r\n", b""):
+        table.write_bytes(raw)
+        refused(run_registry(service.apply_registry, runtime, root, facts, approval), DESYNC,
+                "Ask the coordinator to reconcile. beta/catalog/b")
+    assert json.loads(record_path(runtime).read_bytes())["state"] == "approved"
+
+
+def test_application_creation_race(service, runtime, tmp_path, monkeypatch):
+    facts = evidence(tmp_path, [ADD])
+    approved = authorize(service, runtime, facts)
+    root = tmp_path / "beta"
+    whole = root / WHOLE
+    apply = partial(run_registry, service.apply_registry, runtime, root, facts, approved)
+
+    def collide(source, target, **kwargs):
+        if target == WHOLE:
+            whole.mkdir()
+        return os.link(source, target, **kwargs)
+
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(os), "link": collide}))
+    refused(apply(), DESYNC, "Ask the coordinator to reconcile. beta/catalog/b")
+    monkeypatch.setattr(storage_confined, "os", os)
+    assert whole.is_dir() and json.loads(record_path(runtime).read_bytes())["done"] == 0
+    whole.rmdir()
+    assert apply() == replace(approved, state="applied")
