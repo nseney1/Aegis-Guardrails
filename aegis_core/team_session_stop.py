@@ -72,6 +72,7 @@ from aegis_core.team_session_census import (
     SessionCensus,
 )
 from aegis_core.team_session_custody import CustodyRuntime, StopCustody, custody_instance
+from aegis_core.team_wake_adapters import stop_instruction
 
 STOP_NEXT = {
     'open': 'a stop is running or was cut off; wait for it, or run stop again',
@@ -664,7 +665,7 @@ class StopRuntime(CustodyRuntime):
         except (ValueError, OSError, AttributeError) as exc:
             launches.refuse(endpoint, identifier, 'stop', safe_reason(exc), **known)
         if background:
-            launches.refuse(endpoint, identifier, 'stop', "a background claude session stops through claude stop; use the wake tool's control", **known)
+            launches.refuse(endpoint, identifier, 'stop', stop_instruction(known['host']), **known)
         return known
 
     @guarded
