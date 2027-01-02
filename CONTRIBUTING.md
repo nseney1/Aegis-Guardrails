@@ -139,8 +139,22 @@ Every file has exactly one recorded licence. The files that existed when the sec
 
 - new work: `LicenseRef-Aegis-Source-Available-1.0`
 - code that you moved, copied, renamed, split, merged, reorganized or adapted from an Apache-2.0 file, also under a new name: `Apache-2.0`
+- a new shipped rule or skill under `rules/` or `skills/`, or a new team template under `aegis_core/team_templates/`: `Apache-2.0` (see the licence paragraph in README.md)
 
 The line stands within the first five lines. In Markdown it is an HTML comment, and with front matter it stands directly after the closing `---` instead. A file that cannot hold a comment (JSON, TSV, pictures, test data in `tests/fixtures/`) gets a neighbour `NAME.license` with the line. `aegis rule create` does not write the line, and a rule that promote or demote moves to another folder needs it by hand.
+
+## Licence checks
+
+`tests/unit/test_licensing_layers.py` checks the licence of every tracked file. Pull requests into `develop` run it with the rest of the suite. Run it in a full clone: a shallow clone skips the checks that read history. It fails when:
+
+- a new file has no licence line (see New files);
+- a file under the Aegis Source-Available License has 12 non-blank lines in a row in common with an older Apache-2.0 file of the same type. If you moved or adapted that code, mark your file `Apache-2.0`. If you wrote it independently, say so in the pull request and a maintainer decides;
+- a file committed as Apache-2.0 after the second licence was added is relabelled without a register row;
+- a tracked file lies outside the folders and root files the test lists;
+- the include list of `MANIFEST.in` changes, or a file that `NOTICE` lists is deleted or renamed;
+- a pinned text changes: `LICENSE`, `NOTICE`, the files in `LICENSES/`, `docs/licensing.md`, `docs/CONTRIBUTOR-TERMS.md` and the section "Licence and contributing" below. Change them only with the maintainer's approval.
+
+`.github/scripts/verify_dist.py` checks the built wheel and sdist. The build job is skipped on pull requests into `develop`; one test of the full suite builds both and runs the script, but it skips without setuptools and wheel. So after adding a shipped rule, skill or data file, or changing packaging, run it yourself: `python -m build`, then `python .github/scripts/verify_dist.py record dist` and `python .github/scripts/verify_dist.py verify dist`. A new shipped rule, skill or data file also goes into the script's `ASSETS` list (a Go driver template into `TEMPLATES`); new Python modules in the existing packages and new team templates (`.json`, `.md` or `.py`) need no entry. Changed project metadata goes into the script's constants and into the matching ones in `tests/integration/test_release_workflow.py` (`_COMMON`, `_EP`, `_TOP`, `_DEV`).
 
 ## Writing a rule
 
