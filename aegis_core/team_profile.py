@@ -165,10 +165,8 @@ _THRESHOLDS = _object({name: {"type": "number", "minimum": 0, "maximum": 100} fo
 _USER_CAPACITY = _object({"usage_source": {"type": "string", "enum": ["subscription-window", "credits", "none"]},
                           "thresholds": _THRESHOLDS,
                           "fallback": _object({kind: _array(_IDENTIFIER, MAX_FALLBACK_CHAIN) for kind in CAPACITY_KINDS})})
-_CAPACITY = _object({**_USER_CAPACITY["properties"], "fresh_s": _INT, "hold_unknown": _BOOL,
-                     "window_thresholds": {
-                         **_map(_THRESHOLDS, MAX_CAPACITY_WINDOWS, pattern=CAPACITY_WINDOW_PATTERN),
-                         "unknown_key_refusal": "invalid capacity window name"}})
+_CAPACITY = team_profile_schema.capacity_schema(_object, _array, _map, _IDENTIFIER, _INT, _BOOL,
+    _THRESHOLDS, _USER_CAPACITY, MAX_CAPACITY_WINDOWS, CAPACITY_WINDOW_PATTERN)
 _RUNNER = _object({"cpus": _INT, "image": _TEXT, "provider": _TEXT,
                    "pool": _USER_TEXT, "credentials": _USER_TEXT,
                    "budget_usd_month": {"type": "number", "minimum": 0, "maximum": 1000000,
@@ -508,6 +506,7 @@ def _complete(profile):
         team_route_policy.validate_registry(
             profile, plan=plan, validate_bindings=model_select.validate_bindings,
             reserved=CAPACITY_KINDS, refusal=ProfileError)
+    team_profile_schema.check_scopes(settings, ProfileError)
     for gate in profile["policy"]["gates"]:
         if not {"name", "runner", "selector", "must_pass"} <= gate.keys():
             raise ProfileError("incomplete gate")
@@ -532,7 +531,8 @@ def _policy_layer(document, layer):
                        any(key in value for key in ("hosts", "optional", "pinned_family"))
                        for name, value in settings.get("roles", {}).items())
                 or any("kind" in value for value in settings.get("hosts", {}).values())
-                or any({"window_thresholds", "fresh_s", "hold_unknown"}.intersection(v) for v in settings.get("capacity", {}).values()))
+                or any({"window_thresholds", "fresh_s", "hold_unknown", "causes", "login_action", "cap",
+                        "scoped_thresholds"}.intersection(v) for v in settings.get("capacity", {}).values()))
     if governed:
         raise _context(ProfileError("governance policy is repository-only; use the approval-before-merge path"), layer)
 

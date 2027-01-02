@@ -231,6 +231,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_host_qualify_evidence": 0,
     "aegis_core.team_host_qualify_report": 0,
     "aegis_core.team_host_registry": 0,
+    "aegis_core.team_host_state": 1,
     "aegis_core.team_hosts": 2,
     "aegis_core.team_git_snapshot": 0,
     "aegis_core.team_gitops": 0,

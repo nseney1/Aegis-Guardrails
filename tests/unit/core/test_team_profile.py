@@ -2075,6 +2075,8 @@ def test_numeric_schema_bounds_round_trip_through_provenance(path, bound, user_o
         dest.update(hold_pct=bound, route_pct=bound, flex_route_pct=bound)
     if path[:3] == ("model_settings", "accounting", "weights"):
         dest["source"] = "measured"
+    if path[-2:-1] == ("cap",):
+        dest.update(unit="points", amount=1, period_s=1)
     dest[path[-1]] = bound
     result = profile.resolve(**{"user" if user_only else "repo": patch})
     profile.validate_resolved(result)
@@ -3798,3 +3800,163 @@ def test_repository_usage_policy():
         with pytest.raises(profile.ProfileError) as error:
             profile.resolve(user=settings(kind, **{key: value}))
         assert str(error.value) == "unknown key: model_settings.capacity." + kind + "." + key
+
+
+
+def _meter_document():
+    from tests.unit.core.test_team_route_policy import document
+
+    doc = document()
+    settings = doc["model_settings"]
+    settings["route_policy"]["bindings"]["hosts"][0]["served_aliases"] = ["served"]
+    settings["capacity"]["birch"].update(
+        cap={"unit": "points", "amount": 1, "period_s": 10},
+        causes={"rate_limit": {"id": "slow", "match": ["slow.*"], "check": "probe"}},
+        login_action="open settings",
+        scoped_thresholds=[{"window": "5h", "model": "orchard-alpha", "thresholds": {}},
+                           {"window": "300m", "group": "coding", "thresholds": {"route_pct": 75}}])
+    return doc
+
+
+_METER = "model_settings.capacity.birch."
+
+
+def _meter_error(call, reason="invalid host policy", path="model_settings.capacity", layer="repo"):
+    with pytest.raises(profile.ProfileError) as exc:
+        call()
+    error = exc.value
+    assert (str(error), error.path, error.layer, error.exit_code) == (reason, path, layer, 1)
+
+
+@pytest.mark.parametrize("bound", [0, 100])
+def test_meter_round_trip(bound):
+    doc = _meter_document()
+    entry = doc["model_settings"]["capacity"]["birch"]
+    entry["scoped_thresholds"][0]["thresholds"] = dict.fromkeys(profile.CAPACITY_DEFAULTS, bound)
+    entry["login_action"] = "~" * 128
+    entry["causes"]["rate_limit"]["match"] = [str(i) + " " * 127 for i in range(8)]
+    entry["scoped_thresholds"].extend({"window": str(i) + "mo", "group": "coding", "thresholds": {}}
+                                     for i in range(1, 7))
+    old = profile.resolve()
+    assert all(not k.startswith("model_settings.capacity.primary.") for k in old["values"])
+    result = json.loads(json.dumps(profile.resolve(repo=doc)))
+    profile.validate_resolved(result)
+    assert result["profile"]["model_settings"]["capacity"]["birch"] == entry
+    assert profile.display_profile(result)["profile"]["model_settings"]["capacity"]["birch"] == entry
+    for name in ("cap.unit", "cap.amount", "cap.period_s", "causes.rate_limit.match",
+                 "causes.rate_limit.check", "causes.rate_limit.id", "login_action", "scoped_thresholds"):
+        value = entry
+        for part in name.split("."):
+            value = value[part]
+        assert result["values"][_METER + name] == {
+            "value": value, "layer": "repo", "path": (_METER + name).split("."), "frozen_at_run_start": True}
+    del result["values"][_METER + "cap.amount"]["value"]
+    _meter_error(lambda: profile.validate_resolved(result), "invalid value: profile provenance", "values")
+    assert profile.resolve() == old
+
+
+def test_meter_reload(tmp_path):
+    root = make_store(tmp_path)
+    file = root.joinpath(*profile.REPO_PATH)
+    file.parent.mkdir(mode=0o700, parents=True)
+    file.write_text(json.dumps(_meter_document()), encoding="utf-8")
+    expected = profile.resolve(repo=_meter_document())
+    for _ in range(2):
+        assert profile.load(root, user_root=root) == dict(expected, repository_profile_exists=True)
+
+
+@pytest.mark.parametrize("key", ["cap", "causes", "login_action", "scoped_thresholds"])
+def test_meter_repository_only(key):
+    value = _meter_document()["model_settings"]["capacity"]["birch"][key]
+    kind = next(iter(profile.PRESET_DATA["hosts"]))
+    at = "model_settings.capacity." + kind + "." + key
+    _meter_error(lambda: profile.resolve(user={"model_settings": {"capacity": {kind: {key: value}}}}),
+                 "unknown key: " + at, at, "user")
+    _meter_error(lambda: profile.resolve(flags={"model_settings": {"capacity": {"birch": {key: value}}}}),
+                 "governance policy is repository-only; use the approval-before-merge path", None, "flags")
+
+
+@pytest.mark.parametrize("section", ["cap", "causes.rate_limit", "scoped_thresholds.0"])
+def test_meter_completeness_and_duplicates(section):
+    doc = _meter_document()
+    row = doc["model_settings"]["capacity"]["birch"]
+    for key in section.split("."):
+        row = row[int(key) if key.isdigit() else key]
+    for name in list(row):
+        value = row.pop(name)
+        _meter_error(lambda: profile.resolve(repo=doc))
+        row[name] = value
+    row["extra"] = 0
+    at = _METER + section + ".extra"
+    _meter_error(lambda: profile.resolve(repo=doc), "unknown key: " + at, at)
+
+
+@pytest.mark.parametrize("change", [
+    {"causes": {"rate_limit": {"id": "n", "check": "p", "match": ["a", "a"]}}},
+    {"causes": {key: {"id": "n", "check": "p", "match": []} for key in ("rate_limit", "admission_cap")}},
+    {"scoped_thresholds": [{"window": "1d", "model": "a", "group": "b", "thresholds": {}}]},
+    {"scoped_thresholds": [{"window": w, "group": "coding", "thresholds": {}} for w in ("24h", "1d")]},
+    *({"scoped_thresholds": [{"window": "1w", "group": "coding", "thresholds": {key: 100}}]}
+      for key in ("route_pct", "flex_route_pct")),
+])
+def test_meter_semantics(change):
+    doc = _meter_document()
+    resolved = profile.resolve(repo=doc)
+    for body in (doc, resolved["profile"]):
+        body["model_settings"]["capacity"]["birch"].update(change)
+    _meter_error(lambda: profile.resolve(repo=doc))
+    _meter_error(lambda: profile.validate_resolved(resolved))
+
+
+@pytest.mark.parametrize("selector", [{"model": "served"}, {"model": "orchard-beta"}, {"group": "other"}])
+def test_meter_membership(selector):
+    doc = _meter_document()
+    resolved = profile.resolve(repo=doc)
+    for body in (doc, resolved["profile"]):
+        body["model_settings"]["capacity"]["birch"]["scoped_thresholds"][0] = {
+            **selector, "window": "1mo", "thresholds": {}}
+    for call in (lambda: profile.resolve(repo=doc), lambda: profile.validate_resolved(resolved)):
+        _meter_error(call, path=_METER + "scoped_thresholds")
+
+
+@pytest.mark.parametrize("kind", ["shape", "string", "numeric"])
+def test_meter_fields(kind):
+    scope = "scoped_thresholds.0."
+    cause = "causes.rate_limit."
+    identifiers = {"cap.unit": 64, cause + "check": 64, cause + "id": 64, "login_action": 128,
+                   cause + "match.0": 128, scope + "window": 10, scope + "model": 128,
+                   "scoped_thresholds.1.group": 64}
+    numbers = {"cap.amount": (1, 10**15), "cap.period_s": (1, 10**6),
+               **{scope + "thresholds." + k: (0, 100) for k in profile.CAPACITY_DEFAULTS}}
+
+    def reject(path, value, why):
+        doc = _meter_document()
+        target = doc["model_settings"]["capacity"]["birch"]
+        parts = [int(p) if p.isdigit() else p for p in path.split(".")]
+        for part in parts[:-1]:
+            target = target[part]
+        target[parts[-1]] = value
+        at = _METER + path
+        reason = why if why == "profile string size limit exceeded" else why + ": " + at
+        _meter_error(lambda: profile.resolve(repo=doc), reason, at)
+
+    if kind == "shape":
+        for name in (*identifiers, *numbers, "cap", "causes", "causes.rate_limit", cause + "match",
+                     "scoped_thresholds", scope[:-1], scope + "thresholds"):
+            reject(name, True, "wrong type")
+        for name in ("causes.extra", scope + "thresholds.extra"):
+            reject(name, {}, "unknown key")
+        for name in (cause + "match", "scoped_thresholds"):
+            reject(name, [None] * 9, "profile array size limit exceeded")
+    if kind == "string":
+        for name, limit in identifiers.items():
+            for value in ("", "a\n", "é", "\x7f"):
+                reject(name, value, "invalid identifier")
+            reject(name, "A" * (limit + 1), "profile string size limit exceeded")
+    if kind == "numeric":
+        for name, (low, high) in numbers.items():
+            for value in (low - 1, high + 1, 10**400, float("nan"), float("inf")):
+                why = "wrong type" if name.startswith("cap.") and type(value) is float else "value out of range"
+                reject(name, value, why)
+            if name.startswith("cap."):
+                reject(name, 1.0, "wrong type")

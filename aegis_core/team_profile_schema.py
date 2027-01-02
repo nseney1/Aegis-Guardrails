@@ -11,11 +11,12 @@ from pathlib import Path
 import re
 
 from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
+from aegis_core.team_capacity_policy import first_threshold_violation, window_duration
 
 __all__ = ["ALIAS_PATTERN", "MAX_HOSTS", "MAX_WEIGHT", "accounting_schema",
            "MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "UNPROVEN_WRITERS", "SupervisorError", "landing_key_advice",
            "require_distinct_writers", "route_policy_schema", "validate_input", "writer_boundary_allowed",
-           "writer_destinations", "OWNER_WAIVER"]
+           "writer_destinations", "OWNER_WAIVER", "CAUSES", "capacity_schema", "check_scopes"]
 
 MAX_HOSTS = 16
 MAX_WEIGHT = 1000000
@@ -176,6 +177,64 @@ def accounting_schema(closed, mapping, identifier):
         "source": {"type": "string", "maxLength": 128, "pattern": r"(?=.*[!-~])[ -~]+"},
     })
     return closed({"baseline_host": identifier, "weights": mapping(row, MAX_HOSTS)})
+
+
+CAUSES = ("host_unauthenticated", "rate_limit", "admission_cap", "provider_quota",
+          "credits_exhausted", "model_unavailable")
+
+
+def _require_policy(valid):
+    if not valid:
+        raise SupervisorError("invalid host policy", path="model_settings.capacity")
+
+
+def _check_causes(causes):
+    ids = set()
+    for row in causes.values():
+        _require_policy(row.keys() == {"id", "match", "check"})
+        _require_policy(row["id"] not in ids and len(set(row["match"])) == len(row["match"]))
+        ids.add(row["id"])
+
+
+def _check_rules(rows):
+    seen = set()
+    for row in rows:
+        kind = "model" if "model" in row else "group"
+        _require_policy(row.keys() == {"window", "thresholds", kind})
+        key = window_duration(row["window"]), kind, row[kind]
+        _require_policy(key not in seen and not first_threshold_violation(row)[0])
+        seen.add(key)
+
+
+def capacity_schema(obj, array, mapping, ident, integer, boolean, thresholds, user, limit, window):
+    """Extend the user preferences with closed repository-only host policy."""
+    text = {"type": "string", "maxLength": 128, "pattern": r"[ -~]+"}
+    cause = obj({"id": ident, "match": array(text, 8), "check": ident})
+    cap = obj({"unit": ident, "amount": {**integer, "maximum": 10**15}, "period_s": integer})
+    scope = obj({"model": {**text, "pattern": r"[A-Za-z0-9_.-]+"}, "group": ident,
+                 "window": {"type": "string", "maxLength": 10, "pattern": window}, "thresholds": thresholds})
+    return obj({
+        **user["properties"], "fresh_s": integer, "hold_unknown": boolean,
+        "window_thresholds": {**mapping(thresholds, limit, pattern=window),
+                              "unknown_key_refusal": "invalid capacity window name"},
+        "causes": {**obj(dict.fromkeys(CAUSES, cause)), "after": _check_causes},
+        "login_action": text,
+        "cap": {**cap, "after": lambda row: _require_policy(row.keys() == cap["properties"].keys())},
+        "scoped_thresholds": {**array(scope, limit), "after": _check_rules},
+    })
+
+
+def check_scopes(settings, error):
+    """Match base names and classes only within the validated host's bindings."""
+    rows = settings.get("route_policy", {}).get("bindings", {}).get("hosts", ())
+    admitted = {(row["host"], kind, row[field]) for row in rows
+                if row.get("host_status") != "planned" and any(v is not None for v in row["levels"].values())
+                for kind, field in (("model", "model"), ("group", "class"))}
+    for alias, entry in sorted(settings["capacity"].items()):
+        for rule in entry.get("scoped_thresholds", ()):
+            kind = "model" if "model" in rule else "group"
+            if (alias, kind, rule[kind]) not in admitted:
+                raise error("invalid host policy", path="model_settings.capacity." + alias + ".scoped_thresholds")
 
 
 def route_policy_schema(object_schema, array, mapping, identifier, window, chain_limit):

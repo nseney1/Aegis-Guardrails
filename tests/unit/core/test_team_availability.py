@@ -324,3 +324,84 @@ def test_concurrent_assessments_share_one_sample():
     first["last"].clear()
     assert second["last"] == usage and service.assessment("birch", VOTE) == second
     assert adapter.calls == [("birch", "subscription-window")]
+
+
+
+@pytest.mark.parametrize("threshold", [WRITER, VOTE, FLEX])
+def test_scoped_meters(threshold):
+    from aegis_core.team_host_state import evaluate_state
+    from tests.unit.core.test_team_host_state import bindings
+
+    rules = [{"window": "300m", "model": "A", "thresholds": {"hold_pct": 60}},
+             {"window": "5h", "group": "scout", "thresholds": {"hold_pct": 70}},
+             {"window": "7d", "group": "coding", "thresholds": {}}]
+    plan = dict(PLAN, scoped_thresholds=rules, hold_unknown=True, thresholds={"hold_pct": 20})
+
+    def evaluate(rows, policy=plan, readings=(), **kwargs):
+        state = {"source": "reader", "observed_at": NOW, "windows": rows}
+        return evaluate_state(state, policy, model="A.alt", group=None, now=NOW, readings=readings,
+                              threshold=threshold, bindings=bindings("local"), **kwargs)
+
+    model = dict(row(59), model="A", window="5h", observed_at=NOW)
+    group = dict(row(69), group="scout", window="5h", observed_at=NOW - 1)
+    other = dict(row(100), model="B", window="5h", observed_at=NOW)
+    full = dict(model, model="A.alt", used_pct=60)
+    for rows in ([group, model, other], [other, model, group]):
+        result = evaluate(rows)
+        assert not result["held"] and result["reason"] == "available" and result["usage"]["held"]
+        assert result["scoped"] == [
+            {"group": "scout", "answer": check(report("5h", 69, NOW - 1), threshold,
+                policy=dict(PLAN, window_thresholds={"5h": rules[1]["thresholds"]}))},
+            {"model": "A", "answer": check(report("5h", 59), threshold,
+                policy=dict(PLAN, window_thresholds={"300m": rules[0]["thresholds"]}))}]
+        for tied in ([full, *rows], [*rows, full]):
+            answer = evaluate(tied)
+            assert answer["reason"] == "limit" and answer["until"] == NOW + 60
+            assert answer["scoped"][1]["answer"]["last"] == {"windows": {"5h": row(60)}}
+            week = (report("7d", 100, offset=120),)
+            assert evaluate(tied, readings=week)["until"] == NOW + 120
+            assert evaluate([*tied, dict(group, used_pct=100, resets_at="bad")],
+                            readings=week)["reason"] == "uncertain"
+    assert evaluate([model])["reason"] == "policy"
+    assert evaluate([model, group], dict(plan, window_thresholds={"5h": {}}))["reason"] == "policy"
+    assert evaluate([model, group], dict(plan, window_thresholds={"5h": {}}),
+                    readings=({"window": row(1)},))["reason"] == "available"
+    unknown = evaluate([model, group, dict(model, model="unknown", used_pct=20)])
+    assert unknown["reason"] == "limit" and unknown["scoped"][-1]["model"] == "unknown"
+    assert evaluate([model, group], dict(plan, fresh_s=1, hold_unknown=False),
+                    readings=(None,))["reason"] == "unknown"
+    for policy, readings, reason in ((PAID, (), "policy"), (PAID, ({"credits_left": 0},), "credits"),
+                                     (PAID, ({"credits_left": 1},), "available"), ({}, (), "unknown")):
+        result = evaluate([full], dict(policy, scoped_thresholds=rules), readings)
+        assert result["reason"] == reason and result["scoped"] == []
+
+
+@pytest.mark.parametrize("key", [WRITER, VOTE, FLEX])
+def test_global_parity(key):
+    from aegis_core.team_availability import assess
+    from aegis_core.team_host_state import evaluate_state
+
+    for policy in ({}, PLAN, PAID, dict(PLAN, hold_unknown=True)):
+        for readings in ((), (None,), (report("5h", 96),), ({"credits_left": 0},), ({"window": row(70)},)):
+            expected = assess(policy, readings, key, NOW)
+            result = evaluate_state(None, policy, model=None, group=None, now=NOW, readings=readings, threshold=key)
+            assert result["usage"] == expected and result["scoped"] == []
+            for field in ("held", "reason", "since", "until"):
+                assert result[field] == expected[field]
+
+
+def test_meter_sorting_and_missing_rules():
+    from aegis_core.team_host_state import evaluate_state
+
+    rules = [{"window": "5h", "group": "group" + str(i), "thresholds": {}} for i in reversed(range(8))]
+    bindings = tuple({"class": r["group"], "model": "base" + str(i), "levels": {"light": "low"},
+                      "admission": {"light": "admitted"}} for i, r in enumerate(rules))
+    policy = dict(PLAN, scoped_thresholds=rules, hold_unknown=True)
+    rows = [dict(row(30), model="m" + str(i), observed_at=NOW, window="1h") for i in reversed(range(8))]
+    state = {"source": "reader", "observed_at": NOW, "windows": rows}
+    result = evaluate_state(state, policy, model=None, group=None, now=NOW, bindings=bindings)
+    assert result["reason"] == "policy" and result["since"] == NOW
+    assert [r["group"] for r in result["scoped"][:8]] == sorted(r["group"] for r in rules)
+    assert [r["model"] for r in result["scoped"][8:]] == sorted(r["model"] for r in rows)
+    assert all(r["answer"]["gaps"] == ["absent"] for r in result["scoped"][:8])
+    assert all(r["answer"]["reason"] == "available" for r in result["scoped"][8:])
