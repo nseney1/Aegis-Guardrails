@@ -526,6 +526,7 @@ def test_fixed_refusals():
         "private_identity_failed": "Restore access to private folder metadata.",
         "private_identity_unavailable": "Use a file system with stable identities.",
         "host_home_changed": "Restart the request with stable host home settings.",
+        "host_plan_changed": "Restart the request with a stable host plan.",
         "owner_policy_changed": "Restart the request with a stable owner policy.",
         "private_path": "Choose an input outside the private host folders of the owner.",
         "unsupported_anchor": "Use a path that starts with a drive letter.",
@@ -550,6 +551,7 @@ def test_fixed_refusals():
     path = Path("sensitive-name")
     errors = {"private_path": proof.PrivatePathError(path),
               "host_home_changed": proof.CapturedPolicyError("host_home_changed"),
+              "host_plan_changed": proof.CapturedPolicyError("host_plan_changed"),
               "owner_policy_changed": proof.CapturedPolicyError("owner_policy_changed"),
               "link_proof_failed": proof.ProofPathError("link_proof_failed"),
               "unsupported_anchor": proof.PrivatePathError(path, "unsupported_anchor"),

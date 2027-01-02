@@ -47,6 +47,7 @@ CUT_OVER = "docs/cut-over-record.tsv"
 REGISTERS[CUT_OVER] = ("item", "route", "commit", "published_at_utc", "note")
 RECORD_FILES = (TABLE, *REGISTERS)
 UNLISTED = {"LICENSE", APACHE_COPY, ASAL, TABLE}
+APACHE_FOLDERS = ("rules/", "skills/", "aegis_core/team_templates/")
 ANCHOR = "53bc2e11d11119e05b24cf8cf51162c5cd996b6a"
 TABLE_PIN = (1459, "b6ceac8501c63dbe6d685a2c6fddba78437c0fb7695bb7912cbed3a6b5675c09")
 COPYRIGHT = "2026 Nicholas Seney; other holders of particular files are named in NOTICE"
@@ -658,7 +659,9 @@ def _layer(root, name, files, table, decisions, cut):
     side = _needs_neighbour(name, data)
     where = neighbour if side else name
     expected = ASAL_ID if active else APACHE_ID
-    choice = expected if name in table or registered or not cut else f"{ASAL_ID} or {_ID}{APACHE_ID}"
+    shipped = name not in table and name.startswith(APACHE_FOLDERS)
+    choice = (APACHE_ID if shipped else expected if name in table or registered or not cut
+              else f"{ASAL_ID} or {_ID}{APACHE_ID}")
     help_text = f"Use {_ID}{choice} in {where}. See 'New files' in CONTRIBUTING.md."
     lines, claims = _statements(data)
     if side:
@@ -679,6 +682,7 @@ def _layer(root, name, files, table, decisions, cut):
     index, value = lines[0]
     assert value in (APACHE_ID, ASAL_ID), f"{name}: unknown identifier. {help_text}"
     assert claims == ([index] if value == ASAL_ID else []), f"{name}: hidden Aegis claim. {help_text}"
+    assert not shipped or value == APACHE_ID, f"{name}: a new file in this folder is {APACHE_ID}. {help_text}"
     assert not registered or value == expected, f"{name}: register and line disagree. {help_text}"
     _placement(where, data, index, help_text)
     return value
@@ -696,7 +700,7 @@ def _runs(data):
         yield tuple(lines[i:i + 12])
 
 
-def _overlaps(root, candidates, table, files, cut, reviewed):
+def _overlaps(root, candidates, apache, files, cut, reviewed):
     # Index only candidate runs. Walk each relevant Apache source once.
     wanted = {}
     for name in sorted(candidates):
@@ -707,7 +711,7 @@ def _overlaps(root, candidates, table, files, cut, reviewed):
             wanted.setdefault(suffix, {})[run] = name
     if not wanted:
         return
-    for old in sorted(table):
+    for old in sorted(apache):
         index = wanted.get(Path(old).suffix)
         if not index:
             continue
@@ -762,7 +766,8 @@ def check_licence_record(root, *, pins=TABLE_PIN, anchor=ANCHOR, reviewed=REVIEW
         unregistered = candidates - decisions.keys()
         if complete and cut and unregistered:
             _check_offers(root, cut, unregistered)
-        _overlaps(root, candidates, table, files, cut if complete else None, reviewed)
+        later = {name for name, value in layers.items() if name not in table and value == APACHE_ID}
+        _overlaps(root, candidates, table | later, files, cut if complete else None, reviewed)
     metadata = _package_config(root)
     config = metadata["tool"]["setuptools"]
     prefixes = tuple(config["package-dir"].get(p, p.replace(".", "/")) + "/" for p in config["packages"])
@@ -1200,9 +1205,13 @@ def test_rule_front_matter(tmp_path, record, shape):
             check_licence_record(tmp_path, pins=record)
 
 
-@pytest.mark.parametrize("case", ["moved", "split", "attributed", "apache", "short", "reviewed", "split-reviewed"])
+@pytest.mark.parametrize("case", ["moved", "split", "attributed", "later", "apache", "short", "reviewed",
+                                  "split-reviewed"])
 def test_possible_moved_code(tmp_path, record, case):
     _date(tmp_path)
+    if case == "later":
+        _put(tmp_path, "aegis_core/later.py", APACHE_LINE + BODY)
+        _put(tmp_path, OLD, b"other\n")
     if case == "attributed":
         _put(tmp_path, HELD, BODY)
         _put(tmp_path, OLD, b"other\n")
@@ -1349,22 +1358,42 @@ def test_repository_snapshot_and_single_commit(tmp_path):
         check_licence_record(tmp_path)
 
 
-@pytest.mark.parametrize("case", ["right", "differs", "missing", "expression", "hidden", "extra"])
-def test_shipped_source(tmp_path, record, case):
+@pytest.mark.parametrize("name,data", [
+    ("rules/n.md", b""), ("skills/n/SKILL.md", b""), ("aegis_core/team_templates/n.py", b""),
+    ("aegis_core/team_templates/n.json", b"{}"),
+], ids=["rule", "skill", "template", "neighbour"])
+def test_new_shipped_file_is_apache(tmp_path, record, name, data):
     _date(tmp_path)
-    line = f"<!-- {_ID}{ASAL_ID} -->\n".encode()
-    _put(tmp_path, "rules/n.md", line)
+    label = name + ".license" if data else name
+    line = f"<!-- {_ID}%s -->\n" if name.endswith(".md") else f"# {_ID}%s\n"
+    _put(tmp_path, name, data)
+    _put(tmp_path, label, (line % APACHE_ID).encode())
+    assert check_licence_record(tmp_path, pins=record)[name] == APACHE_ID
+    _put(tmp_path, label, (line % ASAL_ID).encode())
+    with pytest.raises(AssertionError, match=re.escape(name) + ": a new file in this folder is Apache-2.0"):
+        check_licence_record(tmp_path, pins=record)
+
+
+@pytest.mark.parametrize("case", ["right", "differs", "missing", "expression", "hidden", "extra"])
+@pytest.mark.parametrize("source,member,form,value,wrong", [
+    ("rules/n.md", "aegis_core/_data/rules/n.md", "<!-- %s%s -->\n", APACHE_ID, ASAL_ID),
+    ("aegis_core/n.py", "aegis_core/n.py", "# %s%s\n", ASAL_ID, APACHE_ID),
+], ids=["rule", "module"])
+def test_shipped_source(tmp_path, record, source, member, form, value, wrong, case):
+    _date(tmp_path)
+    line, other = ((form % (_ID, name)).encode() for name in (value, wrong))
+    _put(tmp_path, source, line)
     layers = check_licence_record(tmp_path, pins=record)
-    member = "aegis_core/_data/rules/" + ("absent.md" if case == "missing" else "n.md")
-    payload = {"differs": APACHE_LINE, "hidden": line + b"%" + AEGIS_LINE,
-               "extra": line + APACHE_LINE}.get(case, line)
+    if case == "missing":
+        member = member.replace("n.", "absent.")
+    payload = {"differs": other, "hidden": line + b"%" + AEGIS_LINE, "extra": line + other}.get(case, line)
     if case == "right":
-        assert check_package_licences(tmp_path, {member: payload}, layers) == {ASAL_ID}
+        assert check_package_licences(tmp_path, {member: payload}, layers) == {value}
     else:
         reason = {"missing": "no source file", "expression": "expression"}.get(case, "differs from")
         with pytest.raises(AssertionError, match=reason):
             check_package_licences(tmp_path, {member: payload}, layers,
-                           expression=APACHE_ID if case == "expression" else EXPRESSION)
+                           expression=wrong if case == "expression" else EXPRESSION)
 
 
 @pytest.mark.parametrize("words", ["Apache 2.0", "Aegis Source-Available License 1.0", "docs/licensing.md",
