@@ -12,15 +12,19 @@ and invalid host/KIND arguments remain 2. Advice does not authorize execution.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 import math
+from pathlib import Path
 import re
 from threading import Lock
+from typing import Optional
 
 from aegis_core import hosts as host_registry, team_availability, team_capacity_policy, team_profile
 from aegis_core.primitives import utc_stamp
 from aegis_core.diagnostic_messages import receipt_value
+from aegis_core.team_escape_proof import Binding, Verdict, SCOPE, LIMIT, MAX_AGE, assess
 from aegis_core.team_host_adapter import (
     HostAdapter as HostAdapter, HostAdapterError as HostAdapterError, copy_environment,
 )
@@ -37,6 +41,8 @@ __all__ = [
     "NEXT_ACTION_TEMPLATES",
     "UnconfiguredUsageAdapter",
     "WRITER_UNPROVEN",
+    "WriterFacts",
+    "writer_facts",
     "writer_refusal",
     "normalize_usage",
     "route_usage",
@@ -127,6 +133,25 @@ def usage_adapter(host_kind):
     HostCapacity. This ships no credential readers and launches no processes.
     """
     return UnconfiguredUsageAdapter()
+
+
+@dataclass(frozen=True)
+class WriterFacts:
+    """Private record directory, binding, lock program availability and age limit in seconds."""
+
+    root: Path
+    binding: Optional[Binding]
+    available: bool
+    max_age: int = MAX_AGE
+
+
+def writer_facts(host, mode) -> Optional[WriterFacts]:
+    """Return None while this host kind has no lock settings row.
+
+    Settings integration will supply facts for each mode, with binding=None
+    when the local context cannot be measured.
+    """
+    return None
 
 
 class FakeUsageAdapter:
@@ -542,6 +567,7 @@ class HostCapacity:
         self.settings = self.profile["model_settings"]
         self.adapter = adapter
         self._snapshots = {}
+        self._writer_proofs = {}
         self._snapshot_lock = Lock()
         if now is not None and (type(now) is not datetime or now.utcoffset() is None):
             raise ValueError("capacity clock must be an aware datetime")
@@ -560,6 +586,29 @@ class HostCapacity:
             if host not in self._snapshots:
                 self._snapshots[host] = self._read_host(host)
             return self._snapshots[host]
+
+    def _writer_proof(self, selected):
+        with self._snapshot_lock:
+            if selected not in self._writer_proofs:
+                self._writer_proofs[selected] = self._read_writer_proof(self.settings["hosts"][selected])
+            return deepcopy(self._writer_proofs[selected])
+
+    def _read_writer_proof(self, entry):
+        modes = {}
+        for mode in ("new", "resume"):
+            facts = writer_facts(entry.copy(), mode)
+            if facts is None:
+                verdict = Verdict("not proven", "not_tested", (
+                    "Not tested yet: Aegis has no lock test for this host kind. Without a proven limit, "
+                    + UNPROVEN_WRITERS + " decides whether it may write."))
+            else:
+                binding = (replace(facts.binding, kind=entry["kind"], mode=mode)
+                           if facts.binding is not None else None)
+                verdict = assess(facts.root, binding, now=self._now, available=facts.available, max_age=facts.max_age)
+            modes[mode] = {"label": verdict.label, "reason": verdict.reason, "next_action": verdict.next_action}
+        proven = modes["new"]["label"] == modes["resume"]["label"] == "proven"
+        return {"label": "proven" if proven else "not proven", **modes,
+                "scope": SCOPE if proven else None, "limit": LIMIT if proven else None}
 
     def _read_host(self, host):
         binding = self.settings["hosts"][host]
@@ -661,7 +710,7 @@ class HostCapacity:
             result.update(write_scope=["write scope: " + boundary],
                           write_boundary={"host": selected, "kind": binding["kind"], "boundary": boundary,
                                           "os_enforced": enforced if type(enforced) is bool else None,
-                                          "allowed_by": allowed_by})
+                                          "allowed_by": allowed_by, "proof": self._writer_proof(selected)})
             if WRITER_UNPROVEN in passed.values():
                 result["passed_over"] = [
                     {"host": name, "host_kind": self.settings["hosts"][name]["kind"], "reason": cause}

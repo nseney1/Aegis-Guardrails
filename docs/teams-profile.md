@@ -634,6 +634,16 @@ refuses any host, the writer decision adds `passed_over` with `host`,
 `host_kind` and `reason` for each passed-over host in the order judged.
 Status and doctor retain the same destination boundary information.
 
+`write_boundary.proof` reports the lock test for the selected writer on this
+computer. `new` covers a new start and `resume` covers a continued session.
+Each gives a `label`, a `reason` and a `next_action`. The overall `label` is
+`proven` only when both are proven. Then `scope` describes the shell and file
+tool limits and `limit` names the remaining gaps. Otherwise the label is
+`not proven` and both fields are `null`. `not_tested` means Aegis has no lock
+test for this host kind yet. `missing` means a test exists but its record is
+absent on this computer. The proof is for display only and leaves
+`os_enforced`, `allowed_by`, the decision and the exit code unchanged.
+
 ### Attempt-bound route advice
 
 Repositories can opt into `model_settings.route_policy` for the Python

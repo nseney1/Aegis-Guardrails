@@ -232,6 +232,111 @@ WRITER_SETTING = "policy.write_boundary.unproven_writers"
 WRITER_BLOCK = "writer host has no proven OS write limit; name its kind in " + WRITER_SETTING
 
 
+def writer_views(root, capsys, expected, decision, exit_code):
+    views = []
+    for args in (("hosts", "check", "primary", "writer"), ("hosts", "status"), ("doctor",)):
+        code, payload = invoke(root, capsys, *args)
+        assert code == (exit_code if "check" in args else 0)
+        item = payload
+        if "check" not in args:
+            row = next(r for r in payload["hosts"] if r.get("host", r.get("name")) == "primary")
+            item = next(d for d in row["decisions"] if d["kind"] == "writer")
+        assert (item["decision"], item["exit_code"], item["selected_host"]) == (decision, exit_code, expected["host"])
+        assert json.dumps(item["write_boundary"]) == json.dumps(expected)
+        assert str(root / "private-new") not in json.dumps(payload)
+        assert str(root / "private-resume") not in json.dumps(payload)
+        item["write_boundary"].pop("proof")
+        views.append(json.dumps(payload))
+    return views
+
+
+def expected_boundary(host, new="", resume="", *, listed=True):
+    actions = {
+        "": "",
+        "not_tested": ("Not tested yet: Aegis has no lock test for this host kind. Without a proven limit, "
+                       "policy.write_boundary.unproven_writers decides whether it may write."),
+        "missing": "Run the escape test on this computer.",
+        "failed": "Look at the cases that did not pass, then run the escape test again.",
+        "different_mode": "Run the escape test again for the present program, login, computer and settings.",
+    }
+
+    def verdict(reason):
+        return {"label": "not proven" if reason else "proven", "reason": reason, "next_action": actions[reason]}
+
+    primary = host == "primary"
+    proven = not (new or resume)
+    return {
+        "host": host, "kind": "codex-cli" if primary else "claude-code",
+        "boundary": "OS sandbox, qualification pending T2(b)" if primary else "permission rules, not OS-enforced",
+        "os_enforced": None if primary else False, "allowed_by": WRITER_SETTING if listed else None,
+        "proof": {"label": "proven" if proven else "not proven", "new": verdict(new), "resume": verdict(resume),
+                  "scope": "shell by the operating system, file tools by rule" if proven else None,
+                  "limit": ("a socket added during the run may be reachable; a login renewed during a command "
+                            "is not proven") if proven else None},
+    }
+
+
+def test_writer_proof_without_settings(tmp_path, monkeypatch, capsys):
+    bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary"]}}, used=10)
+    monkeypatch.setattr(hosts, "assess", lambda *a, **kw: pytest.fail("no settings row"))
+    writer_views(tmp_path, capsys, expected_boundary("primary", "not_tested", "not_tested"), "go", 0)
+    monkeypatch.setattr(hosts, "writer_facts", lambda *a: pytest.fail("no writer decision"))
+    for args in (("hosts", "usage"), ("hosts", "check", "primary", "doc"), ("config", "show")):
+        code, payload = invoke(tmp_path, capsys, *args)
+        assert code == 0 and '"proof":' not in json.dumps(payload)
+
+
+def supply_writer_records(root, monkeypatch, kind, new="", resume=""):
+    from dataclasses import replace
+    from aegis_core.team_write_lock import descriptor_supported
+    from tests.unit.core.test_team_escape_proof import FACTS, body, write
+    from tests.unit.core.test_team_route_policy import NOW
+
+    if not descriptor_supported():
+        pytest.skip("Linux pidfd required")
+    records = {}
+    for mode, reason in (("new", new), ("resume", resume)):
+        if reason == "different_mode":
+            records[mode] = records["new"]
+            continue
+        folder = root / ("private-" + mode)
+        folder.mkdir(mode=0o700)
+        binding = replace(FACTS, kind=kind, mode=mode)
+        records[mode] = hosts.WriterFacts(folder, binding, True)
+        if reason != "missing":
+            record = body(binding, NOW)
+            if reason == "failed":
+                record["cases"]["tool_edit"] = "fail"
+            write(folder, record)
+
+    def facts(host, mode):
+        assert host["kind"] == kind
+        return records[mode]
+
+    monkeypatch.setattr(hosts, "writer_facts", facts)
+
+
+@pytest.mark.parametrize("new,resume", [
+    ("", ""), ("missing", ""), ("", "missing"), ("", "failed"), ("", "different_mode")],
+    ids=["both", "resume-only", "new-only", "failed", "wrong-mode"])
+def test_writer_proof_follows_fallback(tmp_path, monkeypatch, capsys, new, resume):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary", "other"]}}, used=10)
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["claude-code"]}
+    supply_writer_records(tmp_path, monkeypatch, "claude-code", new, resume)
+    writer_views(tmp_path, capsys, expected_boundary("other", new, resume), "fallback:other", 4)
+
+
+@pytest.mark.parametrize("listed,decision,code", [(True, "go", 0), (False, "hold", 3)])
+def test_writer_proof_preserves_permission(tmp_path, monkeypatch, capsys, listed, decision, code):
+    doc = bind_graph(monkeypatch, roles={"writer": {"hosts": ["primary"]}}, used=10)
+    doc["policy"]["write_boundary"] = {"unproven_writers": ["codex-cli"] if listed else []}
+    before = expected_boundary("primary", "not_tested", "not_tested", listed=listed)
+    original = writer_views(tmp_path, capsys, before, decision, code)
+    supply_writer_records(tmp_path, monkeypatch, "codex-cli")
+    after = expected_boundary("primary", listed=listed)
+    assert writer_views(tmp_path, capsys, after, decision, code) == original
+
+
 def test_empty_writer_list_stops_only_writer(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 

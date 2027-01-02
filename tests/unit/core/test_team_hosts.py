@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import hosts as registry, team_host_agy, team_hosts as hosts, team_profile as profile
+from aegis_core import hosts as registry, team_escape_proof, team_host_agy, team_hosts as hosts, team_profile as profile
 from tools import hierarchy_hosts
 
 
@@ -1330,6 +1330,130 @@ def queued_route_fixture():
     registry["chains"]["writer"] = ["swift", "spare"]
     registry["overrides"] = [{"role": "writer", "tier": "spare", "starts_at": NOW, "expires_at": NOW + 10}]
     return doc, {"swift": usage("5h", 20.5), "spare": usage("7d", 40)}, attempt(), NOW
+
+
+def test_writer_proof_inputs(tmp_path, monkeypatch):
+    from tests.unit.core.test_team_escape_proof import FACTS
+    from tests.unit.core.test_team_route_policy import NOW
+
+    kind = "codex-cli"
+    repo = {"model_settings": {"hosts": {"primary": {"kind": kind}}}}
+    user = {"model_settings": {"hosts": {kind: {"auth_mode": "sso"}}}}
+    config = profile.resolve(repo=repo, user=user)
+    entry = {"kind": kind, "auth_mode": "sso"}
+    calls = []
+    supplied = {"new": hosts.WriterFacts(tmp_path / "first", FACTS, False, 17),
+                "resume": hosts.WriterFacts(tmp_path / "second", FACTS, True, 31)}
+
+    def facts(host, mode):
+        calls.append((host.copy(), mode))
+        host.clear()
+        return supplied[mode]
+
+    def assess(root, binding, *, now, available, max_age):
+        calls.append((root, binding, now, available, max_age))
+        return hosts.Verdict("not proven", "context_invalid", "Check the settings.")
+
+    monkeypatch.setattr(hosts, "writer_facts", facts)
+    monkeypatch.setattr(hosts, "assess", assess)
+    for binding in (FACTS, None):
+        supplied["resume"] = replace(supplied["resume"], binding=binding)
+        service = hosts.HostCapacity(config, now=BEFORE_RESET.replace(microsecond=987654))
+        service.check("primary", "writer")
+        assert config["profile"]["model_settings"]["hosts"]["primary"] == entry
+        assert calls == [
+            (entry, "new"), (tmp_path / "first", replace(FACTS, kind=kind), NOW, False, 17),
+            (entry, "resume"), (tmp_path / "second", replace(FACTS, kind=kind, mode="resume")
+                                if binding else None, NOW, True, 31)]
+        calls.clear()
+
+
+@pytest.mark.parametrize("other", ["claude-code", "codex-cli"])
+def test_writer_proof_cache(monkeypatch, other):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    repo = {"preset": "ci-only", "model_settings": {
+        "hosts": {"primary": {"kind": "codex-cli"}, "other": {"kind": other}},
+        "roles": {"writer": {"hosts": ["primary", "other"]}},
+        "capacity": {alias: {"usage_source": "subscription-window"} for alias in ("primary", "other")}}}
+    config = profile.resolve(repo=repo)
+    calls = []
+
+    def facts(host, mode):
+        calls.append((host["kind"], mode))
+
+    monkeypatch.setattr(hosts, "writer_facts", facts)
+    service = hosts.HostCapacity(config, adapter=adapter(10), now=BEFORE_RESET)
+    service.usage()
+    service.writer_capacity()
+    service.check("primary", "doc")
+    with pytest.raises(profile.ProfileError, match="unknown host"):
+        service.check("missing", "writer")
+    assert calls == []
+    expected = [(kind, mode) for kind in ("codex-cli", other) for mode in ("new", "resume")]
+    direct = service.check("primary", "writer")
+    assert calls == expected[:2]
+    direct["write_boundary"]["proof"]["new"].clear()
+    rows = service.status()
+    assert calls == expected
+    for row in rows:
+        writer = next(d for d in row["decisions"] if d["kind"] == "writer")
+        assert writer["write_boundary"]["proof"]["new"]["reason"] == "not_tested"
+        writer["write_boundary"]["proof"]["resume"].clear()
+        for _ in range(2):
+            proof = service.check(row["host"], "writer")["write_boundary"]["proof"]
+            assert proof["resume"]["reason"] == "not_tested"
+            proof["resume"].clear()
+    assert calls == expected
+
+    fresh = hosts.HostCapacity(config, adapter=adapter(10), now=BEFORE_RESET)
+    start = Barrier(2)
+
+    def read():
+        start.wait(timeout=5)
+        return fresh.status()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, second = workers.submit(read), workers.submit(read)
+        assert first.result(timeout=5) == second.result(timeout=5)
+    assert calls == expected * 2
+
+
+def test_timed_writer_proof_in_mcp(tmp_path, monkeypatch):
+    from aegis_mcp.team_hosts import project_hosts
+
+    doc, usage, _, now = queued_route_fixture()
+    reader = hosts.FakeUsageAdapter({"birch": usage["swift"], "maple": usage["spare"]})
+    monkeypatch.setattr(profile, "load", lambda root: profile.resolve(repo=doc))
+    monkeypatch.setattr(hosts, "usage_adapter", lambda kind: reader)
+    instant = datetime.fromtimestamp(now, timezone.utc)
+    original = project_hosts(tmp_path, {}, now=instant)
+    calls = []
+
+    def facts(host, mode):
+        calls.append((host["kind"], mode))
+        return hosts.WriterFacts(tmp_path, None, True)
+
+    monkeypatch.setattr(hosts, "writer_facts", facts)
+    for supported, reason, action in (
+        (False, "unsupported_platform", "Use a Linux computer with pidfd support."),
+        (True, "context_invalid", "Check the installed program, its settings, the clock and the kind of login."),
+    ):
+        monkeypatch.setattr(team_escape_proof, "descriptor_supported", lambda: supported)
+        view = project_hosts(tmp_path, {}, now=instant)
+        assert calls == [("codex-cli", "new"), ("codex-cli", "resume")]
+        calls.clear()
+        assert view["role_tiers"] == original["role_tiers"]
+        tier = next(row for row in view["role_tiers"] if row["role"] == "writer")
+        assert tier["override_applied"] and tier["binding"]["tier"] == "spare"
+        writers = {row["host"]: d for row in view["hosts"] for d in row["decisions"] if d["kind"] == "writer"}
+        assert writers["birch"]["decision"] == "fallback:maple"
+        assert writers["birch"]["override"]["applied"]
+        verdict = {"label": "not proven", "reason": reason, "next_action": action}
+        expected = {"label": "not proven", "new": verdict, "resume": verdict, "scope": None, "limit": None}
+        for alias in ("birch", "maple"):
+            assert writers[alias]["write_boundary"]["proof"] == expected
 
 
 def test_queued_route_reevaluates_override_and_keeps_identity():
