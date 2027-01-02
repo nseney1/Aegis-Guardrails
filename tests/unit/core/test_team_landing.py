@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from stat import S_ISDIR
 from threading import Barrier, Event
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -21,6 +22,326 @@ from aegis_core.merge_queue_types import Review
 from aegis_core.team_landing_registry import LandingProof, StackEntry, authenticate_delivery
 from aegis_core.workspace.layout import WorkspaceLayout
 from tests.helpers_team_git import git, make_store as make_git_store, queue_seed_env
+
+
+def _generation(root):
+    root.mkdir()
+    (root / "records").mkdir()
+    ledger = root / "records" / "ledger"
+    ledger.write_bytes(b"approved coordination metadata")
+    ledger.chmod(0o664)
+    (root / "records").chmod(0o555)
+    index = root / "index"
+    index.write_bytes(b"approved index")
+    index.chmod(0o444)
+    return ledger, {"records/ledger": (hashlib.sha256(ledger.read_bytes()).hexdigest(), 0o664),
+                    "index": (hashlib.sha256(index.read_bytes()).hexdigest(), 0o444)}
+
+
+def _metadata_hold(result, reason, path, *, exit_code=1):
+    assert (result["status"], result["reason"], result["exit_code"], result["path"]) == (
+        "hold", reason, exit_code, path)
+    assert result["refused"] is True
+    assert "receipt" not in result
+    assert result["committed"] == {"kind": "landing", "ids": [], "unchanged": True}
+
+
+def _metadata_drift(check, ledger, manifest):
+    original = ledger.read_bytes()
+    ledger.write_bytes(b"different contents")
+    _metadata_hold(check(), "byte_drift", "records/ledger")
+    ledger.write_bytes(original)
+    ledger.chmod(0o644)
+    _metadata_hold(check(), "mode_mismatch", "records/ledger")
+    ledger.chmod(0o664)
+    ledger.chmod(0o000)
+    no_access = {**manifest, "records/ledger": (manifest["records/ledger"][0], 0o000)}
+    _metadata_hold(check(no_access), "unreadable_resource", "records/ledger")
+    ledger.chmod(0o664)
+
+    def denied(*_args):
+        raise storage.ConfinedFileError("io")
+
+    with patch.object(landing, "ConfinedFile", denied):
+        _metadata_hold(check(), "unreadable_resource", "index")
+
+
+def _metadata_unreadable(check, version, ledger, manifest):
+    extra = version / "unscheduled"
+    extra.touch()
+    for mode in (0o000, 0o040, 0o044):
+        extra.chmod(mode)
+        _metadata_hold(check(), "unreadable_resource", "unscheduled")
+    # A caller with special rights may read everything and still gets the same answer.
+    privileged = SimpleNamespace(**{**vars(landing.os), "access": lambda *_args, **_kwargs: True})
+    with patch.object(landing, "os", privileged):
+        _metadata_hold(check(), "unreadable_resource", "unscheduled")
+    extra.chmod(0o400)
+    assert check()["status"] == "pass"
+    denied = SimpleNamespace(**{**vars(landing.os), "access": lambda *_args, **_kwargs: False})
+    with patch.object(landing, "os", denied):
+        _metadata_hold(check(), "unreadable_resource", "index")
+    extra.unlink()
+
+    path = "records/ledger"
+    ledger.chmod(0o044)
+    _metadata_hold(check({**manifest, path: (manifest[path][0], 0o044)}), "unreadable_resource", path)
+    ledger.chmod(0o664)
+
+    folder = version / "unscheduled-folder"
+    folder.mkdir()
+    try:
+        for mode in (0o000, 0o055, 0o111, 0o444):
+            folder.chmod(mode)
+            _metadata_hold(check(), "unreadable_resource", "unscheduled-folder")
+        folder.chmod(0o555)
+        assert check()["status"] == "pass"
+    finally:
+        folder.chmod(0o755)
+        folder.rmdir()
+    usual = version.stat().st_mode & 0o7777
+    try:
+        version.chmod(0o444)
+        _metadata_hold(check(), "unreadable_resource", str(version))
+    finally:
+        version.chmod(usual)
+
+
+def _metadata_credentials(check, version):
+    """The rights that count are those of the credentials that open the files."""
+    extra, folder = version / "unscheduled", version / "unscheduled-folder"
+    extra.touch()
+    extra.chmod(0o400)
+    folder.mkdir()
+    folder.chmod(0o555)
+    real = os.stat
+    try:
+        assert check()["status"] == "pass"
+        for refused in ("unscheduled", "unscheduled-folder"):
+            # The real user may read it. The effective user, who opens it, may not.
+            def access(name, mode, *, dir_fd, effective_ids=False, refused=refused):
+                return not (effective_ids and name == refused)
+
+            with patch.object(landing, "os", SimpleNamespace(**{**vars(os), "access": access})):
+                _metadata_hold(check(), "unreadable_resource", refused)
+        for foreign, modes in ((extra, {0o400: "hold", 0o440: "hold", 0o044: "pass", 0o444: "pass"}),
+                               (folder, {0o500: "hold", 0o550: "hold", 0o554: "hold", 0o555: "pass"})):
+            extra.chmod(0o444)
+            folder.chmod(0o555)
+
+            def stat(name, *, dir_fd, follow_symlinks, foreign=foreign):
+                info = real(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+                if name != foreign.name:
+                    return info
+                times = {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns}
+                return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]), times)
+
+            # A caller with special rights may read everything and still gets the same answer.
+            privileged = SimpleNamespace(**{**vars(os), "stat": stat, "access": lambda *_args, **_kwargs: True})
+            for mode, status in modes.items():
+                foreign.chmod(mode)
+                with patch.object(landing, "os", privileged):
+                    result = check()
+                assert result["status"] == status, (foreign.name, oct(mode))
+                if status == "hold":
+                    _metadata_hold(result, "unreadable_resource", foreign.name)
+    finally:
+        extra.unlink()
+        folder.chmod(0o755)
+        folder.rmdir()
+
+
+def _metadata_limits(check, version, manifest):
+    path = "oversized"
+    large = version / path
+    with large.open("wb") as stream:
+        stream.truncate(2 * 1024 * 1024)
+    large.chmod(0o444)
+    _metadata_hold(check({**manifest, path: ("0" * 64, 0o444)}), "preflight_limit", path)
+    large.unlink()
+    _metadata_hold(check({"../escape": manifest["index"]}), "invalid_arguments", "../escape", exit_code=2)
+    _metadata_hold(check({"multi\nline": manifest["index"]}), "invalid_arguments", None, exit_code=2)
+    _metadata_hold(check({**manifest, "vanished": manifest["index"]}), "missing_entry", "vanished")
+
+    shaped = "gh" + "p_" + "a" * 36
+    extra = version / ("\x1b[31m" + shaped)
+    extra.touch()
+    result = check()
+    assert result["reason"] == "undeclared_writable"
+    assert shaped not in repr(result) and "\x1b" not in result["path"]
+    extra.unlink()
+
+
+def _metadata_rename(check, version):
+    directory = version / "records"
+    parked = version / "parked"
+    alternative = version.parent / "alternative"
+    alternative.mkdir()
+    (alternative / "ledger").write_bytes(b"outside the generation")
+    probe = version.parent / "symlink-probe"
+    symlink_or_skip(alternative, probe, target_is_directory=True)
+    opener = storage_confined.ConfinedFile
+
+    def swapped(parent, name):
+        if name == "ledger":
+            directory.rename(parked)
+            probe.rename(directory)
+        return opener(parent, name)
+
+    try:
+        with patch.object(landing, "ConfinedFile", swapped):
+            _metadata_hold(check(), "generation_drift", "records")
+    finally:
+        if parked.exists():
+            directory.unlink()
+            parked.rename(directory)
+        elif probe.is_symlink():
+            probe.unlink()
+
+
+def _metadata_link_race(check, public, other, version):
+    opener = storage_confined.ConfinedFile
+    replacement = public.with_name("replacement-pointer")
+    symlink_or_skip(other.name, replacement, target_is_directory=True)
+
+    def swapped(parent, name):
+        if replacement.is_symlink():
+            replacement.replace(public)
+        return opener(parent, name)
+
+    with patch.object(landing, "ConfinedFile", swapped):
+        _metadata_hold(check(), "generation_drift", str(public))
+    public.unlink()
+    symlink_or_skip(version, public, target_is_directory=True)
+
+
+def test_metadata_preflight_binds_generation(make_store):
+    root, state, *_ = make_store
+    version = root / "edition-ten"
+    ledger, manifest = _generation(version)
+    original_state = state_bytes(state)
+    path = "records/ledger"
+    public = root / "current-edition"
+
+    try:
+        symlink_or_skip(version.name, public, target_is_directory=True)
+        for link in (None, public):
+            def check(approved=manifest, **kwargs):
+                return landing.metadata_preflight(version, manifest=approved, public_link=link, **kwargs)
+
+            good = check()
+            assert good["status"] == "pass" and good["exit_code"] == 0
+            receipt = good["receipt"]
+            assert (receipt["device"], receipt["inode"]) == (version.stat().st_dev, version.stat().st_ino)
+            assert (receipt["link_sha256"] is None) == (link is None)
+            assert receipt["manifest_sha256"] == receipt["observed_sha256"]
+            assert check(dict(reversed(tuple(manifest.items()))), receipt=receipt)["receipt"] == receipt
+            _metadata_drift(check, ledger, manifest)
+            _metadata_unreadable(check, version, ledger, manifest)
+            _metadata_credentials(check, version)
+            assert check(receipt=receipt)["receipt"] == receipt
+
+            extra = version / "unscheduled"
+            extra.touch()
+            _metadata_hold(check(), "undeclared_writable", "unscheduled")
+            extra.chmod(0o444)
+            assert check(receipt=receipt)["receipt"] == receipt
+            extra.unlink()
+            assert check(receipt=receipt)["receipt"] == receipt
+
+            revised = {**manifest, path: (manifest[path][0], 0o644)}
+            ledger.chmod(0o644)
+            _metadata_hold(check(revised, receipt=receipt), "receipt_conflict", str(version))
+            ledger.chmod(0o664)
+
+        direct_receipt = landing.metadata_preflight(version, manifest=manifest)["receipt"]
+        other = root / "edition-eleven"
+        other_ledger, _ = _generation(other)
+        try:
+            _metadata_hold(landing.metadata_preflight(other, manifest=manifest, receipt=direct_receipt),
+                           "receipt_conflict", str(other))
+            public.unlink()
+            symlink_or_skip(other.name, public, target_is_directory=True)
+            _metadata_hold(check(), "generation_drift", str(public))
+            public.unlink()
+            symlink_or_skip(version, public, target_is_directory=True)
+            assert check(receipt=receipt)["receipt"] == receipt
+            _metadata_link_race(check, public, other, version)
+            assert check(receipt=receipt)["receipt"] == receipt
+        finally:
+            other_ledger.parent.chmod(0o755)
+
+        _metadata_rename(check, version)
+        assert check(receipt=receipt)["receipt"] == receipt
+        _metadata_limits(check, version, manifest)
+        assert state_bytes(state) == original_state
+    finally:
+        ledger.parent.chmod(0o755)
+
+
+@pytest.mark.parametrize("lacking", ["descriptors", "effective_ids"])
+def test_metadata_preflight_refuses_unsupported_platform(tmp_path, monkeypatch, lacking):
+    if lacking == "descriptors":
+        monkeypatch.setattr(landing, "descriptor_supported", lambda: False)
+    else:
+        monkeypatch.setattr(landing, "os", SimpleNamespace(**{**vars(os), "supports_effective_ids": set()}))
+    result = landing.metadata_preflight(tmp_path / "unopened", manifest={})
+    _metadata_hold(result, "unsupported_platform", None)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_metadata_preflight_order_independent(tmp_path, monkeypatch, backwards):
+    if not landing.descriptor_supported() or "scandir" not in {func.__name__ for func in os.supports_fd}:
+        pytest.skip("requires descriptor-relative no-follow operations")
+    root = tmp_path.resolve()
+    version = root / "edition-ten"
+    ledger, manifest = _generation(version)
+    public = root / "current-edition"
+    handed = []
+
+    @contextmanager
+    def listing(path):
+        with os.scandir(path) as entries:
+            ordered = sorted(entries, key=lambda item: os.fsencode(item.name), reverse=backwards)
+
+            def stream():
+                for item in ordered:
+                    handed.append(item.name)
+                    yield item
+
+            yield stream()
+
+    def denied(*_args):
+        raise storage.ConfinedFileError("io")
+
+    try:
+        symlink_or_skip(version.name, public, target_is_directory=True)
+        expected = landing.metadata_preflight(version, manifest=manifest)["receipt"]
+        expected_link = landing.metadata_preflight(version, manifest=manifest, public_link=public)["receipt"]
+        monkeypatch.setattr(landing, "os", SimpleNamespace(**{**vars(os), "scandir": listing}))
+
+        assert landing.metadata_preflight(version, manifest=manifest)["receipt"] == expected
+        assert landing.metadata_preflight(version, manifest=manifest, public_link=public)["receipt"] == expected_link
+        with patch.object(landing, "ConfinedFile", denied):
+            _metadata_hold(landing.metadata_preflight(version, manifest=manifest), "unreadable_resource", "index")
+
+        ledger.write_bytes(b"different contents")
+        (version / "index").chmod(0o644)
+        _metadata_hold(landing.metadata_preflight(version, manifest=manifest), "mode_mismatch", "index")
+
+        crowded = root / "crowded"
+        crowded.mkdir()
+        for number in range(4098):
+            entry = crowded / f"entry-{number:04d}"
+            entry.touch()
+            entry.chmod(0o444)
+        handed.clear()
+        _metadata_hold(landing.metadata_preflight(crowded, manifest=manifest),
+                       "preflight_limit", str(crowded)[:256])
+        assert len(handed) == 4097
+    finally:
+        ledger.parent.chmod(0o755)
 
 
 @pytest.fixture

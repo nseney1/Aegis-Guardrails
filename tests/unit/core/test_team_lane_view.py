@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
-"""A vacancy needs four independent observations, all read only."""
+"""Prove lane identity, work and vacancy without modifying the repository."""
 import ast
 from contextlib import contextmanager
 import json
@@ -524,6 +524,7 @@ def test_unknown(repo, monkeypatch):
 def test_commands():
     tree = ast.parse(Path(view.__file__).read_text(encoding="utf-8"))
     listings = []
+    statuses = []
     for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
         if not isinstance(call.func, ast.Attribute) or call.func.attr not in {"run", "run_checked"}:
             continue
@@ -533,7 +534,11 @@ def test_commands():
         assert isinstance(head, ast.Constant) and isinstance(head.value, str) and not head.value.startswith("-")
         if head.value == "worktree":
             listings.append(ast.literal_eval(argv))
+        if head.value == "status":
+            statuses.append(ast.literal_eval(argv))
     assert listings == [["worktree", "list", "--porcelain", "-z"]]
+    assert statuses == [["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                         "--ignore-submodules=all"]]
 
 
 def test_error():
@@ -546,3 +551,464 @@ def test_error():
         error.details["n"] = 0
     copy = pickle.loads(pickle.dumps(error))
     assert (copy.reason, copy.next_action, copy.code, copy.details) == ("why", "next", 2, details)
+
+
+def linked(repo, name="x"):
+    path = repo.parent / (repo.name + "-lanes") / name
+    owned_git(repo, "worktree", "add", "-b", "lane/" + name, path)
+    return path
+
+
+def touch_older(path):
+    stamp = path.stat().st_mtime - 60
+    os.utime(path, (stamp, stamp))
+
+
+@pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
+def test_clean(repo, algorithm):
+    if algorithm == "sha256":
+        repo = repo.parent / algorithm
+        owned_git(repo.parent, "init", "--object-format=sha256", "-b", "work", repo)
+    (repo / "tracked").write_bytes(b"same")
+    owned_git(repo, "add", "tracked")
+    owned_git(repo, "commit", "-m", "base")
+    head = owned_git(repo, "rev-parse", "HEAD").decode().strip()
+    path = linked(repo)
+    touch_older(path / "tracked")
+    with unchanged(repo), view.observe(repo, "x") as state:
+        assert (state.main, state.common, state.directory, state.path) == (repo, repo / ".git", path.parent, path)
+        assert (state.branch, state.head, state.lease) == ("lane/x", head, None)
+        assert (state.dirty, state.ignored, state.locks) == ((), (), ())
+        state.check(work=True)
+
+
+def admin(path):
+    return Path(owned_git(path, "rev-parse", "--absolute-git-dir").decode().strip())
+
+
+@pytest.mark.parametrize("hide", [False, True])
+def test_work(repo, hide):
+    path = linked(repo)
+    for name in ("a", "b", "c"):
+        (path / name).write_bytes(b"old")
+    (path / ".gitignore").write_bytes(b"*.pyc\ncache/\n")
+    owned_git(path, "add", ".")
+    owned_git(path, "commit", "-m", "base")
+    (path / "a").write_bytes(b"changed")
+    (path / "b").write_bytes(b"staged")
+    owned_git(path, "add", "b")
+    (path / "b").write_bytes(b"again")
+    (path / "c").unlink()
+    (path / "folder").mkdir()
+    name = "folder/a b\né"
+    (path / name).touch()
+    (path / "cache").mkdir()
+    for ignored in ("x.pyc", "cache/1", "cache/2"):
+        (path / ignored).touch()
+    owned_git(path, "init", "nest")
+    if hide:
+        owned_git(repo, "config", "status.showUntrackedFiles", "no")
+    (admin(path) / "index.lock").touch()
+    with unchanged(repo), view.observe(repo, "x") as state:
+        assert state.dirty == ((b" M", b"a"), (b"MM", b"b"), (b" D", b"c"),
+                               (b"??", os.fsencode(name)), (b"??", b"nest/"))
+        assert state.ignored == (b"cache/1", b"cache/2", b"x.pyc")
+        assert state.locks == (b"index.lock",)
+        state.check(work=True)
+
+
+def test_unreadable_folder(repo):
+    if not os.geteuid():
+        pytest.skip("root can read the folder")
+    folder = linked(repo) / "closed"
+    folder.mkdir()
+    (folder / "file").touch()
+    folder.chmod(0)
+    try:
+        with refused("observation_unknown"), view.observe(repo, "x"):
+            pytest.fail()
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("missing", "missing"), ("residual", "residual"), ("detached", "detached"), ("other", "branch_changed"),
+    ("twice", "ambiguous"), ("occupied", "ambiguous"), ("registered", "ambiguous"),
+    ("outside", "checked_out"), ("main", "checked_out"), ("locked", "locked"), ("gone", "prunable")])
+def test_registration(repo, kind, reason):
+    path = repo.parent / "my repo-lanes/x"
+    oid = lease(repo)
+    if kind == "main":
+        owned_git(repo, "branch", "-m", "lane/x")
+    elif kind == "outside":
+        owned_git(repo, "worktree", "add", "-b", "lane/x", repo.parent / "out")
+    elif kind == "residual":
+        path.mkdir(parents=True)
+    elif kind != "missing":
+        linked(repo)
+        if kind == "detached":
+            owned_git(path, "switch", "--detach")
+        if kind == "other":
+            owned_git(path, "switch", "-c", "other")
+        if kind == "twice":
+            owned_git(repo, "worktree", "add", "--force", path.parent / "z", "lane/x")
+        if kind in ("occupied", "registered"):
+            owned_git(repo, "worktree", "move", path, path.parent / "two")
+            if kind == "occupied":
+                path.touch()
+            else:
+                owned_git(repo, "worktree", "add", "-b", "other", path)
+                shutil.rmtree(path)
+        if kind == "locked":
+            owned_git(repo, "worktree", "lock", path)
+        if kind == "gone":
+            shutil.rmtree(path)
+    with unchanged(repo), refused(reason) as caught, view.observe(repo, "x"):
+        pytest.fail()
+    if reason in ("missing", "residual", "detached", "branch_changed"):
+        assert caught.value.details["lease_oid"] == oid
+
+
+def test_moved(repo):
+    path = linked(repo)
+    moved = path.parent / "new"
+    owned_git(repo, "worktree", "move", path, moved)
+    (moved / ".git").write_text("gitdir: " + os.path.relpath(admin(moved), moved) + "\n")
+    with unchanged(repo), view.observe(repo, "x") as state:
+        assert state.path == moved
+
+
+def test_exchanged_records(repo):
+    first, second = linked(repo) / ".git", linked(repo, "y") / ".git"
+    saved = first.read_bytes()
+    first.write_bytes(second.read_bytes())
+    second.write_bytes(saved)
+    for name in ("x", "y"):
+        with unchanged(repo), refused("repository_changed"), view.observe(repo, name):
+            pytest.fail()
+
+
+def worktree_config(repo, path, key, value):
+    owned_git(repo, "config", "extensions.worktreeConfig", "true")
+    owned_git(path, "config", "--worktree", key, value)
+
+
+@pytest.mark.parametrize("kind", ["link", "foreign", "common", "worktree", "folder", "broken"])
+def test_pointers(repo, kind):
+    path = linked(repo)
+    marker, folder = path / ".git", admin(path)
+    if kind == "link":
+        symlink_or_skip(marker.rename(path / "saved"), marker)
+    if kind == "foreign":
+        owned_git(repo.parent, "init", "other")
+        marker.write_text(f"gitdir: {repo.parent}/other/.git\n")
+    if kind == "common":
+        (folder / "commondir").write_bytes(b"../..\nextra\n")
+    if kind == "worktree":
+        worktree_config(repo, path, "core.worktree", str(repo))
+    if kind == "folder":
+        symlink_or_skip(path.rename(path.parent / "saved"), path, True)
+    if kind == "broken":
+        marker.write_bytes(b"gitdir: broken\n")
+    with unchanged(repo), refused("unsafe_path" if kind == "folder" else "repository_changed"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+@pytest.mark.parametrize("name", ["gitdir", ".git", "checkout", "folder"])
+def test_pointer_after_listing(repo, monkeypatch, name):
+    path = linked(repo)
+    pointer = (path if name == ".git" else admin(path)) / name
+    gone = {"checkout": path, "folder": admin(path)}.get(name)
+    original = gitsafe.run
+
+    def changed(args, *a, **kw):
+        result = original(args, *a, **kw)
+        if args[0] == "worktree":
+            if gone:
+                gone.rename(repo.parent / "moved")
+            elif name == ".git":
+                pointer.unlink()
+            else:
+                pointer.write_bytes(b"other\n")
+        return result
+
+    monkeypatch.setattr(gitsafe, "run", changed)
+    with refused("repository_changed"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+def test_head_alias(repo):
+    path = linked(repo)
+    owned_git(repo, "symbolic-ref", "refs/heads/alias", "refs/heads/lane/x")
+    owned_git(path, "symbolic-ref", "HEAD", "refs/heads/alias")
+    with unchanged(repo), refused("branch_changed"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+@pytest.mark.parametrize("kind", ["common", "worktree", "include", "conditional", "other", "monitor", "user"])
+def test_filter(repo, monkeypatch, kind):
+    path = linked(repo)
+    marker = path / "ran"
+    (path / ".gitattributes").write_bytes(b"tracked filter=sample\n")
+    tracked = path / "tracked"
+    tracked.write_bytes(b"old")
+    owned_git(path, "add", ".")
+    owned_git(path, "commit", "-m", "base")
+    tracked.write_bytes(b"new")
+    touch_older(tracked)
+    key, command = "filter.sample.clean", "touch ran; cat"
+    if kind == "common":
+        owned_git(repo, "config", key, command)
+    elif kind == "worktree":
+        worktree_config(repo, path, key, command)
+    elif kind == "monitor":
+        owned_git(repo, "config", "core.fsmonitor", "touch ran; echo")
+    elif kind == "user":
+        env = dict(os.environ, HOME=str(repo.parent))
+        monkeypatch.setattr(view, "os", SimpleNamespace(**{**vars(os), "environ": env}))
+        owned_git(repo, "config", "--file", repo.parent / ".gitconfig", key, command)
+    else:
+        config = repo.parent / "included"
+        owned_git(repo, "config", "--file", config, key, command)
+        include = {"include": "include", "conditional": "includeIf.onbranch:lane/x",
+                   "other": "includeIf.onbranch:lane/y"}[kind]
+        owned_git(repo, "config", include + ".path", config)
+    if kind in ("user", "other", "monitor"):
+        with unchanged(repo), view.observe(repo, "x") as state:
+            assert state.dirty == ((b" M", b"tracked"),)
+    else:
+        owned_git(path, "status")
+        assert marker.exists()
+        marker.unlink()
+        touch_older(tracked)
+        with unchanged(repo), refused("filter") as caught, view.observe(repo, "x"):
+            pytest.fail()
+        assert caught.value.details["path"] == path
+        assert "sample" not in str(caught.value.diagnostics)
+    assert not marker.exists()
+
+
+def head_id(repo):
+    return owned_git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+def test_sources(repo):
+    head = head_id(repo)
+    with unchanged(repo):
+        view.check_sources(repo, head)
+        with refused("invalid_arguments", 2):
+            view.check_sources(repo, "HEAD")
+        with refused("observation_unknown"):
+            view.check_sources(repo, "0"*40)
+    owned_git(repo, "config", "filter.x.smudge", "cat")
+    with unchanged(repo), refused("filter"):
+        view.check_sources(repo, head)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_gitlinks(repo, committed):
+    path = linked(repo)
+    owned_git(path, "update-index", "--add", "--cacheinfo", "160000", head_id(path), "sub")
+    if committed:
+        owned_git(path, "commit", "-m", "link")
+        owned_git(path, "update-index", "--force-remove", "sub")
+        with unchanged(repo), refused("gitlink"):
+            view.check_sources(repo, head_id(path))
+    with unchanged(repo), refused("gitlink"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+@pytest.mark.parametrize("kind", ["assume-unchanged", "skip-worktree", "conflict"])
+def test_index(repo, kind):
+    path = linked(repo)
+    (path / "file").write_bytes(b"before")
+    owned_git(path, "add", "file")
+    if kind == "conflict":
+        oid = owned_git(path, "rev-parse", ":file").strip()
+        owned_git(path, "update-index", "--force-remove", "file")
+        owned_git(path, "update-index", "--index-info", data=b"100644 " + oid + b" 2\tfile\n")
+    else:
+        owned_git(path, "update-index", "--" + kind, "file")
+    (path / "file").write_bytes(b"after")
+    with unchanged(repo):
+        view.check_sources(repo, head_id(path))
+        with refused("index_unproved"), view.observe(repo, "x"):
+            pytest.fail()
+
+
+@pytest.mark.parametrize("stages", ["1", "2", "3", "13", "123"])
+def test_conflict_between_the_index_readings(repo, monkeypatch, stages):
+    path = linked(repo)
+    (path / "file").write_bytes(b"text")
+    owned_git(path, "add", "file")
+    owned_git(path, "commit", "-m", "base")
+    oid = owned_git(path, "rev-parse", ":file").strip()
+    original = gitsafe.run
+
+    def conflicting(args, *a, **kw):
+        if "--debug" in args:
+            owned_git(path, "update-index", "--force-remove", "file")
+            owned_git(path, "update-index", "--index-info",
+                      data=b"".join(b"100644 %s %s\tfile\n" % (oid, stage.encode()) for stage in stages))
+        return original(args, *a, **kw)
+
+    monkeypatch.setattr(gitsafe, "run", conflicting)
+    with refused("index_unproved"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("live", None), ("expired", None), ("other", "branch_mismatch"), ("legacy", "legacy_paths"),
+    ("bad", "unreadable"), ("symbolic", "unreadable"), ("missing", "unreadable")])
+def test_observed_lease(repo, kind, reason):
+    linked(repo)
+    oid = lease(repo, kind)
+    if reason:
+        with unchanged(repo), refused(reason), view.observe(repo, "x"):
+            pytest.fail()
+    else:
+        with unchanged(repo), view.observe(repo, "x") as state:
+            assert state.lease.oid == oid
+
+
+def test_broken_lease_ref(repo):
+    linked(repo)
+    lease(repo)
+    (repo / ".git" / team.lane_ref("x")).write_bytes(b"invalid\n")
+    with unchanged(repo), refused("unreadable"), view.observe(repo, "x"):
+        pytest.fail()
+
+
+def test_changes(repo):
+    path = linked(repo)
+    with view.observe(repo, "x") as state:
+        for file in (path / "new", admin(path) / "HEAD.lock"):
+            file.touch()
+            state.check()
+            with refused("changed"):
+                state.check(work=True)
+            file.unlink()
+            state.check(work=True)
+        oid = lease(repo)
+        with refused("changed"):
+            state.check()
+        state.check(lease_oid=oid)
+        state.check()
+        (path / "saving").touch()
+
+
+@pytest.mark.parametrize("kind", ["copy", "commit", "filter", "admin"])
+def test_changed_checkout(repo, kind):
+    path = linked(repo)
+    with refused("filter" if kind == "filter" else "changed"), view.observe(repo, "x"):
+        if kind == "filter":
+            owned_git(repo, "config", "filter.new.smudge", "cat")
+        elif kind == "commit":
+            owned_git(path, "commit", "--allow-empty", "-m", "new")
+        else:
+            target = path if kind == "copy" else admin(path)
+            shutil.copytree(target.rename(repo.parent / "saved"), target, symlinks=True)
+
+
+def test_attached(repo):
+    with view.observe_vacant(repo, "x") as place:
+        with refused("missing"), place.attached(head_id(repo)):
+            pytest.fail()
+        oid = lease(repo)
+        place.check(lease_oid=oid)
+        path = linked(repo)
+        with unchanged(repo), place.attached(head_id(repo)) as state:
+            assert state.lease.oid == oid and state.path == place.path == path
+            state.check(work=True)
+
+
+@pytest.mark.parametrize("kind", ["commit", "lease", "path"])
+def test_attachment_refused(repo, kind):
+    with refused("residual" if kind != "path" else "checked_out"), view.observe_vacant(repo, "x") as place:
+        if kind == "lease":
+            lease(repo)
+        path = linked(repo)
+        if kind == "path":
+            owned_git(repo, "worktree", "move", path, path.parent / "moved")
+        with unchanged(repo), refused("changed"), place.attached("0"*40 if kind == "commit" else head_id(repo)):
+            pytest.fail()
+
+
+def test_guard_order(repo, monkeypatch):
+    linked(repo)
+    calls = record_calls(monkeypatch)
+    with unchanged(repo), view.observe(repo, "x") as state:
+        for repeat in (False, True):
+            if repeat:
+                calls.clear()
+                state.check(work=True)
+            before = calls[:next(i for i, call in enumerate(calls) if call[0] == "status")]
+            assert [c[0] for c in before if c[0] in ("config", "ls-tree", "ls-files")] == [
+                "config", "ls-tree", "ls-files", "ls-files"]
+            assert before[-2:] == [["ls-files", "--stage", "-z"], ["ls-files", "--stage", "--debug", "-z"]]
+
+
+def test_limits(repo):
+    path = linked(repo)
+    (path / "file").touch()
+    owned_git(path, "add", "file")
+    owned_git(path, "commit", "-m", "base")
+    (path / "new").touch()
+    with unchanged(repo):
+        for name in ("tree_bytes", "index_bytes", "status_bytes", "paths"):
+            for bad in (-1, True, 1.5, *(() if name == "paths" else (128 * 1024 * 1024 + 1,))):
+                with refused("invalid_arguments", 2), view.observe(repo, "x", limits=view.LaneLimits(**{name: bad})):
+                    pytest.fail()
+            reason = "index_unproved" if name == "paths" else "observation_unknown"
+            with refused(reason), view.observe(repo, "x", limits=view.LaneLimits(**{name: 0})):
+                pytest.fail()
+
+
+@pytest.mark.parametrize("name", ["{}.lock", "{}"])
+def test_git_folder_entries_are_limited(repo, name):
+    path = linked(repo)
+    folder = admin(path)
+    limit = len(list(folder.iterdir())) + 3
+    for number in range(3):
+        (folder / name.format(number)).touch()
+    with unchanged(repo), view.observe(repo, "x", limits=view.LaneLimits(paths=limit)) as state:
+        assert state.locks == ((b"0.lock", b"1.lock", b"2.lock") if name.endswith(".lock") else ())
+    (folder / name.format(3)).touch()
+    with unchanged(repo), refused("observation_unknown"):
+        with view.observe(repo, "x", limits=view.LaneLimits(paths=limit)):
+            pytest.fail()
+
+
+@pytest.mark.parametrize("command", ["status", "--others", "config", "ls-tree", "--debug"])
+def test_unknown_work(repo, monkeypatch, command):
+    linked(repo)
+    original = gitsafe.run
+
+    def altered(args, *a, **kw):
+        result = original(args, *a, **kw)
+        if command in args:
+            if bad is None:
+                raise gitsafe.GitError("private", code="git_timeout")
+            if bad == b"warning":
+                result.stderr = bad
+            else:
+                result.stdout = bad
+        return result
+
+    monkeypatch.setattr(gitsafe, "run", altered)
+    extra = {"status": (b"?? ../x\0", b"AA file\0", b"MM!file\0", b"M\0"), "--others": (b"/absolute\0",)}
+    for bad in (None, b"warning", b"cut", b"\0", *extra.get(command, ())):
+        reason = "index_unproved" if command == "--debug" and bad in (b"cut", b"\0") else "observation_unknown"
+        with unchanged(repo), refused(reason), view.observe(repo, "x"):
+            pytest.fail()
+
+
+def test_observe_unsupported(tmp_path, monkeypatch):
+    def unsupported(*args, **kw):
+        raise storage_confined.ConfinedFileError("unsupported")
+
+    monkeypatch.setattr(storage_confined, "open_directory", unsupported)
+    with refused("unsupported_platform"), view.observe(tmp_path, "x"):
+        pytest.fail()
+    with refused("unsupported_platform"):
+        view.check_sources(tmp_path, "0"*40)
