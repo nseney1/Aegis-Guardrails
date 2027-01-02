@@ -128,18 +128,56 @@ def test_codex_project_scope_writes_the_repository_hooks_file(env):
     assert install(env, "codex-cli", "project").path == env.repo / ".codex" / "hooks.json"
 
 
-def test_antigravity_user_scope_writes_the_aegis_group_with_the_exit_mapping_wrapper(env):
+_AGY_MATCHER = "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"
+_OLD_AGY_MATCHER = "run_command|write_to_file|replace_file_content|multi_replace_file_content"
+
+
+def _old_agy_command(aegis: str) -> str:
+    """The shell line an Aegis from before this change wrote. Hand-built, not from hook_group."""
+    return f"{aegis} hook run pre-tool --host antigravity >/dev/null; [ $? -eq 75 ] && exit 1; exit 0"
+
+
+def test_antigravity_user_scope_writes_the_matcher_and_the_exit_0_command(env):
     if os.name == "nt":
         pytest.skip("agy hooks are unavailable on Windows")
     result = install(env, "antigravity")
     path = env.home / ".gemini" / "config" / "hooks.json"
     assert result.path == path
     assert load(path) == {"aegis": {"PreToolUse": [{
-        "matcher": "run_command|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": _AGY_MATCHER,
         "hooks": [{"type": "command",
-                   "command": f"{env.aegis} hook run pre-tool --host antigravity >/dev/null; "
-                              "[ $? -eq 75 ] && exit 1; exit 0",
+                   "command": f"{env.aegis} hook run pre-tool --host antigravity; exit 0",
                    "timeout": 10}]}]}}
+    assert ">/dev/null" not in path.read_text(encoding="utf-8")
+    assert "75" not in path.read_text(encoding="utf-8")
+
+
+def test_install_replaces_an_old_antigravity_entry_keeps_foreign_groups_and_is_stable(env):
+    if os.name == "nt":
+        pytest.skip("agy hooks are unavailable on Windows")
+    path = env.home / ".gemini" / "config" / "hooks.json"
+    path.parent.mkdir(parents=True)
+    foreign = {"matcher": "read_file", "hooks": [{"type": "command", "command": "/usr/bin/other", "timeout": 5}]}
+    path.write_text(json.dumps({
+        "description": "kept",
+        "aegis": {"PreToolUse": [
+            {"matcher": _OLD_AGY_MATCHER,
+             "hooks": [{"type": "command", "command": _old_agy_command(env.aegis), "timeout": 10}]},
+            foreign,
+        ]},
+    }), encoding="utf-8")
+    assert install(env, "antigravity").status == "updated"
+    data = load(path)
+    assert data["description"] == "kept"
+    groups = data["aegis"]["PreToolUse"]
+    assert foreign in groups
+    assert registrar.hook_group("antigravity", env.aegis) in groups
+    text = path.read_text(encoding="utf-8")
+    assert ">/dev/null" not in text and "[ $? -eq 75 ]" not in text
+    assert _AGY_MATCHER in text
+    first = path.read_bytes()
+    assert install(env, "antigravity").status == "unchanged"
+    assert path.read_bytes() == first
 
 
 def test_antigravity_project_scope_writes_dot_agents_hooks_json(env):
@@ -840,23 +878,28 @@ _SHELLS = [name for name in ("sh", "bash", "dash") if shutil.which(name)]
 
 @pytest.mark.skipif(os.name == "nt", reason="agy hooks are unavailable on Windows")
 @pytest.mark.parametrize("shell", _SHELLS)
-@pytest.mark.parametrize("code, blocks", [(0, False), (1, False), (2, False), (75, True), (126, False),
-                                          (127, False), (None, False)])
-def test_the_exact_agy_registration_maps_only_75_to_a_block_and_prints_nothing(tmp_path, shell, code, blocks):
-    """agy blocks a tool call on any non-zero exit (LIVE): the registered string must turn
-    the handler's 75 into 1 and everything else (a crash, a usage error, 126, 127, a
-    missing binary) into 0, and agy parses stdout, so it must stay empty."""
+@pytest.mark.parametrize("code", [0, 1, 2, 75, 126, 127, None])
+def test_the_installed_antigravity_command_exits_0_and_keeps_the_handler_stdout(tmp_path, shell, code):
+    """The registered string is the handler then `; exit 0`. A crash, 75, 126 or a missing
+    binary stays exit 0, and the handler's stdout (the deny line) is not redirected away."""
     aegis = tmp_path / "bin" / "aegis"
     aegis.parent.mkdir()
     if code is not None:
-        aegis.write_text(f"#!/bin/sh\ncat >/dev/null\necho '{{\"decision\":\"deny\"}}'\nexit {code}\n",
-                         encoding="utf-8")
+        aegis.write_text(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"aegis: blocked\"}'\n"
+            f"exit {code}\n",
+            encoding="utf-8")
         aegis.chmod(0o755)
     command = registrar.hook_group("antigravity", str(aegis))["hooks"][0]["command"]
+    assert command == f"{aegis} hook run pre-tool --host antigravity; exit 0"
+    assert ">/dev/null" not in command and "75" not in command
     done = subprocess.run([shutil.which(shell), "-c", command], input=b'{"toolCall": {}}',
                           capture_output=True, timeout=30, cwd=str(tmp_path))
-    assert done.returncode == (1 if blocks else 0)
-    assert done.stdout == b""
+    assert done.returncode == 0
+    if code is None:
+        assert done.stdout == b""
+    else:
+        assert done.stdout == b'{"decision":"deny","reason":"aegis: blocked"}\n'
 
 
 # ── the Codex rules come from the shared block set ──────────────────────────

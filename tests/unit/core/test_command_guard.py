@@ -2,7 +2,7 @@
 the block and record sets in aegis_core.command_safety.
 
 - The block set holds irreversible operations only; ``aegis hook run pre-tool`` blocks
-  them (Claude and Codex exit 2, agy exit 75). The same constant feeds the Codex
+  them (Claude and Codex exit 2; Antigravity one deny line and exit 0). The same constant feeds the Codex
   ``aegis.rules`` generator through each rule's ``codex_prefixes``.
 - The record set is matched and recorded, never blocked: AD-10 lets agents merge.
 - An empty, absent or unparseable command is never a match (fail-open); the safety

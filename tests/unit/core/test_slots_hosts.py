@@ -25,8 +25,9 @@ CAPABILITY_KEYS = (
     "TOOL_READ", "TOOL_EDIT", "TOOL_WRITE", "TOOL_SEARCH", "TOOL_RUN", "TOOL_SUBAGENT",
     "MODEL_FAST", "MODEL_STANDARD", "MODEL_HEAVY",
 )
-# Names only Antigravity uses; any other host rendering them is a leak.
-ANTIGRAVITY_ONLY = ("view_file", "replace_file_content", "write_to_file", "invoke_subagent", "flash")
+# Names only the Antigravity profile uses. read_file, edit_file and write_file are also
+# generic (and Gemini) names, so they are not in this list.
+ANTIGRAVITY_ONLY = ("run_command", "invoke_subagent", "flash", "inherit", "pro")
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +61,7 @@ def test_every_profile_binds_every_capability_to_a_value_the_sanitizer_keeps(pro
         # Codex model slugs vary by account and have no recorded evidence: generic tiers.
         ("codex-cli", "exec_command", "apply_patch", "spawn_agent", "fast"),
         ("claude-code", "Read", "Edit", "Task", "haiku"),
-        ("antigravity", "view_file", "replace_file_content", "invoke_subagent", "flash"),
+        ("antigravity", "read_file", "edit_file", "invoke_subagent", "flash"),
         # Retired, but a connected client is still identified and renders its own tools.
         ("gemini-cli", "read_file", "replace", "subagent", "fast"),
         ("generic", "read_file", "edit_file", "subagent", "fast"),
@@ -70,6 +71,11 @@ def test_for_platform_renders_each_host_with_its_own_tools(host_id, read, edit, 
     reg = SlotRegistry.for_platform(host_id)
     template = "${SLOT.TOOL_READ}|${SLOT.TOOL_EDIT}|${SLOT.TOOL_SUBAGENT}|${SLOT.MODEL_FAST}"
     assert reg.resolve(template) == f"{read}|{edit}|{subagent}|{fast}"
+    if host_id == "antigravity":
+        assert reg.get("TOOL_READ") == "read_file"
+        assert reg.get("TOOL_EDIT") == "edit_file"
+        assert reg.get("TOOL_WRITE") == "write_file"
+        assert reg.get("TOOL_SEARCH") == "run_command"
 
 
 def test_the_retired_gemini_cli_client_keeps_its_documented_search_and_run_tools():
@@ -131,7 +137,7 @@ def test_render_for_host_survives_an_unparseable_user_config(isolated_home: Path
     (isolated_home / ".aegis").mkdir()
     (isolated_home / ".aegis" / "config.json").write_text("{not json", encoding="utf-8")
     text, warnings = render_for_host("${SLOT.TOOL_EDIT}", "antigravity")
-    assert text == "replace_file_content"
+    assert text == "edit_file"
     assert warnings == ["~/.aegis/config.json could not be read or parsed; built-in slot values were used"]
 
 

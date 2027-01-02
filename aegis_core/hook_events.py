@@ -9,7 +9,7 @@
 |---|---|---|---|
 | claude-code | Bash, PowerShell, Monitor -> tool_input.command | Write, Edit -> tool_input.file_path; NotebookEdit -> tool_input.notebook_path | tool_use_id |
 | codex-cli | Bash -> tool_input.command | apply_patch -> the ``*** Add/Update/Delete File:`` and ``*** Move to:`` headers of tool_input.command; a Bash ``apply_patch`` heredoc likewise | tool_use_id |
-| antigravity | run_command -> toolCall.args.CommandLine | write_to_file, replace_file_content, multi_replace_file_content -> toolCall.args.TargetFile | conversationId:stepIdx |
+| antigravity | run_command -> toolCall.args.CommandLine | write_file, edit_file -> toolCall.args.Path; write_to_file, replace_file_content, multi_replace_file_content -> toolCall.args.TargetFile | conversationId:stepIdx |
 
 The workspace hint is where the host says the session runs: Claude ``CLAUDE_PROJECT_DIR``
 (the hook's environment) then the payload ``cwd``; Codex ``cwd``; agy
@@ -43,7 +43,13 @@ KIND_SHELL, KIND_EDIT, KIND_OTHER = "shell", "edit", "other"
 
 _CLAUDE_SHELL = frozenset({"Bash", "PowerShell", "Monitor"})
 _CLAUDE_EDIT = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebook_path"}
-_AGY_EDIT = frozenset({"write_to_file", "replace_file_content", "multi_replace_file_content"})
+_AGY_EDIT = {
+    "write_file": "Path",
+    "edit_file": "Path",
+    "write_to_file": "TargetFile",
+    "replace_file_content": "TargetFile",
+    "multi_replace_file_content": "TargetFile",
+}
 
 _PATCH_HEADER = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)")
 _HEREDOC_TOKEN = re.compile(r"<<-?[A-Za-z_][A-Za-z0-9_]*")
@@ -196,7 +202,7 @@ def _agy(payload: Mapping[str, Any]) -> HookCall:
     if tool == "run_command":
         kind, command = KIND_SHELL, _text(args.get("CommandLine"))
     elif tool in _AGY_EDIT:
-        target = _text(args.get("TargetFile"))
+        target = _text(args.get(_AGY_EDIT[tool]))
         kind, paths = KIND_EDIT, _joined([target] if target else [], first)
     conversation, step = _text(payload.get("conversationId")), payload.get("stepIdx")
     call_id = f"{conversation}:{step}" if conversation and type(step) is int else None

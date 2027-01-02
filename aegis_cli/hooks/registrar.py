@@ -13,9 +13,9 @@ Each host gets one PreToolUse group that runs ``aegis hook run pre-tool --host <
   :data:`aegis_core.command_safety.BLOCK_SET`; ``default.rules`` is never touched). The
   entry is byte-stable across re-installs with the same ``aegis``: Codex's trust hash
   covers the handler, and a changed hook is skipped silently until re-trusted in /hooks.
-- **Antigravity** (shell, LIVE): group ``aegis`` in ``~/.gemini/config/hooks.json`` or
-  ``<repo>/.agents/hooks.json``. The wrapper maps the handler's 75 to agy's blocking 1 and
-  every other code (a crash, 126, 127, a missing binary) to 0, and keeps stdout empty.
+- **Antigravity** (shell, LIVE, agy 1.6.7): group ``aegis`` in ``~/.gemini/config/hooks.json``
+  or ``<repo>/.agents/hooks.json``. The command is the plain handler call followed by
+  ``; exit 0``, so the deny line reaches agy and a crash exits 0 (never a refusal).
   agy hooks are ``unavailable`` on Windows (its hook shell is UNVERIFIED there).
 
 Every write follows the host-plane contract of :mod:`aegis_cli.install_hosts`: no
@@ -91,7 +91,7 @@ AGY_GROUP = "aegis"
 MATCHERS = {
     "claude-code": "Bash|PowerShell|Monitor|Write|Edit|NotebookEdit",
     "codex-cli": "Bash|apply_patch",
-    "antigravity": "run_command|write_to_file|replace_file_content|multi_replace_file_content",
+    "antigravity": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
 }
 #: What a shell form may contain of the aegis path: no quoting games (spec §2).
 AEGIS_PATH_CHARSET = re.compile(r"[A-Za-z0-9._/+-]+")
@@ -101,7 +101,7 @@ UNAVAILABLE = "unavailable"
 TIERS = {
     "claude-code": "blocking (documented; fails open on error)",
     "codex-cli": "blocking once trusted in /hooks (documented; fails open)",
-    "antigravity": "blocks destructive commands (live); scan gate records only",
+    "antigravity": "blocks destructive commands and edits without a scan (live, agy 1.6.7)",
 }
 #: Where each tier claim comes from (LIVE probed, DOC documented, UNVERIFIED neither).
 EVIDENCE = {"claude-code": "DOC", "codex-cli": "DOC", "antigravity": "LIVE"}
@@ -302,7 +302,7 @@ def _check_aegis(host: str, aegis: str) -> None:
 def _handler_command(host: str, aegis: str) -> str:
     base = f"{aegis} hook run pre-tool --host {host}"
     if host == "antigravity":
-        return f"{base} >/dev/null; [ $? -eq 75 ] && exit 1; exit 0"
+        return f"{base}; exit 0"
     return base
 
 

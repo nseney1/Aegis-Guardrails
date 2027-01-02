@@ -226,7 +226,8 @@ def test_security_names_every_hook_registration_file_and_what_it_is_not(tmp_path
             path = registrar.hook_file(host, scope, home=home, root=repo, environ={}).as_posix()
             assert f"`{path}`" in text, (host, scope, path)
     assert f"`{registrar.codex_rules_file(home, {}).as_posix()}`" in text
-    for phrase in ("guardrails, not a security boundary", "teammates", "/hooks", "exit 75",
+    for phrase in ("guardrails, not a security boundary", "teammates", "/hooks", "exit 2",
+                   '{"decision": "deny", "reason":',
                    "not an identity", "refs/aegis/lanes"):
         assert phrase in text, phrase
 

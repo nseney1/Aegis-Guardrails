@@ -1,15 +1,19 @@
 """`aegis hook run pre-tool --host <h>`: the per-host PreToolUse handler (v4.1 spec §2).
 
-Contract on every host: one JSON payload on stdin, nothing ever on stdout, and exit
+Contract on every host: one JSON payload on stdin, and exit
 - 0 to allow, and on any internal error, the 5 s deadline, an unusable payload, an
   unknown host or event, or an ungoverned workspace (fail-open is the design);
-- 2 to block on Claude Code and Codex CLI, with the reason on stderr;
-- 75 to block on Antigravity (its registration wrapper maps 75 to agy's blocking 1).
+- 2 to block on Claude Code and Codex CLI, with the reason on stderr and nothing
+  on stdout;
+- 0 to block on Antigravity (agy 1.6.7), with one stdout line
+  ``{"decision": "deny", "reason": <reason>}`` and that same reason on stderr.
+  Every other outcome writes nothing on stdout.
 
 Scan-before-edit: an edit passes when one scan row (any host or session, the CLI's
-included) names every edited path within jit.scan_window_s; otherwise Claude and Codex
-block and agy only records. Destructive guard: the block set blocks, the record set is
-recorded. Each outcome is an events-log row: scan_gate{result}, guard_match{tier, action}.
+included) names every edited path within jit.scan_window_s; otherwise every host
+refuses. Files under ``.aegis/rules/`` are only recorded. Destructive guard: the
+block set blocks, the record set is recorded. Each outcome is an events-log row:
+scan_gate{result}, guard_match{tier, action}.
 Payload shapes follow the host docs (cited in tests/unit/core/test_hook_events.py).
 """
 from __future__ import annotations
@@ -23,6 +27,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -64,10 +69,44 @@ def codex(ws: Path, tool: str, command: str) -> dict:
             "tool_input": {"command": command}, "tool_use_id": "call_1"}
 
 
-# Antigravity: https://antigravity.google/docs/hooks (PreToolUse input).
-def agy(ws: Path, name: str, args: dict) -> dict:
-    return {"toolCall": {"name": name, "args": args}, "stepIdx": 3, "conversationId": "c-1",
-            "workspacePaths": [str(ws)], "transcriptPath": "t", "artifactDirectoryPath": "a", "modelName": "m"}
+# Antigravity PreToolUse stdin as agy 1.6.7 sends it. lastUserInput is the user's prompt
+# and is never a command. write_file and edit_file carry Path; Edits is not a path.
+def agy(ws: Path, name: str, args: dict, **extra) -> dict:
+    payload = {
+        "artifactDirectoryPath": str(ws / "artifacts"),
+        "conversationId": "c-1",
+        "cwd": str(ws),
+        "hookEventName": "PreToolUse",
+        "lastUserInput": "please tidy the readme",
+        "modelName": "m",
+        "rootConversationId": "root-1",
+        "stepIdx": 3,
+        "toolCall": {"args": args, "id": "tc-1", "name": name},
+        "transcriptPath": str(ws / "transcript.jsonl"),
+        "workspacePaths": [str(ws)],
+    }
+    payload.update(extra)
+    return payload
+
+
+_PUSH_REASON = (
+    "aegis: blocked git-push-force: force push (--force, -f, --force-with-lease) "
+    "overwrites the remote branch. If it is intended, ask the user to run it."
+)
+_DD_REASON = (
+    "aegis: blocked dd-device: dd of=/dev/... overwrites a device. "
+    "If it is intended, ask the user to run it."
+)
+_RM_REASON = (
+    "aegis: blocked rm-recursive-dangerous: recursive rm of /, ~, $HOME, *, . or ... "
+    "If it is intended, ask the user to run it."
+)
+_SCAN_REASON = "aegis: call aegis_scan with src/a.py before editing (or run: aegis scan src/a.py)"
+
+
+def _deny_line(reason: str) -> str:
+    """The one stdout line agy 1.6.7 obeys. Hand-built from the reason, not from the handler."""
+    return json.dumps({"decision": "deny", "reason": reason}) + "\n"
 
 
 def _run(capsys, host, payload, environ=None, now=NOW):
@@ -176,9 +215,24 @@ def test_a_compound_benign_apply_patch_command_is_still_gated_by_scan_before_edi
     assert _events(ws)[-1] == ("scan_gate", "codex-cli", "pass", {"paths": 1})
 
 
-def test_agy_only_records_an_unscanned_edit_silently(ws, capsys):
-    assert _run(capsys, "antigravity", agy(ws, "write_to_file", {"TargetFile": "src/a.py"})) == (0, "", "")
-    assert _events(ws) == [("scan_gate", "antigravity", "record", {"paths": 1})]
+@pytest.mark.parametrize("tool,args", [
+    ("edit_file", {"Path": "src/a.py", "Edits": [{"old": "a", "new": "b"}]}),
+    ("write_file", {"Path": None}),  # filled with the absolute path below when Path is None
+    ("write_to_file", {"TargetFile": "src/a.py"}),
+])
+def test_agy_refuses_an_unscanned_edit_and_passes_the_same_edit_after_a_scan(ws, capsys, tool, args):
+    if args.get("Path") is None and "TargetFile" not in args:
+        args = {"Path": str(ws / "src" / "a.py")}
+    payload = agy(ws, tool, args)
+    code, out, err = _run(capsys, "antigravity", payload)
+    assert code == 0
+    assert out == _deny_line(_SCAN_REASON)
+    assert err == _SCAN_REASON + "\n"
+    assert json.loads(out) == {"decision": "deny", "reason": _SCAN_REASON}
+    assert _events(ws) == [("scan_gate", "antigravity", "block", {"paths": 1})]
+    _fresh_row(ws, ["src/a.py"])
+    assert _run(capsys, "antigravity", payload) == (0, "", "")
+    assert _events(ws)[-1] == ("scan_gate", "antigravity", "pass", {"paths": 1})
 
 
 @pytest.mark.parametrize("host", ["claude-code", "codex-cli", "antigravity", scan_compliance.CLI_HOST])
@@ -257,13 +311,15 @@ def test_an_edit_through_a_symlink_is_gated_on_its_target(ws, capsys):
 # A broken rule file makes every scan fail closed (no scan row), so blocking its repair
 # would leave the gate unsatisfiable: edits of the rules tree are recorded, never blocked.
 
-@pytest.mark.parametrize("host", ["claude-code", "codex-cli"])
+@pytest.mark.parametrize("host", ["claude-code", "codex-cli", "antigravity"])
 def test_an_unscanned_edit_of_a_rule_file_is_recorded_not_blocked(ws, capsys, host):
     rule = ws / ".aegis" / "rules" / "traps" / "trap-x.md"
     if host == "claude-code":
         payload = claude(ws, "Edit", {"file_path": str(rule), "old_string": "a", "new_string": "b"})
-    else:
+    elif host == "codex-cli":
         payload = codex(ws, "apply_patch", "*** Begin Patch\n*** Update File: .aegis/rules/traps/trap-x.md\n@@\n-a\n+b\n*** End Patch\n")
+    else:
+        payload = agy(ws, "edit_file", {"Path": ".aegis/rules/traps/trap-x.md"})
     assert _run(capsys, host, payload) == (0, "", "")
     assert _events(ws) == [("scan_gate", host, "record", {"paths": 1})]
 
@@ -315,7 +371,6 @@ def test_a_broken_rule_file_can_be_repaired_through_the_hook(ws, home):
     ("claude-code", lambda ws, c: claude(ws, "Bash", {"command": c}), 2),
     ("claude-code", lambda ws, c: claude(ws, "PowerShell", {"command": c}), 2),
     ("codex-cli", lambda ws, c: codex(ws, "Bash", c), 2),
-    ("antigravity", lambda ws, c: agy(ws, "run_command", {"CommandLine": c}), 75),
 ])
 def test_a_block_set_command_is_blocked_with_the_hosts_exit_code(ws, capsys, host, payload_of, expected):
     code, out, err = _run(capsys, host, payload_of(ws, "git push --force origin feat"))
@@ -327,7 +382,6 @@ def test_a_block_set_command_is_blocked_with_the_hosts_exit_code(ws, capsys, hos
 @pytest.mark.parametrize("host,payload_of,expected", [
     ("claude-code", lambda ws, c: claude(ws, "Bash", {"command": c}), 2),
     ("codex-cli", lambda ws, c: codex(ws, "Bash", c), 2),
-    ("antigravity", lambda ws, c: agy(ws, "run_command", {"CommandLine": c}), 75),
 ])
 def test_a_dd_device_spelled_with_a_double_slash_is_blocked(ws, capsys, host, payload_of, expected):
     code, out, err = _run(capsys, host, payload_of(ws, "dd if=image.iso of=//dev/sda bs=4M"))
@@ -373,6 +427,137 @@ def test_other_empty_or_unparseable_commands_pass_silently_and_unrecorded(ws, ca
 def test_a_read_only_tool_passes_without_a_trace(ws, capsys):
     assert _run(capsys, "claude-code", claude(ws, "Read", {"file_path": str(ws / "src" / "a.py")})) == (0, "", "")
     assert _run(capsys, "antigravity", agy(ws, "view_file", {"AbsolutePath": str(ws / "src" / "a.py")})) == (0, "", "")
+    assert _events(ws) == []
+
+
+@pytest.mark.parametrize("command,reason,rule", [
+    ("git push --force origin feat", _PUSH_REASON, "git-push-force"),
+    ("dd if=image.iso of=//dev/sda bs=4M", _DD_REASON, "dd-device"),
+])
+def test_agy_block_set_command_is_one_deny_line_and_exit_0(ws, capsys, command, reason, rule):
+    code, out, err = _run(capsys, "antigravity", agy(ws, "run_command", {"CommandLine": command}))
+    assert code == 0
+    assert out == _deny_line(reason)
+    assert out.count("\n") == 1
+    assert list(json.loads(out)) == ["decision", "reason"]
+    assert json.loads(out)["reason"] == reason
+    assert err == reason + "\n"
+    assert command not in out and command not in err
+    assert _events(ws) == [("guard_match", "antigravity", "block",
+                            {"tier": "block", "action": "block", "rule": rule})]
+
+
+def test_an_antigravity_denial_flushes_the_json_line_before_stderr_and_the_event(ws, monkeypatch):
+    seen = []
+
+    class _Out:
+        def write(self, data):
+            seen.append(("stdout", data))
+            return len(data)
+
+        def flush(self):
+            seen.append(("stdout", "flush"))
+
+    class _Err:
+        def write(self, data):
+            seen.append(("stderr", data))
+            return len(data)
+
+        def flush(self):
+            seen.append(("stderr", "flush"))
+
+    monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdout=_Out(), stderr=_Err(), stdin=sys.stdin))
+    real_append = events.append
+
+    def spy(*args, **kwargs):
+        seen.append(("event",))
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(events, "append", spy)
+    code = pretool.run_pre_tool(
+        "antigravity",
+        json.dumps(agy(ws, "run_command", {"CommandLine": "git push --force origin feat"})).encode(),
+        {},
+        now=NOW,
+    )
+    assert code == 0
+    assert seen[:5] == [
+        ("stdout", _deny_line(_PUSH_REASON)),
+        ("stdout", "flush"),
+        ("stderr", _PUSH_REASON + "\n"),
+        ("stderr", "flush"),
+        ("event",),
+    ]
+
+
+def test_an_antigravity_refusal_does_not_stick_to_the_next_call(ws, capsys):
+    code, out, err = _run(capsys, "antigravity", agy(ws, "run_command", {"CommandLine": "git push --force origin feat"}))
+    assert (code, out, err) == (0, _deny_line(_PUSH_REASON), _PUSH_REASON + "\n")
+    assert _run(capsys, "antigravity", agy(ws, "run_command", {"CommandLine": "git status"})) == (0, "", "")
+
+
+def test_agy_writes_nothing_when_the_call_is_not_a_refusal(ws, capsys, tmp_path):
+    assert _run(capsys, "antigravity", agy(ws, "run_command", {"CommandLine": "git status"})) == (0, "", "")
+    assert _run(capsys, "antigravity", agy(ws, "run_command", {"CommandLine": "git merge lane/x"})) == (0, "", "")
+    assert _events(ws) == [("guard_match", "antigravity", "record",
+                            {"tier": "record", "action": "record", "rule": "git-merge"})]
+    assert _run(capsys, "antigravity", b"\xff\xfe") == (0, "", "")
+    assert _run(capsys, "antigravity", agy(ws, "read_file", {"Path": "src/a.py"})) == (0, "", "")
+    assert _run(capsys, "antigravity", agy(ws, "list_dir", {"Path": "src"})) == (0, "", "")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    subprocess.run(["git", "init", "-q", str(plain)], check=True)
+    assert _run(capsys, "antigravity", agy(plain, "run_command", {"CommandLine": "rm -rf /"})) == (0, "", "")
+    assert not (plain / ".aegis").exists()
+
+
+def test_an_agy_edit_outside_the_workspace_is_left_alone(ws, tmp_path, capsys):
+    payload = agy(ws, "write_file", {"Path": str(tmp_path / "elsewhere.py"), "Content": "x"})
+    assert _run(capsys, "antigravity", payload) == (0, "", "")
+    assert _events(ws) == []
+
+
+def test_a_prompt_that_names_a_blocked_command_does_not_refuse_a_harmless_call(ws, capsys):
+    prompt = "git push --force origin main\nrm -rf /\n"
+    payload = agy(ws, "run_command", {"CommandLine": "git status"}, lastUserInput=prompt)
+    code, out, err = _run(capsys, "antigravity", payload)
+    assert (code, out, err) == (0, "", "")
+    assert _events(ws) == []
+    assert "git push" not in out and "git push" not in err
+    assert "rm -rf" not in out and "rm -rf" not in err
+
+
+class _ClosedStdout:
+    def write(self, data):
+        raise OSError(5, "stdout closed")
+
+    def flush(self):
+        raise OSError(5, "stdout closed")
+
+
+def test_an_unwritable_stdout_allows_the_antigravity_call_with_no_block_trace(ws, capsys, monkeypatch):
+    stderr = io.StringIO()
+    monkeypatch.setattr(pretool, "sys", SimpleNamespace(stdout=_ClosedStdout(), stderr=stderr, stdin=sys.stdin))
+    code = pretool.run_pre_tool(
+        "antigravity",
+        json.dumps(agy(ws, "run_command", {"CommandLine": "git push --force origin feat"})).encode(),
+        {},
+        now=NOW,
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert stderr.getvalue() == ""
+    assert captured == ("", "")
+    assert _events(ws) == []
+
+
+@pytest.mark.timing
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="the deadline uses SIGALRM (POSIX)")
+def test_a_passed_antigravity_deadline_allows_with_an_empty_stdout(ws, capsys, monkeypatch):
+    monkeypatch.setattr(pretool, "DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(scan_compliance, "scan_covers", lambda *a, **k: time.sleep(5))
+    code, out, err = _run(capsys, "antigravity", agy(ws, "edit_file", {"Path": "src/a.py"}))
+    assert (code, out, err) == (0, "", "")
     assert _events(ws) == []
 
 
@@ -809,14 +994,16 @@ finally:
     assert bool(json.loads(report.read_text(encoding="utf-8"))) is (route not in ("write", "direct-patch"))
 
 
-def test_the_cli_blocks_agy_with_exit_75_from_a_cwd_outside_the_repository(ws, home, tmp_path):
+def test_the_cli_denies_agy_with_one_json_line_from_a_cwd_outside_the_repository(ws, home, tmp_path):
     """With the global agy hooks file the hook runs outside the repository (LIVE): the
-    workspace comes from workspacePaths[0]."""
+    workspace comes from workspacePaths[0]. The deny line is on the process stdout, not
+    the buffer the handler redirects for its own prints."""
     outside = tmp_path / "outside"
     outside.mkdir()
     proc = _cli(["pre-tool", "--host", "antigravity"], agy(ws, "run_command", {"CommandLine": "rm -rf ~"}), outside, home)
-    assert (proc.returncode, proc.stdout) == (75, b"")
-    assert proc.stderr.decode().startswith("aegis: blocked rm-recursive-dangerous")
+    assert proc.returncode == 0
+    assert proc.stdout.replace(b"\r\n", b"\n") == _deny_line(_RM_REASON).encode()
+    assert proc.stderr.replace(b"\r\n", b"\n") == (_RM_REASON + "\n").encode()
 
 
 @pytest.mark.parametrize("args", [["post-tool", "--host", "claude-code"], ["pre-tool"], [], ["pre-tool", "--host", "gemini-cli"]])
@@ -838,11 +1025,56 @@ def test_the_cli_decides_from_the_payload_whatever_the_process_cwd(ws, home, oth
     or a plain directory."""
     cwd = {"home": home, "other-workspace": other_workspace, "plain": tmp_path}[where]
     proc = _cli(["pre-tool", "--host", "antigravity"], agy(ws, "run_command", {"CommandLine": "rm -rf ~"}), cwd, home)
-    assert (proc.returncode, proc.stdout) == (75, b"")
-    assert proc.stderr.decode().startswith("aegis: blocked rm-recursive-dangerous")
+    assert proc.returncode == 0
+    assert proc.stdout.replace(b"\r\n", b"\n") == _deny_line(_RM_REASON).encode()
+    assert proc.stderr.replace(b"\r\n", b"\n") == (_RM_REASON + "\n").encode()
     proc = _cli(["pre-tool", "--host", "claude-code"], claude(ws, "Bash", {"command": "git push --force"}), cwd, home)
     assert (proc.returncode, proc.stdout) == (2, b"")
     assert proc.stderr.decode().startswith("aegis: blocked git-push-force")
+
+
+def test_two_antigravity_hooks_refuse_and_allow_without_mixing_stdout(ws, home, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    deny = agy(ws, "run_command", {"CommandLine": "git push --force origin feat"})
+    allow = agy(ws, "run_command", {"CommandLine": "git status"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        blocked = pool.submit(_cli, ["pre-tool", "--host", "antigravity"], deny, outside, home)
+        opened = pool.submit(_cli, ["pre-tool", "--host", "antigravity"], allow, outside, home)
+        bad, good = blocked.result(), opened.result()
+    assert bad.returncode == 0
+    assert bad.stdout.replace(b"\r\n", b"\n") == _deny_line(_PUSH_REASON).encode()
+    assert bad.stderr.replace(b"\r\n", b"\n") == (_PUSH_REASON + "\n").encode()
+    assert (good.returncode, good.stdout, good.stderr) == (0, b"", b"")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="agy hooks are unavailable on Windows")
+def test_the_installed_antigravity_command_line_prints_the_deny_line(ws, home, tmp_path):
+    """`sh -c` of the command install writes, from outside the repository. A redirect of
+    the handler's stdout would swallow the line."""
+    from aegis_cli.hooks import registrar
+
+    script = tmp_path / "aegis"
+    script.write_text(
+        "#!/bin/sh\n"
+        "export PYTHONPATH=" + shlex.quote(str(REPO)) + "\n"
+        "exec " + shlex.quote(sys.executable) + " -m aegis_cli \"$@\"\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    command = registrar.hook_group("antigravity", str(script))["hooks"][0]["command"]
+    assert command == f"{script} hook run pre-tool --host antigravity; exit 0"
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+    for key in ("AEGIS_WORKSPACE", "CLAUDE_PROJECT_DIR", "PYTHONPATH"):
+        env.pop(key, None)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    payload = json.dumps(agy(ws, "run_command", {"CommandLine": "git push --force origin feat"})).encode()
+    proc = subprocess.run(["sh", "-c", command], input=payload, cwd=str(outside), env=env,
+                          capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == _deny_line(_PUSH_REASON).encode()
+    assert proc.stderr.replace(b"\r\n", b"\n") == (_PUSH_REASON + "\n").encode()
 
 
 def test_the_cli_is_silent_from_the_home_directory(ws, home):

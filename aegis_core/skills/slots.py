@@ -45,10 +45,10 @@ __all__ = [
 # One profile per host slot_profile id (aegis_core.hosts). Values are single tool or
 # model names, so they pass sanitize_slot_value and render inside backticks.
 _ANTIGRAVITY_PROFILE: dict[str, str] = {
-    "TOOL_READ": "view_file",
-    "TOOL_EDIT": "replace_file_content",
-    "TOOL_WRITE": "write_to_file",
-    "TOOL_SEARCH": "grep_search",
+    "TOOL_READ": "read_file",
+    "TOOL_EDIT": "edit_file",
+    "TOOL_WRITE": "write_file",
+    "TOOL_SEARCH": "run_command",
     "TOOL_RUN": "run_command",
     "TOOL_SUBAGENT": "invoke_subagent",
     "MODEL_FAST": "flash",

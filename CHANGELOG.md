@@ -55,6 +55,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Fixed
 
+- The Antigravity hook answers agy 1.6.7 with one stdout line `{"decision": "deny", "reason": ...}` and exit 0, and reads `write_file` and `edit_file` beside the older edit names. An entry from before this change stops nothing until `aegis hook install --host antigravity` runs again.
 - `aegis team claim` without `--owner` admits a default `<user>@<hostname>` by shortening or replacing a part the label check would refuse. Finish a pending queue unclaim before upgrading on a computer where that label changes; an interrupted unclaim still reports `unclaim_recovery_required`.
 - Queue claims record an explicit lane branch; audits distinguish missing, unreadable and unknown branch evidence without inferring a branch from workspace HEAD. Compaction preserves completed-ID history and rejects ID reuse, and out-of-scope brief write paths refuse at add time.
 - Signed approval verifiers now require exactly one authority trailer and refuse continued values or unknown Aegis lines; Aegis-Check, Signed-off-by and other ordinary trailers remain allowed. Shared approval-message validation now refuses messages over 64 KiB as UTF-8 (each undecodable byte counts as 3) (`message_too_large`) or lines over 8,192 characters (`message_line_too_long`).

@@ -68,18 +68,23 @@ def codex(tool_name, command, **extra):
     return payload
 
 
-# Antigravity PreToolUse stdin: https://antigravity.google/docs/hooks (toolCall.name,
-# toolCall.args; run_command CommandLine; write_to_file, replace_file_content and
-# multi_replace_file_content TargetFile; stepIdx; common fields).
+# Antigravity PreToolUse stdin, agy 1.6.7: the keys below are the ones a live session
+# sends. run_command reads CommandLine; write_file and edit_file read Path (Edits may
+# sit beside it); write_to_file, replace_file_content and multi_replace_file_content
+# still read TargetFile. stepIdx with conversationId is the call id.
 def agy(name, args, **extra):
     payload = {
-        "toolCall": {"name": name, "args": args},
-        "stepIdx": 19,
-        "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
-        "workspacePaths": [WS],
-        "transcriptPath": "~/.gemini/antigravity/brain/ec33/transcript.jsonl",
         "artifactDirectoryPath": "~/.gemini/antigravity/brain/ec33",
+        "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+        "cwd": WS,
+        "hookEventName": "PreToolUse",
+        "lastUserInput": "please tidy the readme",
         "modelName": "gemini-3.6-flash-medium",
+        "rootConversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+        "stepIdx": 19,
+        "toolCall": {"args": args, "id": "tc-19", "name": name},
+        "transcriptPath": "~/.gemini/antigravity/brain/ec33/transcript.jsonl",
+        "workspacePaths": [WS],
     }
     payload.update(extra)
     return payload
@@ -222,6 +227,45 @@ def test_agy_edit_tools_carry_their_target_file(tool):
 def test_an_agy_relative_target_file_resolves_against_the_workspace_path():
     call = normalize("antigravity", agy("write_to_file", {"TargetFile": "src/a.py"}), {})
     assert call.paths == (os.path.join(WS, "src/a.py"),)
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("path,expected", [
+    (_in("src", "a.py"), (_in("src", "a.py"),)),
+    ("src/a.py", (os.path.join(WS, "src/a.py"),)),
+])
+def test_agy_write_and_edit_read_path_when_edits_is_present(tool, path, expected):
+    """Path wins. Edits is the 1.6.7 body and is not a path. TargetFile is the old key."""
+    args = {"Path": path, "Edits": [{"old": "a", "new": "b"}], "TargetFile": "ignored.py"}
+    call = normalize("antigravity", agy(tool, args), {})
+    assert (call.kind, call.paths, call.command) == (KIND_EDIT, expected, None)
+
+
+@pytest.mark.parametrize("tool", ["write_to_file", "replace_file_content", "multi_replace_file_content"])
+def test_agy_older_edit_names_still_read_target_file_not_path(tool):
+    args = {"TargetFile": _in("src", "a.py"), "Path": "ignored.py"}
+    call = normalize("antigravity", agy(tool, args), {})
+    assert (call.kind, call.paths, call.command) == (KIND_EDIT, (_in("src", "a.py"),), None)
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("args", [
+    {"TargetFile": _in("src", "a.py")},
+    {"Path": ""},
+    {"Path": "   "},
+    {"Path": None},
+    {"Path": 3},
+    {"Path": ["src/a.py"]},
+    {},
+])
+def test_an_agy_edit_without_its_string_path_has_no_paths(tool, args):
+    call = normalize("antigravity", agy(tool, args), {})
+    assert (call.kind, call.paths, call.command) == (KIND_EDIT, (), None)
+
+
+def test_agy_read_file_is_other():
+    call = normalize("antigravity", agy("read_file", {"Path": _in("a.py")}), {})
+    assert (call.kind, call.paths, call.command) == (KIND_OTHER, (), None)
 
 
 def test_an_agy_tool_outside_the_matcher_is_other():

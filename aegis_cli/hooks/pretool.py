@@ -3,14 +3,17 @@ and Antigravity (v4.1 spec §2, AD-8 honest tiers).
 
 Contract, on every host:
 
-- stdin: the host's PreToolUse payload (JSON). stdout: never written.
+- stdin: the host's PreToolUse payload (JSON).
 - exit 0 allows. So does every internal error, the DEADLINE_SECONDS deadline, an unusable
   or oversized payload, an unknown host or event, and an ungoverned workspace: the hooks
   are registered at user scope and fire in every repository, and **fail-open is the
   design** (they are guardrails, not a security boundary).
-- exit 2 blocks on Claude Code and Codex CLI, with the reason on stderr.
-- exit 75 blocks on Antigravity. Its registration wrapper maps 75 to 1 (agy blocks on a
-  non-zero exit) and every other code to 0.
+- exit 2 blocks on Claude Code and Codex CLI, with the reason on stderr and nothing on
+  stdout.
+- Antigravity (live, agy 1.6.7) blocks with exit 0 and one stdout line
+  ``{"decision": "deny", "reason": <reason>}``, and writes that same reason on stderr.
+  Its registration is the handler followed by ``; exit 0``, so a crash exits 0 and never
+  counts as a refusal. Every other outcome writes nothing on stdout, on every host.
 
 The workspace comes from the payload, through the AD-4 resolver aegis-mcp binds with
 (``resolve_binding``: nearest ``.aegis/`` within the git boundary, never ``$HOME``): Claude
@@ -21,18 +24,19 @@ a path outside it is not gated.
 
 1. **Scan-before-edit** (edit tools): the edit passes when one ``scan`` row of the
    activity log, from any host or session (``aegis scan``'s host ``cli`` included), names
-   every edited path within ``jit.scan_window_s``. Otherwise Claude and Codex exit 2 with
-   ``aegis: call aegis_scan with <paths> before editing (or run: aegis scan <paths>)``;
-   agy only records (exit 0, no output). Files under the workspace's rules directory
-   (``.aegis/rules/``) are only recorded on every host: one broken rule file makes every
-   scan fail closed and write no row, so blocking its repair would block every edit for
-   good.
+   every edited path within ``jit.scan_window_s``. Otherwise every host refuses with
+   ``aegis: call aegis_scan with <paths> before editing (or run: aegis scan <paths>)``.
+   Files under the workspace's rules directory (``.aegis/rules/``) are only recorded on
+   every host: one broken rule file makes every scan fail closed and write no row, so
+   blocking its repair would block every edit for good.
 2. **Destructive-command guard** (shell tools): ``command_safety.classify_command``. A
-   BLOCK_SET match blocks (2, or 75 on agy) with its reason on stderr; a RECORD_SET match
-   is recorded and runs.
+   BLOCK_SET match blocks, with its reason on stderr (and, on Antigravity, the deny
+   line); a RECORD_SET match is recorded and runs.
 
 Each outcome appends an events-log row: ``scan_gate{result: pass|block|record}`` or
-``guard_match{tier, action, rule}``. A failed append never changes the decision.
+``guard_match{tier, action, rule}``. A failed append never changes the decision. If the
+Antigravity deny line cannot be written or flushed, the call is allowed: exit 0, no
+stderr text and no event row that says it was blocked.
 """
 from __future__ import annotations
 
@@ -59,7 +63,6 @@ from aegis_core.workspace.layout import WorkspaceLayout
 __all__ = [
     "DEADLINE_SECONDS",
     "EVENTS",
-    "EXIT_AGY_BLOCK",
     "EXIT_ALLOW",
     "EXIT_BLOCK",
     "MAX_PAYLOAD_BYTES",
@@ -70,9 +73,10 @@ __all__ = [
 ]
 
 EVENTS = ("pre-tool",)
-EXIT_ALLOW, EXIT_BLOCK, EXIT_AGY_BLOCK = 0, 2, 75
+EXIT_ALLOW, EXIT_BLOCK = 0, 2
 # Every host's registration allows 10 s; finishing well inside it keeps a host from
-# killing the hook, which agy would read as a block.
+# killing the hook. Antigravity's command ends with ``; exit 0``, so a killed handler
+# is not a refusal.
 DEADLINE_SECONDS = 5.0
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 _AGY = "antigravity"
@@ -148,9 +152,8 @@ def _guard(call: hook_events.HookCall, environ: Mapping[str, str]) -> _Decision:
     detail = {"tier": rule.tier, "action": rule.tier, "rule": rule.id}
     if rule.tier != command_safety.GUARD_BLOCK:
         return _Decision(root=root, event="guard_match", result=rule.tier, detail=detail)
-    code = EXIT_AGY_BLOCK if call.host == _AGY else EXIT_BLOCK
     message = f"aegis: blocked {rule.id}: {rule.reason}. If it is intended, ask the user to run it."
-    return _Decision(code, message, root, "guard_match", command_safety.GUARD_BLOCK, detail)
+    return _Decision(EXIT_BLOCK, message, root, "guard_match", command_safety.GUARD_BLOCK, detail)
 
 
 def _scan_gate(call: hook_events.HookCall, environ: Mapping[str, str], now: Optional[datetime]) -> _Decision:
@@ -172,10 +175,9 @@ def _scan_gate(call: hook_events.HookCall, environ: Mapping[str, str], now: Opti
         return _Decision(root=root, event="scan_gate", result="pass", detail=detail)
     rules = PurePath(os.path.relpath(WorkspaceLayout(root).rules_dir, root)).as_posix() + "/"
     gated = [p for p in edited if not p.startswith(rules)]
-    # Exit 0 with stderr has no visible effect on agy (LIVE); a visible deny waits for a
-    # probe. A rule file stays editable: a broken one makes every scan fail closed. When no
-    # rule file is among the edited paths the log was just asked about these very paths.
-    if call.host == _AGY or not gated or (
+    # A rule file stays editable: a broken one makes every scan fail closed. When no rule
+    # file is among the edited paths the log was just asked about these very paths.
+    if not gated or (
             len(gated) < len(edited) and scan_compliance.scan_covers(root, gated, window, now)):
         return _Decision(root=root, event="scan_gate", result="record", detail=detail)
     shown = " ".join(shlex.quote(p) for p in gated)
@@ -212,6 +214,45 @@ def _decide(host: str, data: bytes, environ: Mapping[str, str], now: Optional[da
     return _ALLOW
 
 
+def _deny_line(message: str) -> str:
+    """The one line agy 1.6.7 obeys. ``message`` is the same text the other hosts get."""
+    return json.dumps({"decision": "deny", "reason": message}) + "\n"
+
+
+def _write_flushed(stream: Any, text: str) -> None:
+    stream.write(text)
+    stream.flush()
+
+
+def _trace(host: str, decision: _Decision) -> None:
+    """Stderr reason, then the event row. A failure here never changes the decision."""
+    try:
+        if decision.message:
+            _write_flushed(sys.stderr, decision.message + "\n")
+        if decision.event:
+            events.append(decision.root, decision.event, decision.result, decision.detail, host=host)
+    except BaseException:  # unlike CLI metrics, a hook must not interrupt its host
+        pass  # telemetry and the reason text never change the decision
+
+
+def _deliver(host: str, decision: _Decision, stdout: Any) -> int:
+    """The host's form of one decision. Only this step turns a refusal into that form.
+
+    Antigravity gets the deny line, then stderr, then the event row, and exit 0. If the
+    line cannot be written or flushed, the call is allowed with no stderr and no block row.
+    Every other decision writes nothing on stdout.
+    """
+    if host == _AGY and decision.code == EXIT_BLOCK:
+        try:
+            _write_flushed(stdout, _deny_line(decision.message))
+        except BaseException:
+            return EXIT_ALLOW
+        _trace(host, decision)
+        return EXIT_ALLOW
+    _trace(host, decision)
+    return decision.code
+
+
 def run_pre_tool(
     host: str,
     payload: Union[bytes, BinaryIO],
@@ -221,9 +262,11 @@ def run_pre_tool(
     """Decide one PreToolUse call from ``host``; return the exit code (see the module
     docstring). ``payload`` is the stdin bytes, or a binary stream read under the
     deadline (at most MAX_PAYLOAD_BYTES + 1 bytes). ``now`` is the scan window's clock
-    (UTC; the current time when None). Writes only the block reason to stderr and the
-    event row; never raises."""
+    (UTC; the current time when None). A refusal's reason goes to stderr; Antigravity
+    also gets one deny line on the real stdout, captured before the redirection. Never
+    raises."""
     try:
+        real_stdout = sys.stdout
         with _deadline(DEADLINE_SECONDS), redirect_stdout(io.StringIO()):
             try:
                 data = read_hook_payload(payload)
@@ -232,15 +275,7 @@ def run_pre_tool(
                 decision = _decide(host, data, environ, now)
             except BaseException:
                 return EXIT_ALLOW
-            try:
-                if decision.message:
-                    sys.stderr.write(decision.message + "\n")
-                    sys.stderr.flush()
-                if decision.event:
-                    events.append(decision.root, decision.event, decision.result, decision.detail, host=host)
-            except BaseException:  # unlike CLI metrics, a hook must not interrupt its host
-                pass  # telemetry and the reason text never change the decision
-            return decision.code
+            return _deliver(host, decision, real_stdout)
     except BaseException:
         return EXIT_ALLOW
 

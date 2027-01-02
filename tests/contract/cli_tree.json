@@ -1084,7 +1084,7 @@
                 "required": false
               }
             ],
-            "description": "Reads the host's PreToolUse JSON on stdin and never prints on stdout. Exit 0 allows, and also follows any error, a timeout, an unknown host or event and an ungoverned workspace: the hooks fail open. Exit 2 blocks on claude-code and codex-cli (reason on stderr); exit 75 blocks on antigravity, whose registration maps it to 1.",
+            "description": "Reads the host's PreToolUse JSON on stdin. Exit 0 allows, and also follows any error, a timeout, an unknown host or event and an ungoverned workspace: the hooks fail open. Exit 2 blocks on claude-code and codex-cli (reason on stderr, nothing on stdout). On antigravity a block is exit 0 and one stdout line {\"decision\": \"deny\", \"reason\": ...} (live, agy 1.6.7), with the reason also on stderr; every other outcome writes nothing on stdout. Its registration is the handler followed by '; exit 0', so a crash never refuses a call.",
             "help": "Run the agent-host hook on the payload on stdin (what host hook registrations call)"
           },
           "safety-gate": {

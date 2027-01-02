@@ -51,7 +51,7 @@ class TestCrossModelSlotRegistry:
 
         gemini_reg = SlotRegistry.for_platform("gemini")
         assert gemini_reg.resolve(template) == (
-            "Read=view_file Edit=replace_file_content "
+            "Read=read_file Edit=edit_file "
             "Subagent=invoke_subagent Fast=flash "
             "Std=inherit Heavy=pro"
         )

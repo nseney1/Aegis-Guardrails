@@ -33,7 +33,7 @@ from aegis_core.bootstrap import BOOTSTRAP_ID, bootstrap_text
 TIERS = {
     "claude-code": ("blocking (documented; fails open on error)", "DOC"),
     "codex-cli": ("blocking once trusted in /hooks (documented; fails open)", "DOC"),
-    "antigravity": ("blocks destructive commands (live); scan gate records only", "LIVE"),
+    "antigravity": ("blocks destructive commands and edits without a scan (live, agy 1.6.7)", "LIVE"),
 }
 
 
@@ -177,7 +177,7 @@ def test_codex_needs_an_approval_in_hooks_that_doctor_cannot_check(env):
     assert "needs approval in /hooks (cannot be checked)" in tier(payload, "best_effort")["detail"]
 
 
-def test_antigravity_blocking_is_live_and_its_scan_gate_only_records(env):
+def test_antigravity_blocks_commands_and_unscanned_edits_live(env):
     env.install("antigravity", "project")
     row = hooks(env.doctor(), "antigravity")
     assert row["status"] == "registered" and row["entries"][0]["scope"] == "project"
@@ -327,10 +327,20 @@ def test_a_codex_entry_for_another_host_is_modified(env):
 
 
 def test_an_antigravity_entry_without_the_exit_mapping_wrapper_is_modified(env):
-    """Without the wrapper agy blocks on every non-zero exit, a crash included."""
+    """Without `; exit 0` a crash's non-zero status would be the hook's status."""
     want = registrar.hook_group("antigravity", env.aegis)
     bare = dict(want, hooks=[dict(want["hooks"][0], command=f"{env.aegis} hook run pre-tool --host antigravity")])
     env.write_json(env.home / ".gemini" / "config" / "hooks.json", {"aegis": {"PreToolUse": [bare]}})
+    assert hooks(env.doctor(), "antigravity")["status"] == "modified"
+
+
+def test_an_antigravity_entry_from_before_this_change_is_modified(env):
+    """The old wrapper swallowed stdout and turned 75 into 1, which agy 1.6.7 ignores."""
+    old = (f"{env.aegis} hook run pre-tool --host antigravity >/dev/null; "
+           "[ $? -eq 75 ] && exit 1; exit 0")
+    group = {"matcher": "run_command|write_to_file|replace_file_content|multi_replace_file_content",
+             "hooks": [{"type": "command", "command": old, "timeout": 10}]}
+    env.write_json(env.home / ".gemini" / "config" / "hooks.json", {"aegis": {"PreToolUse": [group]}})
     assert hooks(env.doctor(), "antigravity")["status"] == "modified"
 
 

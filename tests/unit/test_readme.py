@@ -682,7 +682,9 @@ def test_the_host_guide_states_the_hook_runtime_as_the_code_runs_it():
         assert f"`{rule.id}`" in how, rule.id
     low, high = config.SCAN_WINDOW_RANGE
     assert f"`jit.scan_window_s` (default {config.DEFAULT_SCAN_WINDOW_S}, from {low} to {high})" in how
-    assert f"exit {pretool.EXIT_AGY_BLOCK}" in how and f"exit {pretool.EXIT_BLOCK}" in how
+    assert f"exit {pretool.EXIT_BLOCK}" in how
+    assert '{"decision": "deny", "reason":' in how
+    assert "Claude" in how and "Codex" in how and "Antigravity" in how
     assert f"{int(pretool.DEADLINE_SECONDS)} s deadline" in how
     for host, matcher in registrar.MATCHERS.items():
         assert f"`{matcher}`" in how, host

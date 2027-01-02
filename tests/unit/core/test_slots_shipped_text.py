@@ -23,7 +23,7 @@ CAPABILITY_KEYS = set(PLATFORM_SLOT_PROFILES["generic"])
 # match where the text uses them as a tier (`flash`, Flash subagents, inherit/pro).
 HOST_SPECIFIC = {
     "Antigravity tool name": re.compile(
-        r"\b(view_file|replace_file_content|multi_replace_file_content|write_to_file|grep_search|"
+        r"\b(view_file|replace_file_content|multi_replace_file_content|write_to_file|write_file|grep_search|"
         r"invoke_subagent|define_subagent|kill_all|ConversationId|send_message|list_dir|run_command|"
         r"search_web|read_url_content|codebase_search|find_by_name|ask_question|review_orchestrator)\b"),
     "Gemini model tier": re.compile(r"\b[Ff]lash\b|`inherit`|`pro`|\binherit/pro\b"),

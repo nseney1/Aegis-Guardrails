@@ -77,7 +77,7 @@ be checked)`. `codex exec` has no documented trust path besides its per-run
 |---|---|---|---|
 | Claude Code | `~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` | `.claude/settings.json` | Exec form without a shell; documented host support |
 | Codex CLI | `~/.codex/hooks.json`, or `$CODEX_HOME/hooks.json`, plus `~/.codex/rules/aegis.rules` | `.codex/hooks.json`, in trusted projects | POSIX: `$SHELL -lc`; Windows: `%COMSPEC% /C`, subject to the path limit below; trust required |
-| Antigravity | `~/.gemini/config/hooks.json` | `.agents/hooks.json` | Shell wrapper maps handler exit 75 to blocking exit 1; all other exits to 0 |
+| Antigravity | `~/.gemini/config/hooks.json` | `.agents/hooks.json` | Handler, then `; exit 0`. A refusal is one stdout line and exit 0 (live, agy 1.6.7); a crash exits 0 |
 
 Codex hooks on Windows are reported unavailable when the handler path contains
 characters outside `[A-Za-z0-9._/+-]+`, including drive-letter colons, backslashes
@@ -106,27 +106,32 @@ The installed matchers are:
 |---|---|
 | Claude Code | `Bash|PowerShell|Monitor|Write|Edit|NotebookEdit` |
 | Codex CLI | `Bash|apply_patch` |
-| Antigravity | `run_command|write_to_file|replace_file_content|multi_replace_file_content` |
+| Antigravity | `run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content` |
 
-Only `*` was probed live for Antigravity's matcher; if its regex is ignored, the
-hook never fires. Codex edit paths come from patch headers, including an
-`apply_patch` heredoc intercepted from Bash. Claude and Antigravity edit tools
-provide file paths in their payloads.
+The Antigravity matcher and the refusal line were tried live with agy 1.6.7. The host
+can change its tool names with an update. An entry from before this change stops nothing
+until `aegis hook install --host antigravity` runs again. Codex edit paths come from
+patch headers, including an `apply_patch` heredoc intercepted from Bash. Claude edit
+tools provide file paths in their payloads. Antigravity `write_file` and `edit_file`
+provide `Path`; the older names `write_to_file`, `replace_file_content` and
+`multi_replace_file_content` provide `TargetFile`.
 
 The handler has a 5 s deadline where `SIGALRM` is available on the main thread;
 otherwise, including Windows, the host's registration timeout is the bound.
 An error, timeout, unreadable payload, unknown host/event or ungoverned workspace
-exits 0. It writes no stdout. Blocking uses
-exit 2 with a reason on stderr for Claude and Codex, or exit 75 for Antigravity's
-wrapper. It never returns an interactive approval decision.
+exits 0 and writes nothing on stdout. A refusal on Claude Code and Codex is exit 2
+with the reason on stderr and nothing on stdout. A refusal on Antigravity is exit 0
+and one stdout line `{"decision": "deny", "reason": <reason>}`, with that reason on
+stderr as well (live, agy 1.6.7). Every other outcome writes nothing on stdout.
+It never returns an interactive approval decision.
 
 **Scan-before-edit.** One recent scan row must name every edited path, from any host
 or session in the workspace. The setting is `jit.scan_window_s` (default 3600, from
 60 to 86400) seconds. MCP scans and `aegis scan FILE...` both record coverage; new
 files can be scanned before creation. Scanning a directory does not cover its files.
-An uncovered edit blocks on Claude and trusted Codex hooks; Antigravity records it
-only. Edits under `.aegis/rules/` are recorded only on every host, so a broken rule
-can still be repaired when scans fail.
+An uncovered edit blocks on Claude, trusted Codex and Antigravity hooks. Edits under
+`.aegis/rules/` are recorded only on every host, so a broken rule can still be
+repaired when scans fail.
 
 **Destructive commands.** The guard lexes shell commands and selected wrappers;
 it does not execute or fully interpret the shell. It blocks these rule IDs:
@@ -154,7 +159,7 @@ Doctor's hook tier and evidence strings are:
 
 - Claude Code: blocking (documented; fails open on error) [DOC]
 - Codex CLI: blocking once trusted in /hooks (documented; fails open) [DOC]
-- Antigravity: blocks destructive commands (live); scan gate records only [LIVE]
+- Antigravity: blocks destructive commands and edits without a scan (live, agy 1.6.7) [LIVE]
 
 `DOC` means documented host behavior, not a successful live probe; `LIVE` means a
 real host probe; `UNVERIFIED` means neither. Registration presence does not prove
