@@ -1,6 +1,7 @@
 """Build and check a manager pin through the public command and Python API."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+import errno
 import hashlib
 import json
 import os
@@ -305,7 +306,7 @@ raise SystemExit(manager_runtime.main(sys.argv[1:]))
     assert result(cli("verify", args)) == built
 
 
-def test_source_is_authenticated_again_after_build_and_verify(pin):
+def test_source_is_authenticated_again_after_build_and_verify(pin, monkeypatch, capsys):
     root, _source, artifacts, output, previous_args, built, builder = pin
     armed = root / "change-source-after-smoke"
     source = root / "late-source"
@@ -326,6 +327,11 @@ def test_source_is_authenticated_again_after_build_and_verify(pin):
         candidate = result(cli("build", (*args, "--build-python", builder)))
         armed.touch()
         result(cli("verify", args), "source_changed")
+        assert readme.read_bytes() != original
+        readme.write_bytes(original)
+        site = Path(candidate["import_origins"]["aegis_mcp"]).parent.parent
+        refuse, _ = serve_caller(monkeypatch, capsys, root, args, candidate["interpreter"], site)
+        refuse("source_changed")
         assert readme.read_bytes() != original
         readme.write_bytes(original)
         armed.unlink()
@@ -714,11 +720,112 @@ def test_documented_commands_use_the_installed_verifier_and_isolated_host(pin, t
     frames = ({"jsonrpc": "2.0", "id": 1, "method": "initialize"},
               {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     wire = "".join(json.dumps(frame) + "\n" for frame in frames)
-    server = subprocess.run(["/bin/sh", "-eu", "-c", examples[1]], cwd=source, env=env, input=wire,
+    hostile = make_store(root / "unrelated project")
+    for name in ("aegis_core", "aegis_mcp"):
+        package = hostile / name
+        package.mkdir()
+        (package / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    env["PYTHONPATH"] = str(hostile)
+    server = subprocess.run(["/bin/sh", "-eu", "-c", examples[1]], cwd=hostile, env=env, input=wire,
                             capture_output=True, text=True, check=True, timeout=60)
     setup, listing = map(json.loads, server.stdout.splitlines())
     assert setup["result"]["serverInfo"]["name"] == second["manager_smoke"]["server"]
     assert sorted(row["name"] for row in listing["result"]["tools"]) == second["manager_smoke"]["tools"]
+    assert [setup["id"], listing["id"]] == [1, 2]
+    options = ["--source", source, "--commit", commit, "--artifact-root", artifact_root,
+               "--output-root", runtime_root, "--python", second["interpreter"]]
+    command = [python, "-I", "-B", "-m", "aegis_core.manager_runtime"]
+    parent = dict(PATH=os.defpath, PYTHONPATH=str(hostile), AEGIS_MANAGER_CONFIG=env["MANAGER_CONFIG"],
+                  AEGIS_MANAGER_CONFIG_SHA256=env["MANAGER_CONFIG_SHA256"])
+    direct = subprocess.run([*command, "serve", *options, "--site", site], cwd=hostile, env=parent,
+                            input=wire, capture_output=True, text=True, timeout=60)
+    assert direct.returncode == 0 and direct.stdout == server.stdout
+    assert not marker.exists()
+    assert result(subprocess.run([*command, "verify", *options], cwd=hostile, env=parent,
+                                 capture_output=True, text=True, timeout=60)) == second
+
+
+def serve_caller(monkeypatch, capsys, root, args, python, site, transfer=None):
+    selector = dict(AEGIS_MANAGER_CONFIG=str(root / "missing config"), AEGIS_MANAGER_CONFIG_SHA256="a" * 64)
+
+    def unexpected(*args):
+        pytest.fail("unexpected transfer")
+
+    def refuse(reason, *, options=None, env=selector, isolated=1, no_bytecode=True):
+        monkeypatch.setattr(manager_runtime, "sys", SimpleNamespace(
+            **{**vars(sys), "flags": SimpleNamespace(isolated=isolated), "dont_write_bytecode": no_bytecode}))
+        monkeypatch.setattr(manager_runtime, "os", SimpleNamespace(
+            **{**vars(os), "environ": dict(env, PYTHONPATH=str(root)), "execve": transfer or unexpected}))
+        command = [*args, "--python", python, "--site", site] if options is None else options
+        assert manager_runtime.main(["serve", *map(str, command)]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == json.dumps(manager_runtime.RuntimeRefusal(reason).as_dict(), sort_keys=True) + "\n"
+
+    return refuse, selector
+
+
+def test_serve_refuses_before_probes(tmp_path, monkeypatch, capsys):
+    args = ["--source", tmp_path / "source", "--commit", "a" * 40, "--artifact-root", tmp_path / "artifacts",
+            "--output-root", tmp_path / "runtime"]
+    python, site = tmp_path / "python", tmp_path / "site"
+    refuse, selector = serve_caller(monkeypatch, capsys, tmp_path, args, python, site)
+    monkeypatch.setattr(manager_runtime, "descriptor_supported", lambda: pytest.fail("unexpected probe"))
+    for env in ({"AEGIS_MANAGER_CONFIG_SHA256": "a" * 64}, dict(selector, AEGIS_MANAGER_CONFIG_SHA256=""),
+                dict(selector, AEGIS_MANAGER_CONFIG_SHA256="A" * 64), dict(selector, AEGIS_WORKSPACE=""),
+                dict(selector, AEGIS_MANAGER_CONFIG="relative"), dict(selector, AEGIS_MANAGER_CONFIG=str(site) + "\n")):
+        refuse("invalid_input", env=env)
+    options = [*args, "--python", python, "--site", site]
+    for index in range(0, len(options), 2):
+        refuse("invalid_input", options=options[:index] + options[index + 2:])
+        refuse("invalid_input", options=options + options[index:index + 2])
+    for tail in (["--sit", site], ["--unknown", site], ["--site", str(site) + os.sep], ["--site", "x" * 4097],
+                 ["--python", python], ["--site", "relative"], ["--site", str(site) + "\n"]):
+        refuse("invalid_input", options=options[:-2] + tail)
+    refuse("invalid_input", isolated=0)
+    refuse("invalid_input", no_bytecode=False)
+    monkeypatch.setattr(manager_runtime, "descriptor_supported", lambda: False)
+    refuse("unsupported_platform")
+
+
+def test_serve_held_transfer_and_retry(pin, monkeypatch, capsys):
+    root, _, _, _, args, built, _ = pin
+    python = Path(built["interpreter"])
+    site = Path(built["import_origins"]["aegis_mcp"]).parent.parent
+    probes, transfers = [], []
+
+    def transfer(locator, argv, env):
+        fd = int(Path(locator).name)
+        transfers.append(fd)
+        assert locator == f"/proc/self/fd/{fd}" and os.path.samestat(os.fstat(fd), python.stat())
+        assert argv == probes[-1] and argv[-1] == str(site)
+        assert argv[1:5] == ["-I", "-S", "-B", "-c"]
+        assert env == dict(selector, PATH=os.defpath, LC_ALL="C")
+        raise OSError(errno.EIO, "private error")
+
+    class Probe(subprocess.Popen):
+        def __init__(self, argv, **kwargs):
+            probes.append(argv)
+            self.fail = not transfers and "AEGIS_MANAGER_CONFIG" in kwargs["env"] and len(probes) == 2
+            super().__init__(argv, **kwargs)
+
+        def wait(self, timeout=None):
+            if self.fail and timeout is not None:
+                self.fail = False
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(manager_runtime, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Probe}))
+    refuse, selector = serve_caller(monkeypatch, capsys, root, args, python, site, transfer)
+    refuse("smoke_failed")
+    refuse("install_mismatch", options=[*args, "--python", python, "--site", root])
+    assert not transfers
+    refuse("runtime_io")
+    fd, = transfers
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+    assert manager_runtime.verify_pin(**api_inputs(pin)) == built
 
 
 @pytest.mark.parametrize(("kind", "refusal"), [
@@ -729,8 +836,11 @@ def test_documented_commands_use_the_installed_verifier_and_isolated_host(pin, t
     ("interpreter", "wrong_interpreter"),
     ("source", "source_changed"),
 ])
-def test_changed_inputs_refuse_and_retry(pin, kind, refusal):
+def test_changed_inputs_refuse_and_retry(pin, kind, refusal, monkeypatch, capsys):
     _root, source, artifacts, _output, args, built, _builder = pin
+    python = sys.executable if kind == "interpreter" else built["interpreter"]
+    site = Path(built["import_origins"]["aegis_mcp"]).parent.parent
+    refuse, _ = serve_caller(monkeypatch, capsys, _root, args, python, site)
     paths = {"wheel": artifacts / built["artifacts"]["wheel"]["path"],
              "sdist": artifacts / built["artifacts"]["sdist"]["path"],
              "installed": Path(built["import_origins"]["aegis_mcp.manager"]),
@@ -738,6 +848,7 @@ def test_changed_inputs_refuse_and_retry(pin, kind, refusal):
              "source": source / "README.md"}
     if kind == "interpreter":
         result(cli("verify", (*args, "--python", sys.executable)), refusal)
+        refuse(refusal)
     else:
         path = paths[kind]
         original = path.read_bytes()
@@ -747,6 +858,7 @@ def test_changed_inputs_refuse_and_retry(pin, kind, refusal):
             else:
                 path.write_bytes(original + b"\nchanged\n")
             result(cli("verify", args), refusal)
+            refuse(refusal)
         finally:
             path.write_bytes(original)
     assert result(cli("verify", args)) == built
