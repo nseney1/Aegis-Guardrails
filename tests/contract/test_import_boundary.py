@@ -328,6 +328,7 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_run_state": 0,
     "aegis_core.team_session_census": 1,
     "aegis_core.team_session_custody": 1,
+    "aegis_core.team_session_execution": 1,
     "aegis_core.team_session_stop": 1,
     "aegis_core.team_session_wake": 1,
     "aegis_core.team_source": 0,
