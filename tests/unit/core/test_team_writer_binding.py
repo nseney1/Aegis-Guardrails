@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aegis_core import kernel_identity, storage, storage_confined, team
+from aegis_core import kernel_identity, storage, storage_confined, team, team_lease_custody
 from aegis_core import team_writer_binding as binding
 from tests.conftest import symlink_or_skip
 from tests.helpers_writer_binding import call_bind, lease, make_home, make_store, root_binding_case
@@ -1244,3 +1244,404 @@ def test_unsupported_platform_does_not_descend_config_children(monkeypatch, tmp_
     assert observed["binding"] == "storage_unsafe"
     assert calls == ["probe"]
     assert not (tmp_path / "zzmarker-home").exists()
+
+
+def test_binding_keyword_compatibility(tmp_path, monkeypatch):
+    from tests.helpers_team_git import owned_git
+
+    _require_linux_identity()
+    if not shutil.which("git"):
+        pytest.skip("requires Git")
+    workspace = make_store(tmp_path)
+    owned_git(workspace, "init", "-q")
+    homes = [make_home(tmp_path / label) for label in ("implicit", "explicit")]
+    use_leases(monkeypatch, lease())
+    args = workspace, "writer", os.getpid()
+    with pytest.raises(TypeError):
+        binding.bind(homes[0], *args, None)
+    assert binding.bind(homes[0], *args) == {"status": "ok"}
+    assert binding.bind(homes[1], *args, attempt=None) == {"status": "ok"}
+    assert leaf(homes[0]).read_bytes() == leaf(homes[1]).read_bytes()
+    with binding.claim_exclusion(workspace, identity=None):
+        pass
+
+
+def test_verified_preflight(tmp_path, monkeypatch):
+    monkeypatch.setattr(binding, "descriptor_supported", lambda: True)
+    monkeypatch.setattr(team_lease_custody, "descriptor_supported", lambda: False)
+    root = tmp_path / "missing"
+    for path, lane, pid, code in (
+            (root, "/", False, "invalid_lane"), ("relative", "writer", False, "identity_unavailable"),
+            ("relative", "writer", 1, "state_unavailable"), (root, "writer", 1, "unsupported_platform")):
+        assert binding.bind(root, path, lane, pid, attempt=object()) == _refusal(code)
+    monkeypatch.setattr(team_lease_custody, "descriptor_supported", lambda: True)
+    for context in (object(), binding.BindingAttempt(None, lambda a: ())):
+        assert binding.bind(root, root, "writer", 1, attempt=context) == _refusal("state_unavailable")
+    assert not root.exists()
+
+
+class _Claim:
+    """One original charge with independent runtime, ref and home observations."""
+
+    def __init__(self, tmp_path, linked):
+        from tests.helpers_team_git import owned_git
+        from tests.unit.core import test_team_writer_attempt as proof
+
+        _require_linux_identity()
+        if not team_lease_custody.descriptor_supported() or not shutil.which("git"):
+            pytest.skip("requires Git and parent-addressable directories")
+        self.proof, self.git = proof, owned_git
+        self.home = make_home(tmp_path)
+        self.path = tmp_path / "project"
+        repo = tmp_path / "main" if linked else self.path
+        repo.mkdir()
+        owned_git(repo, "init", "-q")
+        if linked:
+            owned_git(repo, "commit", "--allow-empty", "-qm", "seed")
+            owned_git(repo, "worktree", "add", "--detach", "-q", str(self.path))
+        self.common = repo / ".git"
+        private = Path(owned_git(self.path, "rev-parse", "--absolute-git-dir").decode().strip())
+        for name in ("private", "common"):
+            (tmp_path / name).mkdir()
+        case = self.case = proof.Evidence(tmp_path, 40, linked, False)
+        walk = tuple(map(proof.identity, (*reversed(self.path.parents), self.path)))
+        repository = dict(root=str(self.path), workspace_id=walk[-1], git_dir_id=proof.identity(private),
+                          common_dir_id=proof.identity(self.common))
+        case.claims["repository"] = repository
+        case.current.update(repository=repository, walk=walk)
+        case.owner["project"] = case.reply["scope"]["workspace"] = str(self.path)
+        case.save()
+        self.attempt, self.record = proof.survey(case)
+        self.chain = ()
+        self.ref = case.current["ref"]
+        assert self.install(case.current["blob"]) == case.current["oid"]
+        self.now = case.data["ts"]
+        self.reads = 0
+        self.writes = []
+        self.fail_replace = False
+        boot, namespace, self.pid, self.ticks = proof.PROCESS
+        self.scope = dict(boot_id=boot, pid_namespace=namespace)
+
+    def install(self, blob, ref=None):
+        oid = self.git(self.path, "hash-object", "-w", "--stdin", data=blob).decode().strip()
+        self.git(self.path, "update-ref", ref or self.ref, oid)
+        return oid
+
+    def replace(self, src, dst, **kwargs):
+        assert dst == binding.NAME
+        assert os.path.samestat(os.fstat(kwargs["dst_dir_fd"]), leaf(self.home).parent.stat())
+        if self.fail_replace:
+            raise OSError("replacement failed")
+        os.replace(src, dst, **kwargs)
+        self.writes.append(leaf(self.home).read_bytes())
+
+    def read(self, attempt):
+        assert attempt is self.attempt
+        self.reads += 1
+        return self.proof.rows(self.record)
+
+    def expected(self, generation):
+        row = dict(self.scope, pid=self.pid, start_ticks=self.ticks, claim_id="e" * 16, gen=generation)
+        data = dict(version=1, bindings={self.proof.LANE: row})
+        return (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    def check(self, code=None, *, generation=None, reader=None, context=None, path=None, lane=None):
+        if context is None:
+            context = binding.BindingAttempt(self.attempt, reader or self.read, self.chain)
+        target = leaf(self.home)
+        old = target.read_bytes() if target.exists() else None
+        before = _fds()
+        writes = len(self.writes)
+        self.reads = 0
+        actual = binding.bind(self.home, path or self.path, lane or self.proof.LANE, self.pid, attempt=context)
+        assert _fds() == before
+        assert actual == (_refusal(code) if code else {"status": "ok"})
+        expected = [] if generation is None else [self.expected(generation)]
+        assert self.writes[writes:] == expected
+        assert (target.read_bytes() if target.exists() else None) == (expected[0] if expected else old)
+        if target.exists():
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        assert not (self.common / "aegis-lease-scratch").exists()
+
+    def advance(self):
+        link = self.proof.renewal(self.case, self.record, 2, self.case.current["oid"], self.now)
+        self.chain = (link,)
+        self.record = self.proof.confirmed(self.record, self.chain)
+        assert self.install(dict(link)["blob"]) == dict(link)["oid"]
+
+
+def _claim(tmp_path, monkeypatch, linked=False):
+    claim = _Claim(tmp_path, linked)
+    monkeypatch.setattr(binding, "_scope", lambda: claim.scope.copy())
+    monkeypatch.setattr(binding, "process_identity", lambda pid: dict(pid=pid, start_ticks=claim.ticks))
+    monkeypatch.setattr(binding, "time", SimpleNamespace(time=lambda: claim.now))
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(os), "replace": claim.replace}))
+    return claim
+
+
+def test_verified_binding(tmp_path, monkeypatch):
+    for name in ("ordinary", "linked"):
+        claim = _claim(tmp_path / name, monkeypatch, name == "linked")
+        claim.install(b"invalid", team.lane_ref("other"))
+        for generation in (1, 2):
+            if generation == 2:
+                claim.advance()
+            claim.check(generation=generation)
+            assert claim.reads == 3
+            claim.check()
+            assert claim.reads == 3
+
+
+def test_verified_metadata(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    claim = _claim(tmp_path, monkeypatch)
+    a = claim.attempt
+    for bad in (a, binding.BindingAttempt(a, None), binding.BindingAttempt(a, claim.read, []),
+                binding.BindingAttempt(replace(a, custody=()), claim.read)):
+        claim.check("state_unavailable", context=bad)
+    broken = replace(a, origin=replace(a.origin, current=()))
+    claim.check("lease_unavailable", context=binding.BindingAttempt(broken, claim.read))
+    for suffix in ("/", "//", "/.", "/other"):
+        claim.check("lease_unavailable", path=str(claim.path) + suffix)
+        assert claim.reads == 0
+    claim.check("lease_unavailable", lane="other")
+    for exc, code in ((RuntimeError, "state_unavailable"), (OSError, "identity_unavailable")):
+        def failed(_):
+            raise exc("private detail")
+        claim.check(code, reader=failed)
+    claim.check("identity_unavailable", reader=lambda _: (("x", 1), ("x", 2)))
+    assert not (claim.path / ".aegis").exists()
+    assert not (claim.common / "aegis-writer.lock").exists()
+    claim.check(generation=1)
+
+
+def test_verified_checkout_and_locks(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    claim = _claim(tmp_path, monkeypatch)
+    path = claim.path
+    moved = tmp_path / "moved"
+
+    def substituted():
+        path.rename(moved)
+        shutil.copytree(moved, path)
+        claim.check("lease_unavailable")
+        path.rename(tmp_path / ("copy-" + str(len(list(tmp_path.iterdir())))))
+        moved.rename(path)
+
+    substituted()
+    assert not (path / ".aegis").exists()
+    assert not (path / ".git/aegis-writer.lock").exists()
+    with storage_confined.open_directory(None, leaf(claim.home).parent) as directory:
+        for lock in (storage.locked(path), binding.claim_exclusion(path),
+                     kernel_identity.owner_directory_lock(directory.fd)):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with lock:
+                    pool.submit(claim.check, "state_locked").result(timeout=30)
+            substituted()
+    claim.check(generation=1)
+    with pytest.raises(binding.BindingLockRefused) as caught:
+        with binding.claim_exclusion(path, identity=(claim.common, claim.proof.identity(path))):
+            pytest.fail("wrong common directory")
+    assert caught.value.code == "lease_unavailable"
+
+
+@pytest.mark.parametrize("present", (".", ".aegis", ".aegis/state"))
+def test_verified_replacement_stays_untouched(tmp_path, monkeypatch, present):
+    claim = _claim(tmp_path, monkeypatch)
+    path, moved = claim.path, tmp_path / "moved"
+    (path / present).mkdir(parents=True, exist_ok=True)
+    original = team_lease_custody.claim_repository
+    swapped = []
+
+    @contextmanager
+    def watched(workspace):
+        with original(workspace) as (project, read):
+            def projected():
+                found = project()
+                if not swapped:
+                    path.rename(moved)
+                    shutil.copytree(moved, path)
+                    swapped.append(sorted(path.rglob("*")))
+                return found
+
+            yield projected, read
+
+    monkeypatch.setattr(team_lease_custody, "claim_repository", watched)
+    claim.check("lease_unavailable")
+    monkeypatch.setattr(team_lease_custody, "claim_repository", original)
+    assert swapped == [sorted(path.rglob("*"))]
+    path.rename(tmp_path / "copy")
+    moved.rename(path)
+    claim.check(generation=1)
+
+
+def test_verified_ancestor_link(tmp_path, monkeypatch):
+    claim = _claim(tmp_path / "parent", monkeypatch)
+    parent = claim.path.parent
+    moved = tmp_path / "elsewhere"
+    parent.rename(moved)
+    symlink_or_skip(moved, parent, target_is_directory=True)
+    claim.check("lease_unavailable")
+    assert not (claim.path / ".aegis").exists()
+
+
+def test_verified_ref_changes(tmp_path, monkeypatch):
+    claim = _claim(tmp_path, monkeypatch)
+    original = claim.case.current["blob"]
+    other = team.lane_ref("other")
+    claim.install(original, other)
+    claim.git(claim.path, "update-ref", "-d", claim.ref)
+    claim.check("lease_unavailable")
+    claim.git(claim.path, "symbolic-ref", claim.ref, other)
+    claim.check("lease_unavailable")
+    claim.git(claim.path, "symbolic-ref", "--delete", claim.ref)
+    for blob in (b"{", b"x" * (team.MAX_LEASE_BYTES + 1)):
+        claim.install(blob)
+        claim.check("lease_unavailable")
+    claim.install(original)
+    blob_reader = team_lease_custody._admission_blob
+    swaps = []
+
+    def swap(*args):
+        data = blob_reader(*args)
+        swaps.append(claim.install(b"changed"))
+        return data
+
+    monkeypatch.setattr(team_lease_custody, "_admission_blob", swap)
+    claim.check("lease_unavailable")
+    assert len(swaps) == 1
+    monkeypatch.setattr(team_lease_custody, "_admission_blob", blob_reader)
+    assert not (claim.path / ".aegis").exists()
+    claim.install(original)
+    claim.check(generation=1)
+
+
+def test_verified_final_redirect(tmp_path, monkeypatch):
+    claim = _claim(tmp_path, monkeypatch, linked=True)
+    sibling = tmp_path / "sibling"
+    claim.git(claim.path, "worktree", "add", "--detach", "-q", str(sibling))
+    marker = claim.path / ".git"
+    original = marker.read_bytes()
+    redirected = []
+
+    @contextmanager
+    def locked(fd):
+        with kernel_identity.owner_directory_lock(fd):
+            marker.write_bytes((sibling / ".git").read_bytes())
+            redirected.append(True)
+            try:
+                yield
+            finally:
+                marker.write_bytes(original)
+
+    for generation in (1, None):
+        monkeypatch.setattr(binding, "kernel_identity", SimpleNamespace(
+            **{**vars(kernel_identity), "owner_directory_lock": locked}))
+        claim.check("lease_unavailable")
+        monkeypatch.setattr(binding, "kernel_identity", kernel_identity)
+        claim.check(generation=generation)
+    assert len(redirected) == 2
+
+
+def test_verified_history(tmp_path, monkeypatch):
+    claim = _claim(tmp_path, monkeypatch)
+    claim.check(generation=1)
+    claim.now += 1
+    claim.check("lease_unavailable")
+    claim.now -= 1
+    for changes in (dict(gen=2, ts=claim.now - 1), dict(claim_id="f" * 16), dict(gen=2)):
+        claim.install(json.dumps(dict(claim.case.data, **changes)).encode())
+        claim.check("lease_unavailable")
+        claim.check("lease_unavailable")
+    claim.advance()
+    confirmation = claim.record.pop("renewals")
+    claim.check("lease_unavailable")
+    claim.record["renewals"] = confirmation
+    claim.check(generation=2)
+    claim.check()
+
+
+def test_verified_final_survey(tmp_path, monkeypatch):
+    claim = _claim(tmp_path, monkeypatch)
+    revise = claim.proof.revise
+    subject = revise(claim.record["expected"], ownership_generation=4)
+    wrong = revise(claim.record["custody"], subject=subject)
+    for generation in (1, None):
+        for fault in ("subject", "coverage", "ticks", "scope", "parent"):
+            def late(a):
+                row = claim.read(a)
+                if claim.reads == 3:
+                    if fault == "subject":
+                        return revise(row, custody=wrong)
+                    if fault == "coverage":
+                        return revise(row, complete=False)
+                    if fault == "ticks":
+                        claim.ticks += 1
+                    if fault == "scope":
+                        claim.scope["pid_namespace"] = "pid:[8]"
+                    if fault == "parent":
+                        state = claim.path / ".aegis/state"
+                        state.rename(state.with_name("old"))
+                        state.mkdir()
+                return row
+
+            code = {"subject": "state_unavailable", "parent": "lease_unavailable"}.get(fault, "identity_unavailable")
+            claim.check(code, reader=late)
+            assert claim.reads == 3
+            claim.ticks = claim.proof.PROCESS[3]
+            claim.scope["pid_namespace"] = claim.proof.PROCESS[1]
+            if fault == "parent":
+                state = claim.path / ".aegis/state"
+                state.rmdir()
+                state.with_name("old").rename(state)
+        claim.check(generation=generation)
+    target = leaf(claim.home)
+    data = json.loads(target.read_bytes())
+    data["bindings"][claim.proof.LANE]["pid"] += 1
+    target.write_bytes(json.dumps(data).encode())
+    claim.check("identity_ambiguous")
+
+
+def test_verified_publication(tmp_path, monkeypatch):
+    claim = _claim(tmp_path, monkeypatch)
+    claim.check(generation=1)
+    claim.advance()
+    claim.fail_replace = True
+    claim.check("state_unavailable")
+    claim.fail_replace = False
+    directory = leaf(claim.home).parent
+    syncs = []
+
+    def flush(fd):
+        if os.path.samestat(os.fstat(fd), directory.stat()):
+            syncs.append(leaf(claim.home).read_bytes())
+            raise OSError("parent sync failed")
+        os.fsync(fd)
+
+    working = storage_confined.os
+    monkeypatch.setattr(storage_confined, "os", SimpleNamespace(**{**vars(working), "fsync": flush}))
+    claim.check("state_unavailable", generation=2)
+    monkeypatch.setattr(storage_confined, "os", working)
+    assert syncs == [claim.expected(2)]
+    assert list(directory.iterdir()) == [leaf(claim.home)]
+    claim.check()
+
+
+def test_verified_teardown(tmp_path, monkeypatch, caplog):
+    claim = _claim(tmp_path, monkeypatch)
+
+    @contextmanager
+    def close_failure(fd):
+        with kernel_identity.owner_directory_lock(fd):
+            yield
+        raise OSError("private detail")
+
+    monkeypatch.setattr(binding, "kernel_identity", SimpleNamespace(
+        **{**vars(kernel_identity), "owner_directory_lock": close_failure}))
+    claim.check(generation=1)
+    monkeypatch.setattr(binding, "kernel_identity", kernel_identity)
+    assert "writer binding committed but cleanup failed" in caplog.messages
+    assert "private detail" not in caplog.text
+    claim.check()

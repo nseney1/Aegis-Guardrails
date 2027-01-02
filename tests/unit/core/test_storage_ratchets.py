@@ -218,6 +218,7 @@ AUDIT_WRITERS = {
     ("aegis_core/team_workspace_store.py", "WorkspaceStore.lock"): "TA-4c: exclusive private workspace lock and bounded lock record under a held root; closes descriptor and removes its own lock on exit.",
     ("aegis_core/team_workspace_store.py", "WorkspaceStore.publish"): "TA-4c: bounded temporary event, no-replace hard-link publication and rollback/temporary cleanup beneath a held events directory.",
     ("aegis_core/team_write_lock.py", "_start"): "subprocess.DEVNULL opens the null device read-write for stdin. The caller owns the unbuffered output file.",
+    ("aegis_core/team_writer_binding.py", "_claim_directory.missing"): "SUPERVISOR-CLAIM-ROOT-d: mkdir mode 0700 for the two fixed names of the lock folder, relative to a held parent below the projected checkout; the prefix is compared first and the parent is synced.",
     ("aegis_core/testexec.py", "run_pytest_snapshot"): "existing mkdir; source lines 464, 465",
     ("aegis_core/treeid.py", "_spawn"): "existing subprocess DEVNULL; source lines 160",
     ("aegis_core/treeid.py", "BoundTree.__init__"): "existing mkdir; source lines 258",

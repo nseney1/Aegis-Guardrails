@@ -1188,3 +1188,66 @@ def test_lease_scratch_requires_exact_private_mode(rig, monkeypatch, backend, mo
     assert stat.S_IMODE(scratch.stat().st_mode) == 0o700
     assert state(rig) == before
     assert calls == []
+
+
+def test_claim_repository(tmp_path, monkeypatch):
+    from pathlib import Path
+    from shutil import which
+
+    if not team_lease_custody.descriptor_supported() or not which("git"):
+        pytest.skip("requires Git and parent-addressable descriptors")
+
+    def identity(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    repo = tmp_path / "ordinary"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "commit", "--allow-empty", "-qm", "seed")
+    linked, sibling = tmp_path / "linked", tmp_path / "sibling"
+    for path in (linked, sibling):
+        git(repo, "worktree", "add", "--detach", "-q", str(path))
+    common = repo / ".git"
+    ref = team.lane_ref("one")
+    oid = git(repo, "hash-object", "-w", "--stdin", data=b"abc").decode().strip()
+    git(repo, "update-ref", ref, oid)
+    before = set(os.listdir("/proc/self/fd"))
+    for path in (repo, linked):
+        private = Path(git(path, "rev-parse", "--absolute-git-dir").decode().strip())
+        walk = tuple(map(identity, (*reversed(path.parents), path)))
+        repository = (("root", str(path)), ("workspace_id", walk[-1]),
+                      ("git_dir_id", identity(private)), ("common_dir_id", identity(common)))
+        with team_lease_custody.claim_repository(path) as (project, read):
+            expected = (repository, walk[-1], walk, common)
+            assert project() == expected
+            assert read(ref, 3) == (("repository", repository), ("top_id", walk[-1]), ("walk", walk),
+                                    ("ref", ref), ("oid", oid), ("blob", b"abc"))
+            trace = "0" if os.environ.get("GIT_TRACE") != "0" else "1"
+            changed = dict(os.environ, GIT_TRACE=trace)
+            monkeypatch.setattr(team_lease_custody, "os", SimpleNamespace(**{**vars(os), "environ": changed}))
+            with pytest.raises(gitsafe.GitError) as caught:
+                project()
+            assert caught.value.code == "git_failed"
+            monkeypatch.setattr(team_lease_custody, "os", os)
+            assert project() == expected
+            if path == linked:
+                marker = path / ".git"
+                original = marker.read_bytes()
+                marker.write_bytes((sibling / ".git").read_bytes())
+                for check in (project, lambda: read(ref, 3)):
+                    with pytest.raises(gitsafe.GitError) as caught:
+                        check()
+                    assert caught.value.code == "git_failed"
+                marker.write_bytes(original)
+                assert project() == expected
+        with pytest.raises(gitsafe.GitError) as caught:
+            project()
+        assert caught.value.code == "git_failed"
+    with gitsafe.custody(scratch=tmp_path):
+        with pytest.raises(gitsafe.GitError) as caught:
+            with team_lease_custody.claim_repository(repo):
+                pytest.fail("inherited custody")
+        assert caught.value.code == "git_failed"
+    assert not (common / "aegis-lease-scratch").exists()
+    assert set(os.listdir("/proc/self/fd")) == before

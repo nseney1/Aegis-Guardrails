@@ -692,6 +692,8 @@ def journal(base, attempt, record):
 def coverage(base, attempt, record):
     p = record["probe"]
     decision(attempt, dict(record, members=(CHILD, p)), LIVE)
+    decision(attempt, dict(record, members=(p, p[:3] + (p[3] + 1,))), EVIDENCE)
+    decision(attempt, record, LIVE)
     decision(*survey(base, start_generation=2 ** 53, binding_generation=2 ** 53), LIVE)
     decision(*survey(base, job_id="same", attempt_id="same", reservation_id="same"), LIVE)
     for changes in (dict(complete=False), dict(complete=1), dict(members=()), dict(members=(p, p)),

@@ -29,7 +29,7 @@ import stat
 from aegis_core import gitsafe, gitsafe_policy, gitsafe_run, storage_confined
 from aegis_core.errors import AegisValidationError
 
-__all__ = ["custody", "verify", "next_action", "descriptor_supported",
+__all__ = ["custody", "claim_repository", "verify", "next_action", "descriptor_supported",
            "check_executable_directory_write"]
 
 _ACTIVE = ContextVar("aegis_lease_repository", default=None)
@@ -274,8 +274,10 @@ def _before_scratch(binding, environment, check, *, descriptors):
     _verify_binding(binding, descriptors)
 
 
-def _descriptor_binding(root, stack, environment, before_scratch):
+def _descriptor_binding(root, stack, environment, before_scratch, *, read_only=False):
     workspace_fd = stack.enter_context(_directory(root)).parent_fd
+    if read_only:
+        _checkout_marker(workspace_fd)
     directories, tree = _discover(root, str(Path(_fd_prefix()) / str(workspace_fd)), environment)
     facts = _descriptor_facts(directories, tree, stack)
     git_fd, common_fd, root_fd = facts["fds"]
@@ -288,6 +290,8 @@ def _descriptor_binding(root, stack, environment, before_scratch):
         bound_env["GIT_WORK_TREE"] = paths[2]
     binding = {"root": root, "tree": tree, "workspace_identity": workspace_identity,
                "facts": facts, "env": bound_env}
+    if read_only:
+        return binding
     _before_scratch(binding, environment, before_scratch, descriptors=True)
     try:
         os.mkdir(_SCRATCH, 0o700, dir_fd=common_fd)
@@ -427,6 +431,85 @@ def _verify_binding(binding, descriptors):
         identity = _pathname_facts(binding["facts"]["dirs"], binding["tree"])["identity"]
     if identity != binding["facts"]["identity"] or workspace_identity != binding["workspace_identity"]:
         _refuse()
+
+
+def _checkout_marker(fd):
+    mode = os.stat(".git", dir_fd=fd, follow_symlinks=False).st_mode
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        _refuse()
+
+
+def _claim_environment():
+    if _ACTIVE.get() is not None or gitsafe.custody_active() or not descriptor_supported():
+        _refuse()
+    return _ambient(), os.environ.get("GIT_CEILING_DIRECTORIES")
+
+
+@contextmanager
+def _claim_errors():
+    try:
+        yield
+    except (gitsafe.GitError, storage_confined.ConfinedFileError, OSError, ValueError, RuntimeError, KeyError):
+        _refuse()
+
+
+@contextmanager
+def claim_repository(root):
+    """Lend a checked physical projection and an exact, scratch-free ref reader."""
+    with _resources() as stack:
+        with _claim_errors():
+            root = _absolute(root)
+            environment = _claim_environment()
+            anchor = stack.enter_context(storage_confined.open_directory(None, root, retain_ancestors=True))
+            binding = _descriptor_binding(root, stack, environment[0], None, read_only=True)
+            facts = binding["facts"]
+            private, common, top = facts["identity"]
+            if binding["tree"] != root or top != anchor.identity or top != binding["workspace_identity"]:
+                _refuse()
+            walk = tuple(item[:2] for item in anchor.observations)
+            repository = (("root", root), ("workspace_id", top), ("git_dir_id", private),
+                          ("common_dir_id", common))
+
+        def project():
+            with _claim_errors():
+                anchor.check()
+                if _claim_environment() != environment:
+                    _refuse()
+                with storage_confined.open_directory(None, root, retain_ancestors=True) as fresh:
+                    _checkout_marker(fresh.fd)
+                    cwd = str(Path(_fd_prefix()) / str(fresh.fd))
+                    directories, tree = _discover(root, cwd, environment[0])
+                    if directories != facts["dirs"] or tree != root or fresh.identity != top:
+                        _refuse()
+                    _verify_binding(binding, True)
+                    fresh.check()
+                anchor.check()
+                if _claim_environment() != environment:
+                    _refuse()
+                return repository, top, walk, Path(facts["dirs"][1])
+
+        def read(ref, limit):
+            with _claim_errors():
+                if (type(ref) is not str or not 1 <= len(ref) <= _LIMIT
+                        or type(limit) is not int or not 0 <= limit <= _LIMIT):
+                    _refuse()
+                before = project()
+                path = Path(root)
+                with gitsafe.custody(scratch=path.anchor, env={**environment[0], **binding["env"]},
+                                     stdout_limit=_LIMIT, stderr_limit=_LIMIT):
+                    oid = gitsafe.read_ref(path, ref)
+                    if type(oid) is not str:
+                        _refuse()
+                    blob = _admission_blob(path, oid, limit)
+                    if gitsafe.read_ref(path, ref) != oid:
+                        _refuse()
+                if project() != before:
+                    _refuse()
+                return (("repository", repository), ("top_id", top), ("walk", walk),
+                        ("ref", ref), ("oid", oid), ("blob", blob))
+
+        project()
+        yield project, read
 
 
 def verify(root):

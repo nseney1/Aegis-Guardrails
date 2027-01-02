@@ -7,12 +7,15 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import contextvars
+from dataclasses import dataclass
 import json
+import logging
 import os
 from os import fstat as _fstat
 from pathlib import Path
 import re
 import stat
+import time
 
 from aegis_core import gitsafe, kernel_identity, storage, storage_confined, team
 from aegis_core.storage_confined import open_directory
@@ -25,6 +28,7 @@ from aegis_core.workspace.layout import WorkspaceLayout
 __all__ = [
     "NAME", "MAX_BYTES", "descriptor_supported", "process_identity", "bind", "load", "observe",
     "observation_token", "observation_since", "judge", "BindingLockRefused", "claim_exclusion",
+    "BindingAttempt",
 ]
 
 NAME = "writer-bindings.json"
@@ -46,6 +50,14 @@ _REASONS = {
 }
 _UNKNOWN_ORDER = ("identity_unavailable", "binding_scope_mismatch",
                   "no_bound_liveness_source", "writer_bound")
+
+
+@dataclass(frozen=True)
+class BindingAttempt:
+    """Original charge and a fresh, non-reentrant reader under the caller's fence."""
+    attempt: object
+    read_current: object
+    chain: tuple = ()
 
 
 class _Refusal(ValueError):
@@ -83,7 +95,7 @@ def _git_marker_above(workspace):
 
 
 @contextmanager
-def claim_exclusion(workspace, *, validated_workspace=False):
+def claim_exclusion(workspace, *, validated_workspace=False, identity=None):
     """Serialize bind/unclaim for Git refs shared by every linked worktree.
 
     Acquire after the workspace lock and retain through the whole mutation.
@@ -96,7 +108,21 @@ def claim_exclusion(workspace, *, validated_workspace=False):
         try:
             if not validated_workspace:
                 workspace = _root(workspace)
-            common = gitsafe.common_dir(Path(workspace).resolve())
+            if identity is None:
+                common = gitsafe.common_dir(Path(workspace).resolve())
+                opener = storage_confined.confined_file
+            else:
+                common, expected = identity
+                if not isinstance(common, Path) or not common.is_absolute() or ".." in common.parts:
+                    raise _Refusal("lease_unavailable")
+
+                @contextmanager
+                def opener(root, parts):
+                    with storage_confined.confined_file(root, parts) as handle:
+                        if _identity(handle.parent_stat()) != expected:
+                            raise _Refusal("lease_unavailable")
+                        yield handle
+
             if common is None and _git_marker_above(workspace):
                 # Layout discovery also returns None on some Git failures. A
                 # marked repository must never bypass its shared exclusion.
@@ -104,7 +130,7 @@ def claim_exclusion(workspace, *, validated_workspace=False):
             if common is not None:
                 stack.enter_context(common_exclusion(
                     common, strict_root=None if validated_workspace else _root,
-                    confined_file=storage_confined.confined_file, file_lock=storage.file_lock))
+                    confined_file=opener, file_lock=storage.file_lock))
         except storage.LockTimeoutError:
             raise BindingLockRefused("state_locked") from None
         except Exception:
@@ -475,23 +501,179 @@ def _bind_locked(directory, workspace, lane, pid):
     return {"status": "ok"}
 
 
+def _claim_directory(workspace, components, walk):
+    """Hold the lock's folder below the projected checkout and create it only there."""
+
+    def missing(parent, name, observations):
+        # A checkout that took the place of the projected one gets no folder.
+        if tuple(item[:2] for item in observations[:len(walk)]) != walk:
+            raise _Refusal("lease_unavailable")
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        os.fsync(parent)
+
+    return open_directory(None, workspace, components=components, retain_ancestors=True, on_missing=missing)
+
+
 @contextmanager
-def _workspace_locked(workspace):
+def _workspace_locked(workspace, *, project=None):
     """Share unclaim's lock inode, opened through a held directory descriptor."""
     with ExitStack() as stack:
         try:
             target = WorkspaceLayout(workspace).lock_file
-            handle = stack.enter_context(storage_confined.confined_file(
-                workspace, target.relative_to(workspace).parts, create_parents=True))
-            stack.enter_context(storage.file_lock(target, timeout=0, dir_fd=handle.parent_fd))
+            parts = target.relative_to(workspace).parts
+            parent = None
+            if project is None:
+                held = stack.enter_context(storage_confined.confined_file(
+                    workspace, parts, create_parents=True)).parent_fd
+            else:
+                walk = project()[2]
+                parent = stack.enter_context(_claim_directory(workspace, parts[:-1], walk))
+                if tuple(item[:2] for item in parent.observations[:len(walk)]) != walk:
+                    raise _Refusal("lease_unavailable")
+                project()
+                parent.check()
+                held = parent.fd
+            stack.enter_context(storage.file_lock(target, timeout=0, dir_fd=held))
+            if parent is not None:
+                project()
+                parent.check()
         except storage.LockTimeoutError:
             raise _Refusal("state_locked") from None
         except Exception:
             raise _Refusal("lease_unavailable") from None
-        yield
+        yield parent
 
 
-def bind(user_root, workspace_root, lane, pid):
+def _live_observation(context):
+    from aegis_core import team_writer_attempt as survey
+
+    observed = None
+
+    def reader(original):
+        nonlocal observed
+        observed = context.read_current(original)
+        return observed
+
+    try:
+        decision = survey.evaluate_attempt(context.attempt, reader, chain=context.chain)
+    except Exception:
+        # OSError from the reader has already become unavailable evidence.
+        raise _Refusal("state_unavailable") from None
+    if (decision.state, decision.reason) != ("live", "writer_live"):
+        if decision.reason in ("state_unavailable", "lease_unavailable"):
+            raise _Refusal(decision.reason)
+        raise _Refusal("identity_unavailable")
+    # Only a live decision proves the shape and uniqueness of the ordered pairs.
+    return dict(observed)
+
+
+def _kernel_scope():
+    try:
+        scope = _scope()
+        if (type(scope) is dict and len(scope) == 2 and type(scope.get("boot_id")) is str
+                and type(scope.get("pid_namespace")) is str):
+            return scope["boot_id"], scope["pid_namespace"]
+    except Exception:
+        raise _Refusal("identity_unavailable") from None
+    raise _Refusal("identity_unavailable")
+
+
+def _candidate(context, read, lane, pid, *, parent=None):
+    observed = _live_observation(context)
+    scope = _kernel_scope()
+    try:
+        snapshot = read(team.lane_ref(lane), team.MAX_LEASE_BYTES)
+        if parent is not None:
+            parent.check()
+    except Exception:
+        raise _Refusal("lease_unavailable") from None
+    try:
+        child = process_identity(pid)
+    except Exception:
+        raise _Refusal("identity_unavailable") from None
+    if (scope != _kernel_scope() or type(child) is not dict or len(child) != 2
+            or type(child.get("pid")) is not int or child["pid"] != pid
+            or type(child.get("start_ticks")) is not int):
+        raise _Refusal("identity_unavailable")
+    process = scope + (pid, child["start_ticks"])
+    if observed["binding"][3] != process or observed["probe"] != process:
+        raise _Refusal("identity_unavailable")
+    if snapshot != observed["current"]:
+        raise _Refusal("lease_unavailable")
+    current = dict(snapshot)
+    try:
+        lease = team.parse_lease(current["blob"], lane, current["oid"])
+    except ValueError:
+        raise _Refusal("lease_unavailable") from None
+    if lease.expired(int(time.time())):
+        raise _Refusal("lease_unavailable")
+    record = dict(boot_id=scope[0], pid_namespace=scope[1], pid=pid, start_ticks=process[3],
+                  claim_id=lease.claim_id, gen=lease.gen)
+    return snapshot, record
+
+
+def _checked_project(project, snapshot, parent=None):
+    try:
+        repository, top, walk, common = project()
+        if parent is not None:
+            parent.check()
+    except Exception:
+        raise _Refusal("lease_unavailable") from None
+    if (repository, top, walk) != (snapshot["repository"], snapshot["top_id"], snapshot["walk"]):
+        raise _Refusal("lease_unavailable")
+    return repository, top, walk, common
+
+
+def _verified_bind(home, workspace, lane, pid, context):
+    from aegis_core import team_lease_custody
+
+    committed = False
+    try:
+        with team_lease_custody.claim_repository(workspace) as (project, read):
+            candidate = _candidate(context, read, lane, pid)
+            snapshot, record = candidate
+            current = dict(snapshot)
+
+            def projection():
+                return _checked_project(project, current)
+
+            def recheck():
+                if _candidate(context, read, lane, pid, parent=parent) != candidate:
+                    raise _Refusal("lease_unavailable")
+
+            with _workspace_locked(workspace, project=projection) as parent:
+                repository, _, _, common = _checked_project(project, current, parent)
+                identity = common, dict(repository)["common_dir_id"]
+                with claim_exclusion(workspace, identity=identity):
+                    _checked_project(project, current, parent)
+                    recheck()
+                    with _directory(home) as directory, _locked(directory.lend()):
+                        records = _read_map(directory.lend())
+                        update = _decision(records.get(lane), record) == "publish"
+                        if update:
+                            records[lane] = record
+                            if len(records) > 256:
+                                raise _Refusal("state_unavailable")
+                            data = _dump(records)
+                        recheck()
+                        if update:
+                            # _directory reports a failure in here as state_unavailable.
+                            _publish_leaf(directory, data)
+                            committed = True
+    except Exception as error:
+        # A completed durable publication cannot be undone by teardown.
+        if not committed:
+            if isinstance(error, (_Refusal, BindingLockRefused)):
+                raise
+            raise _Refusal("lease_unavailable") from None
+        logging.getLogger(__name__).warning("writer binding committed but cleanup failed")
+    return {"status": "ok"}
+
+
+def bind(user_root, workspace_root, lane, pid, *, attempt=None):
     """Store this pid for the lane's current lease. The caller does not pass the triple."""
     try:
         if not descriptor_supported():
@@ -501,6 +683,24 @@ def bind(user_root, workspace_root, lane, pid):
         if type(pid) is not int or not 1 <= pid <= 2147483647:
             return _refused("identity_unavailable")
         home, workspace = _root(user_root), _root(workspace_root)
+        if attempt is not None:
+            from aegis_core import team_lease_custody as custody
+            if not custody.descriptor_supported():
+                return _refused("unsupported_platform")
+            from aegis_core import team_writer_attempt as survey
+            if (type(attempt) is not BindingAttempt or type(attempt.attempt) is not survey.Attempt
+                    or not callable(attempt.read_current) or type(attempt.chain) is not tuple):
+                return _refused("state_unavailable")
+            original = attempt.attempt
+            try:
+                survey.prepare_attempt(original.origin, original.custody)
+            except survey.AttemptRefusal as error:
+                return _refused(error.code)
+            owner = dict(original.origin.owner)
+            spelling = workspace_root if type(workspace_root) is str else str(workspace_root)
+            if spelling != owner["project"] or type(lane) is not str or lane != dict(owner["done"])["lease"]:
+                return _refused("lease_unavailable")
+            return _verified_bind(home, workspace, lane, pid, attempt)
         # Workspace first, then owner directory: selection and publication must
         # not straddle unclaim's judgement, release, or final queue publication.
         with _workspace_locked(workspace), claim_exclusion(workspace), _directory(home) as directory:

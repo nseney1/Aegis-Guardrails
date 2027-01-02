@@ -460,9 +460,9 @@ def _members(observation):
     seen = set()
     for member in members:
         _process(member)
-        _require(member not in seen, _EVIDENCE)
-        seen.add(member)
-    return seen
+        _require(member[:3] not in seen, _EVIDENCE)
+        seen.add(member[:3])
+    return set(members)
 
 
 def _probe(observation, binding):
