@@ -706,12 +706,13 @@ List open proposals by evidence count
 
 ### `aegis proposal reject`
 
-Reject proposals with --reason or --noise
+Reject proposals with --reason, --public-reason or --noise
 
 | Argument | Value | Default | Description |
 | --- | --- | --- | --- |
 | `ids` | `ID [ID ...]` |  | Proposal ids (required) |
-| `--reason` | `TEXT` |  | Stored in the repository under .aegis/proposals/decisions, or in the private log if an insight is a source |
+| `--reason` | `TEXT` |  | Store in the private log in your user folder if any proposal has an insight source |
+| `--public-reason` | `TEXT` |  | Store in the repository under .aegis/proposals/decisions if no proposal has an insight source |
 | `--noise` |  |  | Mark as noise without a reason |
 
 ### `aegis proposal show`
