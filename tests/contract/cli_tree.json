@@ -2385,7 +2385,19 @@
                 "flags": [
                   "--reason"
                 ],
-                "help": "Stored in the repository under .aegis/proposals/decisions, or in the private log if an insight is a source",
+                "help": "Store in the private log in your user folder if any proposal has an insight source",
+                "kind": "store",
+                "metavar": "TEXT",
+                "nargs": null,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "public_reason",
+                "flags": [
+                  "--public-reason"
+                ],
+                "help": "Store in the repository under .aegis/proposals/decisions if no proposal has an insight source",
                 "kind": "store",
                 "metavar": "TEXT",
                 "nargs": null,
@@ -2406,7 +2418,7 @@
               }
             ],
             "description": null,
-            "help": "Reject proposals with --reason or --noise"
+            "help": "Reject proposals with --reason, --public-reason or --noise"
           },
           "show": {
             "aliases": [],
