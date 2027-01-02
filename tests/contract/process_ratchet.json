@@ -1,5 +1,4 @@
 {
-  "lookup:aegis_core/team_writer_rules.py:proof_facts:aegis_core.pathlookup.which": {"count": 1, "reason": "Measure required lock programs without starting them."},
   "lookup:aegis_core/ast/runner.py:_names_program:aegis_core.pathlookup.which": {
     "count": 1,
     "reason": "Existence probe; execution resolves the driver under its own policy."
@@ -15,6 +14,10 @@
   "lookup:aegis_core/team_write_lock.py:_view:aegis_core.pathlookup.which": {
     "count": 1,
     "reason": "Find bubblewrap only in /usr/bin and /bin."
+  },
+  "lookup:aegis_core/team_writer_rules.py:proof_facts:aegis_core.pathlookup.which": {
+    "count": 1,
+    "reason": "Measure required lock programs without starting them."
   },
   "lookup:aegis_core/testexec.py:run_tests:shutil.which": {
     "count": 1,
@@ -95,6 +98,10 @@
   "process:aegis_core/manager_runtime.py:_run:subprocess.Popen": {
     "count": 1,
     "reason": "Bounded isolated Python launch for the offline manager build and verified runtime probes"
+  },
+  "process:aegis_core/manager_runtime.py:_serve:os.execve": {
+    "count": 1,
+    "reason": "transfer fixed MCP bootstrap through checked generation descriptor"
   },
   "process:aegis_core/team_native_bridge.py:ProcessBridge._run:subprocess.Popen": {
     "count": 1,
