@@ -6,6 +6,8 @@ and runs on every platform. No test requires Git history or spawns processes.
 """
 from __future__ import annotations
 
+import ast
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
@@ -16,6 +18,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 
 from tests.conftest import symlink_or_skip
+from aegis_core import team_delivery
 from aegis_core import team_gate
 from aegis_core import team_gate_runner
 from aegis_core import team_profile, team_review_schedule
@@ -1744,7 +1747,12 @@ def test_round1c_tied_latest_receipts_settle_all_before_preference(round1c_decid
             assert (error.value.code, error.value.exit_code) == ("invalid_receipt", 1)
         else:
             expected = "red_evidence" if outcome == "red" else "stale_incomplete"
-            assert round1c_decide(rows)["reason"] == expected
+            tied = round1c_decide(rows)
+            assert tied["reason"] == expected
+            if kind == "gate" and outcome == "red":
+                assert (tied["decision"], tied["reusable"], tied["red_shards"], tied["tests"]) == (
+                    "run", False, ["default"], None,
+                )
             later = _gate_receipt(attempt=2, finished_at="2026-11-24T02:00:02Z")
             result = round1c_decide([*rows, later])
             assert (result["reusable"], result["superseded_pass_count"]) == (True, int(kind == "gate"))
@@ -3225,3 +3233,570 @@ def test_exact_run_and_diagnostic_share_capacity(local_formal_boundary):
     failure = dict(job=record["job"], attempt=record["attempt"], receipt="receipt-one", kind="worker_failure")
     assert runner.retry(plan, failure=failure)["measurement"] == detail
     assert calls[-1] == diagnostic["job"]
+
+
+_M3_FAILING_CASE_XML = (
+    b'<testsuite name="gate" tests="1" failures="1" errors="0" skipped="0">'
+    b'<testcase name="failing"><failure message="boom"/></testcase>'
+    b'</testsuite>'
+)
+_REUSE_APIS = frozenset(("decide_reuse", "decide_reuse_files"))
+_PRODUCT_ROOTS = ("aegis_core", "aegis_cli", "aegis_mcp", "aegis_sdk", "tools")
+
+
+def _evidence_junit_decl(xml: bytes = _M3_FAILING_CASE_XML) -> dict:
+    return {
+        "path": "junit.xml",
+        "copy": "evidence/junit.xml",
+        "bytes": len(xml),
+        "sha256": hashlib.sha256(xml).hexdigest(),
+    }
+
+
+def _write_evidence_junit(root: Path, xml: bytes = _M3_FAILING_CASE_XML) -> dict:
+    report = root / "evidence" / "junit.xml"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_bytes(xml)
+    return _evidence_junit_decl(xml)
+
+
+def test_m1_direct_dirty_before_witness_refuses_reuse(round1c_decide):
+    clean = _gate_receipt()
+    control = round1c_decide([clean])
+    assert (control["decision"], control["reusable"], control["reason"]) == ("reuse", True, "exact_tree_pass")
+    assert control["stale_count"] == 0
+    assert control["tests"] == {"total": 5, "passed": 5, "failed": 0, "errors": 0, "skipped": 0}
+
+    dirty = {**_clean_witness(), "dirty_entries": 1}
+    for after in (copy.deepcopy(dirty), _clean_witness()):
+        row = _gate_receipt(extra={"before": copy.deepcopy(dirty), "after": after})
+        decision = round1c_decide([row], owner=_owner_evidence([row]))
+        assert (decision["decision"], decision["reusable"], decision["reason"]) == ("run", False, "stale_dirty_tree")
+        assert decision["stale_count"] == 1
+        assert decision["tests"] is None
+        assert decision["passed_shards"] == []
+        assert decision["red_shards"] == []
+
+
+@pytest.mark.parametrize("stale_field", ["command", "must_pass", "dirty_before"])
+def test_m2_stale_red_does_not_poison_same_tree_direct_pass(round1c_decide, stale_field):
+    pass_counts = {"total": 5, "passed": 5, "failed": 0, "errors": 0, "skipped": 0}
+    fail_counts = {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+    passed = _gate_receipt(attempt=1, finished_at="2026-11-24T02:00:00Z", tests=pass_counts)
+
+    control = round1c_decide([passed])
+    assert (control["decision"], control["reusable"], control["reason"]) == ("reuse", True, "exact_tree_pass")
+    assert control["stale_count"] == 0 and control["tests"] == pass_counts
+
+    command = (*LOCAL_CMD, "--stale") if stale_field == "command" else LOCAL_CMD
+    gate = _gate_config(must_pass=False) if stale_field == "must_pass" else _gate_config()
+    before = {**_clean_witness(), "dirty_entries": 1} if stale_field == "dirty_before" else _clean_witness()
+    stale_red = _gate_receipt(
+        attempt=2,
+        finished_at="2026-11-24T02:01:00Z",
+        command=command,
+        gate=gate,
+        state="completed",
+        exit_code=0,
+        tests=fail_counts,
+        extra={"before": before, "after": _clean_witness()},
+    )
+
+    for rows in ([passed, stale_red], [stale_red, passed]):
+        decision = round1c_decide(rows, owner=_owner_evidence(rows))
+        assert (decision["decision"], decision["reusable"], decision["reason"]) == ("reuse", True, "exact_tree_pass")
+        assert decision["stale_count"] == 1
+        assert decision["red_shards"] == []
+        assert decision["passed_shards"] == ["default"]
+        assert decision["superseded_pass_count"] == 0
+        assert decision["tests"] == pass_counts
+
+    current_red = copy.deepcopy(stale_red)
+    if stale_field == "command":
+        current_red["command"] = [list(LOCAL_CMD)]
+    elif stale_field == "must_pass":
+        current_red["gate"]["must_pass"] = True
+    else:
+        current_red["before"]["dirty_entries"] = 0
+
+    for rows in ([passed, current_red], [current_red, passed]):
+        red = round1c_decide(rows, owner=_owner_evidence(rows))
+        assert (red["decision"], red["reusable"], red["reason"]) == ("run", False, "red_evidence")
+        assert red["stale_count"] == 0
+        assert red["red_shards"] == ["default"]
+        assert red["superseded_pass_count"] == 1
+        assert red["tests"] == fail_counts
+
+
+def test_m3_newer_retained_junit_failure_supersedes_older_direct_pass(round1c_decide, tmp_path):
+    root = make_store(tmp_path)
+    kept = _write_evidence_junit(root)
+    older = _gate_receipt(attempt=1, finished_at="2026-11-24T02:00:00Z")
+    newer = _gate_receipt(
+        attempt=2,
+        finished_at="2026-11-24T02:01:00Z",
+        state="completed",
+        exit_code=0,
+        tests=False,
+        extra={"kept": [kept]},
+    )
+
+    control = round1c_decide([older], root=root)
+    assert (control["decision"], control["reusable"], control["reason"]) == ("reuse", True, "exact_tree_pass")
+
+    for rows in ([older, newer], [newer, older]):
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(newer))]["artifact_dir"] = "evidence"
+        result = round1c_decide(rows, owner=owner, root=root)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "red_evidence")
+        assert result["red_shards"] == ["default"]
+        assert result["superseded_pass_count"] == 1
+        assert result["tests"] == {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+
+
+def test_m4_tied_missing_evidence_junit_with_root_prevents_reuse(round1c_decide, tmp_path):
+    root = make_store(tmp_path)
+    older = _gate_receipt(attempt=1, finished_at="2026-11-24T02:00:00Z")
+    passed = _gate_receipt(attempt=2, finished_at="2026-11-24T02:01:00Z")
+    missing = _gate_receipt(
+        attempt=2,
+        finished_at="2026-11-24T02:01:00Z",
+        tests=False,
+        extra={"kept": [{"path": "junit.xml", "error": "missing"}]},
+    )
+
+    for ordering in permutations([older, passed, missing]):
+        rows = list(ordering)
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(missing))]["artifact_dir"] = "evidence"
+        result = round1c_decide(rows, owner=owner, root=root)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "missing_test_evidence")
+        assert result["incomplete_shards"] == ["default"]
+        assert result["tests"] is None
+        assert result["superseded_pass_count"] == 1
+
+
+def test_m4_tied_copy_evidence_junit_without_root_prevents_reuse():
+    older = _gate_receipt(attempt=1, finished_at="2026-11-24T02:00:00Z")
+    passed = _gate_receipt(attempt=2, finished_at="2026-11-24T02:01:00Z")
+    rootless = _gate_receipt(
+        attempt=2,
+        finished_at="2026-11-24T02:01:00Z",
+        tests=False,
+        extra={"kept": [_evidence_junit_decl()]},
+    )
+
+    for ordering in permutations([older, passed, rootless]):
+        rows = list(ordering)
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(rootless))]["artifact_dir"] = "evidence"
+        result = team_gate.decide_reuse(rows, **_REQUEST, **owner)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "missing_test_evidence")
+        assert result["incomplete_shards"] == ["default"]
+        assert result["tests"] is None
+        assert result["superseded_pass_count"] == 1
+
+
+def test_m5_tied_kept_failing_testcase_stays_red_without_totals(round1c_decide, tmp_path):
+    root = make_store(tmp_path)
+    kept = _write_evidence_junit(root)
+    passed = _gate_receipt(attempt=1, finished_at="2026-11-24T02:00:00Z")
+    failed_xml = _gate_receipt(
+        attempt=1,
+        finished_at="2026-11-24T02:00:00Z",
+        state="completed",
+        exit_code=0,
+        tests=False,
+        extra={"kept": [kept]},
+    )
+
+    solo_owner = _owner_evidence([failed_xml])
+    solo_owner["admissions"]["0"]["artifact_dir"] = "evidence"
+    solo = round1c_decide([failed_xml], owner=solo_owner, root=root)
+    assert (solo["decision"], solo["reusable"], solo["reason"]) == ("run", False, "red_evidence")
+    assert solo["tests"] == {"total": 1, "passed": 0, "failed": 1, "errors": 0, "skipped": 0}
+
+    for rows in ([passed, failed_xml], [failed_xml, passed]):
+        owner = _owner_evidence(rows)
+        owner["admissions"][str(rows.index(failed_xml))]["artifact_dir"] = "evidence"
+        result = round1c_decide(rows, owner=owner, root=root)
+        assert (result["decision"], result["reusable"], result["reason"]) == ("run", False, "red_evidence")
+        assert result["red_shards"] == ["default"]
+        assert result["tests"] is None
+
+
+def test_m8_truncated_stored_receipt_refuses_without_decision(tmp_path):
+    root = make_store(tmp_path)
+    row = _gate_receipt()
+    raw = json.dumps(row).encode("utf-8") + b" "
+    path = "receipt.json"
+    receipt_file = root / path
+    receipt_file.write_bytes(raw)
+    owner = _owner_evidence([row], [raw])
+
+    decision = team_gate.decide_reuse_files(root, [path], **_REQUEST, **owner)
+    assert (decision["decision"], decision["reusable"], decision["reason"]) == ("reuse", True, "exact_tree_pass")
+
+    valid_prefix = raw[:-1]
+    assert valid_prefix.endswith(b"}") and json.loads(valid_prefix.decode("utf-8")) == row
+    receipt_file.write_bytes(valid_prefix)
+    with pytest.raises(team_gate.GateRefusal) as mismatched:
+        team_gate.decide_reuse_files(root, [path], **_REQUEST, **owner)
+    _assert_round1i_refusal(mismatched.value, "invalid_receipt")
+    assert mismatched.value.as_dict()["reusable"] is False
+
+    broken_prefix = valid_prefix[:-1]
+    assert len(broken_prefix) == len(valid_prefix) - 1
+    receipt_file.write_bytes(broken_prefix)
+    with pytest.raises(team_gate.GateRefusal) as truncated:
+        team_gate.decide_reuse_files(root, [path], **_REQUEST, **owner)
+    _assert_round1i_refusal(truncated.value, "invalid_json")
+    assert truncated.value.as_dict()["reusable"] is False
+
+    receipt_file.write_bytes(raw)
+    recovered = team_gate.decide_reuse_files(root, [path], **_REQUEST, **owner)
+    assert (recovered["decision"], recovered["reusable"], recovered["reason"]) == ("reuse", True, "exact_tree_pass")
+
+
+def _dotted_expr(node):
+    parts = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _scan_reuse_sites(source: str, module_path: str) -> Counter:
+    tree = ast.parse(source, filename=module_path)
+    counts: Counter = Counter()
+
+    def walk_block(nodes, scope, aliases):
+        for node in nodes:
+            walk_node(node, scope, aliases)
+
+    def walk_node(node, scope, aliases):
+        scope_name = ".".join(scope) if scope else "<module>"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in _REUSE_APIS:
+                counts[(module_path, scope_name, "def", node.name)] += 1
+            walk_block(node.decorator_list, scope, aliases)
+            walk_block(node.args.defaults, scope, aliases)
+            walk_block([item for item in node.args.kw_defaults if item is not None], scope, aliases)
+            if node.returns is not None:
+                walk_node(node.returns, scope, aliases)
+            walk_block(node.body, (*scope, node.name), dict(aliases))
+            return
+        if isinstance(node, ast.ClassDef):
+            walk_block(node.decorator_list, scope, aliases)
+            walk_block(node.bases, scope, aliases)
+            walk_block(node.keywords, scope, aliases)
+            walk_block(node.body, (*scope, node.name), dict(aliases))
+            return
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in _REUSE_APIS:
+                    counts[(module_path, scope_name, "import", alias.name)] += 1
+                    aliases[local] = alias.name
+                elif alias.name == "*" and (module == "team_gate" or module.endswith(".team_gate")):
+                    counts[(module_path, scope_name, "import", "*")] += 1
+            return
+        if isinstance(node, ast.Assign):
+            if (any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
+                    and isinstance(node.value, (ast.List, ast.Tuple))):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and type(elt.value) is str and elt.value in _REUSE_APIS:
+                        counts[(module_path, scope_name, "export", elt.value)] += 1
+                return
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            if (isinstance(node.target, ast.Name) and node.target.id == "__all__"
+                    and isinstance(node.value, (ast.List, ast.Tuple))):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and type(elt.value) is str and elt.value in _REUSE_APIS:
+                        counts[(module_path, scope_name, "export", elt.value)] += 1
+                return
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _REUSE_APIS:
+                spelling = _dotted_expr(node.func) or ("<expr>." + node.func.attr)
+                counts[(module_path, scope_name, "call", spelling)] += 1
+                walk_node(node.func.value, scope, aliases)
+                walk_block(node.args, scope, aliases)
+                walk_block(node.keywords, scope, aliases)
+                return
+        if isinstance(node, ast.Constant):
+            # Any lookup by name needs this text, whatever getattr is called there.
+            if type(node.value) is str and node.value in _REUSE_APIS:
+                counts[(module_path, scope_name, "text", node.value)] += 1
+            return
+        if isinstance(node, ast.Attribute) and node.attr in _REUSE_APIS:
+            spelling = _dotted_expr(node) or ("<expr>." + node.attr)
+            counts[(module_path, scope_name, "attr", spelling)] += 1
+            walk_node(node.value, scope, aliases)
+            return
+        if isinstance(node, ast.Name):
+            target = node.id if node.id in _REUSE_APIS else aliases.get(node.id)
+            if target is not None:
+                counts[(module_path, scope_name, "name", target)] += 1
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_node(child, scope, aliases)
+
+    walk_block(tree.body, (), {})
+    return counts
+
+
+def _scan_product_roots(repo: Path) -> Counter:
+    sites: Counter = Counter()
+    for root_name in _PRODUCT_ROOTS:
+        root_dir = repo / root_name
+        assert root_dir.is_dir(), f"missing product root: {root_name}"
+        py_files = [
+            path for path in sorted(root_dir.rglob("*.py"))
+            if "__pycache__" not in path.parts
+        ]
+        assert py_files, f"no Python files under {root_name}"
+        for path in py_files:
+            rel = path.relative_to(repo).as_posix()
+            sites.update(_scan_reuse_sites(path.read_text(encoding="utf-8"), rel))
+    return sites
+
+
+def _delivery_candidate(*, serialized: bool = False, counts: dict = None):
+    gate = _gate_config(selector="list", tests=["fruit.py"])
+    command = ["check", "fruit.py"]
+    phase = {
+        "attempt_key": "c" * 64,
+        "writer_round": 1,
+        "completed_phase": "writer",
+        "next_phase": "qualification",
+    }
+    writer = {
+        "status": "done",
+        "outcome": "done",
+        "refused": False,
+        "handoff_sha256": "d" * 64,
+        "phase_receipt": phase,
+        "checked_at": 36,
+    }
+    formal = FormalReviewRound("orchard", "spring", TREE_A, "lead", "oak", True)
+    test_counts = dict(counts) if counts is not None else {"total": 3, "passed": 2, "failed": 0, "errors": 0, "skipped": 1}
+    before = _clean_witness(TREE_A)
+    admitted = {
+        "before": before,
+        "command": copy.deepcopy(command),
+        "gate": copy.deepcopy(gate),
+        "shard": team_gate.DEFAULT_SHARD,
+        "attempt": 1,
+    }
+    result = {
+        **copy.deepcopy(admitted),
+        "schema": team_gate.GATE_RECEIPT_SCHEMA,
+        "tree": TREE_A,
+        "state": "completed",
+        "exit_code": 0,
+        "after": copy.deepcopy(before),
+        "process_stopped_confirmed": True,
+        "tests": test_counts,
+    }
+    payload = json.dumps(result, indent=2).encode("utf-8") if serialized else result
+    votes = [
+        {"role": "reviewer.correctness", "reviewer": "east", "family": "elm", "tree": TREE_A,
+         "review_object": formal.review_object, "round_id": formal.round_id, "attempt": 1,
+         "verdict": "accept", "state": "completed"},
+        {"role": "reviewer.security", "reviewer": "west", "family": "birch", "tree": TREE_A,
+         "review_object": formal.review_object, "round_id": formal.round_id, "attempt": 1,
+         "verdict": "accept", "state": "completed"},
+    ]
+    review_evidence = {
+        vote["reviewer"]: {
+            "role": vote["role"], "reviewer": vote["reviewer"], "family": vote["family"],
+            "tree": vote["tree"], "review_object": vote["review_object"], "round_id": vote["round_id"],
+            "attempt": vote["attempt"], "verified": True, "result_sha256": team_gate.evidence_digest(vote),
+        }
+        for vote in votes
+    }
+    return {
+        "tree": TREE_A,
+        "attempt_key": "c" * 64,
+        "writer_round": 1,
+        "handoff_sha256": "d" * 64,
+        "writer": writer,
+        "gate": gate,
+        "command": command,
+        "formal_round": formal,
+        "receipts": [payload],
+        "admissions": {"run": {**admitted, "expects_tests": True, "origin": "direct"}},
+        "completions": {"run": {
+            "state": "completed",
+            "verified": True,
+            "settled": True,
+            "result_sha256": team_gate.evidence_digest(payload),
+        }},
+        "reviews": votes,
+        "review_evidence": review_evidence,
+        "gate_ids": ("run",),
+        "vote_ids": ("east", "west"),
+    }
+
+
+def test_m9_only_reviewed_product_consumers_reference_reuse_apis():
+    synthetic = (
+        "import aegis_core.team_gate as tg\n"
+        "import aegis_core.team_gate\n"
+        "def aliased():\n"
+        "    if True:\n"
+        "        from aegis_core.team_gate import decide_reuse as evaluate\n"
+        "        return evaluate([])\n"
+        "def qualified():\n"
+        "    ref = tg.decide_reuse\n"
+        "    return aegis_core.team_gate.decide_reuse_files(None, [])\n"
+        "def dynamic_attr(mod):\n"
+        "    fn = getattr(mod, 'decide_reuse_files')\n"
+        "    return fn(None, [])\n"
+        "def renamed(mod, lookup=getattr):\n"
+        "    found: object = getattr\n"
+        "    (again := found)(mod, 'decide_reuse')\n"
+        "    lookup(mod, name='decide_reuse')\n"
+        "    return operator.attrgetter('decide_reuse')(mod), vars(mod)['decide_reuse_files']\n"
+    )
+    assert _scan_reuse_sites(synthetic, "synthetic.py") == Counter({
+        ("synthetic.py", "aliased", "import", "decide_reuse"): 1,
+        ("synthetic.py", "aliased", "name", "decide_reuse"): 1,
+        ("synthetic.py", "qualified", "attr", "tg.decide_reuse"): 1,
+        ("synthetic.py", "qualified", "call", "aegis_core.team_gate.decide_reuse_files"): 1,
+        ("synthetic.py", "dynamic_attr", "text", "decide_reuse_files"): 1,
+        ("synthetic.py", "renamed", "text", "decide_reuse"): 3,
+        ("synthetic.py", "renamed", "text", "decide_reuse_files"): 1,
+    })
+
+    repo = Path(__file__).resolve().parents[3]
+    assert _scan_product_roots(repo) == Counter({
+        ("aegis_core/team_gate.py", "<module>", "export", "decide_reuse"): 1,
+        ("aegis_core/team_gate.py", "<module>", "export", "decide_reuse_files"): 1,
+        ("aegis_core/team_gate.py", "<module>", "def", "decide_reuse"): 1,
+        ("aegis_core/team_gate.py", "<module>", "def", "decide_reuse_files"): 1,
+        ("aegis_core/team_delivery.py", "check_gate", "call", "team_gate.decide_reuse"): 1,
+    })
+
+
+def test_m9_delivery_holds_on_injected_gate_refusal(monkeypatch):
+    candidate = _delivery_candidate()
+    assert team_delivery.check_gate(**candidate) == {
+        "status": "done",
+        "refused": False,
+        "reason": "exact_tree_pass",
+        "tree": TREE_A,
+        "tests": {"total": 3, "passed": 2, "failed": 0, "errors": 0, "skipped": 1},
+    }
+
+    expected = team_gate.GateRefusal("invalid_receipt")
+    assert expected.as_dict()["reusable"] is False
+
+    def refuse(*_args, **_kwargs):
+        raise expected
+
+    monkeypatch.setattr(team_gate, "decide_reuse", refuse)
+    assert team_delivery.check_gate(**candidate) == {
+        "status": "hold",
+        "refused": True,
+        "reason": expected.reason,
+        "next_action": expected.next_action,
+    }
+
+
+def test_m9_delivery_holds_on_real_refusal_until_fresh_direct_attempt_settles():
+    candidate = _delivery_candidate(serialized=True)
+    assert team_delivery.check_gate(**candidate) == {
+        "status": "done",
+        "refused": False,
+        "reason": "exact_tree_pass",
+        "tree": TREE_A,
+        "tests": {"total": 3, "passed": 2, "failed": 0, "errors": 0, "skipped": 1},
+    }
+
+    damaged = copy.deepcopy(candidate)
+    damaged["receipts"] = [damaged["receipts"][0] + b" "]
+    with pytest.raises(team_gate.GateRefusal) as direct_refusal:
+        team_gate.decide_reuse(
+            damaged["receipts"],
+            tree=damaged["tree"],
+            command=damaged["command"],
+            gate=damaged["gate"],
+            admissions=damaged["admissions"],
+            completions=damaged["completions"],
+        )
+    _assert_round1i_refusal(direct_refusal.value, "invalid_receipt")
+    assert direct_refusal.value.as_dict()["reusable"] is False
+
+    assert team_delivery.check_gate(**damaged) == {
+        "status": "hold",
+        "refused": True,
+        "reason": "invalid_receipt",
+        "next_action": (
+            team_gate.NEXT_ACTIONS["invalid_receipt"]
+            + " Re-evaluate after repair before launching any gate run."
+        ),
+    }
+
+    fresh_counts = {"total": 4, "passed": 3, "failed": 0, "errors": 0, "skipped": 1}
+    fresh = _delivery_candidate(serialized=True, counts=fresh_counts)
+    fresh["admissions"] = {"fresh": {**fresh["admissions"]["run"], "attempt": 2}}
+    fresh_row = json.loads(fresh["receipts"][0].decode("utf-8"))
+    fresh_row["attempt"] = 2
+    fresh_payload = json.dumps(fresh_row, indent=2).encode("utf-8")
+    fresh["receipts"] = [fresh_payload]
+    fresh["gate_ids"] = ("fresh",)
+    fresh["completions"] = {
+        "fresh": {
+            "state": "completed",
+            "verified": True,
+            "settled": False,
+            "result_sha256": team_gate.evidence_digest(fresh_payload),
+        }
+    }
+
+    assert team_delivery.check_gate(**fresh) == {
+        "status": "hold",
+        "refused": True,
+        "reason": "stale_incomplete",
+        "next_action": "Wait for all outstanding gate attempts to settle before launching any gate run.",
+    }
+
+    fresh["completions"]["fresh"]["settled"] = True
+    assert team_delivery.check_gate(**fresh) == {
+        "status": "done",
+        "refused": False,
+        "reason": "exact_tree_pass",
+        "tree": TREE_A,
+        "tests": fresh_counts,
+    }
+
+
+@pytest.mark.parametrize("api", ["memory", "files"])
+def test_m10_shipped_mixed_preset_cannot_reuse_without_owner_admissions(tmp_path, api):
+    resolved = team_profile.resolve(preset="mixed")["profile"]
+    [gate] = resolved["policy"]["gates"]
+    assert gate["name"] == "full"
+    assert gate["reuse_identical_tree"] is True
+
+    row = _gate_receipt(gate=gate)
+    if api == "files":
+        root = make_store(tmp_path)
+        (root / "unadmitted.json").write_bytes(json.dumps(row).encode("utf-8"))
+        empty = team_gate.decide_reuse_files(root, [], tree=TREE_A, command=LOCAL_CMD, gate=gate)
+    else:
+        empty = team_gate.decide_reuse([], tree=TREE_A, command=LOCAL_CMD, gate=gate)
+    assert (empty["decision"], empty["reusable"], empty["reason"]) == ("run", False, "missing_evidence")
+    assert empty["next_action"].startswith("Verify owner attempt state")
+
+    with pytest.raises(team_gate.GateRefusal) as error:
+        if api == "files":
+            team_gate.decide_reuse_files(root, ["unadmitted.json"], tree=TREE_A, command=LOCAL_CMD, gate=gate)
+        else:
+            team_gate.decide_reuse([row], tree=TREE_A, command=LOCAL_CMD, gate=gate)
+    _assert_round1i_refusal(error.value, "invalid_receipt")
