@@ -243,8 +243,8 @@ CLI_BYTE_GOLDENS = {'team model/text/help': '532200670f8b5b09d6cb0987738defddab0
 # Keep the pre-change bytes above; pin each intended replacement separately.
 CLI_UX_GOLDENS = {
     # Resolved write policy, host enforcement facts and writer decisions.
-    "team config show/text/missing": "69e5249d7f2bc5be1cf8762ac9fbfdaac1c26e5ac7e2518a43ac0cb92690f2fc",
-    "team config show/json/missing": "69e5249d7f2bc5be1cf8762ac9fbfdaac1c26e5ac7e2518a43ac0cb92690f2fc",
+    "team config show/text/missing": "bec69e7937a1ee4717fafba409e9e96333a54a313d21750e8fcf138af97f2de9",
+    "team config show/json/missing": "bec69e7937a1ee4717fafba409e9e96333a54a313d21750e8fcf138af97f2de9",
     "team config presets/text/missing": "8b223f4d1039a4623ea22cb7b3ff1e46b7f09e60f9bfb64d1f75e1940d7debca",
     "team config presets/json/missing": "8b223f4d1039a4623ea22cb7b3ff1e46b7f09e60f9bfb64d1f75e1940d7debca",
     "team doctor/text/missing": "9f1eaca774aec4d31e084053c0e801629500fec1c6c0cac55e0df97505602a6d",
@@ -2282,8 +2282,8 @@ OPERATION_GOLDENS = {'cli-queue/unclaim/writer_live/text': '34e3221632188bc94d25
  'msg/verify/unsafe_store/json': 'd83be425b161695af6698fc77a3924fd6c40ea51aeb361041b637f032b834177',
  'msg/verify/unsupported/json': '976ce16c911133889767fae77ab8fed7565f5c43cb42b8b4a27ef412dca38968',
  'msg/verify/io/json': '5d29360e7557f29ade7744a785e9ab1d0ba66d50118fdd08bba4588370f7a60c',
- 'profile/config show/valid/text': 'b27d21751910cbb7608a36ffb916226623e802906c770ce3ce1a7828bb1a1290',
- 'profile/config show/valid/json': 'b27d21751910cbb7608a36ffb916226623e802906c770ce3ce1a7828bb1a1290',
+ 'profile/config show/valid/text': '6faa4dc0389647f44ece8aa294dc08ae33fbec7b2f924676e76f7a9bc2865bd4',
+ 'profile/config show/valid/json': '6faa4dc0389647f44ece8aa294dc08ae33fbec7b2f924676e76f7a9bc2865bd4',
  'profile/config show/oversized/text': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/config show/oversized/json': '8902de7d0dc899f5f8fe1ba099b3ad8bd16e42105c8533e9af2650dc9ad37e3d',
  'profile/config show/invalid_profile/text': 'e9d9d54c2c7b942a6a90de408b3c2159deca4b0d410e8ec91ded122d2dfd4032',

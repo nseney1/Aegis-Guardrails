@@ -89,6 +89,7 @@ REVIEWED_REDACTION_IMPORTERS = frozenset({
     "aegis_core/team_session_wake.py",
     "aegis_core/team_supervisor.py",
     "aegis_core/team_supervisor_observe.py",
+    "aegis_core/team_test_run.py",
     "aegis_core/team_writer_binding.py",
     "aegis_core/verification/scanners.py",
     "aegis_core/workspace/diagnostics.py",

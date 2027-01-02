@@ -17,7 +17,7 @@ import unicodedata
 
 from aegis_core import gitsafe, pathlookup
 from aegis_core.redaction import SECRET_REPLACEMENTS
-from aegis_core.team_host_registry import TEAM_HOSTS, child_environment
+from aegis_core.team_host_registry import MAX_EVENT_BYTES, TEAM_HOSTS, child_environment
 from aegis_core.team_isolation_mounts import BASE_ENV_ALLOWLIST
 from aegis_core.team_mailbox_primitives import GIT_ID, MAX_BYTES
 from aegis_core.team_run_config import HOME_KEYS, TeamRunRefusal
@@ -40,6 +40,7 @@ class TeamChildRefusal(TeamRunRefusal):
         "child_timeout": "Inspect the incomplete child result before retrying.",
         "child_limit": "Inspect the incomplete child result before retrying.",
         "child_io": "Inspect the incomplete child result before retrying.",
+        "child_event": "Discard the turn and check the first event.",
         "reserved_path": "Choose fresh run and home folders.",
         "managed_exists": "Choose fresh run and home folders.",
         "home_exists": "Choose fresh run and home folders.",
@@ -225,7 +226,24 @@ def _remaining(deadline):
     return left
 
 
-def _pump(proc, data, p, deadline):
+def _first(prefix, chunk, remaining, check):
+    room = MAX_EVENT_BYTES - len(prefix)
+    end = chunk.find(b"\n", 0, min(room, remaining))
+    if end < 0:
+        if not chunk or room <= min(len(chunk), remaining):
+            _reject("child_event")
+        return check
+    line = bytes(prefix) + chunk[:end]
+    try:
+        accepted = check(line.removesuffix(b"\r"))
+    except Exception:
+        accepted = False
+    if accepted is not True:
+        _reject("child_event")
+    return None
+
+
+def _pump(proc, data, p, deadline, first_line):
     output = {proc.stdout: bytearray(), proc.stderr: bytearray()}
     remaining = p.max_bytes
     pending = memoryview(data or b"")
@@ -251,6 +269,8 @@ def _pump(proc, data, p, deadline):
                             continue
                     else:
                         chunk = os.read(key.fd, min(p.chunk_bytes, remaining + 1, 1048576))
+                        if key.fileobj is proc.stdout and first_line is not None:
+                            first_line = _first(output[proc.stdout], chunk, remaining, first_line)
                         if len(chunk) > remaining:
                             _reject("child_limit")
                         if chunk:
@@ -270,16 +290,20 @@ def _pump(proc, data, p, deadline):
     return ChildResult(code, bytes(output[proc.stdout]), bytes(output[proc.stderr]))
 
 
-def _capture(proc, data, p, deadline):
+def _capture(proc, data, p, deadline, first_line):
     try:
         try:
-            return _pump(proc, data, p, deadline)
+            return _pump(proc, data, p, deadline, first_line)
         except TeamChildRefusal:
             raise
         except subprocess.TimeoutExpired:
             _reject("child_timeout")
         except (OSError, ValueError, OverflowError):
             _reject("child_io")
+        except Exception:
+            if first_line is None:
+                raise
+        _reject("child_io")
     finally:
         failed = False
         for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -303,7 +327,9 @@ def _capture(proc, data, p, deadline):
             _reject("child_io")
 
 
-def start_child(run, *, route, argv, cwd, source, policy, path=None, input_bytes=None, pass_fds=(), log=None):
+def start_child(run, *, route, argv, cwd, source, policy, path=None, input_bytes=None, pass_fds=(), log=None,
+                first_line=None):
+    """A checked capture can be stopped at the first event after work has begun."""
     if not isinstance(policy, ChildPolicy) or route != policy.route or not _absolute(cwd):
         _reject()
     if not isinstance(argv, (list, tuple)):
@@ -313,6 +339,8 @@ def start_child(run, *, route, argv, cwd, source, policy, path=None, input_bytes
         _reject()
     _streams(route, argv, input_bytes, pass_fds, log)
     capture = route not in ("interactive", "loop", "git")
+    if first_line is not None and (not capture or not callable(first_line)):
+        _reject()
     if capture or pass_fds:
         if os.name != "posix" or (capture and (not callable(getattr(os, "killpg", None))
                 or not callable(getattr(os, "set_blocking", None)) or not callable(selectors.DefaultSelector))):
@@ -337,7 +365,12 @@ def start_child(run, *, route, argv, cwd, source, policy, path=None, input_bytes
     if route == "loop":
         return proc
     if capture:
-        return _capture(proc, input_bytes, policy, deadline)
+        try:
+            return _capture(proc, input_bytes, policy, deadline, first_line)
+        except TeamChildRefusal as error:
+            if first_line is not None:
+                error.returncode = proc.returncode if type(proc.returncode) is int else None
+            raise
     try:
         return ChildResult(proc.wait(), b"", b"")
     except OSError:
