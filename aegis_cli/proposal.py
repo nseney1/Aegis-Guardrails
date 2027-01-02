@@ -16,7 +16,7 @@ __all__ = ["ProposalCommand"]
 
 OPEN = ("needs_draft", "proposal")
 STATES = OPEN + ("snoozed", "rejected", "merged", "accepted")
-USAGE = {"reason", "invalid_until", "invalid_source", "invalid_status", "invalid_id", "invalid_reason"}
+USAGE = {"reason", "reason_place", "invalid_until", "invalid_source", "invalid_status", "invalid_id", "invalid_reason"}
 ADVICE = {
     "invalid": "Check the proposal files for invalid fields.",
     "too_large": "Check the size and number of proposal and decision files.",
@@ -29,7 +29,9 @@ ADVICE = {
     "provenance": "Restore the original proposal provenance.",
     "ancestry": "Check parent proposals and their source lineage.",
     "decision": "Check the decision history and the selected proposals.",
-    "reason": "Give either --reason with nonempty text or --noise.",
+    "reason": "Give exactly one of --reason TEXT, --public-reason TEXT or --noise. Use nonempty text.",
+    "reason_place": "Check the proposal sources. Use --reason for the private log, --public-reason "
+                    "only to publish in the repository, or --noise to omit the reason.",
     "operation": "Review the recorded decision before retrying.",
     "timeout": "Retry when the workspace is idle.",
     "io": "Check access to proposal and decision storage.",
@@ -149,14 +151,15 @@ def _decision(args, today):
             except ValueError:
                 raise ProposalError("invalid_until") from None
         return "snooze", None, args.until
-    if args.noise == (args.reason is not None):
+    if sum((args.noise, args.reason is not None, args.public_reason is not None)) != 1:
         raise ProposalError("reason")
     if args.noise:
         return "noise", None, None
-    if len(args.reason) > MAX_TEXT:
+    text = args.public_reason if args.public_reason is not None else args.reason
+    if len(text) > MAX_TEXT:
         raise ProposalError("invalid_reason")
     try:
-        reason = clean_text(args.reason, 300)
+        reason = clean_text(text, 300)
     except ProposalError:
         raise ProposalError("invalid_reason") from None
     if not reason:
@@ -167,19 +170,28 @@ def _decision(args, today):
 def _decide(args, store, ids):
     today = datetime.now(timezone.utc).date()
     decision, reason, until = _decision(args, today)
-    targets = store.decision_targets(ids)
+    public_reason = reason is not None and args.public_reason is not None
+    targets = store.decision_targets(ids, public_reason=public_reason if reason is not None else None)
     digests = {saved.proposal.id: saved.digest for saved in targets}
-    detail = (until or today.isoformat()) if decision == "snooze" else getattr(args, "reason", None)
+    if decision == "snooze":
+        detail = until or today.isoformat()
+    else:
+        detail = args.public_reason if public_reason else args.reason
     key = json.dumps([decision, list(digests.items()), detail], separators=(",", ":")).encode()
     digest = hashlib.sha256(key).hexdigest()[:40].translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
-    row = store.decide(list(digests), decision=decision, reason=reason, until=until,
+    row = store.decide(list(digests), decision=decision, reason=reason, public_reason=public_reason, until=until,
                        operation_id=args.proposal_action + "-" + digest, expected_digests=digests)
+    place = None
+    if reason is not None:
+        place = "repository" if public_reason else "private log"
     if args.json:
-        _output(args, decision=decision, proposal_ids=row["proposal_ids"], until=row.get("until"))
+        _output(args, decision=decision, proposal_ids=row["proposal_ids"], until=row.get("until"), reason_place=place)
     else:
         print(f"{decision}: {_display(tuple(row['proposal_ids']))}")
         if "until" in row:
             print("until:", _display(row["until"]))
+        if place:
+            print("reason stored in:", place)
 
 
 class ProposalCommand(AegisCommand):
@@ -201,10 +213,14 @@ class ProposalCommand(AegisCommand):
         snooze = sub.add_parser("snooze", parents=[common], help="Defer proposals until a future UTC day")
         snooze.add_argument("ids", nargs="+", metavar="ID", help="Proposal ids")
         snooze.add_argument("--until", metavar="DATE", help="First open day, YYYY-MM-DD (default in 30 days)")
-        reject = sub.add_parser("reject", parents=[common], help="Reject proposals with --reason or --noise")
+        reject = sub.add_parser("reject", parents=[common],
+                                help="Reject proposals with --reason, --public-reason or --noise")
         reject.add_argument("ids", nargs="+", metavar="ID", help="Proposal ids")
-        reject.add_argument("--reason", metavar="TEXT", help="Stored in the repository under "
-                            ".aegis/proposals/decisions, or in the private log if an insight is a source")
+        reject.add_argument("--reason", metavar="TEXT",
+                            help="Store in the private log in your user folder if any proposal has an insight source")
+        reject.add_argument("--public-reason", metavar="TEXT",
+                            help="Store in the repository under .aegis/proposals/decisions "
+                                 "if no proposal has an insight source")
         reject.add_argument("--noise", action="store_true", help="Mark as noise without a reason")
 
     def workspace_refusal(self, args, exc):
