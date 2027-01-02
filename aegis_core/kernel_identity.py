@@ -12,6 +12,7 @@ import errno
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 
 from aegis_core import storage_confined
@@ -22,7 +23,7 @@ except ImportError:
     fcntl = None
 
 __all__ = ["IdentityError", "descriptor_supported", "process_identity", "boot_id",
-           "pid_namespace", "scope", "owner_directory_lock"]
+           "pid_namespace", "scope", "owner_directory_lock", "darwin_snapshot", "darwin_supported"]
 
 
 class IdentityError(ValueError):
@@ -122,6 +123,103 @@ def scope(*, confined_file=None, readlink=None):
     """One boot ID and PID namespace snapshot, parsed by the canonical readers."""
     return {"boot_id": boot_id(confined_file=confined_file),
             "pid_namespace": pid_namespace(confined_file=confined_file, readlink=readlink)}
+
+
+_BOOT_SIZE = 37
+_PROC_PIDTBSDINFO = 3
+_BSD_SIZE = 136
+_USEC_PER_SECOND = 1_000_000
+
+
+def _darwin_ctypes():
+    import ctypes
+    return ctypes
+
+
+def _darwin_api(pid):
+    if sys.platform != "darwin":
+        raise IdentityError("unsupported")
+    try:
+        c = _darwin_ctypes()
+        sizes = tuple(c.sizeof(t) for t in (c.c_void_p, c.c_int, c.c_size_t, c.c_uint64))
+    except (ImportError, AttributeError, OSError):
+        raise IdentityError("unsupported") from None
+    if sys.byteorder != "little" or sizes != (8, 4, 8, 8):
+        raise IdentityError("unsupported")
+    if type(pid) is not int or not 1 <= pid <= 2147483647:
+        raise IdentityError("invalid")
+    try:
+        lib = c.CDLL(None, use_errno=True)
+        boot = lib.sysctlbyname
+        info = lib.proc_pidinfo
+        boot.argtypes = [c.c_char_p, c.c_void_p, c.POINTER(c.c_size_t), c.c_void_p, c.c_size_t]
+        info.argtypes = [c.c_int, c.c_int, c.c_uint64, c.c_void_p, c.c_int]
+        boot.restype = info.restype = c.c_int
+    except (AttributeError, OSError):
+        raise IdentityError("unsupported") from None
+    return c, boot, info
+
+
+def _darwin_boot(c, sysctl):
+    buf = c.create_string_buffer(b"!" * _BOOT_SIZE, _BOOT_SIZE)
+    length = c.c_size_t(_BOOT_SIZE)
+    size = c.pointer(length)
+    c.set_errno(0)
+    result = sysctl(b"kern.bootsessionuuid", buf, size, None, 0)
+    error = c.get_errno()
+    if result != 0 or error:
+        raise IdentityError("unavailable")
+    if length.value not in (36, 37) or length.value == 37 and buf.raw[-1:] != b"\0":
+        raise IdentityError("invalid")
+    boot = buf.raw[:36].lower()
+    if (re.fullmatch(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot) is None
+            or boot == b"00000000-0000-0000-0000-000000000000"):
+        raise IdentityError("invalid")
+    return boot.decode("ascii")
+
+
+def _darwin_birth(c, info, pid, own_pid):
+    buf = c.create_string_buffer(_BSD_SIZE)
+    c.set_errno(0)
+    count = info(pid, _PROC_PIDTBSDINFO, 0, buf, _BSD_SIZE)
+    error = c.get_errno()
+    if count == 0 and error == errno.ESRCH and pid != own_pid:
+        return None
+    if count != _BSD_SIZE or error:
+        raise IdentityError("unavailable")
+    returned, = struct.unpack_from("<I", buf, 12)
+    sec, usec = struct.unpack_from("<QQ", buf, 120)
+    birth = sec * _USEC_PER_SECOND + usec
+    if returned != pid or sec == 0 or usec >= _USEC_PER_SECOND or birth >= 2**64:
+        raise IdentityError("invalid")
+    return {"pid": pid, "start_ticks": birth}
+
+
+def darwin_snapshot(pid):
+    """Observe one boot and birth in microseconds, or a witnessed foreign absence.
+
+    Compare births only for equality within a boot. Clocks can roll back and
+    equal samples cannot exclude PID reuse. Absence proves neither reaping
+    nor group exit. No observation grants permission to signal.
+    """
+    with identity_errors():
+        c, sysctl, info = _darwin_api(pid)
+        own = os.getpid()
+        boot = _darwin_boot(c, sysctl)
+        witness = _darwin_birth(c, info, own, own)
+        candidate = witness if pid == own else _darwin_birth(c, info, pid, own)
+        if _darwin_birth(c, info, own, own) != witness or _darwin_boot(c, sysctl) != boot:
+            raise IdentityError("unavailable")
+        return {"boot_id": boot, "pid_namespace": "darwin-us-v1"}, candidate
+
+
+def darwin_supported():
+    """Probe only a live self observation, independent of storage and locks."""
+    try:
+        with identity_errors():
+            return darwin_snapshot(os.getpid())[1] is not None
+    except IdentityError:
+        return False
 
 
 @contextmanager
