@@ -128,13 +128,14 @@ def test_reparented_descendant_is_never_signaled():
     assert calls == []
 
 
-def test_stop_entrypoint_empty_scope_preserves_successful_outcome(tmp_path):
+@pytest.mark.parametrize("mode", [None, "print"])
+def test_stop_entrypoint_empty_scope_preserves_successful_outcome(tmp_path, mode):
     class EmptyScopeOS(census.SystemCalls):
         def pidfd_open(self, pid):
             return 77
     core = RecordedStop(hosts, roles=RoleTables(), ports=stopping.StopPorts(
         bound_session=lambda *args: (dict(host="codex-cli", session="session-a", generation=1), None),
-        profile_mode=lambda profile: None, native_host="codex"), system=EmptyScopeOS())
+        profile_mode=lambda profile: mode, native_host="codex"), system=EmptyScopeOS())
     if not core.launch_descriptor_capable():
         pytest.skip("descriptor-relative stop unavailable")
     mailbox_root = tmp_path / "mailbox"
@@ -153,6 +154,116 @@ def test_stop_entrypoint_empty_scope_preserves_successful_outcome(tmp_path):
     code, result = core.stop(launches, "team/lane/worker", 0)
     assert code == 0 and result["state"] == "not_running" and result["pids"] == []
     assert len(records) == 1 and not (tmp_path / "launches").exists()
+
+
+CLAUDE_STOP = "a background claude session stops through claude stop; use the wake tool's control"
+NEUTRAL_STOP = "Use the wake control for this background session."
+NATIVE_STOP = "a native thread is stopped by its own app, not the launcher"
+INVALID_PROFILE = "session evidence is invalid or unavailable"
+
+
+@pytest.mark.parametrize("stage,host,mode,message", [
+    ("first", "claude-code", "background", CLAUDE_STOP),
+    ("first", "codex-cli", "background", NEUTRAL_STOP),
+    ("first", "grok-cli", "background", NEUTRAL_STOP),
+    ("first", "antigravity", "background", NEUTRAL_STOP),
+    ("first", "review", "background", NEUTRAL_STOP),
+    ("locked", "review", "background", NEUTRAL_STOP),
+    ("locked", "claude-code", "background", CLAUDE_STOP),
+    ("match", "review", "background", NEUTRAL_STOP),
+    ("match", "claude-code", "background", CLAUDE_STOP),
+    ("mismatch", "review", "background", census.CLEANUP_BINDING_CHANGED),
+    ("root", "local-app", "background", census.ROOT_STOP),
+    ("first", "local-app", "background", NATIVE_STOP),
+    ("locked", "local-app", "background", NATIVE_STOP),
+    ("first", "review", ValueError, INVALID_PROFILE),
+    ("locked", "review", OSError, INVALID_PROFILE),
+    ("match", "review", AttributeError, INVALID_PROFILE),
+], ids=["claude", "codex", "grok", "antigravity", "alternate", "to-alternate", "to-claude",
+        "match-alternate", "match-claude", "changed", "root", "native", "locked-native",
+        "value-error", "os-error", "attribute-error"])
+def test_stop_refusal_uses_current_binding(stage, host, mode, message):
+    endpoint = "team/root" if stage == "root" else "team/lane/worker"
+    initial = dict(host="review" if host == "claude-code" else "claude-code", session="old", generation=1)
+    current = dict(host=host, session="fresh", generation=2)
+    locked = stage in ("locked", "match", "mismatch")
+    binding = dict(initial if locked else current)
+    events, records = [], []
+    hostile = "untrusted\nuse another command"
+
+    def forbidden(*args):
+        pytest.fail("refusal reached process discovery or delivery")
+
+    class RefusalStop(RecordedStop):
+        @contextmanager
+        def stop_endpoint_lock(self, root, name):
+            events.append("lock")
+            binding.update(current)
+            try:
+                yield SimpleNamespace(check=lambda: events.append("fence"))
+            finally:
+                events.append("unlock")
+
+        def process_census(self, session):
+            forbidden()
+
+        def ancestors(self):
+            forbidden()
+
+    def bound_session(launches, name, identifier, action):
+        events.append(("bound", name, identifier, action, binding["host"]))
+        profile = dict(mode="print" if binding == initial else mode, display=hostile, stop=hostile)
+        return dict(binding), profile
+
+    def profile_mode(profile):
+        events.append(("mode", profile["mode"]))
+        if isinstance(profile["mode"], type):
+            raise profile["mode"](hostile)
+        return profile["mode"]
+
+    def record(name, identifier, action, state, **details):
+        records.append((name, identifier, action, state, details))
+
+    def refuse(name, identifier, action, error, **known):
+        events.append("refuse")
+        record(name, identifier, action, "refused", error=error, **known)
+        raise ValueError(error)
+
+    core = RefusalStop(hosts, roles=RoleTables(),
+        system=SimpleNamespace(pidfd_open=forbidden, kill=forbidden, killpg=forbidden),
+        signals=SimpleNamespace(pidfd_send_signal=forbidden),
+        ports=stopping.StopPorts(bound_session, profile_mode, "local-app", process_rows=forbidden))
+    launches = SimpleNamespace(resolve=lambda name: name, new_id=lambda: "attempt",
+        mailbox=SimpleNamespace(root=None), binding=lambda name: dict(binding, metadata=hostile),
+        record=record, refuse=refuse)
+    expected = {"match": current, "mismatch": initial}.get(stage, census.NO_EXPECTED_BINDING)
+    trace = []
+    if stage == "locked":
+        trace.extend([("bound", endpoint, "attempt", "stop", initial["host"]), ("mode", "print")])
+    if locked:
+        trace.append("lock")
+    if stage != "mismatch":
+        if locked:
+            trace.append("fence")
+        trace.append(("bound", endpoint, "attempt", "stop", host))
+        if host != "local-app":
+            trace.append(("mode", mode))
+    trace.append("refuse")
+    if locked:
+        trace.append("unlock")
+
+    with pytest.raises(census.SessionRefused) as caught:
+        core.stop(launches, endpoint, 0, expected_binding=expected)
+    assert caught.value.code == "invalid_evidence" and str(caught.value) == INVALID_PROFILE
+    assert events == trace
+    assert records == [(endpoint, "attempt", "stop", "refused", dict(error=message, **current))]
+    if stage == "locked" and mode == "background" and host != "local-app":
+        events.clear()
+        records.clear()
+        with pytest.raises(census.SessionRefused):
+            core.stop(launches, endpoint, 0)
+        assert events == [("bound", endpoint, "attempt", "stop", host), ("mode", mode), "refuse"]
+        assert records == [(endpoint, "attempt", "stop", "refused", dict(error=message, **current))]
 
 
 @pytest.mark.parametrize('endpoint', [None, 'team/lane/worker'])
