@@ -60,7 +60,7 @@ class ProposalError(ValueError):
     """Refusal contract: code is a bounded category, never supplied text.
 
     Categories: invalid, too_large, unsafe, unsupported, missing, exists, stale,
-    terminal, provenance, ancestry, decision, reason, operation, timeout, io,
+    terminal, provenance, ancestry, decision, reason, reason_place, operation, timeout, io,
     durability. A durability refusal may follow publication; identical retries
     reconcile the same bytes rather than silently replacing different content.
     So may stale, or the fault of the file itself, when a proposal file changes
