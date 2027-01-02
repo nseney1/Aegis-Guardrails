@@ -16,6 +16,11 @@ from aegis_core.redaction import MAX_LINE_LENGTH, redact_insight_text
 
 __all__ = [
     "BASE_ENV",
+    "CHECKOUT_BASE",
+    "ORDINARY_PREFIX",
+    "checkout_command",
+    "checkout_destination",
+    "guard_worktree",
     "DEFAULT_HARDENING",
     "HARDENING_KEEP_HOOKS_PATH",
     "LANE_OPTIONS",
@@ -56,6 +61,7 @@ __all__ = [
 ENVIRON_TYPE = type(os.environ)
 BASE_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
+CHECKOUT_BASE = MappingProxyType(dict(BASE_ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1"))
 LOCAL_ENV = frozenset((
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
     "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
@@ -107,6 +113,8 @@ _LANE_OPTIONS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.
                  "-c", "merge.renormalize=false", "-c", "commit.gpgsign=false")
 # The transport imports public policy names and retains its existing _LANE_OPTIONS binding.
 LANE_OPTIONS = _LANE_OPTIONS
+_ORDINARY_OPTIONS = _LANE_OPTIONS[:4]
+ORDINARY_PREFIX = (*DEFAULT_HARDENING, *DEFAULT_HARDENING[:2], *_ORDINARY_OPTIONS)
 _FIXED_CONFIG = frozenset((*DEFAULT_HARDENING[1::2], *_LANE_OPTIONS[1::2], "core.safecrlf=false", "core.attributesFile="))
 READ_SHAPES = frozenset((
     ("version",), ("read-tree", "--empty"), ("write-tree",),
@@ -202,12 +210,14 @@ def _command(argv, cwd, stdin, grant=None):
 
 
 def _argv(args, program, hardening, policy):
+    if hardening is None:
+        _worktree_refusal(GitError)
     argv = [program, *hardening, *args]
     if policy is not None:
         position = len(hardening) + 1
         while position + 1 < len(argv) and argv[position] == "-c":
             position += 2
-        extra = _LANE_OPTIONS if policy.strict_lane else ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+        extra = _LANE_OPTIONS if policy.strict_lane else _ORDINARY_OPTIONS
         if policy.strict_lane and tuple(argv[position:position + len(SNAPSHOT_SOURCE_PREFIX)]) == SNAPSHOT_SOURCE_PREFIX:
             extra = (*extra, "-c", "core.attributesFile=")
         argv[position:position] = ["-c", f"core.hooksPath={os.devnull}", *extra]
@@ -217,6 +227,88 @@ def _argv(args, program, hardening, policy):
 # Export the two policy entry points under descriptive names without duplicating their bodies.
 build_argv = _argv
 validate_command = _command
+
+
+def checkout_command(argv, extra=()):
+    """Match the entire ordinary prefix, optionally with the holder's fixed pairs."""
+    position = 1 + len(ORDINARY_PREFIX) + len(extra)
+    if (len(argv) != position + 9 or tuple(argv[1:position]) != (*ORDINARY_PREFIX, *extra)
+            or tuple(argv[position:position + 5]) != ("worktree", "add", "--quiet", "--no-track", "-b")
+            or argv[position + 6] != "--"):
+        return False
+    branch, oid = argv[position + 5], argv[-1]
+    return (type(branch) is str and 0 < len(branch) <= 240 and branch != "HEAD" and not branch.startswith(("-", "refs/"))
+            and ref_name("refs/heads/" + branch) and full_oid(oid) and bool(oid.strip("0")))
+
+
+def _worktree_refusal(error):
+    raise error("Git operation effect command refused.", code="effect_command_refused",
+                next_action="Use a declared checkout destination and active receipt.",
+                process_started=False, effect_process_started=False) from None
+
+
+def _canonical_checkout_path(value, error):
+    if type(value) not in (str, type(Path())):
+        _worktree_refusal(error)
+    path = str(value)
+    if (not 0 < len(path) <= 16384 or path.count("/") > 128 or not path.startswith("/")
+            or path.startswith("//") or "\\" in path or os.path.normpath(path) != path
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in path)
+            or real_key(path) != path):
+        _worktree_refusal(error)
+    return path
+
+
+def checkout_destination(path, cwd, worktree_root, custody_root, write_roots, scratch, error):
+    """Only one original write declaration can authorize the new leaf."""
+    if type(write_roots) not in (list, tuple) or len(write_roots) != 1:
+        _worktree_refusal(error)
+    main = _canonical_checkout_path(cwd, error)
+    if (type(worktree_root) not in (str, type(Path())) or type(custody_root) not in (str, type(Path()))
+            or main != str(worktree_root) or main != str(custody_root)):
+        _worktree_refusal(error)
+    directory = _canonical_checkout_path(write_roots[0], error)
+    scratch = _canonical_checkout_path(scratch, error)
+    destination = _canonical_checkout_path(path, error)
+    if (os.path.dirname(destination) != directory or not os.path.basename(destination)
+            or key_within(scratch, main) or key_within(main, scratch)
+            or any(key_within(destination, root) or key_within(root, destination)
+                   for root in (main, scratch))):
+        _worktree_refusal(error)
+    return directory
+
+
+def guard_worktree(argv, error, *, effect=False, policy=None, envelope=False, cwd=None,
+                   worktree_root=None, write_roots=(), stdin=None, tty=False):
+    """Recognize Git's command position without interpreting data after the command."""
+    if effect and (type(argv) not in (tuple, list) or len(argv) > 512
+                   or any(type(v) is not str or len(v) > 16384 or "\0" in v for v in argv)):
+        _worktree_refusal(error)
+    position = 1
+    while position < len(argv):
+        word = argv[position]
+        if not isinstance(word, (str, bytes, os.PathLike)):
+            _worktree_refusal(error)
+        word = os.fsdecode(word)
+        if not word.startswith("-"):
+            break
+        position += 2 if word in (DEFAULT_HARDENING[0], "-C", "--git-dir", "--work-tree",
+                                 "--namespace", "--config-env", "--super-prefix", "--shallow-file",
+                                 "--attr-source") else 1
+    if position >= len(argv) or word != "worktree":
+        return
+    if not effect:
+        if len(argv) - position <= 4 and tuple(argv[position:]) in (
+                ("worktree", "list", "--porcelain"), ("worktree", "list", "--porcelain", "-z"),
+                ("worktree", "prune", "--dry-run")):
+            return
+        _worktree_refusal(error)
+    if (policy is None or policy.strict_lane or policy.replace_env or not envelope
+            or stdin is not None or tty is not False or dict(policy.env) != {"GIT_ATTR_NOSYSTEM": "1"}
+            or not checkout_command(argv)):
+        _worktree_refusal(error)
+    return checkout_destination(argv[-2], cwd, worktree_root, policy.worktree_root,
+                                write_roots, policy.scratch, error)
 
 
 IDENTITY_ENV = frozenset("GIT_" + role + "_" + field for role in ("AUTHOR", "COMMITTER")
