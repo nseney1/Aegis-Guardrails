@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-Aegis-Source-Available-1.0
 """One start keeps the physical environment selected by its approved link."""
 import base64
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import pytest
 
 from conftest import symlink_or_skip
 from aegis_core import kernel_identity, team_install as install
+from aegis_core.team_host_registry import HOST_KINDS
 from aegis_core.team_install_files import InstallRefusal, PackageFile, PACKAGES
 
 MARKER = "unapproved-marker"
@@ -125,9 +127,9 @@ def refused(root, target, reason, place="", *, watch=None, changed=None):
                                    code=1, status="refused")
 
 
-def storage_os(*, readlink=os.readlink, stat_entry=os.stat):
+def storage_os(*, readlink=os.readlink, stat_entry=os.stat, fsync=os.fsync):
     return SimpleNamespace(readlink=readlink, supports_dir_fd={readlink}, stat=stat_entry,
-                           fsencode=os.fsencode, geteuid=os.geteuid)
+                           fsencode=os.fsencode, geteuid=os.geteuid, fsync=fsync)
 
 
 def test_physical_start(package, monkeypatch):
@@ -567,3 +569,555 @@ def test_history_replaced_root(history, monkeypatch):
 
     monkeypatch.setattr(install, "ConfinedFile", exchange)
     inspect_history(root, "unsafe_root", changed=changed)
+
+
+RUN = install.Lease("run1", "run", "active", 1, "retained", "1" * 64)
+DONE = install.Lease("update", "change", "done", 2, "b", "2" * 64)
+
+
+def unchanged_tree(root):
+    state = snapshot(root)
+    state.pop(Path("check.json"), None)
+    mode, _, data = state[Path(".")]
+    state[Path(".")] = mode, None, data
+    return state
+
+
+class Live:
+    def __init__(self, root, old, new):
+        self.root = root
+        self.path = root / "check.json"
+        self.request = install.Request(old, new, ("d", "e"), None)
+        self.observed = install.Facts(root.stat().st_dev, 7, "3" * 64, "4" * 64)
+        self.census = install.Census(True, ())
+        self.facts = lambda fd: self.observed
+        self.leases = lambda: self.census
+        self.changed = None
+
+    def call(self, *token, reason="", place="", writes=False):
+        root = self.root
+        before, count = snapshot(root), count_open()
+        tree = unchanged_tree(root)
+        action = install.verify if token else install.check
+        with pytest.raises(install.CheckRefusal) if reason else nullcontext() as caught:
+            result = action(root, self.request, *token, leases=self.leases, facts=self.facts)
+        assert count_open() == count
+        if writes or not token and not reason:
+            assert unchanged_tree(root) == (self.changed if self.changed is not None else tree)
+            assert stat.S_IMODE(self.path.stat().st_mode) == 0o600
+            assert MARKER.encode() not in self.path.read_bytes()
+        else:
+            assert snapshot(root) == (self.changed if self.changed is not None else before)
+        self.changed = None
+        if reason:
+            error = caught.value
+            for shown in (error.args, str(error), repr(error), error.as_dict()):
+                assert MARKER not in str(shown)
+            assert error.__suppress_context__
+            assert error.as_dict() == dict(reason=reason, place=place, next_action=ACTIONS[reason],
+                                           code=1, status="refused")
+        else:
+            assert type(result) is install.Decision
+            assert MARKER not in repr(result)
+            return result
+
+    def passed(self):
+        decision = self.call()
+        assert decision == ("PASS", fingerprint(json.loads(self.path.read_bytes())[0]), "", "", "")
+        return decision
+
+    def hold(self, reason, place="", *token):
+        expected = install.Decision("HOLD", None, reason, place, ACTIONS[reason])
+        if token:
+            self.call(*token, reason=reason, place=place, writes=True)
+        else:
+            assert self.call() == expected
+        assert self.path.read_bytes() == record(["check/1", "HOLD", reason, place])
+        inspect_history(self.root, expected)
+        self.call("bad", reason=reason, place=place)
+
+
+@pytest.fixture
+def live(package):
+    return Live(*package)
+
+
+def test_live_pass(live):
+    def identity(path):
+        info = path.stat()
+        return [info.st_dev, info.st_ino]
+
+    def side(target):
+        env = live.root / target.env
+        return [target.env, SITE, identity(env), identity(env / SITE), "1.0",
+                "sample-1.0.dist-info", target.digest, [list(row) for row in target.files]]
+
+    runs = tuple(RUN._replace(record=host, binding=fingerprint(host)) for host in HOST_KINDS)
+    for rows in ((), (DONE,), (DONE, *runs)):
+        live.census = install.Census(True, rows)
+        saved = live.passed()
+        nonce = json.loads(live.path.read_bytes())[0][2]
+        assert len(nonce) == 32 and bytes.fromhex(nonce).hex() == nonce
+        body = ["check/1", "PASS", nonce, fingerprint(None), identity(live.root),
+                side(live.request.old), side(live.request.new), ["d", "e"],
+                [True, sorted(map(list, rows))], list(live.observed), None]
+        assert live.path.read_bytes() == record(body)
+        assert saved == ("PASS", fingerprint(body), "", "", "")
+        inspect_history(live.root, saved)
+        assert live.call(saved.token) == saved
+        assert live.passed().token != saved.token
+        live.call(saved.token, reason="stale_pass")
+
+
+def timeout(*args):
+    raise TimeoutError(MARKER)
+
+
+def test_live_leases(live):
+    blocked = DONE._replace(state="active")
+    stale = RUN._replace(state="stale")
+    for rows, reason, place in (
+        ((blocked, stale), "lease_stale", "leases/run1"),
+        ((stale, blocked._replace(record="a")), "lease_blocked", "leases/a"),
+        ((blocked, blocked), "lease_invalid", "leases/1"),
+        ((blocked, RUN._replace(revision=True)), "lease_invalid", "leases/1"),
+        ((blocked, RUN._replace(state=MARKER)), "lease_invalid", "leases/1"),
+    ):
+        live.census = install.Census(True, rows)
+        live.hold(reason, place)
+    live.census = install.Census(False, ())
+    live.hold("lease_invalid")
+    live.leases = timeout
+    live.hold("lease_unavailable")
+
+
+def test_live_renewal(live):
+    for rows in ((DONE,), (RUN, DONE, RUN._replace(record="b")), (RUN._replace(revision=2), DONE),
+                 (RUN._replace(binding="5" * 64), DONE), (RUN._replace(env="a"), DONE),
+                 (RUN._replace(state="done"), DONE), (RUN, DONE._replace(kind="run")),
+                 (DONE._replace(revision=3), RUN._replace(revision=2))):
+        baseline = live.census = install.Census(True, (DONE, RUN))
+        token = live.passed().token
+        live.census = install.Census(True, rows)
+        name = "b" if len(rows) == 3 else "update" if rows[0] == RUN else "run1"
+        live.hold("lease_stale", "leases/" + name, token)
+        live.census = baseline
+        live.call(token, reason="lease_stale", place="leases/" + name)
+
+
+def test_live_bytes(live):
+    root = live.root
+    for env, side, data in (("a", "old", b"old"), ("b", "new", b"new")):
+        path = root / env / SITE / DATA
+        token = live.passed().token
+        write(path, b"bad")
+        live.hold("file_changed", side + "/" + DATA, token)
+        path.unlink()
+        live.hold("file_missing", side + "/" + DATA)
+        prepare(root, env, b"bad")
+        live.hold("bytes_changed", side + "/" + DATA)
+        prepare(root, env, data)
+        live.call(token, reason="bytes_changed", place=side + "/" + DATA)
+    new = live.request.new
+    live.request = live.request._replace(new=new._replace(digest="0" * 64))
+    live.hold("bytes_changed", "new")
+    live.request = live.request._replace(new=new)
+    prepare(root, "b", b"new", extra=True)
+    live.hold("bytes_changed", "new")
+    (root / "b" / SITE / "aegis_core" / MARKER).unlink()
+    live.hold("file_missing", "new")
+
+
+def test_live_modes(live):
+    for side, target in (("old", live.request.old), ("new", live.request.new)):
+        folder = live.root / target.env / SITE
+        for disk, approved, reason in (
+            (0o444, 0o644, "mode_changed"), (0o644, 0o444, "unexpected_write"),
+            (0o664, 0o644, "unexpected_write"), (0o664, 0o664, "unexpected_write"),
+            (0o4644, 0o4644, "unexpected_write"),
+        ):
+            (folder / DATA).chmod(disk)
+            rows = tuple(row._replace(mode=approved) if row.name == DATA else row for row in target.files)
+            live.request = live.request._replace(**{side: target._replace(files=rows)})
+            live.hold(reason, side + "/" + DATA)
+        live.request = live.request._replace(**{side: target})
+        (folder / DATA).chmod(0o644)
+        folder.chmod(0o775)
+        live.hold("unsafe_root", side)
+        folder.chmod(0o755)
+        moved = folder.rename(live.root / "missing")
+        live.hold("root_missing", side)
+        moved.rename(folder)
+
+
+def test_live_link(live):
+    root = live.root
+    link = root / "current"
+    link.unlink()
+    live.hold("wrong_link", "current")
+    write(link, b"a")
+    live.hold("wrong_link", "current")
+    for text in ("./a", "../a", str(root / "a"), "b", "missing", "a\n"):
+        link.unlink()
+        symlink_or_skip(text, link)
+        live.hold("wrong_link", "current")
+    link.unlink()
+    symlink_or_skip("a", link)
+    for env, reason, place in (("a", "wrong_link", "current"), ("b", "root_missing", "new")):
+        moved = (root / env).rename(root / "missing")
+        live.hold(reason, place)
+        moved.rename(root / env)
+
+
+def test_live_binding(live):
+    for name, side in (("a", "old"), ("b", "new"), ("b/" + SITE, "new"), ("", "")):
+        token = live.passed().token
+        folder = live.root / name
+        moved = folder.rename(live.root.parent / ("copy-" + token))
+        shutil.copytree(moved, folder, symlinks=True)
+        live.hold("binding_changed", side, token)
+
+
+def test_live_absence(live, monkeypatch):
+    entry = live.root / "d"
+    for kind in ("file", "directory", "link"):
+        token = live.passed().token
+        if kind == "file":
+            write(entry, b"x")
+        elif kind == "directory":
+            entry.mkdir()
+        else:
+            symlink_or_skip("missing", entry)
+        live.hold("target_present", "absent/0", token)
+        if kind == "directory":
+            entry.rmdir()
+        else:
+            entry.unlink()
+        live.call(token, reason="target_present", place="absent/0")
+    stage = live.root / ".next"
+    symlink_or_skip("missing", stage)
+    live.hold("stage_present")
+    stage.unlink()
+
+    def denied(name, *, dir_fd, follow_symlinks):
+        assert not follow_symlinks
+        if name == fault:
+            raise PermissionError(MARKER)
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+    monkeypatch.setattr(install, "os", storage_os(stat_entry=denied))
+    for fault, place in (("e", "absent/1"), (".next", "")):
+        live.hold("target_unreadable", place)
+
+
+def test_live_races(live):
+    root = live.root
+
+    def racing():
+        if change == "absence":
+            write(root / "e", b"x")
+        elif change == "link":
+            (root / "current").unlink()
+            symlink_or_skip("b", root / "current")
+        else:
+            (root / change / "lib").chmod(0o750)
+        live.changed = unchanged_tree(root)
+        return live.census
+
+    for change, reason, place in (("a", "binding_changed", "old"), ("b", "binding_changed", "new"),
+                                  ("absence", "target_present", "absent/1"),
+                                  ("link", "wrong_link", "current")):
+        live.leases = lambda: live.census
+        token = live.passed().token
+        live.leases = racing
+        live.hold(reason, place, token)
+        if change == "absence":
+            (root / "e").unlink()
+
+
+def test_live_root_exchange(live):
+    root = live.root
+    saved = live.passed()
+    before = snapshot(root)
+    moved = root.parent / "moved"
+
+    def exchange():
+        root.rename(moved)
+        shutil.copytree(moved, root, symlinks=True)
+        live.changed = snapshot(root)
+        return live.census
+
+    live.leases = exchange
+    live.call(saved.token, reason="unsafe_root")
+    assert live.path.read_bytes() == (moved / "check.json").read_bytes() == before[Path("check.json")][2]
+
+
+def test_live_facts(live, monkeypatch):
+    calls = []
+    measure = install.measure
+
+    def measured(site, *, checkout):
+        calls.append(site)
+        return measure(site, checkout=checkout)
+
+    def observe(fd):
+        assert os.fstat(fd).st_ino == live.root.stat().st_ino
+        calls.append("facts")
+        live.call(reason="busy")
+        return live.observed
+
+    def leases():
+        calls.append("leases")
+        return live.census
+
+    monkeypatch.setattr(install, "measure", measured)
+    live.facts, live.leases = observe, leases
+    saved = live.passed()
+    assert live.call(saved.token) == saved
+    assert calls == [live.root / "a" / SITE, live.root / "b" / SITE, "facts", "leases"] * 2
+    for wrong in (None, saved.token + "\n", "0" * 64):
+        live.call(wrong, reason="stale_pass")
+    live.request = live.request._replace(absent=())
+    live.hold("stale_pass", "", saved.token)
+    assert len(calls) == 8
+    good = live.observed
+    for changed in (good._replace(mount_id=8), good._replace(mount_hash="6" * 64),
+                    good._replace(resolver_hash="7" * 64)):
+        token = live.passed().token
+        live.observed = changed
+        live.hold("facts_changed", "", token)
+        live.observed = good
+        live.call(token, reason="facts_changed")
+    seen = calls.count("leases")
+    for failed in (lambda fd: None, lambda fd: good._replace(device=good.device + 1), timeout):
+        live.facts = failed
+        live.hold("facts_unavailable")
+    assert calls.count("leases") == seen
+
+
+def test_live_files(live, monkeypatch):
+    count = len(live.request.old.files)
+    assert count < 11
+    monkeypatch.setattr(install, "MAX_FILES", count)
+    assert live.call(live.passed().token).status == "PASS"
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_FILES", count - 1)
+    live.call(reason="evidence_limit")
+    live.call("bad", reason="evidence_limit")
+
+
+def test_live_total(live, monkeypatch):
+    total = sum(row.size for row in live.request.old.files)
+    monkeypatch.setattr(install, "MAX_TOTAL_BYTES", total)
+    live.passed()
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_TOTAL_BYTES", total - 1)
+    live.call(reason="evidence_limit")
+
+
+def test_live_absent_limit(live, monkeypatch):
+    monkeypatch.setattr(install, "MAX_ABSENT", 2)
+    live.passed()
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_ABSENT", 1)
+    live.call(reason="evidence_limit")
+
+
+def test_live_lease_limit(live, monkeypatch):
+    live.census = install.Census(True, (RUN, DONE))
+    monkeypatch.setattr(install, "MAX_LEASES", 2)
+    live.passed()
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_LEASES", 1)
+    live.hold("evidence_limit")
+
+
+def test_live_limits(live, monkeypatch):
+    live.passed()
+    length = live.path.stat().st_size
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_CHECK_BYTES", length)
+    live.passed()
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_CHECK_BYTES", length - 1)
+    live.hold("evidence_limit")
+    size = live.path.stat().st_size
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_CHECK_BYTES", size)
+    live.hold("evidence_limit")
+    live.path.unlink()
+    monkeypatch.setattr(install, "MAX_CHECK_BYTES", size - 1)
+    live.call(reason="record_io")
+
+
+def test_live_unsupported(tmp_path, monkeypatch):
+    row = PackageFile(DATA, 0o644, 1, "0" * 64)
+    old = install.Target("a", SITE, row.sha256, (row,))
+    live = Live(tmp_path, old, old._replace(env="b"))
+    monkeypatch.setattr(install, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(install, "open_directory", lambda *a, **kw: pytest.fail("opened"))
+    for token in ((), ("bad",)):
+        live.call(*token, reason="capability_missing")
+        for bad in (row._replace(size=install.MAX_FILE_BYTES + 1),
+                    row._replace(name="aegis_core/" + "x/" * (install.MAX_DEPTH - 1) + "x")):
+            live.request = live.request._replace(old=old._replace(files=(bad,)))
+            live.call(*token, reason="request_invalid")
+        live.request = live.request._replace(old=old)
+
+
+def test_live_guards(live, monkeypatch):
+    live.call("bad", reason="record_missing")
+    plant(live.root, MARKER.encode())
+    switch = live.root / "switch.json"
+
+    def both(reason):
+        live.call(reason=reason)
+        live.call("bad", reason=reason)
+
+    both("record_invalid")
+    symlink_or_skip("missing", switch)
+    both("newer_state")
+    switch.unlink()
+
+    def failed(fd):
+        raise kernel_identity.IdentityError(cause)
+
+    monkeypatch.setattr(install, "owner_directory_lock", failed)
+    for cause, reason in (("locked", "busy"), ("unsupported", "capability_missing"),
+                          ("unavailable", "lock_unavailable")):
+        both(reason)
+
+
+def test_live_publication(live, monkeypatch):
+    original = install.ConfinedFile
+    saved = live.passed()
+    previous = live.path.read_bytes()
+
+    def sync(fd):
+        if fault == "sync":
+            raise OSError(MARKER)
+        os.fsync(fd)
+
+    class Storage(original):
+        def publish_bytes(self, raw, **kwargs):
+            writes.append(raw)
+            if fault == "before":
+                raise OSError(MARKER)
+            super().publish_bytes(raw, **kwargs)
+            if fault == "after":
+                raise install.ConfinedFileError("io")
+
+        def read_checked(self, *args, **kwargs):
+            raw, info = super().read_checked(*args, **kwargs)
+            if writes:
+                if fault == "read":
+                    raise OSError(MARKER)
+                if fault == "data":
+                    return previous, info
+                if fault == "mode":
+                    return raw, SimpleNamespace(st_mode=0o644)
+            return raw, info
+
+    monkeypatch.setattr(install, "os", storage_os(fsync=sync))
+    monkeypatch.setattr(install, "ConfinedFile", Storage)
+    for fault in ("sync", "before", "after", "read", "data", "mode"):
+        plant(live.root, previous)
+        writes = []
+        live.census = install.Census(False, ())
+        reason = "capability_missing" if fault == "sync" else "record_io"
+        visible = fault not in ("sync", "before")
+        live.call(saved.token, reason=reason, writes=visible)
+        expected = record(["check/1", "HOLD", "lease_invalid", ""])
+        assert writes == ([] if fault == "sync" else [expected])
+        assert live.path.read_bytes() == (expected if visible else previous)
+    fault = None
+    writes = []
+    live.census = install.Census(True, ())
+    live.passed()
+
+
+def test_live_confirmation(live, monkeypatch):
+    original = install.open_directory
+
+    def opening(*args, **kwargs):
+        folder = original(*args, **kwargs)
+        if kwargs["components"]:
+            return folder
+
+        def check():
+            folder.check()
+            if live.path.exists():
+                checks.append(True)
+                if len(checks) == fail_at:
+                    raise install.ConfinedFileError("unsafe")
+
+        return SimpleNamespace(fd=folder.fd, identity=folder.identity, observations=folder.observations,
+                               close=folder.close, check=check)
+
+    monkeypatch.setattr(install, "open_directory", opening)
+    for fail_at in (1, 2):
+        checks = []
+        live.call(reason="record_io", writes=True)
+        assert len(checks) == fail_at
+        body = json.loads(live.path.read_bytes())[0]
+        assert body[1] == "PASS" and live.path.read_bytes() == record(body)
+        live.path.unlink()
+
+
+def test_live_inherited(live, monkeypatch):
+    site = live.root / "b" / SITE
+    manifest = "sample-1.0+local.dist-info"
+    (site / "sample-1.0.dist-info").rename(site / manifest)
+    live.passed()
+    assert json.loads(live.path.read_bytes())[0][6][5] == manifest
+    measure = install.measure
+
+    def fail(path, *, checkout):
+        if path == site:
+            raise InstallRefusal(reason, place)
+        return measure(path, checkout=checkout)
+
+    monkeypatch.setattr(install, "measure", fail)
+    for reason in InstallRefusal.actions:
+        for place, expected in (("aegis_core", "new/aegis_core"), (MARKER, "new")):
+            live.hold(reason, expected)
+
+
+def test_live_side_bounds(live, monkeypatch):
+    def encode(path):
+        if path == site:
+            return b"x" * 4097
+        return os.fsencode(path)
+
+    boundary = storage_os()
+    boundary.fsencode = encode
+    monkeypatch.setattr(install, "os", boundary)
+    for name, side in (("a", "old"), ("b", "new")):
+        site = live.root / name / SITE
+        live.hold("evidence_limit", side)
+    site = None
+    for name, side in (("a", "old"), ("b", "new")):
+        manifest = live.root / name / SITE / "sample-1.0.dist-info"
+        invalid = manifest.rename(manifest.with_name("bad name.dist-info"))
+        live.hold("manifest_invalid", side)
+        invalid.rename(manifest)
+    live.passed()
+
+
+def test_live_root_before_hold(live):
+    root = live.root
+    saved = live.passed()
+    moved = root.parent / "retained"
+    previous = live.path.read_bytes()
+
+    def exchange():
+        root.rename(moved)
+        shutil.copytree(moved, root, symlinks=True)
+        live.changed = snapshot(root)
+        raise TimeoutError(MARKER)
+
+    live.leases = exchange
+    live.call(reason="unsafe_root")
+    assert live.path.read_bytes() == (moved / "check.json").read_bytes() == previous
+    live.leases = lambda: live.census
+    live.hold("binding_changed", "", saved.token)
