@@ -51,6 +51,16 @@ system executable search path. The remaining shell variables contain
 owner-selected absolute paths and a full reviewed Git object ID. Both roots
 must already exist with owner-only access.
 
+To provision the verifier offline, start with an already reviewed local Aegis
+wheel that includes `serve`. Use the absolute base CPython executable and a
+fresh private directory. Run
+`"$BASE_PYTHON" -I -B -m venv --symlinks --without-pip "$VERIFIER_DIR"`
+and set `VERIFIER_PYTHON="$VERIFIER_DIR/bin/python"`. Keep symlinks before
+Python 3.11. With 3.11 or later, `--copies` also works. Check that
+`pyvenv.cfg` says `include-system-site-packages = false`. From the separate
+offline builder on that same base, run
+`"$OFFLINE_BUILD_PYTHON" -I -B -m pip --python "$VERIFIER_PYTHON" install --isolated --no-index --no-deps --no-compile --no-cache-dir "$REVIEWED_WHEEL"`.
+
 ```sh
 env -i PATH="$TRUSTED_PATH" LC_ALL=C \
     "$VERIFIER_PYTHON" -I -B -m aegis_core.manager_runtime build \
@@ -105,39 +115,32 @@ package directory. Verification runs the real manager stdio server for
 selector, without enrolling or activating a workspace. Verification reads
 the published generation and uses temporary scratch storage.
 
-Use the verified generation under continuous owner custody through host use.
-Set `PINNED_PYTHON` to the reported
-interpreter and `PINNED_SITE` to the absolute site-packages directory containing
-the reported package origins. Supply the owner-approved manager configuration
-and digest. Use the same installed verifier for the host bootstrap. It keeps
-the verified launch binding through the transfer, checks the requested site
-against the verified origins, and executes the generation descriptor using
-that binding's identity, digest, and base startup profile. The host must
-retain custody of the generation and trusted base while the process runs.
+## Serve over stdio
+
+Set `PINNED_PYTHON` to the exact reported interpreter and `PINNED_SITE` to
+the parent of the package directory containing `import_origins["aegis_mcp"]`.
+Supply the approved canonical absolute config path and its lowercase SHA-256
+digest. Start the same external verifier with a clean trusted environment,
+safe temporary storage and no `AEGIS_WORKSPACE`. Pass each value as one
+argument, including paths with spaces. Callers should pass argv directly.
 
 ```sh
 env -i PATH="$TRUSTED_PATH" LC_ALL=C \
     AEGIS_MANAGER_CONFIG="$MANAGER_CONFIG" AEGIS_MANAGER_CONFIG_SHA256="$MANAGER_CONFIG_SHA256" \
-    "$VERIFIER_PYTHON" -I -B -c '
-import json
-import os
-from pathlib import Path
-import sys
-from aegis_core import manager_runtime as runtime
-
-source, artifacts, output, binary, site, commit = sys.argv[1:]
-try:
-    with runtime._verified_pin(source, commit, artifacts, output, binary) as (report, launch):
-        verified_site = Path(report["import_origins"]["aegis_mcp"]).parent.parent
-        if str(verified_site) != site:
-            raise runtime.RuntimeRefusal("install_mismatch")
-        with launch.open() as fd:
-            os.execve(f"/proc/self/fd/{fd}", launch.base.command(runtime._MCP_BOOT, str(verified_site)), os.environ)
-except runtime.RuntimeRefusal as error:
-    print(json.dumps(error.as_dict()), file=sys.stderr)
-    raise SystemExit(1)
-' "$SOURCE_CHECKOUT" "$ARTIFACT_ROOT" "$RUNTIME_ROOT" "$PINNED_PYTHON" "$PINNED_SITE" "$REVIEWED_COMMIT"
+    "$VERIFIER_PYTHON" -I -B -m aegis_core.manager_runtime serve \
+    --source "$SOURCE_CHECKOUT" --commit "$REVIEWED_COMMIT" \
+    --artifact-root "$ARTIFACT_ROOT" --output-root "$RUNTIME_ROOT" \
+    --python "$PINNED_PYTHON" --site "$PINNED_SITE"
 ```
+
+`serve` rechecks the current pin and exact site, then executes the held
+generation descriptor with the checked base profile and isolated site.
+Only the two manager values, the system default `PATH` and `LC_ALL=C` reach
+the server. Refusals go to stderr. Stdout carries only server frames.
+The server checks config bytes at tool use. Initialization proves neither
+config validity nor host registration. Maintain owner custody throughout
+use and keep each generation until all references retire. Review a changed
+pin afresh even if the old generation directory survives.
 
 See [manager workspaces](manager-workspaces.md) for approval, activation, and
 host configuration.
@@ -151,7 +154,7 @@ text is fixed and omits child output.
 | Reason | Recovery |
 |---|---|
 | invalid_input | Supply a full reviewed commit and canonical, distinct absolute paths. |
-| unsupported_platform | Run on a POSIX host with descriptor-relative no-follow storage and descriptor execution. |
+| unsupported_platform | Use Linux with executable procfs descriptors and descriptor-relative no-follow storage. |
 | unsafe_root | Restore the physical roots and owner-only access to the artifact and output roots. |
 | source_changed | Restore the clean reviewed checkout and its local Git objects. |
 | build_backend_unavailable | Provision the offline build Python with the required tools. |
