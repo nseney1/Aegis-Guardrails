@@ -16,7 +16,7 @@ import zlib
 
 import pytest
 
-from aegis_core import gitsafe_run, team_git, team_jobs_source
+from aegis_core import gitsafe_run, team_git, team_jobs_source, team_test_copy
 from aegis_core.diagnostic_messages import receipt_value
 from conftest import symlink_or_skip
 from tests.helpers_team_git import make_store, owned_git as git, queue_seed_env, strict_program_guard
@@ -522,6 +522,25 @@ def test_copy_unsupported_export(tmp_path, monkeypatch):
     monkeypatch.setattr(team_jobs_source, "descriptor_supported", lambda: False)
     _reject(repo, "unsupported_platform", "Use a host with descriptor-relative no-follow operations.",
             commit=repo.commit)
+
+
+def test_copy_refuses_before_custody_or_scratch(tmp_path, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("entered Git custody before qualifying publication")
+
+    monkeypatch.setattr(team_jobs_source, "descriptor_supported", lambda: False)
+    monkeypatch.setattr(team_test_copy, "gitsafe", SimpleNamespace(
+        custody=unexpected, GitError=team_test_copy.gitsafe.GitError))
+    work = tmp_path / "work"
+    work.mkdir()
+    for commit in (None, "a" * 40, "malformed"):
+        for stub in (False, True):
+            with pytest.raises(team_test_copy.ExactCopyRefusal) as caught:
+                team_test_copy.copy_exact(tmp_path / "absent", work, commit=commit, git_stub=stub)
+            error = caught.value
+            assert (error.reason, error.next_action, error.place) == (
+                "unsupported_platform", "Use a host with descriptor-relative no-follow operations.", None)
+            assert list(work.iterdir()) == []
 
 
 def test_copy_commit_read_budget(private_root):

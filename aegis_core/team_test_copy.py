@@ -4,7 +4,7 @@ import os
 import time
 from uuid import uuid4
 
-from aegis_core import gitsafe, team_git
+from aegis_core import gitsafe, team_git, team_jobs_source
 from aegis_core.diagnostic_messages import receipt_value
 from aegis_core.team_jobs_source import JobSource, JobSourceRefusal
 
@@ -126,6 +126,8 @@ def _read_git(checkout, argv, env, *, timeout, limit, stdin):
 def copy_exact(checkout, work, *, commit=None, tree=None, git_stub=False) -> dict:
     """Copy into work/source. The caller owns both trusted roots and all cleanup."""
     try:
+        if not team_jobs_source.descriptor_supported():
+            raise JobSourceRefusal("unsupported_platform")
         with gitsafe.custody(scratch=work, env=team_git.object_read_env(), replace_env=True, stdout_limit=256):
             probe = gitsafe.run(team_git.object_read_argv("version"), checkout)
         if probe.returncode:
