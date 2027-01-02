@@ -5291,11 +5291,11 @@ def test_a(intercept):
 def test_b_retry(): assert not hasattr(os, "_r12_race")
 '''.replace("WRITER", repr(writer)).replace("EXPECTED", "1" if writer == "test" else "3"),
         files={"owned_async_plugin.py": '''
-import gc, os, threading
+import gc, os, sys, threading
 def pytest_configure(config): pass
 def callback(phase, info):
-    try: from conftest import ARMED
-    except ImportError: return
+    # GC can run during an import, and a nested import can break the outer one before Python 3.12.
+    ARMED = getattr(sys.modules.get("conftest"), "ARMED", None)
     if phase == "stop" and ARMED:
         ARMED.pop()
         os._r12_race = 1
@@ -5341,7 +5341,7 @@ def test_b_retry():
     assert owner.DONE.wait(timeout=5)
     assert not owner.GC_DONE
 ''', files={"owned_async_plugin.py": '''
-import gc, threading
+import gc, sys, threading
 DONE = threading.Event()
 STATE_A = STATE_B = 0
 GC_DONE = False
@@ -5351,8 +5351,7 @@ def work():
     DONE.set()
 def callback(phase, info):
     global GC_DONE
-    try: from conftest import FIRE
-    except ImportError: return
+    FIRE = getattr(sys.modules.get("conftest"), "FIRE", None)
     if phase == "stop" and FIRE:
         FIRE.pop()
         thread = threading.Thread(target=work)
