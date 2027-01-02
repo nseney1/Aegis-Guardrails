@@ -152,4 +152,24 @@ def render_profile(value: Any, *, identifier_pattern: str, max_string: int, regi
                     for index, child in enumerate(item)]
         return shown(item, identifier) if type(item) is str else item
 
-    return walk(value)
+    rendered = walk(value)
+    if capacity and type(rendered) is dict:
+        _remove_capacity_evidence(rendered)
+    return rendered
+
+
+def _remove_capacity_evidence(rendered):
+    schema = rendered.get("schema")
+    decisions = [rendered] if schema == "aegis.team.hosts.check/v1" else []
+    if type(rendered.get("hosts")) is list:
+        for host in rendered["hosts"]:
+            if type(host) is not dict:
+                continue
+            if schema == "aegis.team.hosts.usage/v1":
+                host.pop("capacity_evidence", None)
+            elif (schema in ("aegis.team.hosts.status/v1", "aegis.team.doctor/v1")
+                  and type(host.get("decisions")) is list):
+                decisions.extend(host["decisions"])
+    for decision in decisions:
+        if type(decision) is dict and type(decision.get("usage")) is dict:
+            decision["usage"].pop("capacity_evidence", None)

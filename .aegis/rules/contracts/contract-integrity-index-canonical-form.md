@@ -33,7 +33,7 @@ CRLF, tampering, corruption and every rule-file writer.
 - `sync_manifest_if_present` rehashed and re-signed the whole rules tree, which
   laundered tampered or planted rules into a valid signature, and a corrupt
   manifest skipped the HMAC guard.
-- The HMAC signed only `cells` while the loader preferred an unsigned `rules`
+- The HMAC signed only the old mapping while the loader preferred an unsigned `rules`
   mirror. `generate_manifest` hashed raw bytes, so a CRLF tree served 0 of 49
   rules to LF consumers.
 - Fitness, tier and transfer writers rewrote rule files without resyncing, so
