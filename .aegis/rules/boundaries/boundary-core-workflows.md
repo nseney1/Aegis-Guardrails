@@ -1,5 +1,5 @@
 ---
-id: boundary-enzymes
+id: boundary-core-workflows
 domain: governance
 type: boundary
 enforcement: advisory
@@ -19,6 +19,7 @@ tags:
   - review-escalation
 created: 2026-09-28
 ---
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 ## Do
 Review changes to governance authorization and trusted workflow execution as security-sensitive policy changes, with explicit trust-boundary and approval evidence.
 
