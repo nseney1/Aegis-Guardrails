@@ -282,7 +282,8 @@ def test_stale_collision_and_terminal_updates_leave_tree_unchanged(tmp_path):
     with refusal("stale"):
         store.write(replace(original.proposal, do="Validate paths."), expected_digest="0" * 64)
     assert snapshot(tmp_path) == before
-    store.decide([original.proposal.id], decision="reject", reason="Insufficient evidence", operation_id="reject-1")
+    store.decide([original.proposal.id], decision="reject", reason="Insufficient evidence", operation_id="reject-1",
+                 public_reason=True)
     before = snapshot(tmp_path)
     with refusal("terminal"):
         store.write(replace(original.proposal, do="Validate paths."), expected_digest=original.digest)
@@ -311,7 +312,7 @@ def test_symlink_components_refuse_without_touching_target(tmp_path, component):
     before = snapshot(outside)
     with refusal("unsafe"):
         if component == "decisions":
-            store.decide(["mine-example"], decision="reject", reason="why", operation_id="reject-1")
+            store.decide(["mine-example"], decision="reject", reason="why", operation_id="reject-1", public_reason=True)
         else:
             store.write(candidate())
     assert snapshot(outside) == before
@@ -580,12 +581,12 @@ def test_post_publication_flush_failure_retries_same_decision(tmp_path, monkeypa
     monkeypatch.setattr(store_module, "os", module_os(fsync=flush_then_fail))
     try:
         with refusal("durability"):
-            store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1")
+            store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1", public_reason=True)
         with refusal("durability"):
-            store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1")
+            store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1", public_reason=True)
     finally:
         monkeypatch.setattr(store_module, "os", os)
-    row = store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1")
+    row = store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1", public_reason=True)
     assert row["decision"] == "reject"
     assert len(list((store.root / ".aegis/proposals/decisions").glob("*.json"))) == 1
 
@@ -642,7 +643,8 @@ def test_public_decisions_are_immutable_and_concurrent_retries_share_one_file(tm
     store.write(candidate())
 
     def decide(_):
-        return store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1")
+        return store.decide(["mine-example"], decision="reject", reason="Review", operation_id="op-1",
+                            public_reason=True)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         rows = list(pool.map(decide, range(3)))
@@ -1294,7 +1296,7 @@ def test_all_hierarchical_url_schemes_are_redacted_in_persisted_fields(tmp_path,
     saved = store.write(p)
     expected = scheme.lower() + "://ci.example/path`."
     assert saved.proposal.kind == expected
-    row = store.decide([p.id], decision="propose", operation_id="op-1", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-1", reason=text, public_reason=True)
     assert row["reason"] == expected
     assert store.read(p.id) == saved
     assert all(secret not in b"".join(snapshot(store.root).values())
@@ -1366,12 +1368,13 @@ def test_structural_url_secrets_never_reach_proposal_or_decision_bytes(tmp_path,
     p = candidate(kind=text, hypothesis=text, prediction=text, do=text, labels=(text,), guidance=(text,))
     saved = store.write(p)
     assert saved.proposal == p
-    row = store.decide([p.id], decision="propose", operation_id="op-structural", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-structural", reason=text, public_reason=True)
     assert row["reason"] == expected
     before = snapshot(tmp_path)
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: store.write(p), range(3))) == [saved] * 3
-    assert store.decide([p.id], decision="propose", operation_id="op-structural", reason=text) == row
+    assert store.decide([p.id], decision="propose", operation_id="op-structural", reason=text,
+                        public_reason=True) == row
     assert snapshot(tmp_path) == before
     assert secret.lower().encode() not in b"".join(before.values()).lower()
     assert_masked_authority_secrets_absent(text, row["reason"].encode())
@@ -1416,7 +1419,7 @@ def test_original_redaction_and_url_removal_protect_all_text_fields(tmp_path, te
             candidate(kind=text)
     p = candidate(**kwargs)
     saved = store.write(p)
-    row = store.decide([p.id], decision="propose", operation_id="op-context", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-context", reason=text, public_reason=True)
     assert secret not in p.to_bytes().decode()
     assert secret not in row["reason"]
     assert secret.encode() not in b"".join(snapshot(tmp_path).values())
@@ -1425,7 +1428,7 @@ def test_original_redaction_and_url_removal_protect_all_text_fields(tmp_path, te
     before = snapshot(tmp_path)
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: store.write(p), range(3))) == [saved] * 3
-    assert store.decide([p.id], decision="propose", operation_id="op-context", reason=text) == row
+    assert store.decide([p.id], decision="propose", operation_id="op-context", reason=text, public_reason=True) == row
     assert snapshot(tmp_path) == before
 
 
@@ -1472,14 +1475,14 @@ def test_authority_edits_protect_persisted_fields_and_retries(tmp_path, text, ex
     store = make_store(tmp_path)
     p = candidate(kind=text, hypothesis=text, prediction=text, do=text, labels=(text,), guidance=(text,))
     saved = store.write(p)
-    row = store.decide([p.id], decision="propose", operation_id="op-authority", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-authority", reason=text, public_reason=True)
     assert row["reason"] == expected
     before = snapshot(tmp_path)
     if secret is not None:
         assert secret.lower().encode() not in b"".join(before.values()).lower()
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: store.write(p), range(3))) == [saved] * 3
-    assert store.decide([p.id], decision="propose", operation_id="op-authority", reason=text) == row
+    assert store.decide([p.id], decision="propose", operation_id="op-authority", reason=text, public_reason=True) == row
     assert snapshot(tmp_path) == before
     assert_masked_authority_secrets_absent(text, row["reason"].encode())
     assert_masked_authority_secrets_absent(text, b"".join(before.values()))
@@ -1530,7 +1533,7 @@ def test_masked_userinfo_keeps_disk_private_through_concurrent_retries(tmp_path,
         kwargs["kind"] = text
     p = candidate(**kwargs)
     saved = store.write(p)
-    row = store.decide([p.id], decision="propose", operation_id="op-masked-userinfo", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-masked-userinfo", reason=text, public_reason=True)
     assert row["reason"] == expected
     assert store.read(p.id) == saved
     before = snapshot(tmp_path)
@@ -1539,7 +1542,8 @@ def test_masked_userinfo_keeps_disk_private_through_concurrent_retries(tmp_path,
         assert secret.lower().encode() not in b"".join(before.values()).lower()
     with ThreadPoolExecutor(max_workers=3) as pool:
         assert list(pool.map(lambda _: store.write(p), range(3))) == [saved] * 3
-    assert store.decide([p.id], decision="propose", operation_id="op-masked-userinfo", reason=text) == row
+    assert store.decide([p.id], decision="propose", operation_id="op-masked-userinfo", reason=text,
+                        public_reason=True) == row
     assert snapshot(tmp_path) == before
 
 
@@ -1891,7 +1895,7 @@ def test_url_secrets_are_removed_from_every_free_text_field(tmp_path, scheme):
     text = scheme + "://operator:password@ci.example/job?sig=hunter2#private-fragment"
     p = candidate(kind=text, hypothesis=text, prediction=text, do=text, guidance=(text,), labels=(text,))
     saved = store.write(p)
-    row = store.decide([p.id], decision="propose", reason=text, operation_id="op-1")
+    row = store.decide([p.id], decision="propose", reason=text, operation_id="op-1", public_reason=True)
     assert row["reason"].lower().startswith(scheme.lower() + "://ci.example/job")
     assert store.read(p.id) == saved
     raw = b"".join(snapshot(store.root).values())
@@ -1905,7 +1909,7 @@ def test_missing_markdown_cannot_recreate_a_decided_revision(tmp_path, private):
     if private:
         p = replace(p, source="insight", source_lineage=("insight",), insight_ids=("ins-aaaaaaaaaaaa",))
     store.write(p)
-    store.decide([p.id], decision="reject", reason="Preserve history", operation_id="op-1")
+    store.decide([p.id], decision="reject", reason="Preserve history", operation_id="op-1", public_reason=not private)
     (store.root / ".aegis/proposals/mine-example.md").unlink()
     before = snapshot(tmp_path)
     with refusal("terminal"):
@@ -1998,7 +2002,7 @@ def test_canonical_text_is_stable_across_store_and_decision_round_trips(tmp_path
     assert saved.proposal == p
     updated = store.write(replace(saved.proposal, do="Next guidance."), expected_digest=saved.digest)
     assert updated.proposal.labels == saved.proposal.labels
-    row = store.decide([p.id], decision="propose", reason=text, operation_id="op-1")
+    row = store.decide([p.id], decision="propose", reason=text, operation_id="op-1", public_reason=True)
     assert row["reason"] == canonical
     assert store.state(p.id) == "needs_draft"
 
@@ -2349,7 +2353,7 @@ def test_unmatched_parameter_brackets_preserve_literal_text_in_every_field(tmp_p
     assert model_module.parse_proposal(p.to_bytes(), p.id) == p
     store = make_store(tmp_path)
     assert store.write(p).proposal == p
-    row = store.decide([p.id], decision="propose", operation_id="op-literal-bracket", reason=text)
+    row = store.decide([p.id], decision="propose", operation_id="op-literal-bracket", reason=text, public_reason=True)
     assert row["reason"] == text
 
 
@@ -3019,6 +3023,53 @@ def private_or_public(private):
     return candidate(**fields)
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["public", "private"])
+def test_decision_reason_requires_matching_permission(tmp_path, private):
+    store = make_store(tmp_path)
+    ids = [store.write(private_or_public(private)).proposal.id]
+    before = snapshot(tmp_path)
+    for value in (0, 1, "yes"):
+        with refusal("reason"):
+            store.decision_targets(ids, public_reason=value)
+    with refusal("reason"):
+        store.decide(ids, decision="noise", operation_id="op-place", public_reason=True)
+    with refusal("too_large"):
+        store.decide(ids, decision="reject", operation_id="op-place", reason="x" * 4097, public_reason=1)
+    fields = dict(decision="reject", operation_id="op-place", reason="review notes")
+    for value in (None, 0, 1, "yes"):
+        with refusal("reason"):
+            store.decide(ids, public_reason=value, **fields)
+    with refusal("reason_place"):
+        store.decide(ids, public_reason=private, **fields)
+    if not private:
+        with refusal("reason_place"):
+            store.decide(ids, **fields)
+    assert snapshot(tmp_path) == before
+    row = store.decide(ids, public_reason=not private, **fields)
+    saved = snapshot(tmp_path)
+    if private:
+        assert store.decide(ids, **fields) == row
+    else:
+        with refusal("reason_place"):
+            store.decide(ids, **fields)
+    assert snapshot(tmp_path) == saved
+
+
+def test_changed_reason_place_after_resolution(tmp_path):
+    store = make_store(tmp_path)
+    original = store.write(private_or_public(True))
+    ids = [original.proposal.id]
+    assert store.decision_targets(ids, public_reason=False) == [original]
+    edited(store, original.proposal, source="mine", source_lineage=("mine",), insight_ids=())
+    before = snapshot(tmp_path)
+    fields = dict(decision="reject", operation_id="op-changed", reason="review notes")
+    with refusal("stale"):
+        store.decide(ids, expected_digests={ids[0]: original.digest}, **fields)
+    with refusal("reason_place"):
+        store.decide(ids, **fields)
+    assert snapshot(tmp_path) == before
+
+
 def decision_rows(store):
     logs = [*store.root.glob(".aegis/proposals/decisions/*.json"), *store.home.rglob("*.jsonl")]
     return [json.loads(line) for path in logs for line in path.read_bytes().splitlines()]
@@ -3030,7 +3081,7 @@ def decision_rows(store):
 def test_decision_counts_for_the_exact_text(tmp_path, decision, state, private):
     store = make_store(tmp_path)
     first = store.write(private_or_public(private))
-    pid, fields = first.proposal.id, dict(decision=decision, reason="Review")
+    pid, fields = first.proposal.id, dict(decision=decision, reason="Review", public_reason=not private)
     row = store.decide([pid], operation_id="op-first", **fields)
     assert row["digests"] == {pid: first.digest} and store.state(pid) == state
     changed = edited(store, first.proposal, hypothesis="Another text.")
@@ -3056,7 +3107,7 @@ def test_decision_counts_for_the_exact_text(tmp_path, decision, state, private):
 def test_decision_without_digests_names_no_text(tmp_path, private):
     store = make_store(tmp_path)
     first = store.write(private_or_public(private))
-    pid, fields = first.proposal.id, dict(decision="reject", reason="Review")
+    pid, fields = first.proposal.id, dict(decision="reject", reason="Review", public_reason=not private)
     row = store.decide([pid], operation_id="op-older", **fields)
     del row["digests"]
     path, = [*store.root.glob(".aegis/proposals/decisions/*.json"), *store.home.rglob("*.jsonl")]

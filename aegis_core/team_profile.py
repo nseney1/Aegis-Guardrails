@@ -19,7 +19,7 @@ import stat
 from typing import Any
 
 from aegis_core import hosts as host_registry, pathlookup, storage, team_profile_schema, team_supervisor
-from aegis_core import team_capacity_policy
+from aegis_core import team_capacity_policy, team_weights
 from aegis_core.primitives import json_preflight
 from aegis_core.team_profile_display import (
     NEXT_ACTION_TEMPLATES, TERMINAL_NAMES as _TERMINALS,
@@ -44,7 +44,7 @@ MAX_DEPTH = 16
 MAX_NODES = 4096
 MAX_STRING = 4096
 MAX_ITEMS = 64
-MAX_HOSTS = 16
+MAX_HOSTS = team_profile_schema.MAX_HOSTS
 MAX_FALLBACK_CHAIN = 8
 MAX_LENSES = 16
 MAX_FALLBACK_EDGES = 64
@@ -60,7 +60,7 @@ _ROUTE_REFUSAL_ORDER = {
     "writer": ("admission", "terminal"),
     "other": ("admission",),
 }
-_IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+_IDENTIFIER_PATTERN = team_profile_schema.ALIAS_PATTERN
 PROFILE_SCHEMA = "aegis.team.profile/v1"
 REPO_PATH = (AEGIS_DIRNAME, "team", "profile.json")
 USER_PATH = (".config", "aegis", "team.json")
@@ -219,6 +219,7 @@ JSON_SCHEMA = {
             "hosts": _map(_HOST, MAX_HOSTS, reserved=_TERMINALS), "roles": _object({
             name: _ROLE for name in ("writer", "reviewer.correctness", "reviewer.security", "lens.extra", "research")}),
             "capacity": _map(_CAPACITY, reserved=_TERMINALS),
+            "accounting": team_profile_schema.accounting_schema(_object, _map, _IDENTIFIER),
             "route_policy": team_profile_schema.route_policy_schema(
                 _object, _array, _map, _IDENTIFIER, CAPACITY_WINDOW_PATTERN, MAX_FALLBACK_CHAIN)})},
         "run_config": _object({"runners": _map(_RUNNER),
@@ -486,6 +487,7 @@ def _complete(profile):
             raise ProfileError("profile host binding limit exceeded", path=path + ".hosts")
         if any(host not in hosts for host in role["hosts"]):
             raise ProfileError("role references undeclared host", path=path + ".hosts")
+    team_weights.check_accounting(settings, ProfileError)
     _capacity_complete(settings)
     _lens_identities(profile)
 
@@ -520,7 +522,7 @@ def _policy_layer(document, layer):
     if layer == "flags" and any(any(key in value for key in ("optional", "pinned_family"))
                                 for value in settings.get("roles", {}).values()):
         raise _context(ProfileError("optional/pinned-family settings are repository-only; use the approval-before-merge path"), layer)
-    governed = ("policy" in document or "route_policy" in settings
+    governed = ("policy" in document or "route_policy" in settings or "accounting" in settings
                 or any(key in document.get("run_config", {}) for key in ("autopilot", "limits"))
                 or any(any(kind in value.get("fallback", {}) for kind in
                            (("review", "reviewer.correctness", "reviewer.security", "extra-review", "lens.extra")
@@ -979,21 +981,10 @@ def display_profile(value: Any, *, capacity=False) -> Any:
     registry_fields = {}
     if snapshot is not None:
         _validate_resolved(snapshot, registry_fields=registry_fields)
-    rendered = _render_profile(value, capacity=capacity, registry_fields=registry_fields,
-                               identifier_pattern=_IDENTIFIER_PATTERN, max_string=MAX_STRING)
-    if capacity and type(rendered) is dict:
-        schema = rendered.get("schema")
-        decisions = [rendered] if schema == "aegis.team.hosts.check/v1" else []
-        if type(rendered.get("hosts")) is list:
-            for host in rendered["hosts"]:
-                if type(host) is not dict:
-                    continue
-                if schema == "aegis.team.hosts.usage/v1":
-                    host.pop("capacity_evidence", None)
-                elif (schema in ("aegis.team.hosts.status/v1", "aegis.team.doctor/v1")
-                      and type(host.get("decisions")) is list):
-                    decisions.extend(host["decisions"])
-        for decision in decisions:
-            if type(decision) is dict and type(decision.get("usage")) is dict:
-                decision["usage"].pop("capacity_evidence", None)
-    return rendered
+    if type(value) is dict:
+        value.pop("effective_weights", None)
+        if (snapshot is not None and value.get("schema") == "aegis.team.config.show/v1"
+                and value.get("status") == "done"):
+            value["effective_weights"] = team_weights.effective_weights(snapshot["profile"]["model_settings"])
+    return _render_profile(value, capacity=capacity, registry_fields=registry_fields,
+                           identifier_pattern=_IDENTIFIER_PATTERN, max_string=MAX_STRING)
