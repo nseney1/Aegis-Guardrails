@@ -2,6 +2,10 @@
 /.github/fixtures/go-functional/** text eol=lf
 /.github/scripts/p6_noadmin.py text eol=lf
 
+# The packaged provisioning resources are compared with their originals byte for byte.
+/aegis_core/team_templates/** text eol=lf
+/tools/hierarchy_templates/** text eol=lf
+
 # Foundation evidence and its pinned producers are hashed as exact bytes.
 /tests/fixtures/hierarchy_native_foundation/** text eol=lf
 /docs/hierarchy-dogfood.md text eol=lf
