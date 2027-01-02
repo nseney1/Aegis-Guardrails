@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 from uuid import uuid4
@@ -139,7 +140,8 @@ def _boundary(reason):
 
 
 def descriptor_supported():
-    return storage_descriptor_supported() and (
+    """Can a sealed sibling replace an empty reservation by descriptor-relative rename?"""
+    return sys.platform == "linux" and storage_descriptor_supported() and (
         {os.readlink, os.rmdir, os.symlink} <= os.supports_dir_fd and os.scandir in os.supports_fd
         and hasattr(os, "fchmod") and hasattr(os, "O_NONBLOCK"))
 
