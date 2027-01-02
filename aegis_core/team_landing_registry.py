@@ -8,16 +8,18 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 import os
 import re
+from typing import Optional
 
 from aegis_core import approval_shape
 from aegis_core.gitsafe_policy import full_oid, ref_name
 from aegis_core.merge_queue_types import Review
 from aegis_core.storage import confined_descriptor_supported as descriptor_supported
-from aegis_core.team_git_snapshot import GitRefusal, parse_commit_header
+from aegis_core.team_git_snapshot import GitRefusal, index_records, parse_commit_header
 from aegis_core.workspace.git_objects import object_id
 
 __all__ = ["LandingGit", "LandingProof", "RegistryRow", "StackEntry", "authenticate_delivery",
-           "build_candidate", "build_stacked_candidate", "descriptor_supported", "merge_tree_result", "recompute_proof"]
+           "build_candidate", "build_stacked_candidate", "descriptor_supported", "merge_tree_result",
+           "preview_registry", "recompute_proof"]
 
 _RENDERER = "registry-v1"
 _MAX_REGISTRIES = 32
@@ -130,6 +132,56 @@ class LandingGit:
                 entries = [entry for entry in entries if entry[1] is not None]
             if self._write_entries(entries) != expected:
                 raise GitRefusal("unrecorded_diff")
+        finally:
+            self._index_lock.release()
+
+    def tree(self, commit):
+        """Return the tree of one commit through the strict header reader."""
+        return _commit(self, commit)[0]
+
+    def changes(self, left, right, *, limit):
+        """Rows (path, left, right) of the leaf paths that differ; a side is (mode, oid) or None."""
+        _oid(left)
+        _oid(right, length=len(left))
+        if type(limit) is not int or limit < 0:
+            raise GitRefusal("size_limit")
+        trees = _Trees(self, len(left))
+        remaining = _MAX_TOTAL_TREE_ENTRIES
+        found, pending = {}, [(b"", (_TREE_MODE, left), (_TREE_MODE, right))]
+        while pending:
+            prefix, old, new = pending.pop()
+            if old == new:
+                continue
+            sides = [trees.entries(side[1]) if side is not None and side[0] == _TREE_MODE else {} for side in (old, new)]
+            leaves = tuple(side if side is not None and side[0] != _TREE_MODE else None for side in (old, new))
+            if leaves != (None, None):
+                if len(found) == limit:
+                    raise GitRefusal("size_limit")
+                found[prefix] = leaves
+            if prefix.count(b"/") >= _MAX_PATH_DEPTH:
+                raise GitRefusal("size_limit")
+            # Cached trees may recur under many names. Bound expanded paths too.
+            for name in sides[0].keys() | sides[1].keys():
+                if remaining == 0 or len(prefix) + bool(prefix) + len(name) > _MAX_TEXT_BYTES:
+                    raise GitRefusal("size_limit")
+                remaining -= 1
+                path = prefix + b"/" + name if prefix else name
+                pending.append((path, sides[0].get(name), sides[1].get(name)))
+        return tuple((path, *found[path]) for path in sorted(found))
+
+    def index_tree(self, *, max_paths, max_path_bytes, max_bytes):
+        """Private tree of the staged entries. The real index is only read."""
+        raw = self._run(["ls-files", "--stage", "--debug", "-z"], real_index=True, stdout_limit=max_bytes).stdout
+        rows = index_records(raw, max_paths=max_paths, max_path_bytes=max_path_bytes, max_bytes=max_bytes)
+        if any(cache is None or cache[9] & 0x3000 for _, _, cache in rows.values()):
+            raise GitRefusal("index_unmerged",
+                             next_action="Finish or abort the open merge in the worktree, then plan again.")
+        entries = [(path, mode, oid, None) for path, (mode, oid, _) in rows.items() if oid is not None]
+        if not self._index_lock.acquire(blocking=False):
+            raise GitRefusal("store_busy")
+        try:
+            self._run(["read-tree", "--empty"])
+            return self._write_entries(entries)
         finally:
             self._index_lock.release()
 
@@ -474,6 +526,34 @@ def _bounded_view(mode, prefix, rows, suffix):
     return mode, prefix, rows, suffix
 
 
+def _encode_table(prefix, rows, suffix, separator):
+    return prefix + b"".join(key + separator + rows[key] + b"\n" for key in sorted(rows)) + suffix
+
+
+def preview_registry(landing: dict, path: str, raw: Optional[bytes],
+                     rows: tuple[RegistryRow, ...]) -> Optional[bytes]:
+    """Render one reviewed edit against its original blob, before any target merge.
+
+    None denotes an absent whole file. A present file stays present even when
+    all its rows are removed.
+    """
+    _, tables = _tables(landing)
+    key = _path(path, "invalid_registry_row")
+    if key not in tables:
+        raise GitRefusal("invalid_registry_row")
+    table = tables[key]
+    declarations = _declarations(rows, {key: table}).get(key, {})
+    if raw is not None and (type(raw) is not bytes or len(raw) > _MAX_BLOB_BYTES):
+        raise GitRefusal("invalid_registry_row")
+    prefix, body, suffix = _split_table(b"" if raw is None else raw, table)
+    base = _parse_rows(body, table.separator)
+    result = _reviewed_rows(base, declarations)
+    _bounded_view(None, prefix, result, suffix)
+    if raw is None and not result:
+        return None
+    return _encode_table(prefix, result, suffix, table.separator)
+
+
 def _registry_mode(tip_mode, reviewed_mode, rows):
     return (tip_mode or reviewed_mode) if rows else tip_mode
 
@@ -527,7 +607,7 @@ def _render_tree(trees, tables, parents, rendered, *, withdrawn=()):
             entries.append((path, None, None, None))
         else:
             separator = tables[path].separator
-            data = prefix + b"".join(key + separator + rows[key] + b"\n" for key in sorted(rows)) + suffix
+            data = _encode_table(prefix, rows, suffix, separator)
             oid = object_id(data, trees.oid_length)
             if existing == (mode, oid):
                 continue

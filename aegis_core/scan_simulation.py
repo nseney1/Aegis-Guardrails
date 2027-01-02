@@ -10,7 +10,7 @@ from aegis_core import gitsafe
 from aegis_core.adjudication import Adjudications
 from aegis_core.fitness import Fitness
 from aegis_core.guidance_projection import GuidanceProjectionError, GuidanceResult
-from aegis_core.match import normalize_path
+from aegis_core.match import normalize_path, widest_match
 from aegis_core.packs import MAX_RULE_BYTES
 from aegis_core.rule_inventory import RuleInventory
 from aegis_core.rules import Rule, RuleCache, RuleSet, workspace_root
@@ -279,6 +279,7 @@ class ColdMatchBudget:
 class ColdRule(Rule):
     """A frozen source rule sharing the lint run's bounded, memoized matcher."""
     _match_path: Optional[Callable[[Rule, str, bool], bool]] = field(default=None, repr=False, compare=False)
+    _match_pattern: Optional[Callable[[str, str], bool]] = field(default=None, repr=False, compare=False)
 
     def applies_to(self, path: str, *, exact: bool = False) -> bool:
         if self._match_path is None:
@@ -288,6 +289,12 @@ class ColdRule(Rule):
     def rank_exact(self, matched: Tuple[str, ...]) -> bool:
         """Exact ranking through this draft's bounded matcher."""
         return any(self.applies_to(path, exact=True) for path in matched)
+
+    def rank_width(self, matched: Tuple[str, ...]) -> int:
+        """Charge individual patterns, including hits already seen during sampling."""
+        if self._match_pattern is None:
+            raise SimulationBudget
+        return widest_match(self.target_paths, matched, self._match_pattern)
 
     def matching_files(self, files: List[str]) -> List[str]:
         return [path for path in dict.fromkeys(map(normalize_path, files)) if self.applies_to(path)]

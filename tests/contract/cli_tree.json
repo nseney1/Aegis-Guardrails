@@ -9,6 +9,7 @@
     "migrate": "migrate",
     "msg": "msg",
     "package": "package",
+    "proposal": "proposal",
     "rule": "rule",
     "scan": "scan",
     "skills": "skills",
@@ -2165,6 +2166,412 @@
         "description": "Write a Claude Code plugin directory: .claude-plugin/plugin.json, the Aegis MCP server (.mcp.json), the pre-tool hook (hooks/hooks.json) and the packaged skills (skills/). Experimental: nothing is published, and the directory names absolute paths on this machine, so it works only here. Only --host claude-code is supported; the Gemini CLI is retired. In an Aegis workspace a real run appends one package event.",
         "help": "Write an experimental Claude Code plugin directory (MCP server, hook, skills); nothing is published"
       },
+      "proposal": {
+        "aliases": [],
+        "arguments": [
+          {
+            "default": "==SUPPRESS==",
+            "dest": "help",
+            "flags": [
+              "-h",
+              "--help"
+            ],
+            "help": "show this help message and exit",
+            "kind": "help",
+            "metavar": null,
+            "nargs": 0,
+            "required": false
+          },
+          {
+            "const": true,
+            "default": "==SUPPRESS==",
+            "dest": "json",
+            "flags": [
+              "--json"
+            ],
+            "help": "Emit machine-readable JSON output",
+            "kind": "store_true",
+            "metavar": null,
+            "nargs": 0,
+            "required": false
+          },
+          {
+            "const": true,
+            "default": "==SUPPRESS==",
+            "dest": "plain",
+            "flags": [
+              "--plain"
+            ],
+            "help": "Strip ANSI styling and emoji",
+            "kind": "store_true",
+            "metavar": null,
+            "nargs": 0,
+            "required": false
+          },
+          {
+            "default": "==SUPPRESS==",
+            "dest": "workspace",
+            "flags": [
+              "--workspace"
+            ],
+            "help": "Target workspace root",
+            "kind": "store",
+            "metavar": null,
+            "nargs": null,
+            "required": false,
+            "type": "str"
+          },
+          {
+            "default": null,
+            "dest": "proposal_action",
+            "flags": [],
+            "help": null,
+            "kind": "parsers",
+            "metavar": null,
+            "nargs": "A...",
+            "required": true
+          }
+        ],
+        "commands": {
+          "list": {
+            "aliases": [],
+            "arguments": [
+              {
+                "default": "==SUPPRESS==",
+                "dest": "help",
+                "flags": [
+                  "-h",
+                  "--help"
+                ],
+                "help": "show this help message and exit",
+                "kind": "help",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": "==SUPPRESS==",
+                "dest": "workspace",
+                "flags": [
+                  "--workspace"
+                ],
+                "help": "Target workspace root",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "json",
+                "flags": [
+                  "--json"
+                ],
+                "help": "Emit machine-readable JSON",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "plain",
+                "flags": [
+                  "--plain"
+                ],
+                "help": "Use plain text",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "source",
+                "flags": [
+                  "--source"
+                ],
+                "help": "Filter by source (insight, mine, one, lint)",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "status",
+                "flags": [
+                  "--status"
+                ],
+                "help": "Show one state (needs_draft, proposal, snoozed, rejected, merged, accepted)",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              }
+            ],
+            "description": null,
+            "help": "List open proposals by evidence count"
+          },
+          "reject": {
+            "aliases": [],
+            "arguments": [
+              {
+                "default": "==SUPPRESS==",
+                "dest": "help",
+                "flags": [
+                  "-h",
+                  "--help"
+                ],
+                "help": "show this help message and exit",
+                "kind": "help",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": "==SUPPRESS==",
+                "dest": "workspace",
+                "flags": [
+                  "--workspace"
+                ],
+                "help": "Target workspace root",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "json",
+                "flags": [
+                  "--json"
+                ],
+                "help": "Emit machine-readable JSON",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "plain",
+                "flags": [
+                  "--plain"
+                ],
+                "help": "Use plain text",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "ids",
+                "flags": [],
+                "help": "Proposal ids",
+                "kind": "store",
+                "metavar": "ID",
+                "nargs": "+",
+                "required": true
+              },
+              {
+                "default": null,
+                "dest": "reason",
+                "flags": [
+                  "--reason"
+                ],
+                "help": "Store in the private log in your user folder if any proposal has an insight source",
+                "kind": "store",
+                "metavar": "TEXT",
+                "nargs": null,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "public_reason",
+                "flags": [
+                  "--public-reason"
+                ],
+                "help": "Store in the repository under .aegis/proposals/decisions if no proposal has an insight source",
+                "kind": "store",
+                "metavar": "TEXT",
+                "nargs": null,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": false,
+                "dest": "noise",
+                "flags": [
+                  "--noise"
+                ],
+                "help": "Mark as noise without a reason",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              }
+            ],
+            "description": null,
+            "help": "Reject proposals with --reason, --public-reason or --noise"
+          },
+          "show": {
+            "aliases": [],
+            "arguments": [
+              {
+                "default": "==SUPPRESS==",
+                "dest": "help",
+                "flags": [
+                  "-h",
+                  "--help"
+                ],
+                "help": "show this help message and exit",
+                "kind": "help",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": "==SUPPRESS==",
+                "dest": "workspace",
+                "flags": [
+                  "--workspace"
+                ],
+                "help": "Target workspace root",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "json",
+                "flags": [
+                  "--json"
+                ],
+                "help": "Emit machine-readable JSON",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "plain",
+                "flags": [
+                  "--plain"
+                ],
+                "help": "Use plain text",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "ids",
+                "flags": [],
+                "help": "Proposal id",
+                "kind": "store",
+                "metavar": "ID",
+                "nargs": 1,
+                "required": true
+              }
+            ],
+            "description": null,
+            "help": "Show a proposal and its reported evidence"
+          },
+          "snooze": {
+            "aliases": [],
+            "arguments": [
+              {
+                "default": "==SUPPRESS==",
+                "dest": "help",
+                "flags": [
+                  "-h",
+                  "--help"
+                ],
+                "help": "show this help message and exit",
+                "kind": "help",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": "==SUPPRESS==",
+                "dest": "workspace",
+                "flags": [
+                  "--workspace"
+                ],
+                "help": "Target workspace root",
+                "kind": "store",
+                "metavar": null,
+                "nargs": null,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "json",
+                "flags": [
+                  "--json"
+                ],
+                "help": "Emit machine-readable JSON",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "const": true,
+                "default": "==SUPPRESS==",
+                "dest": "plain",
+                "flags": [
+                  "--plain"
+                ],
+                "help": "Use plain text",
+                "kind": "store_true",
+                "metavar": null,
+                "nargs": 0,
+                "required": false
+              },
+              {
+                "default": null,
+                "dest": "ids",
+                "flags": [],
+                "help": "Proposal ids",
+                "kind": "store",
+                "metavar": "ID",
+                "nargs": "+",
+                "required": true
+              },
+              {
+                "default": null,
+                "dest": "until",
+                "flags": [
+                  "--until"
+                ],
+                "help": "First open day, YYYY-MM-DD (default in 30 days)",
+                "kind": "store",
+                "metavar": "DATE",
+                "nargs": null,
+                "required": false
+              }
+            ],
+            "description": null,
+            "help": "Defer proposals until a future UTC day"
+          }
+        },
+        "description": null,
+        "help": "List, show, snooze or reject rule proposals"
+      },
       "rule": {
         "aliases": [],
         "arguments": [
@@ -3418,7 +3825,7 @@
                 "required": false
               }
             ],
-            "description": null,
+            "description": "Findings and refusals exit 0. Warnings do not affect ok. Some checks may be unevaluated.",
             "help": "Report rule lint findings without changing rules"
           },
           "list": {
@@ -8525,6 +8932,12 @@
       "category": "Setup & Environment",
       "help": "Write an experimental Claude Code plugin directory (MCP server, hook, skills); nothing is published",
       "name": "package"
+    },
+    {
+      "aliases": [],
+      "category": "Rule Evolution & Intelligence",
+      "help": "List, show, snooze or reject rule proposals",
+      "name": "proposal"
     },
     {
       "aliases": [],

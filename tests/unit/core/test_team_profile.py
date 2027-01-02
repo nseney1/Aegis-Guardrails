@@ -1018,6 +1018,38 @@ def test_policy_blocks_are_repository_only(layer, document):
         profile.resolve(**{layer: document})
 
 
+def test_owner_waiver_requires_one_repository_person_and_pin():
+    entry = {"person": "Tess.A-9", "signers_sha256": "a" * 64}
+    repo = {"policy": {"owner_waiver": entry}}
+    baseline = profile.resolve()
+    assert "owner_waiver" not in baseline["profile"]["policy"]
+    assert profile.resolve(repo={"policy": {}}) == baseline
+    resolved = profile.resolve(repo=repo)
+    assert resolved["profile"]["policy"]["owner_waiver"] == entry
+    assert resolved["values"]["policy.owner_waiver.person"]["layer"] == "repo"
+    for layer in ("user", "flags"):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo=repo, **{layer: repo})
+        assert str(refused.value) == "governance policy is repository-only; use the approval-before-merge path"
+        assert refused.value.layer == layer
+    for value, reason, suffix in (
+        ({}, "invalid value", ""), ({"person": "Tess"}, "invalid value", ""),
+        ({"signers_sha256": "a" * 64}, "invalid value", ""),
+        (dict(entry, person=["Tess", "Mo"]), "wrong type", ".person"),
+        (dict(entry, person="9"), "invalid identifier", ".person"),
+        (dict(entry, person="A" * 65), "profile string size limit exceeded", ".person"),
+        (dict(entry, extra=True), "unknown key", ".extra"),
+        (dict(entry, signers_sha256="A" * 64), "invalid identifier", ".signers_sha256"),
+        (dict(entry, signers_sha256="a" * 63), "invalid identifier", ".signers_sha256"),
+    ):
+        with pytest.raises(profile.ProfileError) as refused:
+            profile.resolve(repo={"policy": {"owner_waiver": value}})
+        path = "policy.owner_waiver" + suffix
+        message = reason if reason == "profile string size limit exceeded" else reason + ": " + path
+        assert (str(refused.value), refused.value.path, refused.value.layer) == (message, path, "repo")
+    assert profile.resolve() == baseline
+
+
 WRITER_LIST = "policy.write_boundary.unproven_writers"
 
 
@@ -2039,8 +2071,10 @@ def test_numeric_schema_bounds_round_trip_through_provenance(path, bound, user_o
         dest = dest.setdefault(part, {})
     if path[-2:-1] == ("restart",):
         dest.update(initial_s=1, max_s=86400)
-    if path[:2] == ("model_settings", "capacity"):
+    if path[-1] in profile.CAPACITY_DEFAULTS:
         dest.update(hold_pct=bound, route_pct=bound, flex_route_pct=bound)
+    if path[:3] == ("model_settings", "accounting", "weights"):
+        dest["source"] = "measured"
     dest[path[-1]] = bound
     result = profile.resolve(**{"user" if user_only else "repo": patch})
     profile.validate_resolved(result)
@@ -2317,7 +2351,14 @@ def test_display_preserves_valid_command_views_and_profile_body(kind):
         "schema": "aegis.team.config." + kind + "/v1", "status": "done",
         **(resolved if kind == "show" else {"profile": resolved["profile"]})}
     before = json.dumps(value)
-    assert profile.display_profile(value) == value
+    shown = profile.display_profile(value)
+    if kind == "show":
+        assert shown.pop("effective_weights") == {
+            "baseline_host": None, "baseline_source": "no_baseline",
+            "hosts": {"primary": {"weight": "unknown", "origin": "no_baseline", "source": "no baseline"}},
+            "tiers": {},
+        }
+    assert shown == value
     assert json.dumps(value) == before
 
 
@@ -3734,3 +3775,26 @@ def test_owner_profile_controls_cross_family_requirement(tmp_path):
         assert restored["profile"]["policy"]["review"]["require_cross_family"] is False
         assert restored["values"]["policy.review.require_cross_family"]["layer"] == "repo"
         assert target.read_bytes() == good_raw
+
+
+def test_repository_usage_policy():
+    def settings(host="primary", **values):
+        return {"model_settings": {"capacity": {host: values}}}
+
+    for bound in (1, 1000000):
+        resolved = profile.resolve(repo=settings(fresh_s=bound, hold_unknown=True))
+        profile.validate_resolved(json.loads(json.dumps(resolved)))
+        assert resolved["profile"]["model_settings"]["capacity"]["primary"] == {
+            "fresh_s": bound, "hold_unknown": True}
+    for value, reason in ((0, "value out of range"), (1000001, "value out of range"), (True, "wrong type")):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(repo=settings(fresh_s=value))
+        assert str(error.value) == reason + ": model_settings.capacity.primary.fresh_s"
+    kind = next(iter(profile.PRESET_DATA["hosts"]))
+    for key, value in (("fresh_s", 5), ("hold_unknown", False)):
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(flags=settings(**{key: value}))
+        assert str(error.value) == "governance policy is repository-only; use the approval-before-merge path"
+        with pytest.raises(profile.ProfileError) as error:
+            profile.resolve(user=settings(kind, **{key: value}))
+        assert str(error.value) == "unknown key: model_settings.capacity." + kind + "." + key

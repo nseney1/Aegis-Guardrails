@@ -1,4 +1,5 @@
 {
+  "lookup:aegis_core/team_writer_rules.py:proof_facts:aegis_core.pathlookup.which": {"count": 1, "reason": "Measure required lock programs without starting them."},
   "lookup:aegis_core/ast/runner.py:_names_program:aegis_core.pathlookup.which": {
     "count": 1,
     "reason": "Existence probe; execution resolves the driver under its own policy."
@@ -98,6 +99,10 @@
   "process:aegis_core/team_native_bridge.py:ProcessBridge._run:subprocess.Popen": {
     "count": 1,
     "reason": "TA-3h: explicit owner-configured evidence-only provider argv; bounded correlated I/O, deadline, held cwd and WNOWAIT group cancellation; no native execution qualification."
+  },
+  "process:aegis_core/team_run_child.py:start_child:subprocess.Popen": {
+    "count": 1,
+    "reason": "Single non-Git team start with explicit streams and caller-owned policy."
   },
   "process:aegis_core/team_session_wake.py:_capture:subprocess.run": {
     "count": 1,

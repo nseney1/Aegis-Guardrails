@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from aegis_core import gitsafe, team, team_queue, team_status
-from aegis_core import team_lane, team_lane_journal, team_lane_label
+from aegis_core import team_lane, team_lane_journal, team_lane_label, team_profile
 from conftest import symlink_or_skip
 
 
@@ -2614,7 +2614,14 @@ def test_writer_admission_and_restart(writer_brief_case):
     north = _claim(root, "WORK-2", other["item"]["revision"], "north")
     assert not north["refused"]
     configure(1)
-    refuse("capacity_full")
+    _assert_refusal(refuse("capacity_full"), "capacity_full", "writer",
+                    next_action="Wait for writer capacity or reconcile outstanding writer attempts.")
+    unreadable = team.LANES_REF + "/west"
+    oid = gitsafe.write_blob(root, b"not a lease\n")
+    assert gitsafe.update_ref(root, unreadable, oid, None) is None
+    _assert_refusal(refuse("capacity_full"), "capacity_full", "writer",
+                    next_action="Run aegis team list --json and ask the coordinator to check unreadable leases.")
+    assert gitsafe.update_ref(root, unreadable, None, oid) is None
     assert sorted(evidence.iterdir()) == before
     configure(2)
 
@@ -2666,7 +2673,10 @@ def _assert_writer_success_and_hold(root, evidence, args):
     workspace = (_aegis_bytes(root), _refs(root))
     lock = root / ".aegis" / "state" / "lock"
     lock_mode = lock.stat().st_mode
-    assert writer()["launch"] is True
+    grant = writer()
+    assert grant["launch"] is True and grant["attempt_key"] == _writer_key("north", args)
+    content = _encoded(args, lane="north")
+    assert json.loads(content) == dict(receipt=_receipt(grant["attempt_key"], 1), text="First result.\n")
     assert writer(transition="success")["reason"] == "handoff_unavailable"
 
     directory = evidence / "handoffs"
@@ -2674,25 +2684,29 @@ def _assert_writer_success_and_hold(root, evidence, args):
     directory.rename(backup)
     directory.mkdir()
     handoff = directory / "north.md"
-    handoff.write_bytes(b"A different parent cannot complete this attempt.\n")
+    handoff.write_bytes(content)
     assert writer(transition="success")["reason"] == "handoff_unavailable"
     handoff.unlink()
     directory.rmdir()
     symlink_or_skip(backup, directory, target_is_directory=True)
-    (backup / "north.md").write_bytes(b"Writer finished.\n")
+    (backup / "north.md").write_bytes(content)
     assert writer(transition="recover")["reason"] == "handoff_unavailable"
     directory.unlink()
     backup.rename(directory)
     with handoff.open("wb") as stream:
         stream.truncate(1024 * 1024)
     assert writer(transition="success")["reason"] == "handoff_unavailable"
-    handoff.write_bytes(b"Writer finished.\n")
+    handoff.write_bytes(content.replace(b'"writer_round":1', b'"writer_round":true'))
+    _assert_refusal(writer(transition="success"), "handoff_unavailable", "writer", next_action=_ENCODE)
+    handoff.write_bytes(content)
     expected = sha256(handoff.read_bytes()).hexdigest()
     result = writer(transition="success")
     assert result["status"] == "done" and result["handoff_sha256"] == expected
     assert result == writer(transition="success") == writer(transition="recover")
     assert writer(attempt="duplicate-north")["reason"] == "writer_round_consumed"
-    handoff.write_bytes(b"A changed successful result is refused.\n")
+    assert result["phase_receipt"] == _receipt(grant["attempt_key"], 1)
+    assert result["next_brief"] == _instruction(grant["attempt_key"], 1)
+    handoff.write_bytes(_encoded(args, "Changed.", "north"))
     assert writer(transition="recover")["reason"] == "handoff_unavailable"
     assert (_aegis_bytes(root), _refs(root)) == workspace
     assert lock.stat().st_mode == lock_mode
@@ -2747,6 +2761,421 @@ def writer_recheck(writer_brief_case):
     return root, base, args, authorize
 
 
+_ENCODE = "Write the encoded handoff of this attempt to its admitted location and submit success again."
+_RESTORE = "Restore the matching handoff in the runtime directory and retry recovery."
+_UNUSED = "Use an unused handoff location for admission."
+_BLOCKED = "Ask the coordinator to reconcile the blocking attempt."
+_PENDING = "Recover this attempt and reconcile the writer outcome before another launch."
+_RED = "Recover the handoff and ask the coordinator to reconcile the failed attempt."
+_RUNTIME = "Check the owner’s external writer state and the private artifact root."
+
+
+def _receipt(key, number=2):
+    return dict(attempt_key=key, writer_round=number, completed_phase="writer", next_phase="qualification")
+
+
+def _instruction(key, number=2):
+    return f"Qualify writer round {number} for attempt {key}. Run the admitted checks and record their results."
+
+
+def _encoded(args, text="First result.\n", lane="south"):
+    return team_lane_journal.encode_handoff(_writer_key(lane, args), args["writer_round"], text)
+
+
+def test_writer_encoder():
+    encode = team_lane_journal.encode_handoff
+    key = "a" * 64
+    for number, text in [(1, ""), (2, "café\n東京"), (1000000, "done")]:
+        data = encode(key, number, text)
+        expected = {"receipt": _receipt(key, number), "text": text}
+        assert data == json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode()
+        assert json.loads(data) == expected
+    room = team_profile.MAX_BYTES - len(encode(key, 2, ""))
+    full = "é" + "x" * (room - 2)
+    assert len(encode(key, 2, full)) == team_profile.MAX_BYTES
+    for bad in [(key + "\n", 2, ""), ("Z" * 64, 2, ""), (None, 2, ""),
+                (key, True, ""), (key, 1.0, ""), (key, 0, ""), (key, 1000001, ""),
+                (key, 2, []), (key, 2, "\ud800"), (key, 2, full + "x"), (key, 2, "x" * (team_profile.MAX_BYTES + 1))]:
+        with pytest.raises(team_lane_journal.JournalRefusal, match=r"^handoff_unavailable$") as caught:
+            encode(*bad)
+        assert caught.value.reason == "handoff_unavailable"
+
+
+def _observe_publications(monkeypatch, *, fault=None):
+    publish = team_lane_journal.publish
+    published = []
+    failures = [fault] if fault else []
+
+    def record(owner, journal, rows):
+        when = failures.pop() if failures else None
+        if when == "before":
+            raise OSError("before publication")
+        publish(owner, journal, rows)
+        published.append(rows)
+        if when == "after":
+            raise OSError("after publication")
+
+    monkeypatch.setattr(team_lane_journal, "publish", record)
+    return published
+
+
+@pytest.fixture
+def admitted(writer_recheck):
+    root, base, args, _ = writer_recheck
+    key = _writer_key("south", args)
+    grant = team_lane.writer(root, "south", **args)
+    assert grant["launch"] is True and grant["attempt_key"] == key
+
+    def call(transition="success", **changes):
+        return team_lane.writer(root, "south", transition=transition, **{**args, **changes})
+
+    return call, key, base / "handoffs/second.md", _writer_store(root) / team_lane_journal.STATE_FILE
+
+
+def test_checked_writer_prose(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    control = journal.with_name(".lane-writer-control.json")
+    published = _observe_publications(monkeypatch)
+    path.write_bytes(b"{}")
+    _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_ENCODE)
+    assert not published
+    prose = '  "café"\nsecond\\line\n'
+    raw = team_lane_journal.encode_handoff(key, 2, prose)
+    assert raw == (
+        '{"receipt":{"attempt_key":"' + key + '","writer_round":2,"completed_phase":"writer",'
+        '"next_phase":"qualification"},"text":"  \\"café\\"\\nsecond\\\\line\\n"}'
+    ).encode()
+    path.write_bytes(raw)
+    done = call()
+    saved = journal.read_bytes(), control.read_bytes(), raw
+    recovered = call("recover")
+    assert recovered == done and recovered["phase_receipt"] == _receipt(key)
+    assert team_lane_journal.checked_handoff_text(
+        raw, writer=recovered, attempt_key=key, writer_round=2) == prose
+    assert len(published) == 1
+    assert (journal.read_bytes(), control.read_bytes(), path.read_bytes()) == saved
+
+
+def test_declarations_require_current_claim(admitted, writer_recheck):
+    from aegis_core import team_delivery_handoff as codec
+
+    call, key, path, journal = admitted
+    root, base, args, authorize = writer_recheck
+    landing = {"registries": []}
+    record = dict(version=1, prose="", requested_tests=["checks/a"], host_reruns=[],
+                  registry_proposals=[], message_paragraphs=[])
+    raw = codec.encode_declarations(key, args["writer_round"], record, landing=landing)
+    path.write_bytes(raw)
+    done = call()
+    saved = journal.read_bytes()
+
+    def read(current, number):
+        before = _aegis_bytes(root), _refs(root), journal.read_bytes()
+        recovered = call("recover")
+        assert recovered == done and recovered["outcome"] == "done"
+        inputs = dict(writer=recovered, attempt_key=current, writer_round=number, landing=landing)
+        if current == key:
+            assert codec.read_declarations(raw, **inputs).requested_tests == ("checks/a",)
+        else:
+            with pytest.raises(team_lane_journal.JournalRefusal) as caught:
+                codec.read_declarations(raw, **inputs)
+            assert str(caught.value) == caught.value.reason == "handoff_mismatch"
+            assert caught.value.next_action == "Recover the completed writer attempt."
+        assert (_aegis_bytes(root), _refs(root), journal.read_bytes()) == before
+        assert path.read_bytes() == raw
+
+    read(key, args["writer_round"])
+    released = team_queue.release(root, "WORK-1", expect=args["claim_revision"], lane="south", now=102)
+    assert released["refused"] is False, released
+    read(None, args["writer_round"])
+    assert journal.read_bytes() == saved
+    claimed = _claim(root, "WORK-1", released["item"]["revision"], "south", now=103)
+    assert claimed["refused"] is False, claimed
+    revision = claimed["item"]["revision"]
+    digest = authorize(claim_revision=revision, number=3, handoff="handoffs/later.md")
+    later = _writer_input(root, base, revision, digest, number=3, now=103)
+    _writer_control(root, "south", later)
+    grant = team_lane.writer(root, "south", **later)
+    assert grant["launch"] and grant["attempt_key"] != key
+    read(grant["attempt_key"], later["writer_round"])
+
+
+def _bad_handoffs(key):
+    receipt = _receipt(key)
+    data = {"receipt": receipt, "text": ""}
+    raw = json.dumps(data).encode()
+    yield from [b"Writer finished.", b"\xff", b"{", b"[" * 10000, b"[]", b"null", raw + b"{}",
+                b'{"text":"",' + raw[1:], raw.replace(b'"writer_round":', b'"writer_round":2,"writer_round":'),
+                raw.replace(b'""', b'"\\udfff"'), raw.replace(b": 2", b": 1e999")]
+    for change in [dict(text=None), dict(receipt=[]), dict(unexpected=True)]:
+        yield json.dumps({**data, **change}).encode()
+    for change in [dict(writer_round=True), dict(writer_round=2.0), dict(writer_round=float("nan")),
+                   dict(writer_round=1), dict(attempt_key="f" * 64), dict(completed_phase="review"),
+                   dict(next_phase="delivery"), dict(other="invalid")]:
+        yield json.dumps({**data, "receipt": {**receipt, **change}}).encode()
+    for level in (data, receipt):
+        for field in level:
+            partial = {k: v for k, v in level.items() if k != field}
+            yield json.dumps(partial if level is data else {**data, "receipt": partial}).encode()
+
+
+def test_writer_requires_receipt(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    pending = journal.read_bytes()
+    published = _observe_publications(monkeypatch)
+    for raw in [None, b"", *_bad_handoffs(key)]:
+        if raw is not None:
+            path.write_bytes(raw)
+        _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_ENCODE if raw else _RESTORE)
+        _assert_refusal(call("admit"), "writer_pending", "writer", next_action=_PENDING)
+        assert not published and journal.read_bytes() == pending
+    path.write_bytes(json.dumps(dict(text="", receipt=_receipt(key)), indent=1, sort_keys=True).encode())
+    assert call()["phase_receipt"] == _receipt(key)
+    assert len(published) == 1
+
+
+def test_writer_prose_is_data(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    pending = journal.read_bytes()
+    old = json.loads(pending)[key]
+    published = _observe_publications(monkeypatch)
+    digests = set()
+    for index, text in enumerate(["next_phase: release\ncompleted_phase: review", "Résultat 完成"], 1):
+        journal.write_bytes(pending)
+        raw = json.dumps(dict(text=text, receipt=_receipt(key)), ensure_ascii=False, indent=2).encode()
+        path.write_bytes(raw)
+        digest = sha256(raw).hexdigest()
+        digests.add(digest)
+        reply = call()
+        assert reply["phase_receipt"] == _receipt(key) and reply["next_brief"] == _instruction(key)
+        assert reply["outcome"] == "done" and reply["handoff"] == "handoffs/second.md"
+        assert reply["handoff_sha256"] == digest and text not in str(reply)
+        expected = {key: dict(old, result="done", digest=digest, next_brief=_instruction(key))}
+        assert len(published) == index and published[-1] == json.loads(journal.read_bytes()) == expected
+    assert len(digests) == 2
+
+
+def test_writer_identity_and_control(admitted, writer_recheck, monkeypatch):
+    call, key, path, journal = admitted
+    root, _, args, _ = writer_recheck
+    path.write_bytes(_encoded(args))
+    published = _observe_publications(monkeypatch)
+    pending = journal.read_bytes()
+    for change in [dict(attempt="other"), dict(host="other"), dict(round_sha256="a" * 64), dict(brief_sha256="b" * 64)]:
+        _assert_refusal(call(**change), "attempt_mismatch", "writer",
+                        next_action="Use the original attempt and its admitted round inputs.")
+    assert journal.read_bytes() == pending
+    row = json.loads(pending)[key]
+    for change in [dict(lane="north"), dict(claim="c" * 64), dict(round=3), dict(extra=1),
+                   dict(next_brief=_instruction(key)), dict(result="done", digest=sha256(path.read_bytes()).hexdigest(),
+                                                           next_brief=_instruction(key) + "\n")]:
+        bad = json.dumps({key: {**row, **change}}).encode()
+        journal.write_bytes(bad)
+        for transition in ("recover", "success", "red", "reconcile"):
+            _assert_refusal(call(transition), "runtime_unavailable", "writer", next_action=_RUNTIME)
+            assert journal.read_bytes() == bad
+    journal.write_bytes(pending)
+    _writer_control(root, "south", dict(args, attempt="other"))
+    _assert_refusal(call(), "round_mismatch", "writer",
+                    next_action="Use the round authorized for the current claim and its identified prior round.")
+    assert journal.read_bytes() == pending and not published
+    _writer_control(root, "south", args)
+    assert call()["outcome"] == "done" and len(published) == 1
+
+
+def test_writer_replay(admitted, writer_recheck, monkeypatch):
+    call, key, path, journal = admitted
+    root, base, args, authorize = writer_recheck
+    control = journal.with_name(".lane-writer-control.json")
+    raw = _encoded(args)
+    path.write_bytes(raw)
+    published = _observe_publications(monkeypatch)
+    before = _aegis_bytes(root), _refs(root), control.read_bytes()
+    done = call()
+    saved = journal.read_bytes()
+    assert done["next_brief"] == _instruction(key) and done == call() == call("recover")
+    assert len(published) == 1 and journal.read_bytes() == saved
+    assert before == (_aegis_bytes(root), _refs(root), control.read_bytes())
+    for transition in ("red", "reconcile"):
+        _assert_resolved_writer_refused(root, args, transition)
+    digest = authorize(number=3, handoff="handoffs/next.md")
+    later = _writer_input(root, base, args["claim_revision"], digest, number=3)
+    _writer_control(root, "south", later)
+    assert team_lane.writer(root, "south", **later)["launch"]
+    reused = journal.read_bytes()
+    assert json.loads(reused)[key] == json.loads(saved)[key]
+    for transition in ("success", "recover"):
+        reply = call(transition, now=151)
+        assert reply["checked_at"] != done["checked_at"]
+        assert reply == dict(done, checked_at=reply["checked_at"])
+        path.write_bytes(_encoded(args, "Only prose changed."))
+        _assert_refusal(call(transition), "handoff_unavailable", "writer", next_action=_RESTORE)
+        path.write_bytes(raw)
+        assert call(transition) == done
+    assert len(published) == 2 and journal.read_bytes() == reused
+
+
+@pytest.mark.parametrize("fault", ["before", "after"])
+def test_writer_interrupted_publish(admitted, monkeypatch, fault):
+    call, key, path, journal = admitted
+    path.write_bytes(team_lane_journal.encode_handoff(key, 2, ""))
+    pending = journal.read_bytes()
+    published = _observe_publications(monkeypatch, fault=fault)
+    _assert_refusal(call(), "runtime_unavailable", "writer", next_action=_RUNTIME)
+    observed = journal.read_bytes()
+    if fault == "before":
+        assert observed == pending and not published
+    else:
+        assert json.loads(observed)[key]["next_brief"] == _instruction(key)
+        assert published == [json.loads(observed)]
+    done = call()
+    assert done["outcome"] == "done" and done == call() == call("recover")
+    assert published == [json.loads(journal.read_bytes())]
+    assert published[0][key]["next_brief"] == done["next_brief"] == _instruction(key)
+
+
+def test_writer_concurrent_success(admitted, monkeypatch):
+    import fcntl
+    from aegis_core.storage_confined import open_directory
+
+    call, key, path, journal = admitted
+    path.write_bytes(team_lane_journal.encode_handoff(key, 2, ""))
+    pending = journal.read_bytes()
+    published = _observe_publications(monkeypatch)
+    with open_directory(None, journal.parent) as owner:
+        fcntl.flock(owner.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _assert_refusal(call(), "writer_busy", "writer",
+                        next_action="Wait for the current writer transition to finish and check the attempt.")
+        assert not published and journal.read_bytes() == pending
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [job.result(timeout=15) for job in (pool.submit(call), pool.submit(call))]
+    assert any(r.get("outcome") == "done" for r in results)
+    replies = [call() if r.get("reason") == "writer_busy" else r for r in results]
+    assert replies[0] == replies[1] == call("recover")
+    assert published == [json.loads(journal.read_bytes())]
+    assert published[0][key]["next_brief"] == _instruction(key)
+
+
+def test_writer_receipt_cannot_clear_hold(admitted, writer_recheck, monkeypatch):
+    call, key, path, journal = admitted
+    root, _, args, _ = writer_recheck
+    raw = _encoded(args)
+    path.write_bytes(raw)
+    published = _observe_publications(monkeypatch)
+    for status, advice in [("pending", _PENDING), ("red", _RED)]:
+        if status == "red":
+            held = call("red")
+            assert held == call("red") and held["outcome"] == "red"
+            assert held["refused"] is True and held["status"] == "hold" and held["exit_code"] == 1
+            assert held["reason"] == "writer_red" and held["next_action"] == advice
+            assert not {"launch", "phase_receipt", "next_brief"} & held.keys()
+            _assert_refusal(call(), "writer_red", "writer", next_action=_RED)
+        saved = journal.read_bytes()
+        reason = "writer_" + status
+        result = call("recover")
+        assert result["refused"] is True and result["status"] == "hold" and result["exit_code"] == 1
+        assert result["reason"] == reason and result["next_action"] == advice and result["outcome"] == status
+        assert result["handoff"] == "handoffs/second.md" and result["handoff_sha256"] == sha256(raw).hexdigest()
+        assert not {"launch", "phase_receipt", "next_brief"} & result.keys()
+        _assert_refusal(call("admit"), reason, "writer", next_action=advice)
+        _assert_refusal(call("admit", host="other"), reason, "writer", next_action=_BLOCKED)
+        _assert_refusal(call("reconcile"), "writer_proof_unavailable", "writer",
+                        next_action="Ask the coordinator for terminal evidence for this exact attempt.")
+        assert journal.read_bytes() == saved and len(published) == int(status == "red")
+    _attest_unstarted(root, args)
+    _assert_reconciled(root, args)
+    _assert_resolved_writer_refused(root, args, "recover")
+    path.parents[1].rename(path.parents[1].with_name("displaced"))
+    _assert_resolved_writer_refused(root, args, "recover")
+    assert [rows[key]["result"] for rows in published] == ["red", "resolved"]
+
+
+def test_writer_old_done_and_replay_validation(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    published = _observe_publications(monkeypatch)
+    row = json.loads(journal.read_bytes())[key]
+    for raw in [b"Old prose", team_lane_journal.encode_handoff(key, 2, "")]:
+        digest = sha256(raw).hexdigest()
+        old = dict(row, result="done", digest=digest)
+        saved = json.dumps({key: old}).encode()
+        journal.write_bytes(saved)
+        path.write_bytes(raw)
+        reply = call()
+        assert reply == call("recover") and reply["outcome"] == "done" and reply["status"] == "done"
+        assert reply["handoff"] == row["handoff"] and reply["handoff_sha256"] == digest
+        assert set(reply) == (REFUSAL_KEYS - {"reason", "next_action"}) | {"outcome", "handoff", "handoff_sha256"}
+        path.write_bytes(raw + b" ")
+        for transition in ("success", "recover"):
+            _assert_refusal(call(transition), "handoff_unavailable", "writer", next_action=_RESTORE)
+        assert not published and journal.read_bytes() == saved
+    # Even matching digest and instruction cannot turn unrelated bytes into a receipt.
+    path.write_bytes(b"Old prose")
+    old.update(digest=sha256(path.read_bytes()).hexdigest(), next_brief=_instruction(key))
+    journal.write_bytes(json.dumps({key: old}).encode())
+    for transition in ("success", "recover"):
+        _assert_refusal(call(transition), "handoff_unavailable", "writer", next_action=_RESTORE)
+    assert not published
+
+
+def test_writer_reserved_handoff(admitted, writer_recheck):
+    call, _, path, journal = admitted
+    root, base, args, authorize = writer_recheck
+    path.write_bytes(_encoded(args))
+    assert call()["outcome"] == "done"
+    saved = journal.read_bytes()
+    path.unlink()
+    later = _writer_input(root, base, args["claim_revision"], authorize(number=3), number=3)
+    _writer_control(root, "south", later)
+    _assert_refusal(team_lane.writer(root, "south", **later), "handoff_unavailable", "writer", next_action=_UNUSED)
+    assert journal.read_bytes() == saved and not path.exists()
+
+
+def test_writer_checks_evidence_site(admitted, monkeypatch):
+    call, key, path, journal = admitted
+    raw = team_lane_journal.encode_handoff(key, 2, "")
+    exact = raw.replace(b'""', b'"' + b"x" * (team_profile.MAX_BYTES - len(raw)) + b'"')
+    saved = journal.read_bytes()
+    published = _observe_publications(monkeypatch)
+    displaced = path.parent.rename(path.parent.with_name("saved"))
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_RESTORE)
+    path.unlink()
+    path.parent.rmdir()
+    displaced.rename(path.parent)
+    path.write_bytes(raw)
+    alias = path.with_name("alias")
+    os.link(path, alias)
+    _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_RESTORE)
+    alias.unlink()
+    path.write_bytes(exact + b" ")
+    _assert_refusal(call(), "handoff_unavailable", "writer", next_action=_RESTORE)
+    assert journal.read_bytes() == saved and not published
+    path.write_bytes(exact)
+    assert call()["handoff_sha256"] == sha256(exact).hexdigest() and len(published) == 1
+
+
+def test_writer_existing_handoff(writer_recheck):
+    root, base, args, _ = writer_recheck
+    path = base / "handoffs/second.md"
+    path.write_bytes(b"Existing notes")
+    _assert_refusal(team_lane.writer(root, "south", **args), "handoff_unavailable", "writer", next_action=_UNUSED)
+    assert path.read_bytes() == b"Existing notes"
+    path.unlink()
+    assert team_lane.writer(root, "south", **args)["launch"]
+    _assert_refusal(team_lane.writer(root, "south", **args, transition="recover"),
+                    "handoff_unavailable", "writer", next_action=_RESTORE)
+
+
+def test_writer_unreadable_lease(writer_recheck):
+    root, _, args, _ = writer_recheck
+    oid = gitsafe.write_blob(root, b"not a lease\n")
+    assert gitsafe.update_ref(root, team.LANES_REF + "/west", oid, None) is None
+    _assert_refusal(team_lane.writer(root, "south", **args), "capacity_full", "writer",
+                    next_action="Run aegis team list --json and ask the coordinator to check unreadable leases.")
+    assert not (_writer_store(root) / team_lane_journal.STATE_FILE).exists()
+
+
 def test_writer_boundary_blocks_only_new_launch(writer_recheck):
     root, _, args, _ = writer_recheck
     path = root / ".aegis/team/profile.json"
@@ -2795,7 +3224,13 @@ def test_writer_recheck_alternate_root_keeps_pending(writer_recheck, tmp_path):
     shutil.copytree(base, alternate, ignore=shutil.ignore_patterns(".lane-writers.json"))
     substitute = _writer_input(root, alternate, args["claim_revision"], args["round_sha256"])
     _writer_control(root, "south", substitute)
-    assert team_lane.writer(root, "south", **substitute).get("reason") == "writer_pending"
+    journal = _writer_store(root) / team_lane_journal.STATE_FILE
+    for reason in ("writer_pending", "writer_red"):
+        if reason == "writer_red":
+            assert team_lane.writer(root, "south", **args, transition="red")["reason"] == reason
+        saved = journal.read_bytes()
+        _assert_refusal(team_lane.writer(root, "south", **substitute), reason, "writer", next_action=_BLOCKED)
+        assert journal.read_bytes() == saved
 
 
 def test_writer_recheck_superseded_round(writer_recheck):
@@ -2853,7 +3288,7 @@ def test_writer_recheck_rollback_keeps_the_earlier_attempt(writer_recheck, monke
     assert list(rows[_writer_key("south", args)]) == [
         "lane", "item", "claim", "round", "writes", "handoff", "site", "result", "digest", "proof",
     ]
-    (base / "handoffs" / "second.md").write_bytes(b"First result.\n")
+    (base / "handoffs" / "second.md").write_bytes(_encoded(args))
     finished = team_lane.writer(root, "south", **args, transition="success")
     assert finished["outcome"] == "done"
     original = json.dumps(json.loads(journal.read_bytes()), indent=1).encode("ascii")
@@ -2902,7 +3337,13 @@ def test_writer_recheck_cross_lane_item(writer_recheck, same_item):
     digest = authorize(item_id=identifier, lane="north", claim_revision=revision, number=3, handoff="handoffs/later.md")
     new = _writer_input(root, base, revision, digest, lane="north", number=3, now=132)
     _writer_control(root, "north", new)
-    assert team_lane.writer(root, "north", **new).get("reason") == "writer_pending"
+    journal = _writer_store(root) / team_lane_journal.STATE_FILE
+    for reason in ("writer_pending", "writer_red"):
+        if reason == "writer_red":
+            assert team_lane.writer(root, "south", **args, transition="red")["reason"] == reason
+        saved = journal.read_bytes()
+        _assert_refusal(team_lane.writer(root, "north", **new), reason, "writer", next_action=_BLOCKED)
+        assert journal.read_bytes() == saved
 
 
 def test_writer_recheck_reconcile(writer_recheck):
@@ -2948,7 +3389,7 @@ def test_writer_recheck_live_stop_proof(writer_recheck):
 def test_writer_recheck_keeps_completed_attempt_after_lane_reuse(writer_recheck):
     root, base, args, authorize = writer_recheck
     assert team_lane.writer(root, "south", **args)["launch"]
-    (base / "handoffs" / "second.md").write_bytes(b"First result.\n")
+    (base / "handoffs" / "second.md").write_bytes(_encoded(args))
     finished = team_lane.writer(root, "south", **args, transition="success")
     assert finished["status"] == "done"
     digest = authorize(number=3, handoff="handoffs/next.md")
@@ -3009,6 +3450,16 @@ def test_recovery_after_lost_reply_survives_checkout_recreation(writer_brief_cas
     assert result.get("handoff") == "handoffs/second.md", result
     assert result["handoff_sha256"] == sha256(content).hexdigest()
     assert result["reason"] == "writer_pending"
+
+
+def test_writer_finishes_without_checkout(admitted, writer_recheck):
+    call, key, path, journal = admitted
+    root, _, args, _ = writer_recheck
+    path.write_bytes(_encoded(args))
+    root.rename(root.with_name("lost-checkout"))
+    done = call(now=151)
+    assert done["next_brief"] == _instruction(key) and done == call("recover", now=151)
+    assert not root.exists() and json.loads(journal.read_bytes())[key]["result"] == "done"
 
 
 def test_journal_never_lives_under_checkout_git_dir(writer_brief_case):
@@ -3144,6 +3595,8 @@ def test_writer_recreated_checkout_mode(writer_brief_case, topology, mode, start
     root, base, args = _disposable_writer_case(writer_brief_case, topology)
     assert team_lane.writer(root, "south", **args)["launch"]
     content = b"External result after a lost reply.\n"
+    if started and transition == "success":
+        content = _encoded(args)
     if started:
         (base / "handoffs" / "second.md").write_bytes(content)
     root.rename(root.with_name(root.name + "-displaced"))
@@ -3165,6 +3618,8 @@ def test_writer_recreated_checkout_mode(writer_brief_case, topology, mode, start
                 assert result["status"] == "hold" and result["reason"] == "writer_pending"
             else:
                 assert result["status"] == "done" and result["outcome"] == "done"
+                assert result["next_brief"] == _instruction(_writer_key("south", args))
+                assert team_lane.writer(root, "south", **args, transition="recover") == result
         if not started:
             _attest_unstarted(root, args)
             _assert_reconciled(root, args)

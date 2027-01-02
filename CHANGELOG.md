@@ -29,6 +29,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Added
 
+- `aegis proposal` adds `list`, `show`, `snooze` and `reject`. To reject a proposal, use `--reason` for the private log, `--public-reason` for the repository or `--noise` for no reason. It accepts no rule. A decision counts for the exact text: a proposal that is edited afterwards is open again.
 - Scan activity rows record `rules_revision`, the digest of the rule set served to `aegis_scan` and to `aegis scan`.
 - Owner-launched queue MCP connection (`python -m aegis_mcp.queue_owner ID`) exposes queue list and role-gated claim without changing the ordinary tool list. Account-database authority records bind one Linux process and MCP session to an orchestrator policy; caller roles and environment values cannot enroll or widen it. Revocation and expiry are checked under authority then queue locks; unsupported platforms refuse explicitly. Child sandbox exclusion of authority storage remains the owner's deployment responsibility.
 
@@ -88,6 +89,7 @@ All notable changes to Aegis Guardrails are documented here. The project uses [S
 
 ### Changed
 
+- Scans and draft simulations now favor narrower matching patterns before file count when tier, fitness and exact path status tie.
 - Native Rust replaces the shipped `rust_ast.py` template. Exact legacy Rust selectors and unedited staged copies are retired during migration; custom commands and the Go opt-in are preserved.
 - Project governance rules now pair focused source contracts with default-budget delivery regressions and advisory baseline coverage. Fourteen prose-only trap gates become advisory; narrowed process scopes and updated ledger/command/parity guidance require maintainer approval.
 - Wave pull requests into develop run the whole suite on Linux 3.11 (`test-fast`, read-only token, no secrets), and the required `aegis-check` needs it to pass; their governance checks stay base-sourced. Full audit, build, matrix test and regression validation run on develop pushes, downstream stages, manual dispatch and nightly. The Linux legs install bubblewrap and fail if it cannot start, and Windows hierarchy tests that need POSIX skip with their reasons.

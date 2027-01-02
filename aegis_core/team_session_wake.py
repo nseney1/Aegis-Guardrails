@@ -20,6 +20,7 @@ import uuid
 
 from aegis_core.storage_confined import confined_file, ConfinedFile, ConfinedFileError, ConfinedParent
 from aegis_core.team_mailbox import Mailbox
+from aegis_core.team_wake_adapters import ACTIONS, AdapterRefusal, admit, select
 from aegis_core.team_mailbox_store import descriptor_supported
 from aegis_core.team_mailbox_primitives import (
     MailboxRefusal, MAX_BYTES, MAX_RECORDS, bounded_tree, encoded, fields, integer,
@@ -52,7 +53,7 @@ PROMPT = ("You are %s, the %s. Follow the role contract from your start turn. Yo
 _NEXT = {
     "busy": "Inspect the existing wake or writer lock; retry after its owner releases it.",
     "binding_mismatch": "Reload the endpoint binding and its matching owner profile.",
-    "invalid_record": "Reconcile the profile or stored session record against its schema.",
+    **ACTIONS,
     "unsupported_platform": "Use descriptor-relative storage and POSIX process groups.",
     "transcript_unavailable": "Inject a qualified transcript discovery port, then retry.",
     "transcript_failed": "Restore the transcript observation port before retrying.",
@@ -114,7 +115,7 @@ def _refusals():
         yield
     except WakeRefusal:
         raise
-    except MailboxRefusal as error:
+    except (MailboxRefusal, AdapterRefusal) as error:
         raise WakeRefusal(error.reason) from None
     except ConfinedFileError as error:
         reason = {"unsafe": "unsafe_path", "unsupported": "unsupported_platform"}.get(error.reason, error.reason)
@@ -146,7 +147,11 @@ def _argv(value):
     return value
 
 
-def load_profile(path, endpoint, binding):
+def load_profile(path, endpoint, binding, *, wake_adapters=None):
+    return _read_profile(path, endpoint, binding, wake_adapters)[0]
+
+
+def _read_profile(path, endpoint, binding, wake_adapters):
     with _refusals():
         with _file(path) as handle:
             profile = strict_json(handle.read_bytes(MAX_BYTES))
@@ -164,14 +169,16 @@ def load_profile(path, endpoint, binding):
         integer(profile["timeout_seconds"], "timeout_seconds", maximum=MAX_TIMEOUT_SECONDS)
         require(type(profile["prompt_via"]) is str and profile["prompt_via"] in ("argv", "stdin"))
         require(type(profile.get("mode", "print")) is str and profile.get("mode", "print") in MODES)
+        row = select(profile["host"], wake_adapters)
+        require(not row.modes or profile.get("mode", "print") in row.modes)
         if profile.get("mode") != "background":
             require("control" not in profile and "launch_ack" not in profile)
         else:
-            require(profile["host"] == "claude-code" and profile["prompt_via"] == "argv")
+            require(profile["prompt_via"] == "argv")
             _argv(profile.get("control"))
             if "launch_ack" in profile:
                 require(type(profile["launch_ack"]) is str and profile["launch_ack"] == LAUNCH_ACK_PROTOCOL)
-        return profile
+        return profile, row
 
 
 def _capture(argv, timeout):
@@ -216,7 +223,7 @@ def transcript_mark(profile, *, find_transcript=None):
             return None
 
 
-def save_terminal_output(profile, entry, log):
+def save_terminal_output(profile, entry, log, *, label):
     with _refusals():
         try:
             shown = control_command(profile, "logs", entry["id"])
@@ -228,8 +235,8 @@ def save_terminal_output(profile, entry, log):
                 try:
                     info = os.fstat(fd)
                     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason="unsafe_path")
-                    _write(fd, ("\n--- claude logs %s (exit %d) ---\n%s" %
-                                (_shown(entry["id"]), shown.returncode, rendered)).encode("utf-8"))
+                    _write(fd, ("\n--- %s logs %s (exit %d) ---\n%s" %
+                                (label, _shown(entry["id"]), shown.returncode, rendered)).encode("utf-8"))
                 finally:
                     os.close(fd)
             return dialog_seen
@@ -250,13 +257,14 @@ def process_names_session(session):
 
 
 def _owner_folder(host_entry):
-    require(type(host_entry) is dict and type(host_entry.get("home")) is dict)
-    folder = host_entry["home"].get("owner_folder")
-    text(folder, "host owner folder", 255)
-    require(folder not in (".", "..") and "/" not in folder and "\\" not in folder,
-            reason="unsafe_path")
-    require(len(folder.encode("utf-8")) <= 255, reason="unsafe_path")
-    return folder
+    with _refusals():
+        require(type(host_entry) is dict and type(host_entry.get("home")) is dict)
+        folder = host_entry["home"].get("owner_folder")
+        text(folder, "host owner folder", 255)
+        require(folder not in (".", "..") and "/" not in folder and "\\" not in folder,
+                reason="unsafe_path")
+        require(len(folder.encode("utf-8")) <= 255, reason="unsafe_path")
+        return folder
 
 
 def claude_table_lists_session(session, *, home=None, host_entry=None):
@@ -531,14 +539,26 @@ def await_background(profile, before, *, find_transcript=None):
 
 
 
-def session_process_found(session, *, host_entry=None):
-    """The positive check behind every release of the lock: absence from the host's list alone is not enough."""
-    with _refusals():
-        return process_names_session(session) or claude_table_lists_session(session, host_entry=host_entry)
+@contextmanager
+def _observation():
+    try:
+        yield
+    except WakeRefusal:
+        raise
+    except AdapterRefusal as error:
+        raise WakeRefusal(error.reason) from None
+    except Exception:
+        raise WakeRefusal("wake_liveness_failed") from None
 
 
+def session_process_found(session, *, live):
+    with _observation():
+        found = live(session)
+    require(type(found) is bool, reason="wake_liveness_failed")
+    return found
 
-def settle_failed_launch(profile, may_exist, *, host_entry=None):
+
+def settle_failed_launch(profile, may_exist, *, live):
     """After a failed or unrecorded launch: (ID of a stopped leftover or None, True once nothing is left running).
 
     A launcher that returned 0, or whose outcome is unknown, may have started a session the host lists late, so
@@ -551,10 +571,10 @@ def settle_failed_launch(profile, may_exist, *, host_entry=None):
             if entry is not None:
                 if not stop_background(profile, entry):
                     return entry["id"], False
-                return entry["id"], not session_process_found(profile["session"], host_entry=host_entry)
+                return entry["id"], not session_process_found(profile["session"], live=live)
             gone_looks += 1
             if gone_looks >= GONE_LOOKS and (not may_exist or time.monotonic() - started >= BACKGROUND_START_SECONDS):
-                return None, not session_process_found(profile["session"], host_entry=host_entry)
+                return None, not session_process_found(profile["session"], live=live)
             time.sleep(BACKGROUND_POLL_SECONDS if may_exist else BACKGROUND_POLL_SECONDS / 4)
 
 
@@ -562,12 +582,14 @@ def settle_failed_launch(profile, may_exist, *, host_entry=None):
 def stop_group(process):
     """Stop every process in the turn's group before reporting, so nothing keeps writing after a verdict.
 
-    Returns only when no process of the group answers any more. Otherwise it refuses; a later call may try again."""
+    Returns only when no process of the group answers any more. Otherwise it refuses; a later call may try again.
+    A process with `signal_group` sends to its group itself; every other group is named by the process number."""
     with _refusals():
         require(os.name == "posix" and hasattr(os, "killpg"), reason="unsupported_platform")
+        send = getattr(process, "signal_group", None) or (lambda number: os.killpg(process.pid, number))
         for signal_number in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(process.pid, signal_number)
+                send(signal_number)
             except ProcessLookupError:
                 break
             probe_error = None
@@ -575,7 +597,7 @@ def stop_group(process):
             while time.monotonic() < deadline:
                 process.poll()
                 try:
-                    os.killpg(process.pid, 0)
+                    send(0)
                     probe_error = None
                 except ProcessLookupError:
                     process.wait()
@@ -647,7 +669,7 @@ def _launch_ack_result(reader, wake_id, log, code):
 
 
 def launch_background(mailbox, directory, profile, base, wake_id, marker, log_directory, answer, failed_start, prompt,
-                      *, read_launch_ack=None):
+                      *, live, read_launch_ack=None):
     """Start the turn as a background session. Returns (failure, log); a failure is the wake's answer."""
     with _refusals():
         recorded, may_exist = True, True
@@ -684,8 +706,7 @@ def launch_background(mailbox, directory, profile, base, wake_id, marker, log_di
                 reason, recorded = "launch_failed", False
         # A launcher that failed or went unrecorded may still have left a session, and none may run without a record.
         try:
-            leftover, stop_confirmed = settle_failed_launch(
-                profile, may_exist, host_entry=mailbox.hosts.get(profile.get("host")))
+            leftover, stop_confirmed = settle_failed_launch(profile, may_exist, live=live)
         except (WakeRefusal, OSError):
             if refusal is None:
                 failed_start(reason, record=recorded)
@@ -704,7 +725,8 @@ def launch_background(mailbox, directory, profile, base, wake_id, marker, log_di
 
 
 
-def finish_background(mailbox, directory, endpoint, profile, base, wake_id, marker, log, before, answer, stopped_idle, *, find_transcript=None):
+def finish_background(mailbox, directory, endpoint, profile, base, wake_id, marker, log, before, answer, stopped_idle,
+                      *, live, label, find_transcript=None):
     with _refusals():
         # An error while following the turn leaves the lock in place: the session may still be working.
         ended, entry = await_background(profile, before, find_transcript=find_transcript)
@@ -716,16 +738,15 @@ def finish_background(mailbox, directory, endpoint, profile, base, wake_id, mark
         if ended == "blocked":
             # Someone must answer this session. Stopping it would discard the question, so it keeps running, the lock
             # stays and no finish receipt is written: the turn has not ended (orchestrator decision, review r2 P2-2).
-            dialog = save_terminal_output(profile, entry, log)
+            dialog = save_terminal_output(profile, entry, log, label=label)
             stop_confirmed = False
         else:
             if ended in ("idle", "timeout") and entry is not None:
-                save_terminal_output(profile, entry, log)
+                save_terminal_output(profile, entry, log, label=label)
                 stop_confirmed = stop_background(profile, entry)
             else:
-                # Gone from the host's list, or never in it: check the process table too before releasing the lock.
-                stop_confirmed = not session_process_found(
-                    profile["session"], host_entry=mailbox.hosts[profile["host"]])
+                # An absent listing still requires a definite miss from the bound observer.
+                stop_confirmed = not session_process_found(profile["session"], live=live)
             try:
                 # The launcher returned and the session was stopped or vanished; its own exit status was never seen.
                 mailbox.write_delivery_receipt(directory, "wakes", {
@@ -760,7 +781,8 @@ def finish_background(mailbox, directory, endpoint, profile, base, wake_id, mark
 
 
 
-def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack):
+def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack,
+             wake_adapters, wake_pass):
     store = mailbox.store
     provision = mailbox.root.parent / "provision.json"
     if store.exists(provision) or store.exists(mailbox.root.parent / "runtime-source.py"):
@@ -773,7 +795,8 @@ def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify
     mailbox.endpoint(endpoint)
     records = mailbox.messages()
     _, summary = mailbox.endpoint_delivery(directory, endpoint, records)
-    profile = load_profile(profile_path, endpoint, summary["binding"])
+    profile, row = _read_profile(profile_path, endpoint, summary["binding"], wake_adapters)
+    admit(row, profile.get("mode", "print"), wake_pass)
     identifiers = summary["unread"]
     answer = {"endpoint": endpoint, "session": profile["session"], "generation": profile["generation"]}
     if not identifiers:
@@ -791,14 +814,11 @@ def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify
             require(callable(read_launch_ack), reason="launch_ack_unavailable")
     require(profile["host"] in mailbox.hosts, reason="unknown_host")
     host_entry = mailbox.hosts[profile["host"]]
-    claude = profile["host"] == "claude-code"
-    if claude:
-        _owner_folder(host_entry)
+    with _observation():
+        live = row.bind(host_entry, process_names_session, _owner_folder, claude_table_lists_session)
+    require(callable(live), reason="wake_liveness_missing")
     stopped_idle = clear_idle(profile) if background else None
-    running = process_names_session(profile["session"])
-    if not running and claude:
-        running = claude_table_lists_session(profile["session"], host_entry=host_entry)
-    require(not running, reason="session_running")
+    require(not session_process_found(profile["session"], live=live), reason="session_running")
     base = {"endpoint": endpoint, "host": profile["host"], "session": profile["session"],
             "generation": profile["generation"], "message_ids": identifiers}
     wake_id = "wake-" + uuid.uuid4().hex
@@ -810,7 +830,7 @@ def _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify
         require(type(current) is dict and all(profile[key] == current[key] for key in ("host", "session", "generation")),
                 reason="binding_mismatch")
         marker = claim_wake(mailbox, endpoint)
-    return None, (profile, base, answer, wake_id, prompt, delivery_root, marker, stopped_idle)
+    return None, (profile, base, answer, wake_id, prompt, delivery_root, marker, stopped_idle, live, row.label)
 
 
 def _failed_start(mailbox, directory, base, wake_id, answer, reason, record=True):
@@ -846,12 +866,13 @@ def _finish_print(mailbox, directory, endpoint, process, profile, prompt, base, 
                                      "state": state, "read": read, "still_unread": unread}
 
 
-def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack):
+def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, find_transcript, read_launch_ack,
+          wake_adapters, wake_pass):
     immediate, prepared = _prepare(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify,
-                                   find_transcript, read_launch_ack)
+                                   find_transcript, read_launch_ack, wake_adapters, wake_pass)
     if immediate is not None:
         return immediate
-    profile, base, answer, wake_id, prompt, delivery_root, marker, stopped_idle = prepared
+    profile, base, answer, wake_id, prompt, delivery_root, marker, stopped_idle, live, label = prepared
     logs = delivery_root / "wake-logs" / endpoint
 
     def failed_start(reason, record=True):
@@ -864,11 +885,11 @@ def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, f
             marker.unlink()
             raise
         failure, log = launch_background(mailbox, directory, profile, base, wake_id, marker,
-                                         logs, answer, failed_start, prompt, read_launch_ack=read_launch_ack)
+                                         logs, answer, failed_start, prompt, live=live, read_launch_ack=read_launch_ack)
         if failure is not None:
             return failure
         return finish_background(mailbox, directory, endpoint, profile, base, wake_id, marker, log, before,
-                                 answer, stopped_idle, find_transcript=find_transcript)
+                                 answer, stopped_idle, live=live, label=label, find_transcript=find_transcript)
     try:
         process, log = start_turn(profile, logs, wake_id, prompt)
     except (WakeRefusal, OSError, ConfinedFileError, subprocess.SubprocessError):
@@ -884,7 +905,7 @@ def _wake(mailbox, directory, endpoint, profile_path, dry_run, runtime_verify, f
 
 
 def wake(root, directory, endpoint, profile_path, dry_run=False, *, mailbox_options=None,
-         find_transcript=None, runtime_verify=None, read_launch_ack=None):
+         find_transcript=None, runtime_verify=None, read_launch_ack=None, wake_adapters=None, wake_pass=None):
     """Return (exit status, wire result); refusals precede claims and host effects.
 
     Options inject the mailbox clock, role and host tables. Host entries used
@@ -906,6 +927,6 @@ def wake(root, directory, endpoint, profile_path, dry_run=False, *, mailbox_opti
                          host=mailbox_options.get("host"),
                          delivery_roots=mailbox_options.get("delivery_roots", ())) as mailbox:
                 return _wake(mailbox, directory, endpoint, profile_path, dry_run,
-                             runtime_verify, find_transcript, read_launch_ack)
+                             runtime_verify, find_transcript, read_launch_ack, wake_adapters, wake_pass)
     except WakeRefusal as error:
         return error.code, error.as_dict()

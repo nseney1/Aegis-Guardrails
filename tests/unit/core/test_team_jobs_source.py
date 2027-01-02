@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+import errno
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -9,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from threading import Barrier, local
 from types import SimpleNamespace
 import zlib
@@ -18,6 +21,7 @@ import pytest
 from aegis_core import gitsafe, pathlookup, storage_confined, team_git
 from aegis_core import team_jobs_source as source_module
 from aegis_core.pathlookup_gitcache import bound_ordinary_root
+from aegis_core.team_jobs_tree import proved_files
 from conftest import symlink_or_skip
 from tests.helpers_team_git import owned_git as git
 from tools import hierarchy_jobs as legacy
@@ -165,6 +169,7 @@ def test_path_refusal_and_retry(source, repo, service):
     with refused(source, "path_outside_commit") as failure:
         api.refuse_paths_outside_commit(repo.path, repo.commit, [".", "missing::private-selection"])
     assert failure.value.path_index == 1
+    assert failure.value.path is None
     assert failure.value.as_dict() == {
         "status": "refused", "code": 1, "reason": "path_outside_commit",
         "next_action": "Choose a recipe path present in the pinned commit.",
@@ -523,23 +528,26 @@ def test_submodule_scans_share_caller_deadline(source, tmp_path, monkeypatch):
         assert timely.result(timeout=10) is None
 
 
-def test_lost_blob_after_listing_has_no_partial_export(source, repo, service):
+def test_lost_blob_after_listing_has_no_partial_export(source, repo, service, monkeypatch):
     make_store(repo.path)
-    api, reads = service
-    listing = git(repo.path, "ls-tree", "-r", "-z", "-l", "--full-tree", repo.tree)
-    location, saved = remove_blob(repo)
+    api, _reads = service
     target = repo.parent / "output"
+    held = {}
 
-    def previous_listing(checkout, argv):
-        if "ls-tree" in argv:
-            return 0, listing
+    def blob_sizes(cwd, oids, **kwargs):
+        found = gitsafe.blob_sizes(cwd, list(oids), **kwargs)
+        if kwargs.get("kind", "blob") == "blob" and "saved" not in held:
+            held["location"], held["saved"] = remove_blob(repo)
+        return found
 
-    reads.override = previous_listing
+    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
+        run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
+        blob_sizes=blob_sizes, read_blobs=gitsafe.read_blobs,
+        stream_bounded_object=gitsafe.stream_bounded_object, iter_objects=gitsafe.iter_objects))
     with refused(source, "missing_object"):
         api.export_commit(repo.path, repo.commit, repo.tree, target)
     assert set(repo.parent.iterdir()) == {repo.path}
-    location.write_bytes(saved)
-    reads.override = None
+    held["location"].write_bytes(held["saved"])
     try:
         assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
     finally:
@@ -567,7 +575,8 @@ def test_export_publishers_leave_one_complete_winner(source, repo, service, monk
 
     monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
         run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
-        blob_sizes=gitsafe.blob_sizes, read_blobs=synchronized_blobs, iter_objects=gitsafe.iter_objects))
+        blob_sizes=gitsafe.blob_sizes, read_blobs=synchronized_blobs,
+        stream_bounded_object=gitsafe.stream_bounded_object, iter_objects=gitsafe.iter_objects))
     try:
         with ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(lambda _: export(), range(2), timeout=15))
@@ -592,8 +601,14 @@ def test_symlink_escape_refusal_and_internal_link_parity(source, repo, service):
     with pytest.raises(ValueError, match=r"^the commit has a symlink that leaves it"):
         legacy.export_commit(repo.path, commit, tree, old_target)
     assert old_target.is_dir()
-    with refused(source, "unsafe_link"):
+    with refused(source, "unsafe_link") as failure:
         api.export_commit(repo.path, commit, tree, target)
+    assert failure.value.path == b"link"
+    assert failure.value.path_index is None
+    assert failure.value.as_dict() == {
+        "status": "refused", "reason": "unsafe_link", "code": 1,
+        "next_action": "Choose a commit whose exported symlinks stay within the export.",
+    }
     assert not target.exists()
     link.unlink()
     symlink_or_skip("dir/file", link)
@@ -608,22 +623,29 @@ def test_symlink_escape_refusal_and_internal_link_parity(source, repo, service):
         writable_exports(target)
 
 
-def test_size_limit_precedes_batch_open(source, repo, service):
+def test_size_limit_precedes_batch_open(source, repo, service, monkeypatch):
     make_store(repo.path)
     api, reads = service
     target = repo.parent / "output"
-    oid = git(repo.path, "rev-parse", "HEAD:other").strip()
+    oid = git(repo.path, "rev-parse", "HEAD:other").strip().decode()
+    lie = {"on": True}
 
-    def oversized(checkout, argv):
-        if "ls-tree" in argv:
-            return 0, b"100644 blob " + oid + b" 2147483649\tother\0"
+    def blob_sizes(cwd, oids, **kwargs):
+        found = gitsafe.blob_sizes(cwd, list(oids), **kwargs)
+        if kwargs.get("kind", "blob") == "blob" and lie["on"] and oid in found:
+            found = dict(found)
+            found[oid] = 2147483649
+        return found
 
-    reads.override = oversized
-    with refused(source, "export_limit"):
+    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
+        run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
+        blob_sizes=blob_sizes, read_blobs=gitsafe.read_blobs,
+        stream_bounded_object=gitsafe.stream_bounded_object, iter_objects=gitsafe.iter_objects))
+    with refused(source, "export_blob_limit"):
         api.export_commit(repo.path, repo.commit, repo.tree, target)
     assert set(repo.parent.iterdir()) == {repo.path}
     assert not any("--batch" in argv for argv in reads.commands)
-    reads.override = None
+    lie["on"] = False
     try:
         assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
     finally:
@@ -650,30 +672,40 @@ def test_measured_corrupt_object_refusal_and_recovery(source, repo, service):
         writable_exports(legacy_target, target)
 
 
-def test_export_refuses_sparse_blob_over_public_reader_limit(source, repo, service):
+def test_export_verifies_tree_identity_before_publication(source, repo, service):
     make_store(repo.path)
     api, _ = service
-    oversized = repo.path / "oversized"
-    with oversized.open("xb") as stream:
-        stream.truncate(134217729)
-    git(repo.path, "add", "--", "oversized")
-    git(repo.path, "commit", "-qm", "oversized fixture")
-    commit = git(repo.path, "rev-parse", "HEAD").decode().strip()
-    tree = git(repo.path, "rev-parse", "HEAD^{tree}").decode().strip()
     target = repo.parent / "output"
+    subtree = git(repo.path, "rev-parse", "HEAD:dir").decode().strip()
+    for oid in (repo.tree, subtree):
+        location = repo.path / ".git" / "objects" / oid[:2] / oid[2:]
+        saved = location.read_bytes()
+        frame = bytearray(zlib.decompress(saved))
+        name = frame.index(b" ", frame.index(b"\0") + 1) + 1
+        frame[name] ^= 1
+        location.unlink()
+        location.write_bytes(zlib.compress(frame))
+        try:
+            with refused(source, "invalid_object"):
+                api.export_commit(repo.path, repo.commit, repo.tree, target)
+            assert set(repo.parent.iterdir()) == {repo.path}
+        finally:
+            location.unlink()
+            location.write_bytes(saved)
+            if target.exists():
+                writable_exports(target)
+                shutil.rmtree(target)
+
     try:
-        with refused(source, "export_blob_limit") as refusal:
-            api.export_commit(repo.path, commit, tree, target)
-        assert refusal.value.code == 1 and refusal.value.next_action
-        assert set(repo.parent.iterdir()) == {repo.path}
         assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
+        assert snapshot(target) == {"dir/file": b"committed\n", "other": b"second blob\n"}
     finally:
         writable_exports(target)
 
 
-@pytest.mark.parametrize("object_format,ceiling", [("sha1", 134217671), ("sha256", 134217647)])
-def test_export_accepts_framed_blob_ceiling_and_refuses_one_byte_over(
-        source, tmp_path, service, monkeypatch, object_format, ceiling):
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_export_streams_blob_above_the_batch_without_holding_it(
+        source, tmp_path, service, monkeypatch, object_format):
     parent = make_store(tmp_path)
     if shutil.which("git") is None:
         pytest.skip("needs Git")
@@ -688,36 +720,23 @@ def test_export_accepts_framed_blob_ceiling_and_refuses_one_byte_over(
     api, _ = service
     blob, target = checkout / "large", parent / "output"
     repo = SimpleNamespace(path=checkout)
-    opened = []
-    stage = source_module._staged_export
-
-    def observe_stage(*args, **kwargs):
-        opened.append(True)
-        return stage(*args, **kwargs)
-
-    monkeypatch.setattr(source_module, "_staged_export", observe_stage)
+    size = 134217729
     with blob.open("xb") as stream:
-        stream.truncate(ceiling + 1)
-    commit, tree = _commit(repo, "one byte over the framed limit")
-    with refused(source, "export_blob_limit") as failure:
-        api.export_commit(checkout, commit, tree, target)
-    assert failure.value.code == 1 and failure.value.next_action
-    assert not opened and set(parent.iterdir()) == {checkout}
-
-    with blob.open("r+b") as stream:
-        stream.truncate(ceiling)
-    commit, tree = _commit(repo, "at the framed limit")
+        stream.truncate(size)
+    commit, tree = _commit(repo, "streamed blob")
+    calls = _reader(monkeypatch, source)
     try:
         result = api.export_commit(checkout, commit, tree, target)
-        assert result == {"commit": commit, "tree": tree, "entries": 1, "bytes": ceiling}
-        assert opened == [True]
+        assert result == {"commit": commit, "tree": tree, "entries": 1, "bytes": size}
         exported = target / blob.name
-        assert exported.stat().st_size == ceiling
+        assert exported.stat().st_size == size
         with exported.open("rb") as stream:
             stream.seek(-1, os.SEEK_END)
             assert stream.read(1) == b"\0"
     finally:
         writable_exports(target)
+    assert not any(item[0] == "read_blobs" and item[1] == "blob" for item in calls)
+    assert ("stream_bounded_object", "blob", 1) in calls
 
 
 def test_public_reader_census_with_real_export(repo, service):
@@ -772,9 +791,14 @@ def _reader(monkeypatch, source):
         calls.append(("run", tuple(args[0]) if args else ()))
         return gitsafe.run(*args, **kwargs)
 
+    def stream_bounded_object(cwd, oid, **kwargs):
+        calls.append(("stream_bounded_object", kwargs.get("kind", "blob"), 1))
+        return gitsafe.stream_bounded_object(cwd, oid, **kwargs)
+
     monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
         run=run, custody=gitsafe.custody, GitError=gitsafe.GitError,
-        blob_sizes=blob_sizes, read_blobs=read_blobs, iter_objects=gitsafe.iter_objects))
+        blob_sizes=blob_sizes, read_blobs=read_blobs, iter_objects=gitsafe.iter_objects,
+        stream_bounded_object=stream_bounded_object))
     return calls
 
 
@@ -876,23 +900,36 @@ def test_blob_preflight_refuses_underreported_oversize_before_read(source, repo,
     api, _ = service
     oversized = repo.path / "oversized"
     ceiling = {40: 134217671, 64: 134217647}[len(repo.commit)]
+    git(repo.path, "rm", "-q", "-r", "--", "dir", "other")
     with oversized.open("xb") as stream:
         stream.truncate(ceiling + 1)
     commit, tree = _commit(repo, "underreported")
-    oid = git(repo.path, "rev-parse", "HEAD:oversized").strip()
+    oid = git(repo.path, "rev-parse", "HEAD:oversized").decode().strip()
+    real_sizes = gitsafe.blob_sizes
+    state = {"size": 4}
+
+    def blob_sizes(cwd, oids, **kwargs):
+        found = real_sizes(cwd, list(oids), **kwargs)
+        if kwargs.get("kind", "blob") == "blob" and state["size"] is not None and oid in found:
+            found = dict(found)
+            found[oid] = state["size"]
+        return found
+
     calls = _reader(monkeypatch, source)
-
-    def lie(checkout, argv):
-        if "ls-tree" in argv:
-            return 0, b"100644 blob " + oid + b" 4\toversized\0"
-
-    service[1].override = lie
+    monkeypatch.setattr(source_module.gitsafe, "blob_sizes", blob_sizes)
     target = repo.parent / "output"
-    with refused(source, "export_blob_limit"):
+    with refused(source, "git_protocol"):
         api.export_commit(repo.path, commit, tree, target)
     assert not target.exists()
-    assert not any(kind == "read_blobs" and name == "blob" for kind, name, _count in calls)
-    service[1].override = None
+    assert any(item[0] == "read_blobs" and item[1] == "blob" for item in calls)
+    calls.clear()
+    state["size"] = source_module._READ_BATCH_BYTES
+    with refused(source, "invalid_object"):
+        api.export_commit(repo.path, commit, tree, target)
+    assert not target.exists()
+    assert not any(item[0] == "read_blobs" and item[1] == "blob" for item in calls)
+    assert ("stream_bounded_object", "blob", 1) in calls
+    state["size"] = None
     try:
         assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
     finally:
@@ -1455,11 +1492,11 @@ def test_absolute_link_must_match_the_export_root_bytewise(source, repo, service
         writable_exports(target)
 
 
-def _export_os(*, fstat=os.fstat, scandir=os.scandir, mkdir=os.mkdir):
+def _export_os(*, fstat=os.fstat, scandir=os.scandir, mkdir=os.mkdir, write=os.write):
     return SimpleNamespace(
         O_RDONLY=os.O_RDONLY, O_WRONLY=os.O_WRONLY, O_DIRECTORY=os.O_DIRECTORY,
         O_NOFOLLOW=os.O_NOFOLLOW, O_CREAT=os.O_CREAT, O_EXCL=os.O_EXCL,
-        path=os.path, fsencode=os.fsencode, fspath=os.fspath, open=os.open, close=os.close, write=os.write,
+        path=os.path, fsencode=os.fsencode, fspath=os.fspath, open=os.open, close=os.close, write=write,
         stat=os.stat, fstat=fstat, scandir=scandir, mkdir=mkdir, fchmod=os.fchmod,
         rename=os.rename, unlink=os.unlink, rmdir=os.rmdir)
 
@@ -1644,9 +1681,15 @@ def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, ser
         events.append(("membership", "commit", os.fspath(cwd)))
         return gitsafe.run(argv, cwd, **kwargs)
 
+    def stream_bounded_object(cwd, oid, **kwargs):
+        events.append(("stream_bounded_object", kwargs.get("kind", "blob"), os.fspath(cwd)))
+        assert events[-2][0] == "custody"
+        return gitsafe.stream_bounded_object(cwd, oid, **kwargs)
+
     monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
         run=run, custody=custody, GitError=gitsafe.GitError,
-        blob_sizes=blob_sizes, read_blobs=read_blobs, iter_objects=gitsafe.iter_objects))
+        blob_sizes=blob_sizes, read_blobs=read_blobs, iter_objects=gitsafe.iter_objects,
+        stream_bounded_object=stream_bounded_object))
     saved = os.environ.get("GIT_DIR")
     os.environ["GIT_DIR"] = str(foreign / ".git")
     target = repo.parent / "output"
@@ -1666,6 +1709,7 @@ def test_public_reads_stay_in_bounded_custody_for_the_checkout(source, repo, ser
     assert ("read_blobs", "commit") in kinds
     assert ("blob_sizes", "blob") in kinds
     assert ("read_blobs", "blob") in kinds
+    assert ("stream_bounded_object", "tree") in kinds
     held = [item[1] for item in events if item[0] == "custody"]
     limits = [item["stdout_limit"] for item in held]
     assert limits and all(type(limit) is int and 0 <= limit <= 134217728 for limit in limits)
@@ -1727,7 +1771,10 @@ def test_export_isolates_all_reader_children(source, repo, service, planned):
                 assert (target / "dir" / "file").read_bytes() == b"committed\n"
                 absent = "0" * (len(keys) + 1)
                 assert observations.read_text(encoding="ascii").splitlines() == [
-                    "size " + absent, "payload " + absent, "size " + absent, "payload " + absent,
+                    "size " + absent, "payload " + absent,
+                    "size " + absent, "payload " + absent,
+                    "size " + absent, "payload " + absent,
+                    "size " + absent, "payload " + absent,
                 ]
     finally:
         writable_exports(target)
@@ -1808,3 +1855,410 @@ def test_deadline_covers_empty_files_repeated_links_and_directory_creation(sourc
         assert api.export_commit(repo.path, commit, tree, target)["entries"] == record["entries"]
     finally:
         writable_exports(target)
+
+
+def _loose_object(repo, kind, payload):
+    raw = b"%s %d\0%s" % (kind, len(payload), payload)
+    digest = hashlib.sha256(raw) if len(repo.commit) == 64 else hashlib.sha1(raw, usedforsecurity=False)
+    oid = digest.hexdigest()
+    path = repo.path / ".git" / "objects" / oid[:2] / oid[2:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    path.write_bytes(zlib.compress(raw))
+    return oid
+
+
+def _commit_text(tree):
+    return (b"tree %s\nauthor Export <e@example> 1 +0000\ncommitter Export <e@example> 1 +0000\n\nfixture\n"
+            % tree.encode("ascii"))
+
+
+def _record(mode, name, oid):
+    return mode + b" " + name + b"\0" + bytes.fromhex(oid)
+
+
+def _hand_commit(repo, body):
+    tree = _loose_object(repo, b"tree", body)
+    return _loose_object(repo, b"commit", _commit_text(tree)), tree
+
+
+def _blob(repo, payload):
+    return git(repo.path, "hash-object", "-w", "--stdin", data=payload).decode().strip()
+
+
+def _no_published(parent, target):
+    assert not target.exists()
+    assert not list(parent.glob(".aegis-job-export-*"))
+
+
+def test_export_missing_folder_retries_after_the_object_returns(source, repo, service):
+    make_store(repo.path)
+    api, _ = service
+    subtree = git(repo.path, "rev-parse", "HEAD:dir").decode().strip()
+    location = repo.path / ".git" / "objects" / subtree[:2] / subtree[2:]
+    saved = location.read_bytes()
+    location.unlink()
+    target = repo.parent / "output"
+    try:
+        with refused(source, "missing_object"):
+            api.export_commit(repo.path, repo.commit, repo.tree, target)
+        _no_published(repo.parent, target)
+    finally:
+        if location.exists():
+            location.unlink()
+        location.write_bytes(saved)
+    try:
+        assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
+        assert (target / "dir" / "file").read_bytes() == b"committed\n"
+    finally:
+        writable_exports(target)
+
+
+def test_export_walk_accepts_old_modes_empty_and_merged_folders(source, repo, service):
+    make_store(repo.path)
+    api, _ = service
+    blob = _blob(repo, b"old-mode\n")
+    other = _blob(repo, b"merged\n")
+    commit, tree = _hand_commit(repo, _record(b"100664", b"legacy", blob))
+    target = repo.parent / "output"
+    try:
+        record = api.export_commit(repo.path, commit, tree, target)
+        assert record == {"commit": commit, "tree": tree, "entries": 1, "bytes": len(b"old-mode\n")}
+        assert (target / "legacy").read_bytes() == b"old-mode\n"
+        assert stat.S_IMODE((target / "legacy").stat().st_mode) == 0o444
+        writable_exports(target)
+        shutil.rmtree(target)
+        left = _loose_object(repo, b"tree", _record(b"100644", b"a", blob))
+        right = _loose_object(repo, b"tree", _record(b"100644", b"b", other))
+        body = _record(b"40000", b"dir", left) + _record(b"40000", b"dir", right)
+        commit, tree = _hand_commit(repo, body)
+        record = api.export_commit(repo.path, commit, tree, target)
+        assert record["entries"] == 2
+        assert (target / "dir" / "a").read_bytes() == b"old-mode\n"
+        assert (target / "dir" / "b").read_bytes() == b"merged\n"
+        writable_exports(target)
+        shutil.rmtree(target)
+        commit, tree = _hand_commit(repo, b"")
+        record = api.export_commit(repo.path, commit, tree, target)
+        assert record == {"commit": commit, "tree": tree, "entries": 0, "bytes": 0}
+        assert target.is_dir() and snapshot(target) == {}
+    finally:
+        writable_exports(target)
+
+
+def test_export_walk_refuses_hostile_tree_records(source, repo, service):
+    make_store(repo.path)
+    api, _ = service
+    blob = _blob(repo, b"kept\n")
+    width = 32 if len(repo.commit) == 64 else 20
+    cases = (
+        ("submodule", _record(b"160000", b"nested", repo.commit), "submodule"),
+        ("slash", _record(b"100644", b"x/y", blob), "unsafe_tree"),
+        ("duplicate", _record(b"100644", b"same", blob) + _record(b"100644", b"same", blob), "unsafe_tree"),
+        ("cut", b"100644 file\0" + (b"\x11" * (width - 1)), "unsafe_tree"),
+    )
+    target = repo.parent / "output"
+    for name, body, reason in cases:
+        commit, tree = _hand_commit(repo, body)
+        with refused(source, reason):
+            api.export_commit(repo.path, commit, tree, target)
+        assert not target.exists(), name
+        assert not list(repo.parent.glob(".aegis-job-export-*")), name
+
+
+def test_export_walk_stops_repeated_folders_at_the_entry_limit(source, repo, service):
+    make_store(repo.path)
+    api, _ = service
+    current = _loose_object(repo, b"tree", b"")
+    for _level in range(6):
+        body = b"".join(_record(b"40000", str(index).encode("ascii"), current) for index in range(10))
+        current = _loose_object(repo, b"tree", body)
+    commit = _loose_object(repo, b"commit", _commit_text(current))
+    target = repo.parent / "output"
+    started = time.monotonic()
+    with refused(source, "export_limit"):
+        api.export_commit(repo.path, commit, current, target)
+    assert time.monotonic() - started < 30
+    _no_published(repo.parent, target)
+
+
+def _walk(folders, entries):
+    """Walk made-up folder objects; the root has the id 0. A row is (name, id of a folder or None)."""
+    def body(rows):
+        return b"".join(row if type(row) is bytes else _record(
+            b"100644" if row[1] is None else b"40000", row[0], f"{row[1] or 99:040x}") for row in rows)
+
+    def require(accepted, reason):
+        if not accepted:
+            raise ValueError(reason)
+
+    bodies = {f"{number:040x}": body(rows) for number, rows in folders.items()}
+    return proved_files(f"{0:040x}", lambda oid, remaining: bodies[oid], lambda: None, require,
+                        entries=entries, path=4096, components=128, listing=1 << 20)
+
+
+@pytest.mark.parametrize("folders", [
+    {0: [(b"a", None), (b"b", None), (b"c", None), (b"d", None), b"broken"]},
+    {0: [(b"a", 1), (b"b", 2), (b"c", 3), b"broken"]},
+    {0: [(b"a", 1), (b"b", None), (b"c", None)], 1: [(b"d", None), (b"e", None), b"broken"]},
+    {0: [(b"a", 1), (b"b", 2)], 1: [(b"c", 3), b"broken"], 2: [], 3: []},
+], ids=["files", "folders", "files-of-two-objects", "folders-of-two-objects"])
+def test_export_walk_keeps_no_row_beyond_the_entry_limit(folders):
+    # The broken row lies behind the limit. A walk that decodes it first says unsafe_tree.
+    with pytest.raises(ValueError, match="^export_limit$"):
+        _walk(folders, 3)
+
+
+def test_export_walk_accepts_a_tree_exactly_at_the_entry_limit():
+    assert len(_walk({0: [(b"a", None), (b"b", None), (b"c", None)]}, 3)) == 3
+    assert _walk({0: [(b"a", 1), (b"b", 2)], 1: [], 2: []}, 3) == []
+    folders = {0: [(b"a", 1), (b"b", 1), (b"c", None)], 1: [(b"d", None)]}
+    assert [row[0] for row in _walk(folders, 3)] == [b"a/d", b"b/d", b"c"]
+    with pytest.raises(ValueError, match="^export_limit$"):
+        _walk({0: [*folders[0], (b"e", None)], 1: folders[1]}, 3)
+
+
+def _plant(location, raw):
+    if location.exists():
+        location.unlink()
+    location.write_bytes(raw)
+
+
+def _cut_after_header(saved):
+    """Cut the compressed file after its header is readable and before the end."""
+    raw = zlib.decompress(saved)
+    header_end = raw.find(b"\0") + 1
+    assert header_end > 1 and header_end < len(raw)
+    decoder = zlib.decompressobj()
+    produced = 0
+    ready = None
+    for index in range(len(saved)):
+        produced += len(decoder.decompress(saved[index:index + 1]))
+        if produced >= header_end:
+            ready = index + 1
+            break
+    assert ready is not None and ready < len(saved) - 1
+    middle = (ready + len(saved)) // 2
+    assert ready <= middle < len(saved)
+    cut = saved[:middle]
+    assert len(zlib.decompressobj().decompress(cut)) >= header_end
+    try:
+        zlib.decompress(cut)
+    except zlib.error:
+        return cut
+    raise AssertionError("cut compressed object is complete")
+
+
+def test_streamed_blob_damage_cut_and_broken_store_keep_their_reasons(source, repo, service, monkeypatch):
+    make_store(repo.path)
+    api, _ = service
+    oid = git(repo.path, "rev-parse", "HEAD:other").decode().strip()
+    location = repo.path / ".git" / "objects" / oid[:2] / oid[2:]
+    saved = location.read_bytes()
+    target = repo.parent / "output"
+    frame = bytearray(zlib.decompress(saved))
+    frame[-1] ^= 1
+    # Git reports an unreadable header as missing. A header it can read, then a
+    # broken stream, is git_failed. A batch file and a streamed file share that reason.
+    cases = (
+        (zlib.compress(bytes(frame)), "invalid_object"),
+        (zlib.compress(b"blob 12\0short"), "invalid_object"),
+        (b"broken", "missing_object"),
+        (_cut_after_header(saved), "git_failed"),
+    )
+    ways = (("batch", 32), ("stream", 8))
+    try:
+        for way, threshold in ways:
+            monkeypatch.setattr(source_module, "_READ_BATCH_BYTES", threshold)
+            for raw, reason in cases:
+                _plant(location, raw)
+                try:
+                    with refused(source, reason):
+                        api.export_commit(repo.path, repo.commit, repo.tree, target)
+                except AssertionError as failure:
+                    failure.args = ("a %s file kept %s" % (way, failure),)
+                    raise
+                _no_published(repo.parent, target)
+        _plant(location, saved)
+        for way, threshold in ways:
+            monkeypatch.setattr(source_module, "_READ_BATCH_BYTES", threshold)
+            if target.exists():
+                writable_exports(target)
+                shutil.rmtree(target)
+            assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2, way
+            assert (target / "other").read_bytes() == b"second blob\n", way
+            assert (target / "dir" / "file").read_bytes() == b"committed\n", way
+    finally:
+        _plant(location, saved)
+        writable_exports(target)
+
+
+def test_streamed_reader_timeout_leaves_nothing_and_retries(source, repo, service, monkeypatch):
+    make_store(repo.path)
+    api, _ = service
+    monkeypatch.setattr(source_module, "_READ_BATCH_BYTES", 8)
+    state = {"fail": True}
+
+    def stream_bounded_object(cwd, oid, **kwargs):
+        if kwargs.get("kind") == "blob" and state["fail"]:
+            raise gitsafe.GitError("bounded object timed out", code="git_timeout")
+        return gitsafe.stream_bounded_object(cwd, oid, **kwargs)
+
+    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
+        run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
+        blob_sizes=gitsafe.blob_sizes, read_blobs=gitsafe.read_blobs,
+        stream_bounded_object=stream_bounded_object))
+    target = repo.parent / "output"
+    with refused(source, "git_timeout"):
+        api.export_commit(repo.path, repo.commit, repo.tree, target)
+    _no_published(repo.parent, target)
+    state["fail"] = False
+    try:
+        assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
+        assert (target / "dir" / "file").read_bytes() == b"committed\n"
+    finally:
+        writable_exports(target)
+
+
+def test_stream_sink_keeps_full_disk_and_deadline(source, repo, service, monkeypatch):
+    make_store(repo.path)
+    api, _ = service
+    monkeypatch.setattr(source_module, "_READ_BATCH_BYTES", 8)
+    state = {"phase": "enospc", "inside": False}
+    real_clock = source_module._clock
+
+    def write(fd, data):
+        if state["phase"] == "enospc":
+            raise OSError(errno.ENOSPC, "no space")
+        return os.write(fd, data)
+
+    def clock(deadline):
+        if state["inside"]:
+            raise source_module.JobSourceRefusal("git_timeout")
+        return real_clock(deadline)
+
+    def stream_bounded_object(cwd, oid, **kwargs):
+        sink = kwargs.get("sink")
+        if kwargs.get("kind") == "blob" and state["phase"] == "deadline" and sink is not None:
+            def armed(chunk, sink=sink):
+                state["inside"] = True
+                try:
+                    return sink(chunk)
+                finally:
+                    state["inside"] = False
+            kwargs = dict(kwargs, sink=armed)
+        return gitsafe.stream_bounded_object(cwd, oid, **kwargs)
+
+    monkeypatch.setattr(source_module, "descriptor_supported", lambda: True)
+    monkeypatch.setattr(source_module, "os", _export_os(write=write))
+    monkeypatch.setattr(source_module, "_clock", clock)
+    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
+        run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
+        blob_sizes=gitsafe.blob_sizes, read_blobs=gitsafe.read_blobs,
+        stream_bounded_object=stream_bounded_object))
+    target = repo.parent / "output"
+    with refused(source, "export_io") as failure:
+        api.export_commit(repo.path, repo.commit, repo.tree, target)
+    assert "no space" not in str(failure.value)
+    _no_published(repo.parent, target)
+    state["phase"] = "deadline"
+    with refused(source, "git_timeout"):
+        api.export_commit(repo.path, repo.commit, repo.tree, target)
+    _no_published(repo.parent, target)
+    state["phase"] = None
+    try:
+        assert api.export_commit(repo.path, repo.commit, repo.tree, target)["entries"] == 2
+        assert (target / "other").read_bytes() == b"second blob\n"
+    finally:
+        writable_exports(target)
+
+
+def test_injected_sizes_honor_the_two_gibibyte_file_and_sum(source, repo, service, monkeypatch):
+    make_store(repo.path)
+    api, _ = service
+    monkeypatch.setattr(source_module, "_READ_BATCH_BYTES", 1)
+    limit = 2147483648
+    state = {"plan": None, "blobs": [], "reads": []}
+
+    def blob_sizes(cwd, oids, **kwargs):
+        wanted = list(oids)
+        if kwargs.get("kind") == "blob" and state["plan"] is not None:
+            assert len(wanted) == len(state["plan"])
+            return {oid: size for oid, size in zip(wanted, state["plan"])}
+        return gitsafe.blob_sizes(cwd, wanted, **kwargs)
+
+    def read_blobs(cwd, oids, **kwargs):
+        state["reads"].append(kwargs.get("kind", "blob"))
+        return gitsafe.read_blobs(cwd, list(oids), **kwargs)
+
+    def stream_bounded_object(cwd, oid, **kwargs):
+        if kwargs.get("kind") == "blob":
+            state["blobs"].append(kwargs["max_bytes"])
+            kwargs["sink"](b"\x00")
+            return kwargs["max_bytes"]
+        return gitsafe.stream_bounded_object(cwd, oid, **kwargs)
+
+    monkeypatch.setattr(source_module, "gitsafe", SimpleNamespace(
+        run=gitsafe.run, custody=gitsafe.custody, GitError=gitsafe.GitError,
+        blob_sizes=blob_sizes, read_blobs=read_blobs,
+        stream_bounded_object=stream_bounded_object))
+    one_commit, one_tree = _build_commit(repo.path, [(b"only", "100644", b"x")])
+    two_commit, two_tree = _build_commit(repo.path, [(b"a", "100644", b"a"), (b"b", "100644", b"b")])
+    target = repo.parent / "output"
+    half = limit // 2
+    state["plan"] = [limit + 1]
+    with refused(source, "export_blob_limit"):
+        api.export_commit(repo.path, one_commit, one_tree, target)
+    assert state["blobs"] == [] and "blob" not in state["reads"]
+    _no_published(repo.parent, target)
+    state["plan"] = [half, half + 1]
+    with refused(source, "export_limit"):
+        api.export_commit(repo.path, two_commit, two_tree, target)
+    assert state["blobs"] == [] and "blob" not in state["reads"]
+    _no_published(repo.parent, target)
+    state["plan"] = [limit]
+    try:
+        record = api.export_commit(repo.path, one_commit, one_tree, target)
+        assert record["bytes"] == limit and record["entries"] == 1
+        assert state["blobs"] == [limit]
+        assert (target / "only").read_bytes() == b"\x00"
+        writable_exports(target)
+        shutil.rmtree(target)
+        state["blobs"] = []
+        state["plan"] = [half, half]
+        record = api.export_commit(repo.path, two_commit, two_tree, target)
+        assert record["bytes"] == limit and record["entries"] == 2
+        assert state["blobs"] == [half, half]
+        assert (target / "a").read_bytes() == b"\x00"
+        assert (target / "b").read_bytes() == b"\x00"
+        assert "blob" not in state["reads"]
+    finally:
+        writable_exports(target)
+
+
+def test_concurrent_damaged_and_good_exports_publish_only_the_good_commit(source, repo, service):
+    make_store(repo.path)
+    api, _ = service
+    good = build_job_source_repo(repo.parent / "good")
+    location = repo.path / ".git" / "objects" / repo.tree[:2] / repo.tree[2:]
+    saved = location.read_bytes()
+    frame = bytearray(zlib.decompress(saved))
+    name = frame.index(b" ", frame.index(b"\0") + 1) + 1
+    frame[name] ^= 1
+    _plant(location, zlib.compress(bytes(frame)))
+    bad_target = repo.parent / "bad-output"
+    good_target = repo.parent / "good-output"
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            damaged = pool.submit(api.export_commit, repo.path, repo.commit, repo.tree, bad_target)
+            healthy = pool.submit(api.export_commit, good.path, good.commit, good.tree, good_target)
+            with refused(source, "invalid_object"):
+                damaged.result(timeout=60)
+            assert healthy.result(timeout=60)["entries"] == 2
+        _no_published(repo.parent, bad_target)
+        assert (good_target / "dir" / "file").read_bytes() == b"committed\n"
+        assert (good_target / "other").read_bytes() == b"second blob\n"
+    finally:
+        _plant(location, saved)
+        writable_exports(bad_target, good_target)

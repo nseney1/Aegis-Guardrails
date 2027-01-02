@@ -52,7 +52,7 @@ PROPOSAL_DECISION_FIELD_POLICIES = {
     "v": "identity", "ts": "identity", "event": "identity", "decision": "identity",
     "proposal_ids": "identity", "revisions": "identity", "evidence_ids": "identity",
     "operation_id": "identity", "reason": "text", "rule_id": "identity",
-    "rule_digest": "identity", "until": "identity", "insight_ids": "identity",
+    "rule_digest": "identity", "until": "identity", "insight_ids": "identity", "digests": "identity",
 }
 
 
@@ -60,9 +60,11 @@ class ProposalError(ValueError):
     """Refusal contract: code is a bounded category, never supplied text.
 
     Categories: invalid, too_large, unsafe, unsupported, missing, exists, stale,
-    terminal, provenance, ancestry, decision, reason, operation, timeout, io,
+    terminal, provenance, ancestry, decision, reason, reason_place, operation, timeout, io,
     durability. A durability refusal may follow publication; identical retries
     reconcile the same bytes rather than silently replacing different content.
+    So may stale, or the fault of the file itself, when a proposal file changes
+    during the publication: the decision then counts for its own text only.
     """
 
     def __init__(self, code, *, insight_ids=()):

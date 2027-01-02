@@ -3,14 +3,18 @@
 from datetime import datetime
 from email.parser import BytesParser
 import hashlib
+from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
+from zipfile import ZipFile
 
 import pytest
+from packaging.version import InvalidVersion, Version
 
 try:
     import tomllib
@@ -43,6 +47,7 @@ CUT_OVER = "docs/cut-over-record.tsv"
 REGISTERS[CUT_OVER] = ("item", "route", "commit", "published_at_utc", "note")
 RECORD_FILES = (TABLE, *REGISTERS)
 UNLISTED = {"LICENSE", APACHE_COPY, ASAL, TABLE}
+APACHE_FOLDERS = ("rules/", "skills/", "aegis_core/team_templates/")
 ANCHOR = "53bc2e11d11119e05b24cf8cf51162c5cd996b6a"
 TABLE_PIN = (1459, "b6ceac8501c63dbe6d685a2c6fddba78437c0fb7695bb7912cbed3a6b5675c09")
 COPYRIGHT = "2026 Nicholas Seney; other holders of particular files are named in NOTICE"
@@ -214,11 +219,12 @@ def _check_layers(root):
 
     metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
-    assert project["license"] == {"text": EXPRESSION}, "pyproject.toml: wrong licence expression"
+    assert project["license"] == EXPRESSION, "pyproject.toml: wrong licence expression"
     readme = _text(root / "README.md")
     assert ("Apache 2.0" in readme and "Aegis Source-Available License 1.0" in readme
             and re.search(r"\]\((?:[^)\s]+/)?docs/licensing\.md\)", readme)), "README.md: missing licence summary"
-    assert sorted(metadata["tool"]["setuptools"]["license-files"]) == sorted(LICENCE_FILES)
+    assert project["license-files"] == list(LICENCE_FILES)
+    assert "license-files" not in metadata["tool"]["setuptools"]
     assert not any(classifier.startswith("License :: OSI Approved") for classifier in project["classifiers"])
     manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
     includes = re.findall(r"^include +(.+)$", manifest, re.MULTILINE)
@@ -248,6 +254,120 @@ def _check_layers(root):
         list(_rows(root, name))
 
 
+def minimum_setuptools(root=ROOT):
+    error = "pyproject.toml: expected one setuptools>=VERSION build requirement"
+    try:
+        build = _package_config(root).get("build-system")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise AssertionError(error) from None
+    assert isinstance(build, dict), error
+    requirements = build.get("requires")
+    assert isinstance(requirements, list) and all(isinstance(req, str) for req in requirements), error
+    entries = [req for req in requirements if re.match(r"\s*setuptools(?![\w.-])", req, re.I)]
+    assert len(entries) == 1, error
+    match = re.fullmatch(r"setuptools>=([0-9]+(?:\.[0-9]+)+)", entries[0])
+    assert match, error
+    return match[1]
+
+
+def test_minimum_setuptools(tmp_path):
+    assert minimum_setuptools() == "77.0.3"
+    for data in (None, b"", b"[build-system]\n", b"[build-system]\nrequires = [", b"\xff"):
+        if data is not None:
+            _put(tmp_path, "pyproject.toml", data)
+        with pytest.raises(AssertionError, match=r"pyproject\.toml"):
+            minimum_setuptools(tmp_path)
+    good = "setuptools>=77.0.3"
+    for entries in ([], [good, good], [good, "Setuptools"], [good + ",<80"], [good + "rc1"],
+                    ["setuptools==77.0.3"], ["setuptools>=77"], [1], good):
+        _put(tmp_path, "pyproject.toml", f"[build-system]\nrequires = {json.dumps(entries)}\n".encode())
+        with pytest.raises(AssertionError, match=r"pyproject\.toml"):
+            minimum_setuptools(tmp_path)
+    _put(tmp_path, "pyproject.toml", b'[build-system]\nrequires = ["setuptools-scm", "setuptools>=80.1"]\n')
+    assert minimum_setuptools(tmp_path) == "80.1"
+
+
+def probe_setuptools(runner, executable, imports, **options):
+    # setuptools may make its vendored packaging available during import.
+    script = (
+        "try:\n"
+        f"    import {imports}\n"
+        "except ImportError:\n"
+        "    print('unavailable')\n"
+        "else:\n"
+        "    print(setuptools.__version__)"
+    )
+    try:
+        probe = runner([executable, "-I", "-B", "-c", script], timeout=30, **options)
+    except subprocess.TimeoutExpired:
+        pytest.fail("Offline wheel backend probe timed out", pytrace=False)
+    except OSError:
+        pytest.fail("Offline wheel backend probe failed to launch", pytrace=False)
+    if probe.returncode:
+        pytest.fail(f"Offline wheel backend probe exited {probe.returncode}", pytrace=False)
+    if probe.stdout == "unavailable\n":
+        return None
+    if len(probe.stdout) > 257 or not probe.stdout.endswith("\n") or probe.stdout.count("\n") != 1:
+        pytest.fail("Offline wheel backend probe returned malformed metadata", pytrace=False)
+    try:
+        return Version(probe.stdout[:-1])
+    except InvalidVersion:
+        pytest.fail("Offline wheel backend probe returned an invalid setuptools version", pytrace=False)
+
+
+def test_failed_builder_protocol():
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("probe", 30)
+
+    def failed(*args, **kwargs):
+        return subprocess.CompletedProcess([], 1, "unavailable\n", "")
+
+    for runner, reason in ((timeout, "timed out"), (failed, "exited 1")):
+        with pytest.raises(pytest.fail.Exception, match=f"^Offline wheel backend probe {reason}$"):
+            probe_setuptools(runner, "candidate", "setuptools")
+
+
+def check_builder_selection(select, imports, reason, *, keyed=False):
+    """Exercise each real selection loop at its process boundary."""
+    unsuitable = ("absent", "68.1.2", "77.0.1", "no-licenses")
+    seen = []
+
+    def run(*args, **kwargs):
+        if keyed:
+            _, executable, isolated, flag, script, *names = args
+            assert (isolated, flag) == ("-I", "-c") and tuple(names) == imports
+            assert "for name in sys.argv[1:]" in script and "import_module(name)" in script
+        else:
+            executable, *flags, script = args[0]
+            assert "-I" in flags and flags[-1] == "-c"
+            assert "import " + ", ".join(imports) in script
+            assert script.index("setuptools") < script.index("packaging.licenses")
+            assert "print('unavailable')" in script and "print(setuptools.__version__)" in script
+        assert kwargs["timeout"] == 30
+        seen.append(executable)
+        version = "77.0.3" if executable in ("vendored", "no-licenses") else executable
+        if keyed:
+            result = dict.fromkeys(names, "")
+            result["setuptools"] = None if executable == "absent" else version
+            if executable == "no-licenses":
+                result["packaging.licenses"] = None
+            output = json.dumps(result)
+        else:
+            output = "unavailable" if executable in ("absent", "no-licenses") else version
+        return subprocess.CompletedProcess([], 0, output + "\n", "")
+
+    for first in ("77.0.3", "84.2.1", "vendored"):
+        seen.clear()
+        assert select((*unsuitable, first, "unused"), run) == first
+        assert seen == [*unsuitable, first]
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        select(unsuitable, run)
+    assert str(skipped.value) == reason
+    for bad in ("invalid", "77.0.3\nextra", "1" * 4097):
+        with pytest.raises(pytest.fail.Exception, match="probe"):
+            select((bad, "77.0.3"), run)
+
+
 def copy_licences(checkout, source):
     for name in (*LICENCE_FILES, *RECORD_FILES):
         (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -259,12 +379,33 @@ def assert_wheel_licences(archive):
     prefix = metadata.rsplit("/", 1)[0] + "/"
     assert archive.getinfo(metadata).file_size <= 1 << 20
     headers = BytesParser().parsebytes(archive.read(metadata))
+    assert headers.get_all("License-Expression") == [EXPRESSION], "wrong wheel licence expression"
+    assert "License" not in headers, "unexpected legacy wheel licence"
     assert sorted(headers.get_all("License-File", [])) == sorted(LICENCE_FILES)
     for name in LICENCE_FILES:
         options = {prefix + "licenses/" + name, prefix + Path(name).name}
         member, = (item for item in archive.infolist() if item.filename in options)
         assert member.file_size == (ROOT / name).stat().st_size
         assert archive.read(member) == (ROOT / name).read_bytes()
+
+
+def test_wheel_licence_expression():
+    expression = f"License-Expression: {EXPRESSION}\n"
+    legacy = f"License: {EXPRESSION}\n"
+    prefix = "sample.dist-info/"
+    for declaration in (legacy, legacy + expression, expression * 2, "License-Expression: MIT\n", expression):
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            files = "".join(f"License-File: {name}\n" for name in LICENCE_FILES)
+            archive.writestr(prefix + "METADATA", declaration + files)
+            for name in LICENCE_FILES:
+                archive.writestr(prefix + "licenses/" + name, (ROOT / name).read_bytes())
+        with ZipFile(stream) as archive:
+            if declaration == expression:
+                assert_wheel_licences(archive)
+            else:
+                with pytest.raises(AssertionError, match="wheel licence"):
+                    assert_wheel_licences(archive)
 
 
 def test_verifier_metadata_pins():
@@ -518,7 +659,9 @@ def _layer(root, name, files, table, decisions, cut):
     side = _needs_neighbour(name, data)
     where = neighbour if side else name
     expected = ASAL_ID if active else APACHE_ID
-    choice = expected if name in table or registered or not cut else f"{ASAL_ID} or {_ID}{APACHE_ID}"
+    shipped = name not in table and name.startswith(APACHE_FOLDERS)
+    choice = (APACHE_ID if shipped else expected if name in table or registered or not cut
+              else f"{ASAL_ID} or {_ID}{APACHE_ID}")
     help_text = f"Use {_ID}{choice} in {where}. See 'New files' in CONTRIBUTING.md."
     lines, claims = _statements(data)
     if side:
@@ -539,6 +682,7 @@ def _layer(root, name, files, table, decisions, cut):
     index, value = lines[0]
     assert value in (APACHE_ID, ASAL_ID), f"{name}: unknown identifier. {help_text}"
     assert claims == ([index] if value == ASAL_ID else []), f"{name}: hidden Aegis claim. {help_text}"
+    assert not shipped or value == APACHE_ID, f"{name}: a new file in this folder is {APACHE_ID}. {help_text}"
     assert not registered or value == expected, f"{name}: register and line disagree. {help_text}"
     _placement(where, data, index, help_text)
     return value
@@ -556,7 +700,7 @@ def _runs(data):
         yield tuple(lines[i:i + 12])
 
 
-def _overlaps(root, candidates, table, files, cut, reviewed):
+def _overlaps(root, candidates, apache, files, cut, reviewed):
     # Index only candidate runs. Walk each relevant Apache source once.
     wanted = {}
     for name in sorted(candidates):
@@ -567,7 +711,7 @@ def _overlaps(root, candidates, table, files, cut, reviewed):
             wanted.setdefault(suffix, {})[run] = name
     if not wanted:
         return
-    for old in sorted(table):
+    for old in sorted(apache):
         index = wanted.get(Path(old).suffix)
         if not index:
             continue
@@ -622,12 +766,13 @@ def check_licence_record(root, *, pins=TABLE_PIN, anchor=ANCHOR, reviewed=REVIEW
         unregistered = candidates - decisions.keys()
         if complete and cut and unregistered:
             _check_offers(root, cut, unregistered)
-        _overlaps(root, candidates, table, files, cut if complete else None, reviewed)
+        later = {name for name, value in layers.items() if name not in table and value == APACHE_ID}
+        _overlaps(root, candidates, table | later, files, cut if complete else None, reviewed)
     metadata = _package_config(root)
     config = metadata["tool"]["setuptools"]
     prefixes = tuple(config["package-dir"].get(p, p.replace(".", "/")) + "/" for p in config["packages"])
     _check_expression({n: v for n, v in layers.items() if n.startswith(prefixes)},
-                      metadata["project"]["license"]["text"])
+                      metadata["project"]["license"])
     return layers
 
 
@@ -1060,9 +1205,13 @@ def test_rule_front_matter(tmp_path, record, shape):
             check_licence_record(tmp_path, pins=record)
 
 
-@pytest.mark.parametrize("case", ["moved", "split", "attributed", "apache", "short", "reviewed", "split-reviewed"])
+@pytest.mark.parametrize("case", ["moved", "split", "attributed", "later", "apache", "short", "reviewed",
+                                  "split-reviewed"])
 def test_possible_moved_code(tmp_path, record, case):
     _date(tmp_path)
+    if case == "later":
+        _put(tmp_path, "aegis_core/later.py", APACHE_LINE + BODY)
+        _put(tmp_path, OLD, b"other\n")
     if case == "attributed":
         _put(tmp_path, HELD, BODY)
         _put(tmp_path, OLD, b"other\n")
@@ -1209,33 +1358,55 @@ def test_repository_snapshot_and_single_commit(tmp_path):
         check_licence_record(tmp_path)
 
 
-@pytest.mark.parametrize("case", ["right", "differs", "missing", "expression", "hidden", "extra"])
-def test_shipped_source(tmp_path, record, case):
+@pytest.mark.parametrize("name,data", [
+    ("rules/n.md", b""), ("skills/n/SKILL.md", b""), ("aegis_core/team_templates/n.py", b""),
+    ("aegis_core/team_templates/n.json", b"{}"),
+], ids=["rule", "skill", "template", "neighbour"])
+def test_new_shipped_file_is_apache(tmp_path, record, name, data):
     _date(tmp_path)
-    line = f"<!-- {_ID}{ASAL_ID} -->\n".encode()
-    _put(tmp_path, "rules/n.md", line)
+    label = name + ".license" if data else name
+    line = f"<!-- {_ID}%s -->\n" if name.endswith(".md") else f"# {_ID}%s\n"
+    _put(tmp_path, name, data)
+    _put(tmp_path, label, (line % APACHE_ID).encode())
+    assert check_licence_record(tmp_path, pins=record)[name] == APACHE_ID
+    _put(tmp_path, label, (line % ASAL_ID).encode())
+    with pytest.raises(AssertionError, match=re.escape(name) + ": a new file in this folder is Apache-2.0"):
+        check_licence_record(tmp_path, pins=record)
+
+
+@pytest.mark.parametrize("case", ["right", "differs", "missing", "expression", "hidden", "extra"])
+@pytest.mark.parametrize("source,member,form,value,wrong", [
+    ("rules/n.md", "aegis_core/_data/rules/n.md", "<!-- %s%s -->\n", APACHE_ID, ASAL_ID),
+    ("aegis_core/n.py", "aegis_core/n.py", "# %s%s\n", ASAL_ID, APACHE_ID),
+], ids=["rule", "module"])
+def test_shipped_source(tmp_path, record, source, member, form, value, wrong, case):
+    _date(tmp_path)
+    line, other = ((form % (_ID, name)).encode() for name in (value, wrong))
+    _put(tmp_path, source, line)
     layers = check_licence_record(tmp_path, pins=record)
-    member = "aegis_core/_data/rules/" + ("absent.md" if case == "missing" else "n.md")
-    payload = {"differs": APACHE_LINE, "hidden": line + b"%" + AEGIS_LINE,
-               "extra": line + APACHE_LINE}.get(case, line)
+    if case == "missing":
+        member = member.replace("n.", "absent.")
+    payload = {"differs": other, "hidden": line + b"%" + AEGIS_LINE, "extra": line + other}.get(case, line)
     if case == "right":
-        assert check_package_licences(tmp_path, {member: payload}, layers) == {ASAL_ID}
+        assert check_package_licences(tmp_path, {member: payload}, layers) == {value}
     else:
         reason = {"missing": "no source file", "expression": "expression"}.get(case, "differs from")
         with pytest.raises(AssertionError, match=reason):
             check_package_licences(tmp_path, {member: payload}, layers,
-                           expression=APACHE_ID if case == "expression" else EXPRESSION)
+                           expression=wrong if case == "expression" else EXPRESSION)
 
 
 @pytest.mark.parametrize("words", ["Apache 2.0", "Aegis Source-Available License 1.0", "docs/licensing.md",
                                    EXPRESSION], ids=["apache", "aegis", "link", "project"])
 def test_public_layer_summary(tmp_path, words):
     _copy_layer_tree(tmp_path)
+    _check_layers(tmp_path)
     name = "pyproject.toml" if words == EXPRESSION else "README.md"
     data = (ROOT / name).read_bytes()
     assert words.encode() in data
     _put(tmp_path, name, data.replace(words.encode(), b"missing"))
-    with pytest.raises(AssertionError, match=re.escape(name)):
+    error = "pyproject.toml: wrong licence expression" if words == EXPRESSION else name
+    with pytest.raises(AssertionError, match=re.escape(error)):
         _check_layers(tmp_path)
 
 

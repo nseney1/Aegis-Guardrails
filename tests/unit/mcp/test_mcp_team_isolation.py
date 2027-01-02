@@ -338,10 +338,15 @@ def test_repository_isolation_report_boundaries(report_server, monkeypatch, caps
         _assert_unbound(root, foreign, reads)
 
 
-def test_repository_isolation_report_unsupported_descriptors(report_server, monkeypatch, capsys):
+@pytest.mark.parametrize("missing", ["probe", "nofollow-stat"])
+def test_repository_isolation_report_unsupported_descriptors(report_server, monkeypatch, capsys, missing):
     root, foreign, _environ = report_server
     lookups = []
-    monkeypatch.setattr(config, "descriptor_supported", lambda: False)
+    if missing == "probe":
+        monkeypatch.setattr(storage_confined, "checked_read_supported", lambda: False)
+    else:
+        view = SimpleNamespace(**{**vars(os), "supports_follow_symlinks": os.supports_follow_symlinks - {os.stat}})
+        monkeypatch.setattr(storage_confined, "os", view)
     monkeypatch.setattr(config, "_owner_home", lambda: lookups.append("home"))
     _start_repository()
     no_effects = _effect_guard()

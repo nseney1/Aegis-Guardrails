@@ -1485,6 +1485,43 @@ def test_queue_route_failed_publication_can_retry_and_reclaims_retire_routes(mak
     assert b"provider-policy" not in state.read_bytes()
 
 
+def test_queue_route_measurements_round_trip_and_conflicts(make_store):
+    from aegis_core import team_hosts, team_profile
+    from tests.unit.core.test_team_route_policy import NOW, ROLE, attempt, document, usage
+
+    root = make_store
+    revision = claim(root, add(root))["item"]["revision"]
+    state = root / ".aegis" / "state" / "team-queue.json"
+    resolved = team_profile.resolve(repo=document())
+
+    def record(name, evidence):
+        return team_hosts.queued_route(resolved, ROLE, evidence, dict(attempt(), id=name),
+                                       session="review", now=NOW, writer_family="codex")
+
+    def route(name, decision=None):
+        return queue.route(root, "ONE", expect=revision, attempt=name, decision=decision, now=102)
+
+    measured = record("measured", {"swift": usage("5h", 20)})
+    assert measured["measurement"] == {"windows": {"5h": {"used_pct": 20, "resets_at": "2026-11-16T22:00:00Z"}}}
+    assert route("measured", measured)["route"] == measured
+    unknown = record("other", {"swift": usage("5h", 20), "steady": usage("7d", 100)})
+    assert unknown["decision"] == "route" and unknown["proposal"]["tier"] == "spare"
+    assert unknown["measurement"] == "unknown"
+    assert route("other", unknown)["route"] == unknown
+    before = state.read_bytes()
+    assert route("measured")["route"] == measured
+    assert route("other")["route"] == unknown
+    assert route("other", unknown)["route"] == unknown
+    for bad in (dict(unknown, measurement=None), dict(unknown, measurement="other"),
+                dict(unknown, measurement={"windows": {}}), dict(unknown, extra=1),
+                {k: v for k, v in unknown.items() if k != "configured_weight"}):
+        result = route("other", bad)
+        assert (result["reason"], result["exit_code"]) == ("invalid_arguments", 2)
+        assert state.read_bytes() == before
+    assert route("other", record("other", {}))["reason"] == "route_decision_conflict"
+    assert state.read_bytes() == before
+
+
 def test_queue_route_refuses_bad_inputs_and_unsupported_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
     revision = "1" * 64
@@ -5531,3 +5568,380 @@ def test_install_observation_refuses_store_inside_aliased_workspace(make_store, 
     assert install_state(source).read_bytes() == before
     assert [block["cause"] for block in row["blockers"]] == ["install_untrusted"]
     assert_install_blocked(source, "install_untrusted")
+
+
+def preview(root, revision, identifier="ONE", **options):
+    arguments = dict(expect=revision, lane="alpha", capabilities=["core"], now=104)
+    result = queue.preview_migration(root, identifier, **{**arguments, **options})
+    assert result["schema"] == "aegis.team.queue.preview/v1"
+    assert result["item_id"] == identifier and result["revision"] == revision
+    keys = {"schema", "source", "scope", "aegis_version", "checked_at", "refused", "status", "exit_code",
+            "item_id", "revision", "before", "after", "changed", "target_tip", "proposed_change", "release_retained"}
+    if result["refused"]:
+        keys.update(("reason", "next_action"))
+        assert result["next_action"] and (result["status"], result["exit_code"]) == ("refused", 1)
+    else:
+        assert (result["status"], result["exit_code"]) == ("done", 0)
+    assert set(result) == keys
+    for side in (result["before"], result["after"]):
+        if side is not None:
+            assert set(side) == {"claimable", "reason", "blockers", "wait_until"}
+            if side["claimable"]:
+                assert side == dict(claimable=True, reason=None, blockers=[], wait_until=None)
+    return result
+
+
+def complete_prerequisite(root):
+    running = claim(root, add(root, "P"), "P")
+    return queue.done(root, "P", expect=running["item"]["revision"], lane="alpha", now=102)["item"]["revision"]
+
+
+def preview_reasons(side):
+    return [block["reason"] for block in side["blockers"]]
+
+
+def test_preview_premature_eligibility(make_store):
+    root = make_store
+    release_checkout(root)
+    complete_prerequisite(root)
+    tip = owned_git(root, "rev-parse", "delivery").strip().decode()
+    for value, target in [(item(hold="after:P"), None), (release_item(hold="after:P"), tip)]:
+        key = value["id"]
+        revision = queue.add(root, value, now=103)["item"]["revision"]
+        result = preview(root, revision, key)
+        assert result["refused"] and result["reason"] == "premature_eligibility"
+        assert result["target_tip"] == target and result["release_retained"] is (target is not None)
+        assert result["proposed_change"] == {"field": "after", "added": ["P"]}
+        assert result["before"]["claimable"] is False and result["before"]["reason"] == "blocked"
+        assert preview_reasons(result["before"]) == ["judgment_hold"]
+        assert result["changed"] is True and result["after"]["claimable"] is True
+        assert "after:P" not in json.dumps(result)
+        assert claim(root, revision, key, now=104)["reason"] == "blocked"
+
+
+def test_preview_release_blockers(make_store):
+    root = make_store
+    release_checkout(root)
+    complete_prerequisite(root)
+    for reason, value in [
+        ("release_paths_missing", release_item(paths=[])),
+        ("release_brief_missing", release_item(brief_paths=[])),
+        ("release_brief_mismatch", release_item(brief_paths=["src/other.py"])),
+        ("release_selectors_missing", release_item(selectors=[])),
+        ("release_selectors_unavailable", release_item(selectors=["tests/absent.py"])),
+        ("release_selector_node_unavailable", release_item(selectors=["tests/test_release.py::test_absent"])),
+        ("release_target_unavailable", release_item()),
+    ]:
+        if reason == "release_target_unavailable":
+            owned_git(root, "branch", "-m", "away")
+        revision = queue.add(root, dict(value, id=reason, hold="after:P"), now=103)["item"]["revision"]
+        result = preview(root, revision, reason)
+        assert not result["refused"] and result["changed"] is False and result["release_retained"]
+        assert preview_reasons(result["before"]) == ["judgment_hold", reason]
+        assert result["after"]["reason"] == "blocked" and not result["after"]["claimable"]
+        assert preview_reasons(result["after"]) == [reason]
+        if reason not in ("release_selectors_unavailable", "release_selector_node_unavailable"):
+            assert result["target_tip"] is None
+
+
+def test_preview_reader_order_and_replay(make_store):
+    legacy = make_store
+    typed = legacy.with_name("typed")
+    build_queue_checkout(typed)
+    for root in (legacy, typed):
+        release_checkout(root)
+        complete_prerequisite(root)
+    draft = release_item(hold="after:P")
+    revision = queue.add(legacy, draft, now=103)["item"]["revision"]
+    initial = preview(legacy, revision, "READY")
+    assert initial["reason"] == "premature_eligibility" and initial["release_retained"]
+    for root in (legacy, typed):
+        owned_git(root, "checkout", "-qb", "other")
+        owned_git(root, "branch", "-f", "delivery", "HEAD^")
+    replay = preview(legacy, revision, "READY")
+    assert replay["target_tip"] != initial["target_tip"] and replay["release_retained"]
+    assert replay["proposed_change"] == {"field": "after", "added": ["P"]}
+    assert preview_reasons(replay["after"]) == ["release_paths_missing"]
+    converted = draft.copy()
+    del converted["hold"]
+    delta = replay["proposed_change"]
+    converted[delta["field"]] = delta["added"]
+    other = queue.add(typed, converted, now=103)["item"]["revision"]
+    for root, expected in [(legacy, revision), (typed, other), (typed, other), (legacy, revision)]:
+        result = preview(root, expected, "READY")
+        assert not result["refused"] and result["release_retained"]
+        assert result["after"] == replay["after"]
+        held = claim(root, expected, "READY", now=104)
+        assert held["reason"] == "blocked" and held["blockers"] == result["before"]["blockers"]
+        assert "release_paths_missing" in preview_reasons(held)
+
+
+def test_preview_qualified_once(make_store):
+    root = make_store
+    release_checkout(root)
+    complete_prerequisite(root)
+    revision = queue.add(root, release_item(after=["P"]), now=103)["item"]["revision"]
+    result = preview(root, revision, "READY")
+    assert not result["refused"] and result["changed"] is False
+    assert result["before"]["claimable"] is True and result["before"] == result["after"]
+    assert result["release_retained"] and result["proposed_change"] is None
+    assert claim(root, revision, "READY", now=104)["item"]["state"] == "claimed"
+    assert claim(root, revision, "READY", now=104)["reason"] == "stale_revision"
+
+
+def test_preview_installed(make_store, monkeypatch):
+    root = make_store
+    source = start_install(root, monkeypatch)
+    pin = source.plan["installed_revision"]
+    revision = add(root, hold="installed:X@" + pin, paths=["docs/**"])
+    wrong = add(root, "WRONG", hold="installed:X@" + "a" * 40, paths=["docs/**"])
+
+    def check(expected, key="ONE", rev=revision):
+        result = preview(root, rev, key, lane="beta")
+        assert preview_reasons(result["before"]) == ["judgment_hold"]
+        assert result["proposed_change"] == {"field": "hold_until", "added": [
+            installed_condition(pin if key == "ONE" else "a" * 40)]}
+        if expected:
+            assert not result["refused"] and result["after"]["reason"] == "blocked"
+            blocker, = result["after"]["blockers"]
+            assert (blocker["reason"], blocker["cause"], blocker["item_id"]) == ("installed", expected, "X")
+        else:
+            assert result["reason"] == "premature_eligibility" and result["after"]["claimable"]
+
+    check("install_missing")
+    source.prepare()
+    check("install_pending")
+    source.activate()
+    assert source.confirm()["status"] == "recorded"
+    check(None)
+    check("install_wrong_revision", "WRONG", wrong)
+    assert not queue.done(root, "X", expect=source.plan["claim_revision"], lane="alpha")["refused"]
+    check("install_wrong_revision", "WRONG", wrong)
+    mixed = add(root, "MIXED", hold="installed:X@" + pin, after=["X", "Y"])
+    assert preview_reasons(preview(root, mixed, "MIXED")["after"]) == ["after"]
+
+
+def preview_claim_fixture(root, case, typed):
+    build_queue_checkout(root)
+    fields = {"after": ["P"]}
+    legacy = "after:P"
+    if case == "mixed":
+        complete_prerequisite(root)
+        legacy = "after:P,Q"
+        fields = {"after": ["P", "Q"]}
+    elif case == "milestone":
+        legacy = "milestone:ship"
+        fields = {"hold_until": [{"kind": "milestone", "name": "ship"}]}
+    elif case == "lease":
+        legacy = "lease_free:docs/**"
+        fields = {"hold_until": [{"kind": "lease_free", "paths": ["docs/**"]}]}
+        team.claim(root, "beta", ["docs/**"], owner="Docs", now=100, ttl_s=10)
+    elif case in ("owner", "coordinator"):
+        legacy = case
+        fields = {"hold_until": [{"kind": case}]}
+    else:
+        complete_prerequisite(root)
+        if case == "overlap":
+            team.claim(root, "beta", ["src/**"], owner="Other writer", now=100, ttl_s=10)
+        elif case in ("busy", "capacity"):
+            lane = "alpha" if case == "busy" else "beta"
+            assert not claim(root, add(root, "BUSY", paths=["docs/**"]), "BUSY", lane=lane)["refused"]
+        elif case == "registry":
+            profile = root / ".aegis/team/profile.json"
+            profile.parent.mkdir()
+            registry = {"path": "src/index.txt", "encoding": "line_table", "key": "name", "separator": "|"}
+            profile.write_text(json.dumps({"version": 1, "policy": {"landing": {"registries": [registry]}}}))
+    return add(root, **(fields if typed else {"hold": legacy})), fields
+
+
+def test_preview_claim_parity(make_store):
+    for case, reason in [
+        ("overlap", "lease_overlap_wait"), ("mixed", "blocked"), ("milestone", "blocked"),
+        ("lease", "blocked"), ("owner", "blocked"), ("coordinator", "blocked"),
+        ("capabilities", "capability_mismatch"), ("busy", "lane_busy"),
+        ("capacity", "capacity_full"), ("registry", "registry_conflict"),
+    ]:
+        arguments = dict(lane="alpha", capabilities=[] if case == "capabilities" else ["core"], now=104)
+        for side in ("before", "after"):
+            root = make_store.with_name(case + side)
+            revision, fields = preview_claim_fixture(root, case, side == "after")
+            if side == "before":
+                result = preview(root, revision, **arguments)
+                field, added = next(iter(fields.items()))
+                assert result["proposed_change"] == {"field": field, "added": added}
+                assert not result["refused"] and not result["changed"]
+            actual = queue.claim(root, "ONE", expect=revision, **arguments)
+            assert result[side] == dict(claimable=False, reason=actual["reason"],
+                                        blockers=actual.get("blockers", []), wait_until=actual.get("wait_until"))
+        assert result["after"]["reason"] == reason, case
+        if case == "overlap":
+            assert result["before"]["reason"] == "lease_overlap_hold"
+            assert result["after"]["wait_until"] == 110
+            assert result["after"]["blockers"][0]["holder"] == "Other writer"
+
+
+def test_preview_grammar(make_store):
+    root = make_store
+    done = complete_prerequisite(root)
+    completed = queue.preview_migration(root, "P", expect=done, lane="alpha", now=104)
+    assert completed["reason"] == "item_done" and completed["exit_code"] == 1 and "before" not in completed
+    assert queue.compact(root, now=104)["removed_ids"] == ["P"]
+    assert queue.preview_migration(root, "P", expect=done, lane="alpha", now=104)["reason"] == "item_done"
+    unknown = ["wait for after:P", "owner:q1", "coordinator:review", " after:P", "After:P", "release"]
+    invalid = ["after:", "after:P,P", "after:P,,Q", "after:P,Q,R", "after:P ", "milestone:", "milestone:a b",
+               "lease_free:", "lease_free:../escape", "lease_free:x,y", "lease_free:" + "a" * 257,
+               "installed:", "installed:X@123", "installed:X@" + "0" * 40, "installed:X@" + "b" * 40 + "@extra"]
+    cases = [(text, {}) for text in unknown + invalid]
+    cases.extend([("installed:X@" + "b" * 40, {"hold_until": [installed_condition("a" * 40)]}),
+                  ("owner", {"hold_until": [{"kind": "coordinator"}] * queue.MAX_FIELDS}),
+                  ("after:P", {"after": [str(i) for i in range(queue.MAX_FIELDS)]})])
+    for index, (text, fields) in enumerate(cases + [("after:SELF", {})]):
+        key = "SELF" if text == "after:SELF" else f"D{index}"
+        result = preview(root, add(root, key, hold=text, **fields), key)
+        assert result["reason"] == ("unknown_hold" if text in unknown else "malformed_hold")
+        assert result["before"]["reason"] == "blocked" and "judgment_hold" in preview_reasons(result["before"])
+        assert result["after"] is result["changed"] is result["proposed_change"] is None
+        assert json.dumps(text) not in json.dumps(result)
+    for key, hold, fields in [
+        ("EDGE", "after:P", {"after": ["P"]}),
+        ("ACTOR", "owner", {"hold_until": [{"kind": "owner"}]}),
+        ("PIN", "installed:X@" + "f" * 64, {"hold_until": [installed_condition("f" * 64)]}),
+    ]:
+        result = preview(root, add(root, key, hold=hold, **fields), key)
+        assert result["proposed_change"] == {"field": next(iter(fields)), "added": []}
+        assert len(result["after"]["blockers"]) == (0 if key == "EDGE" else 1)
+    mixed = add(root, hold="after:P,Q", after=["Z", "P"])
+    result = preview(root, mixed)
+    assert result["proposed_change"] == {"field": "after", "added": ["Q"]}
+    assert [b["item_id"] for b in result["after"]["blockers"]] == ["Z", "Q"]
+
+
+def preview_image(parent):
+    return {entry.relative_to(parent): entry.read_bytes() if entry.is_file() else None
+            for entry in parent.rglob("*")}
+
+
+def test_preview_single_observation(make_store, monkeypatch):
+    from aegis_core import gitsafe
+
+    root = make_store
+    source = start_install(root, monkeypatch)
+    record_install(source)
+    pin = source.plan["installed_revision"]
+    assert not queue.done(root, "X", expect=source.plan["claim_revision"], lane="alpha")["refused"]
+    draft = release_item(hold="after:X")
+    draft["hold_until"].append(installed_condition(pin))
+    revision = queue.add(root, dict(draft, id="BOTH"), now=103)["item"]["revision"]
+    image = preview_image(root.parent)
+    counts = Counter()
+    read_ref, list_refs = gitsafe.read_ref, gitsafe.list_refs
+    run, read = gitsafe.run_checked, storage_confined.ConfinedFile.read_checked
+
+    def branch(path, ref):
+        counts[ref] += 1
+        if ref == "refs/heads/delivery" and counts[ref] > 1:
+            return None
+        return read_ref(path, ref)
+
+    def leases(path, prefix):
+        counts["leases"] += 1
+        if counts["leases"] > 1:
+            raise gitsafe.GitError("listing changed")
+        return list_refs(path, prefix)
+
+    def git_read(args, *args_rest, **kwargs):
+        if args[0] == "ls-tree":
+            counts["tree"] += 1
+        if args[:2] == ["cat-file", "blob"]:
+            counts["selector"] += 1
+            if counts["selector"] > 1:
+                raise gitsafe.GitError("selector changed")
+        return run(args, *args_rest, **kwargs)
+
+    def receipt(handle, limit, **kwargs):
+        # The catalog generation recheck belongs to the same image.
+        if limit == 16 * 1024 * 1024 and kwargs.get("expected") is None:
+            counts["catalog"] += 1
+            if counts["catalog"] > 1:
+                raise storage.ConfinedFileError("missing")
+        return read(handle, limit, **kwargs)
+
+    monkeypatch.setattr("aegis_core.gitsafe.read_ref", branch)
+    monkeypatch.setattr("aegis_core.gitsafe.list_refs", leases)
+    monkeypatch.setattr("aegis_core.gitsafe.run_checked", git_read)
+    monkeypatch.setattr(storage_confined.ConfinedFile, "read_checked", receipt)
+    options = dict(branch="lane/alpha")
+    first = preview(root, revision, "BOTH", **options)
+    assert first["reason"] == "premature_eligibility" and first["target_tip"] == pin
+    assert counts == {"refs/heads/delivery": 1, "refs/heads/lane/alpha": 1, "tree": 1,
+                      "selector": 1, "leases": 1, "catalog": 1}
+    unavailable = queue.preview_migration(root, "BOTH", expect=revision, lane="alpha", now=104)
+    assert unavailable["reason"] == "queue_io_unavailable"
+    counts["leases"] = counts["refs/heads/delivery"] = 0
+    changed = preview(root, revision, "BOTH", **options)
+    assert preview_reasons(changed["after"]) == ["installed", "release_selector_node_unavailable"]
+    assert changed["after"]["blockers"][0]["cause"] == "install_missing"
+    assert counts["selector"] == counts["catalog"] == counts["tree"] == 2
+    counts["leases"] = 0
+    moved = preview(root, revision, "BOTH", **options)
+    assert preview_reasons(moved["after"]) == ["installed", "release_target_unavailable"]
+    assert moved["target_tip"] is None
+    counts.clear()
+    early = preview(root, revision, "BOTH", capabilities=[])
+    assert early["before"]["reason"] == early["after"]["reason"] == "capability_mismatch"
+    assert early["target_tip"] is None and counts == {"leases": 1}
+    assert preview_image(root.parent) == image
+
+
+def test_preview_read_only(make_store, monkeypatch):
+    from aegis_core import gitsafe
+
+    root = make_store
+    complete_prerequisite(root)
+    revision = add(root, "LEGACY", hold="after:P")
+    held = add(root, "HELD", hold="owner")
+    (root / ".aegis/state/lock").unlink()
+    image = preview_image(root.parent)
+
+    def refuse(reason, key="LEGACY", **options):
+        arguments = dict(expect=revision, lane="alpha", now=104)
+        result = queue.preview_migration(root, key, **{**arguments, **options})
+        assert result["refused"] and result["reason"] == reason and result["next_action"]
+        assert result["exit_code"] == (2 if reason == "invalid_arguments" else 1)
+        assert "before" not in result and "private diagnostic" not in str(result)
+
+    refuse("item_missing", "ABSENT")
+    refuse("stale_revision", expect="0" * 64)
+    for options in [dict(now=False), dict(expect="short"), dict(lane=None), dict(branch="bad\nref"),
+                    dict(capabilities=None), dict(capabilities=["x", "x"])]:
+        refuse("invalid_arguments", **options)
+    refuse("invalid_arguments", "../bad")
+
+    def failed_listing(*args):
+        raise gitsafe.GitError("private diagnostic")
+
+    listing = gitsafe.list_refs
+    monkeypatch.setattr("aegis_core.gitsafe.list_refs", failed_listing)
+    refuse("queue_io_unavailable")
+    monkeypatch.setattr("aegis_core.gitsafe.list_refs", listing)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for _ in range(2):
+            refused = pool.submit(preview, root, revision, "LEGACY")
+            success = pool.submit(preview, root, held, "HELD")
+            assert refused.result(timeout=30)["reason"] == "premature_eligibility"
+            assert not success.result(timeout=30)["refused"]
+            assert preview_image(root.parent) == image
+    path, state, _ = _pending_state(root)
+    _write_state(path, state)
+    pending = preview_image(root.parent)
+    refuse("unclaim_recovery_required")
+    assert preview_image(root.parent) == pending
+    path.write_bytes(b"{")
+    refuse("invalid_queue_state")
+    assert path.read_bytes() == b"{"
+
+
+def test_preview_unsupported(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue, "descriptor_supported", lambda: False)
+    result = queue.preview_migration(tmp_path, "ONE", expect="a" * 64, lane="alpha", now=104)
+    assert result["reason"] == "unsupported_platform" and result["exit_code"] == 1

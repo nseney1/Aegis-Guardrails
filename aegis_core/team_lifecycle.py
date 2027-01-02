@@ -3,7 +3,7 @@
 Native authority is injected; this module never discovers plans or imports tools.
 """
 from __future__ import annotations
-from functools import wraps
+from functools import partial, wraps
 import copy
 import hashlib
 import inspect
@@ -13,6 +13,7 @@ import os
 from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from aegis_core.primitives import json_preflight
+from aegis_core.team_lifecycle_initial import reduce_initial as _reduce_initial
 from aegis_core.team_lifecycle_refusal_advice import (
     CONTINUATION_ADVICE, MAX_CONTINUATION_REASON_LENGTH, OS_REFUSAL_CODES, prerequisite_refusal,
 )
@@ -24,8 +25,10 @@ from aegis_core.team_lifecycle_schema import (
     NULL_MAPS as _NULL_MAPS,
     STRING_FIELDS as _STRING_FIELDS,
     actor_for as _actor_for,
+    event_fields as _event_fields,
     initial_channel as _initial_channel,
     initial_process as _initial_process,
+    optional_path_check as _optional_path_check,
     shape as _shape,
     GATES, INITIAL_ENVELOPE, JOURNAL, MAX_BYTES, MAX_EVENTS, MAX_REQUESTS, MAX_STATE_BYTES,
     OPTIONAL_ROLES, PERMISSIONS, POLICY, PROVIDER_STATES, REQUEST, REQUEST_INSPECTION,
@@ -132,6 +135,19 @@ def safe_path(value):
     require(not any(part.is_symlink() for part in path.parents))
     return path
 
+def _check_path(kind, spelling, *, path_check=None):
+    """Only a successful baseline may reach the caller's per-occurrence veto."""
+    safe_path(spelling)
+    if path_check is not None:
+        try:
+            result = path_check(kind, spelling)
+        except Exception:
+            pass
+        else:
+            if result is None:
+                return
+        raise LifecycleRefusal('unsafe_path')
+
 @boundary
 def strict_json(raw):
     checked = json_preflight(raw, max_bytes=MAX_BYTES, max_depth=32, max_nodes=32768,
@@ -170,7 +186,7 @@ def _provider_handle(row):
 
 provider_handle = boundary(_provider_handle, checks={'row': _mapping})
 
-def _validate_observation(row, value):
+def _validate_observation(row, value, *, path_check=None):
     fields(value, {'association_sha256', 'provider_state', 'provider_handle', 'exit_code', 'evidence', 'quiescent'})
     require(value['association_sha256'] == row['association']['sha256'])
     require(isinstance(value['provider_state'], str) and value['provider_state'] in PROVIDER_STATES)
@@ -189,10 +205,10 @@ def _validate_observation(row, value):
         require(type(code) is int and (code == 0 if state == 'passed' else code != 0))
     else:
         require(code is None and value['quiescent'] is False)
-    evidence(value['evidence'])
+    evidence(value['evidence'], path_check=path_check)
     return value
 
-validate_observation = boundary(_validate_observation, checks={'row': _mapping})
+validate_observation = boundary(_validate_observation, checks={'row': _mapping, 'path_check': _optional_path_check})
 
 def _validate_association(policy, state, row, value, cid, at):
     require('small_change' not in row)
@@ -232,15 +248,15 @@ validate_association = boundary(_validate_association, checks={
     'policy': _mapping, 'state': _mapping, 'row': _mapping, 'cid': _string, 'at': _string,
 })
 
-@boundary
-def evidence(value):
+@boundary(checks={'path_check': _optional_path_check})
+def evidence(value, *, path_check=None):
     require(isinstance(value, list) and 0 < len(value) <= 64)
     # These references are inert claims. A separately authenticated integration
     # validates artifacts and establishes native qualification.
     # Even an authorized actor can submit malformed references.
     for ref in value:
         fields(ref, {'path', 'sha256'})
-        safe_path(text(ref['path'], 'evidence path'))
+        _check_path('evidence', text(ref['path'], 'evidence path'), path_check=path_check)
         matching(ref['sha256'], SHA256, 'evidence sha256')
 
 @boundary
@@ -260,7 +276,7 @@ def raw_value(value):
     require(hashlib.sha256(raw).hexdigest() == value['sha256'])
     return parsed
 
-def _validate_request(raw):
+def _validate_request(raw, *, path_check=None):
     value = raw_value(raw)
     fields(value, {'schema', 'id', 'version', 'team', 'owner', 'next_decision', 'phase', 'operation',
                    'source', 'paths', 'prerequisites', 'authority', 'continuation'})
@@ -273,7 +289,7 @@ def _validate_request(raw):
     source(value['source'])
     require(isinstance(value['paths'], list) and 0 < len(value['paths']) <= 256)
     for path in value['paths']:
-        safe_path(text(path, 'request path'))
+        _check_path('request', text(path, 'request path'), path_check=path_check)
     require(isinstance(value['prerequisites'], list) and len(value['prerequisites']) <= 256)
     for identifier in value['prerequisites']:
         matching(identifier, SLUG, 'prerequisite')
@@ -294,10 +310,10 @@ def _validate_request(raw):
     require(value['authority'] == value['id'] or not scope['members'])
     return value
 
-validate_request = boundary(_validate_request, checks={'raw': _mapping})
+validate_request = boundary(_validate_request, checks={'raw': _mapping, 'path_check': _optional_path_check})
 
-@boundary
-def inspect_request(value):
+@boundary(checks={'path_check': _optional_path_check})
+def inspect_request(value, *, path_check=None):
     """Classify inert declarations, without loading a journal or conferring authority.
 
     The plan is separate from the unchanged v1 request, and names its exact raw
@@ -311,7 +327,7 @@ def inspect_request(value):
         raw, plan = (value['request'], value['plan'])
     else:
         raw = value
-    request = validate_request(raw)
+    request = validate_request(raw, path_check=path_check)
     reasons = []
     independence = 'not_declared'
     if plan is None:  # A bare v1 request may omit the plan. An explicit null plan is malformed.
@@ -346,7 +362,7 @@ def inspect_request(value):
         for paths in scopes:
             require(isinstance(paths, list) and 0 < len(paths) <= 256)
             for path in paths:
-                safe_path(text(path, 'plan path'))
+                _check_path('plan', text(path, 'plan path'), path_check=path_check)
             require(len(set(paths)) == len(paths))
         matching(plan['reviewer'], SLUG, 'plan reviewer')
         for name, items in (('project_count', plan['projects']), ('writing_lane_count', lanes),
@@ -374,8 +390,8 @@ def inspect_request(value):
         'reviewer_independence': independence, 'reviewer_authenticated': False, 'execution_enabled': False,
     }
 
-@boundary
-def validate_policy(value):
+@boundary(checks={'path_check': _optional_path_check})
+def validate_policy(value, *, path_check=None):
     with policy_field('schema'):
         bounded_tree(value, limit=MAX_BYTES)
     with policy_field('schema'):
@@ -385,7 +401,7 @@ def validate_policy(value):
     with policy_field('source'):
         source(value['source'])
     with policy_field('authority'):
-        evidence(value['authority'])
+        evidence(value['authority'], path_check=path_check)
     with policy_field('actors'):
         actors = value['actors']
         require(isinstance(actors, dict) and 5 <= len(actors) <= 128)
@@ -445,73 +461,10 @@ def _initial_key(policy, cid):
 
 initial_key = boundary(_initial_key, checks={'policy': _mapping, 'cid': _string})
 
-def _reduce_initial(policy, state, envelope):
-    """Validate inert bootstrap journal evidence, without authenticating a host."""
-    fields(envelope, {'schema', 'id', 'event'})
-    require(envelope['schema'] == INITIAL_ENVELOPE)
-    matching(envelope['id'], SLUG, 'event id')
-    event = envelope['event']
-    require(isinstance(event, dict))
-    if event.get('type') == 'initial_reservations':
-        fields(event, {'type', 'approved_plan', 'channel_witness', 'reservations'})
-        require(envelope['id'] == 'initial-genesis' and state['sequence'] == 0 and ('initial_bootstrap' not in state))
-        evidence([event['approved_plan']])
-        require(policy['authority'] == [event['approved_plan']])
-        _initial_channel(event['channel_witness'])
-        channel_sha256 = digest(event['channel_witness'])
-        rows = event['reservations']
-        require(isinstance(rows, list) and 5 <= len(rows) <= 128)
-        cids, sequences = ([], set())
-        for row in rows:
-            fields(row, {'schema', 'channel_instance_sha256', 'approved_plan_sha256', 'actor_cid', 'role',
-                         'generation', 'profile_sha256', 'cap_seconds', 'reservation_sequence', 'expires_monotonic_ns'})
-            require(row['schema'] == 'aegis.host-reservation-witness/v1')
-            cid = row['actor_cid']
-            matching(cid, SLUG, 'bootstrap actor CID')
-            require(cid in policy['actors'])
-            actor = policy['actors'][cid]
-            integer(row['generation'], 'bootstrap generation', maximum=UINT64)
-            integer(row['cap_seconds'], 'bootstrap cap', maximum=86400 if actor['role'] == 'root' else 3600)
-            integer(row['reservation_sequence'], 'bootstrap reservation sequence', maximum=UINT64)
-            integer(row['expires_monotonic_ns'], 'bootstrap reservation expiry', maximum=UINT64)
-            require(row['role'] == actor['role'] and row['generation'] == actor['generation']
-                    and row['profile_sha256'] == digest(actor['profile']) and row['cap_seconds'] == actor['cap_seconds']
-                    and row['approved_plan_sha256'] == event['approved_plan']['sha256']
-                    and row['channel_instance_sha256'] == channel_sha256)
-            require(row['reservation_sequence'] not in sequences)
-            sequences.add(row['reservation_sequence'])
-            cids.append(cid)
-        require(cids == sorted(policy['actors']))
-        state['initial_bootstrap'] = {'genesis': {'envelope': copy.deepcopy(envelope)},
-                                      'reservations': copy.deepcopy(rows), 'creations': {}}
-        return
-    require(event.get('type') == 'initial_creation')
-    fields(event, {'type', 'genesis_event_sha256', 'approved_plan_sha256', 'reservation_set_sha256', 'actor_cid',
-                   'role', 'generation', 'profile_sha256', 'cap_seconds', 'channel_instance_sha256',
-                   'reservation_witness_sha256'})
-    require('initial_bootstrap' in state)
-    bootstrap = state['initial_bootstrap']
-    cid = event['actor_cid']
-    matching(cid, SLUG, 'bootstrap actor CID')
-    require(cid in policy['current'].values())
-    actor = policy['actors'][cid]
-    require(state['current'].get(actor['role']) == cid)
-    require(cid not in bootstrap['creations'])
-    integer(event['generation'], 'bootstrap generation', maximum=UINT64)
-    integer(event['cap_seconds'], 'bootstrap cap', maximum=86400 if actor['role'] == 'root' else 3600)
-    row = next((row for row in bootstrap['reservations'] if row['actor_cid'] == cid), None)
-    require(row is not None)
-    expected = {name: row[name] for name in ('actor_cid', 'role', 'generation', 'profile_sha256',
-                                            'cap_seconds', 'channel_instance_sha256', 'approved_plan_sha256')}
-    expected.update(type='initial_creation', genesis_event_sha256=digest(bootstrap['genesis']['envelope']),
-                    reservation_set_sha256=digest(bootstrap['reservations']), reservation_witness_sha256=digest(row))
-    require(event == expected and envelope['id'] == _initial_key(policy, cid))
-    bootstrap['creations'][cid] = {'actor_cid': cid, 'envelope': copy.deepcopy(envelope)}
-
 actor_for = boundary(_actor_for, checks={'policy': _mapping, 'state': _mapping, 'envelope': _mapping})
 
-def _add_request(state, raw, publisher):
-    value = _validate_request(raw)
+def _add_request(state, raw, publisher, *, path_check=None):
+    value = _validate_request(raw, path_check=path_check)
     existing = state['requests'].get(value['id'])
     if existing:
         require(existing['raw'] == raw)
@@ -523,7 +476,8 @@ def _add_request(state, raw, publisher):
     state['requests'][value['id']] = row
     return row
 
-add_request = boundary(_add_request, checks={'state': _mapping, 'raw': _mapping, 'publisher': _string})
+add_request = boundary(_add_request, checks={'state': _mapping, 'raw': _mapping, 'publisher': _string,
+                                             'path_check': _optional_path_check})
 
 def _target(state, event):
     require(event['request_id'] in state['requests'])
@@ -645,7 +599,7 @@ small_change_review = boundary(_small_change_review, checks={
     'policy': _mapping, 'state': _mapping, 'row': _mapping, 'cid': _string,
 })
 
-def _small_change_event(policy, state, row, event, mark, at):
+def _small_change_event(policy, state, row, event, mark, at, *, path_check=None):
     """Durable pre-dispatch evidence, deliberately separate from v1 work authority."""
     kind = event['type']
     value = row['request']
@@ -654,7 +608,7 @@ def _small_change_event(policy, state, row, event, mark, at):
     if kind == 'small_change_plan':  # Add these keys lazily so legacy checkpoints keep their exact hashes.
         require('small_change' not in row)
         proposal = raw_value(event['proposal'])
-        inspection = inspect_request(proposal)
+        inspection = inspect_request(proposal, path_check=path_check)
         require(inspection['classification'] == 'declared_eligible')
         require(proposal['request'] == row['raw'])
         require(value['authority'] == value['id'] and not value['continuation']['members']
@@ -704,20 +658,21 @@ def _small_change_event(policy, state, row, event, mark, at):
         matching(check['check'], SLUG, 'small-change check')
         matching(check['recipe'], SLUG, 'small-change recipe')
         matching(check['recipes_sha256'], SHA256, 'small-change recipes sha256')
-        evidence(check['evidence'])
+        evidence(check['evidence'], path_check=path_check)
         names.append(check['check'])
     require(len(set(names)) == len(names) and set(names) == set(proposal['plan']['checks']))
     fields(event['gates'], GATES | {'reviewer'})
     for refs in event['gates'].values():
-        evidence(refs)
+        evidence(refs, path_check=path_check)
     require(change['admission'] is None)
     change['admission'] = {**mark, **event}
 
 small_change_event = boundary(_small_change_event, checks={
+    'path_check': _optional_path_check,
     'policy': _mapping, 'state': _mapping, 'row': _mapping, 'event': _mapping, 'mark': _mapping, 'at': _string,
 })
 
-def _delegated_decision(state, row, event, mark):
+def _delegated_decision(state, row, event, mark, *, path_check=None):
     """Record the Decider's approve or escalate. It is non-admitting: it never touches decisions,
     consumed or approved_authority, so nothing it records makes a request admissible."""
     value, cid, at = (row['request'], mark['actor'], mark['at'])
@@ -726,7 +681,7 @@ def _delegated_decision(state, row, event, mark):
     require(event['delegation_sha256'] == parent['raw']['sha256'])
     require(event['decision'] in {'approve', 'escalate'})
     matching(event['commit'], GIT_ID, 'reviewed commit')
-    evidence(event['review'])
+    evidence(event['review'], path_check=path_check)
     text(event['reason'], 'delegated decision reason', 1024)
     require(parent is not row)
     grant = parent['request']
@@ -751,6 +706,7 @@ def _delegated_decision(state, row, event, mark):
     state['delegated_decisions'] = recorded + [{**mark, **event}]
 
 delegated_decision = boundary(_delegated_decision, checks={
+    'path_check': _optional_path_check,
     'state': _mapping, 'row': _mapping, 'event': _mapping, 'mark': _mapping,
 })
 
@@ -759,14 +715,14 @@ def _unknown_effect(row):
 
 unknown_effect = boundary(_unknown_effect, checks={'row': _mapping})
 
-def _resolve_row(state, row, resolution, cid):
+def _resolve_row(state, row, resolution, cid, *, path_check=None):
     require(isinstance(resolution, dict))
     kind = resolution.get('kind')
     require(kind in {'complete', 'next', 'blocked'})
     optional = ({'request'} if kind == 'next'
                 else {'owner', 'next_decision', 'condition'} if kind == 'blocked' else set())
     fields(resolution, {'kind', 'evidence'} | optional)
-    evidence(resolution['evidence'])
+    evidence(resolution['evidence'], path_check=path_check)
     if kind != 'blocked':
         require(not _unknown_effect(row))
     if kind == 'complete':
@@ -774,10 +730,10 @@ def _resolve_row(state, row, resolution, cid):
                 and row['review'] is not None and row['review']['verdict'] == 'accept'
                 and row['review']['result_sha256'] == row['terminal']['sha256'] and row['delivery'] is not None)
     elif kind == 'next':
-        following = _validate_request(resolution['request'])
+        following = _validate_request(resolution['request'], path_check=path_check)
         require(following['id'] != row['request']['id'])
         require(following['id'] not in state['requests'])
-        _add_request(state, resolution['request'], cid)
+        _add_request(state, resolution['request'], cid, path_check=path_check)
         resolution = {
             'kind': kind, 'request_id': following['id'], 'request_sha256': resolution['request']['sha256'],
             'owner': following['owner'], 'next_decision': following['next_decision'],
@@ -789,12 +745,14 @@ def _resolve_row(state, row, resolution, cid):
     row['resolution'] = resolution
 
 resolve_row = boundary(_resolve_row, checks={
+    'path_check': _optional_path_check,
     'state': _mapping, 'row': _mapping, 'resolution': _mapping, 'cid': _string,
 })
 
-def _reduce_event(policy, state, envelope, at):
+def _reduce_event(policy, state, envelope, at, *, path_check=None):
     if isinstance(envelope, dict) and envelope.get('schema') == INITIAL_ENVELOPE:
-        return _reduce_initial(policy, state, envelope)
+        return _reduce_initial(policy, state, envelope, digest=digest,
+                               evidence=partial(evidence, path_check=path_check), initial_key=_initial_key)
     cid, actor, event = _actor_for(policy, state, envelope)
     kind = event['type']
     if kind not in {'meter', 'succeed', 'terminal', 'observe'}:
@@ -802,7 +760,7 @@ def _reduce_event(policy, state, envelope, at):
     mark = {'actor': cid, 'generation': actor['generation'], 'at': at}
     if kind == 'publish':
         fields(event, {'type', 'request'})
-        _add_request(state, event['request'], cid)
+        _add_request(state, event['request'], cid, path_check=path_check)
         return
     if kind == 'meter':
         fields(event, {'type', 'subject', 'active_seconds', 'open_since'})
@@ -823,40 +781,16 @@ def _reduce_event(policy, state, envelope, at):
         state['current'][actor['role']] = cid
         state['successions'].append({**mark, **event})
         return
-    common = {'type', 'request_id', 'request_sha256'}
-    extra = {
-        'decision': {'decision', 'reason'},
-        'read': set(),
-        'route': {'to'},
-        'admit': {'source', 'gates'},
-        'wait': {'reason'},
-        'intent': {'intent_id'},
-        'start': {'intent_id'},
-        'terminal': {'result'},
-        'review': {'result_sha256', 'source', 'verdict', 'evidence'},
-        'delivery': {'evidence'},
-        'disposition': {'status', 'resolution'},
-        'resolve': {'blocker_sha256', 'resolution'},
-        'associate': {'association'},
-        'observe': {'intent_id', 'association_sha256', 'observation'},
-        'cancel_attempt': {'intent_id', 'association_sha256', 'reason'},
-        'delegated_decision': {'delegation_id', 'delegation_sha256', 'commit', 'review', 'decision', 'reason'},
-        'small_change_plan': {'proposal', 'participants'},
-        'small_change_decision': {'plan_sha256', 'decision', 'reason'},
-        'small_change_admit': {'plan_sha256', 'decision_sha256', 'source', 'participants', 'checks', 'gates'},
-    }
-    # An authorized actor can still submit malformed payloads. Validate the
-    # event's closed field set before dereferencing any payload fields.
-    fields(event, common | extra[kind])
+    _event_fields(event, kind)
     row = _target(state, event)
     value = row['request']
     if row['resolution'] and row['resolution']['kind'] in {'complete', 'next'}:
         require(kind in {'read', 'route', 'decision'})
-    _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value)
+    _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value, path_check=path_check)
 
-def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value):
+def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value, *, path_check=None):
     if kind in {'small_change_plan', 'small_change_decision', 'small_change_admit'}:
-        _small_change_event(policy, state, row, event, mark, at)
+        _small_change_event(policy, state, row, event, mark, at, path_check=path_check)
     elif kind == 'associate':  # Add keys only on association to preserve legacy succession checkpoint hashes.
         binding = _validate_association(policy, state, row, event['association'], cid, at)
         row['association'] = {**mark, 'value': binding, 'sha256': digest(binding)}
@@ -867,7 +801,7 @@ def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value
                 and event['association_sha256'] == row['association']['sha256'])
         require(row['terminal'] is None or row['terminal']['value']['outcome'] == 'unknown')
         if kind == 'observe':
-            value = _validate_observation(row, event['observation'])
+            value = _validate_observation(row, event['observation'], path_check=path_check)
             row['observations'].append({**mark, 'value': value})
         else:
             require(row.get('cancellation') is None)
@@ -882,7 +816,7 @@ def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value
         require(not prior or (prior[-1]['decision'] == 'approve' and event['decision'] == 'deny'))
         state['decisions'].append({**mark, **event})
     elif kind == 'delegated_decision':
-        _delegated_decision(state, row, event, mark)
+        _delegated_decision(state, row, event, mark, path_check=path_check)
     elif kind == 'read':
         row['read'] = mark
     elif kind == 'route':
@@ -906,7 +840,7 @@ def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value
             require(event['source'] == value['source'])
             fields(event['gates'], GATES)
             for refs in event['gates'].values():
-                evidence(refs)
+                evidence(refs, path_check=path_check)
             row['admission'] = {**mark, 'gates': event['gates'], 'source': event['source']}
         else:
             if 'small_change' not in row:
@@ -920,9 +854,9 @@ def _request_effect(policy, state, row, event, mark, at, cid, actor, kind, value
         if state['meters'][cid]['open_since'] is None:
             state['meters'][cid]['open_since'] = at
     else:
-        _request_completion(policy, state, row, event, mark, at, cid, actor, kind, value)
+        _request_completion(policy, state, row, event, mark, at, cid, actor, kind, value, path_check=path_check)
 
-def _request_completion(policy, state, row, event, mark, at, cid, actor, kind, value):
+def _request_completion(policy, state, row, event, mark, at, cid, actor, kind, value, *, path_check=None):
     if kind == 'wait':
         text(event['reason'], 'wait reason', 1024)
         row['wait'] = {**mark, 'reason': event['reason']}
@@ -958,7 +892,7 @@ def _request_completion(policy, state, row, event, mark, at, cid, actor, kind, v
             else exit_code is None or type(exit_code) is int
         )
         require(valid_exit)
-        evidence(result['evidence'])
+        evidence(result['evidence'], path_check=path_check)
         require(row['terminal'] is None or row['terminal']['value']['outcome'] == 'unknown')
         row['terminal'] = {**mark, 'sha256': event['result']['sha256'], 'raw': event['result'], 'value': result}
         row['results'].append(row['terminal'])
@@ -970,12 +904,12 @@ def _request_completion(policy, state, row, event, mark, at, cid, actor, kind, v
         require(event['source'] == value['source'])
         require(cid != row['publisher'] and cid != row['intent']['actor'])
         require(event['verdict'] in {'accept', 'reject'})
-        evidence(event['evidence'])
+        evidence(event['evidence'], path_check=path_check)
         row['review'] = {**mark, **event}
         row['delivery'] = None
     elif kind == 'delivery':
         require(row['review'] is not None and row['review']['verdict'] == 'accept')
-        evidence(event['evidence'])
+        evidence(event['evidence'], path_check=path_check)
         row['delivery'] = {**mark, 'evidence': event['evidence']}
     else:
         if kind == 'disposition':
@@ -986,14 +920,15 @@ def _request_completion(policy, state, row, event, mark, at, cid, actor, kind, v
             require(event['blocker_sha256'] == digest(row['resolution']))
             require(isinstance(event['resolution'], dict))
             require(event['resolution'].get('kind') != 'blocked')
-        _resolve_row(state, row, event['resolution'], cid)
+        _resolve_row(state, row, event['resolution'], cid, path_check=path_check)
         row['dispositions'].append({**mark, **event})
 
-@boundary(checks={'policy': _mapping, 'state': _mapping, 'envelope': _mapping, 'at': _string})
-def reduce_event(policy, state, envelope, at):
+@boundary(checks={'policy': _mapping, 'state': _mapping, 'envelope': _mapping, 'at': _string,
+                  'path_check': _optional_path_check})
+def reduce_event(policy, state, envelope, at, *, path_check=None):
     bounded_tree(envelope, limit=MAX_BYTES)
     candidate = copy.deepcopy(state)
-    result = _reduce_event(policy, candidate, envelope, at)
+    result = _reduce_event(policy, candidate, envelope, at, path_check=path_check)
     bounded_tree(candidate, limit=MAX_STATE_BYTES, ascii_strings=True)
     state.clear()
     state.update(candidate)

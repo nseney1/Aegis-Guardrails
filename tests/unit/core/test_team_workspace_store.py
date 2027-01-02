@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import symlink_or_skip
+from aegis_core import team, team_paths
 from aegis_core import team_mailbox_store as storage
 from aegis_core import team_workspace_store as workspace
 from aegis_core import team_workspace_display as display
@@ -43,7 +44,7 @@ def stat_observation(info, mode, uid):
 
 
 @pytest.fixture(autouse=True)
-def trusted_test_ancestors(monkeypatch):
+def trusted_test_ancestors(monkeypatch, tmp_path):
     """Model a private test root without changing shared host directory modes.
 
     The sandbox remaps root ownership and exposes a group-writable owner ancestor.
@@ -58,6 +59,11 @@ def trusted_test_ancestors(monkeypatch):
         info = path.stat()
         if info.st_uid == os.geteuid() and info.st_mode & 0o020 and not info.st_mode & 0o002:
             ancestors.add((info.st_dev, info.st_ino))
+        if info.st_uid == root_uid and info.st_uid != os.geteuid():
+            root_owned.add((info.st_dev, info.st_ino))
+    # A separate pytest temp tree can also sit under remapped root directories.
+    for path in tmp_path.parents:
+        info = path.stat()
         if info.st_uid == root_uid and info.st_uid != os.geteuid():
             root_owned.add((info.st_dev, info.st_ino))
     real_fstat = os.fstat
@@ -2945,3 +2951,444 @@ def test_last_margin_is_serialized(tmp_path, measured_host):
         with pytest.raises(WorkspaceRefusal, match="invalid_record"):
             store.append(store.load(), "release", release)
         assert len(store.load().held(other)) == 1
+
+
+def _ledger_snapshot(ledger):
+    return ledger.seq, ledger.capacity_policy_sha256, deepcopy(_workspace_rows(ledger))
+
+
+def _expect_workspace_error(call, reason="invalid_record"):
+    actions = {
+        "invalid_record": "Reconcile the input and stored history against the workspace schema.",
+        "unknown_initiative": "Check the workspace and select a registered initiative ID.",
+        "unknown_request": "Check the workspace and select a registered request ID.",
+        "too_large": "Reduce the input or reconcile retained history before retrying.",
+        "missing": "Restore the required workspace record from trusted evidence.",
+        "unsafe_path": "Use an absolute path without traversal or symlinks under the trusted root.",
+        "io": "Check storage availability and read the workspace history before retrying.",
+        "evidence_mismatch": "Provide evidence matching the recorded SHA-256 digest.",
+        "unsupported_platform": "Use a platform with descriptor-relative no-follow storage.",
+    }
+    with pytest.raises(WorkspaceRefusal) as error:
+        call()
+    assert_refusal(error, reason)
+    assert str(error.value) == "workspace refused: " + reason
+    assert error.value.next_action == actions[reason]
+
+
+def test_report_queue_boundary_and_order(monkeypatch):
+    monkeypatch.setattr(workspace, "timestamp", lambda: NOW)
+    ledger = _initialized_ledger()
+    ledger.apply(event(3, "register", {**INITIATIVE, "id": "beta", "priority": 2}))
+    for n in range(1, 102):
+        data = {**_request_data(), "request_id": "req-%08d" % n, "holder": str(n),
+                "initiative": "beta" if n % 2 else "alpha"}
+        ledger.apply(event(ledger.seq + 1, "request", data))
+        if n < 99:
+            continue
+        before = _ledger_snapshot(ledger)
+        report = workspace.report(ledger)
+        assert workspace.report_text(report).splitlines()[1].endswith("queued %d" % n)
+        expected = legacy.capacity_view(ledger)
+        assert workspace.capacity_view(ledger) == expected
+        assert len(expected["queue"]) == min(n, 100)
+        assert report["capacity"] == ({**expected, "queue_total": n} if n > 100 else expected)
+        assert [row["queued"]["writer"] for row in report["initiatives"]] == [n // 2, n - n // 2]
+        assert workspace.report_text({**report, "capacity": expected}).splitlines()[1].endswith(
+            "queued %d" % min(n, 100))
+        assert _ledger_snapshot(ledger) == before
+    last = ledger.request("req-00000101")
+    for field in ("holder", "initiative", "kind", "state"):
+        saved = last.pop(field)
+        if field != "holder":
+            last[field] = []
+        _expect_workspace_error(lambda: workspace.report(ledger))
+        last[field] = saved
+        assert workspace.report(ledger) == report
+
+
+def test_evidence_chunk_order_and_digest(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    proof = root / "proof"
+    monkeypatch.setattr(workspace, "MAX_EVIDENCE_BYTES", 8193)
+    owner = workspace.os
+    trace = []
+    def read(fd, size):
+        chunk = os.read(fd, size)
+        trace.append(("read", size, len(chunk)))
+        return chunk
+    def fstat(fd):
+        info = owner.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            trace.append("fstat")
+        return info
+    def observe_name(*args, **kwargs):
+        trace.append("stat")
+        return os.stat(*args, **kwargs)
+    def profile(frame, action, arg):
+        if action == "c_call" and arg.__name__ in ("update", "hexdigest") and isinstance(arg.__self__, hash_type):
+            trace.append(arg.__name__)
+        if action == "c_call" and arg.__name__ == "extend" and isinstance(arg.__self__, bytearray):
+            trace.append("buffer")
+    hash_type = type(hashlib.sha256())
+    monkeypatch.setattr(workspace, "os", SimpleNamespace(**{**vars(owner), "read": read, "fstat": fstat,
+                                                             "stat": observe_name}))
+    for content in (b"x" * 8192 + b"y", b"", b"short"):
+        proof.write_bytes(content)
+        reference = {"path": str(proof), "sha256": hashlib.sha256(content).hexdigest()}
+        trace.clear()
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(profile)
+            assert workspace.verify_evidence(reference) is None
+        finally:
+            sys.setprofile(previous)
+        expected = ["fstat"]
+        for offset in range(0, len(content), 8192):
+            expected.extend([("read", min(8192, 8194 - offset), len(content[offset:offset + 8192])), "update"])
+        expected.extend([("read", min(8192, 8194 - len(content)), 0), "fstat", "stat", "hexdigest"])
+        assert trace == expected
+    with workspace.WorkspaceStore(root) as store:
+        assert store.load().seq == 1
+
+
+def test_explicit_lookup_advice_and_retry():
+    ledger = _initialized_ledger()
+    calls = []
+    class Ports:
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AssertionError("unexpected observation")
+    ports = (None, Ports(), Ports())
+    selections = (ledger.initiative, lambda key: workspace.initiative_view(ledger, key),
+                  lambda key: workspace.check_paths(ledger, key, [], lease_ports=ports),
+                  lambda key: workspace.check_initiative_paths(ledger, key, lease_ports=ports),
+                  lambda key: workspace.check_delivery(ledger, key))
+    for name, queries, keys in (("initiative", selections, ("beta", "gamma-1")),
+                                ("request", (ledger.request,), ("req-00000004", "req-00000005"))):
+        before = _ledger_snapshot(ledger)
+        for query in queries:
+            for key in keys:
+                _expect_workspace_error(lambda: query(key), "unknown_" + name)
+            for key in ("", "bad/path", "req-00000001\n", [], {}, None, 9, ("abc",)):
+                _expect_workspace_error(lambda: query(key))
+        assert not calls and _ledger_snapshot(ledger) == before
+        for key in keys:
+            if name == "initiative":
+                ledger.apply(event(ledger.seq + 1, "register", {**INITIATIVE, "id": key}))
+                assert ledger.initiative(key) is ledger.initiatives[key]
+                assert workspace.initiative_view(ledger, key)["id"] == key
+                assert workspace.check_delivery(ledger, key)[0] == 0
+                available = legacy.lease_tools()
+                assert workspace.check_paths(ledger, key, ["a.py"], lease_ports=available)[0] == 0
+                assert workspace.check_initiative_paths(ledger, key, lease_ports=available)[0] == 0
+            else:
+                ledger.apply(event(ledger.seq + 1, "request", {**_request_data(), "request_id": key, "holder": key}))
+                assert ledger.request(key) is ledger.requests[key]
+    for key in ("req-123", "req-１２３４５６７８", "req-000000001", "other"):
+        _expect_workspace_error(lambda: ledger.request(key))
+
+
+def _mixed_report_ledger(count):
+    ledger = workspace.Ledger()
+    def apply(kind, data):
+        row = event(ledger.seq + 1, kind, data)
+        if "supersedes" in data:
+            row["schema"] = workspace.SUPERSEDE_EVENT_SCHEMA
+        ledger.apply(row)
+    apply("init", LIMITS)
+    for n in range(count):
+        apply("register", {**INITIATIVE, "id": "item%d" % n, "priority": 1 + n % 2, "blocked_by": ["later"]})
+    if count:
+        for n, kind in enumerate(("heavy", "writer", "writer", "heavy-tests", "writer", "heavy", "writer")):
+            data = {"request_id": "req-%08d" % n, "initiative": "item%d" % (n % count), "kind": kind,
+                    "holder": str(n)}
+            if n == 6:
+                data.update(holder="1", supersedes="req-00000001")
+            apply("request", data)
+            target = {"request_id": data["request_id"]}
+            if n in (0, 2, 4):
+                apply("grant", target)
+            if n == 0:
+                apply("release", {**target, "evidence": _evidence()})
+            if n == 5:
+                apply("withdraw", {**target, "source": "owner"})
+        apply("merge", {"repository": "repo", "branch": "main", "commit": "a" * 40, "source": "owner"})
+        ledger.request("req-00000003")["requested_at"] = None
+    return ledger
+
+
+def test_mixed_report_matches_fixed_time_oracle(monkeypatch):
+    monkeypatch.setattr(workspace, "timestamp", lambda: NOW)
+    monkeypatch.setattr(legacy, "timestamp", lambda: NOW)
+    for count in (0, 1, 5):
+        ledger = _mixed_report_ledger(count)
+        before = _ledger_snapshot(ledger)
+        result = workspace.report(ledger)
+        assert result == legacy.report(ledger)
+        assert [row["id"] for row in result["initiatives"]] == sorted(
+            ledger.initiatives, key=lambda name: (ledger.initiatives[name]["priority"], name))
+        for row in result["initiatives"]:
+            assert list(row["holds"]) == list(row["queued"]) == list(workspace.KINDS)
+            assert row["blocked_by"] == ["later"]
+            assert row["base_moved"]["commit"] == "a" * 40
+        assert result["queue_facts"]["heavy-tests"]["timing_unknown"] == int(bool(count))
+        assert _ledger_snapshot(ledger) == before
+
+
+def test_report_visits_each_request_once():
+    for count in (1, 5):
+        ledger = _mixed_report_ledger(count)
+        identities = list(map(id, ledger.requests.values()))
+        visits, timings = [], []
+        def profile(frame, action, value):
+            if action == "return" and frame.f_code.co_name == "rows" and id(value) in identities:
+                visits.append(id(value))
+            if action == "call" and frame.f_code.co_name == "queue_facts" and "requests" in frame.f_locals:
+                timings.append(frame.f_locals["now"])
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(profile)
+            result = workspace.report(ledger)
+        finally:
+            sys.setprofile(previous)
+        assert len(visits) == len(identities) == 7
+        assert visits == identities
+        assert timings == [result["generated_at"]]
+
+
+def test_report_mailbox_order_and_retry(tmp_path):
+    ledger = _initialized_ledger()
+    for name in ("gamma", "beta"):
+        data = {**INITIATIVE, "id": name, "mailbox_root": str(tmp_path / name)}
+        if name == "beta":
+            data["delivery_dir"] = str(tmp_path / "delivery")
+        ledger.apply(event(ledger.seq + 1, "register", data))
+    calls = []
+    class Mailbox:
+        def __init__(self, root):
+            self.name = Path(root).name
+            calls.append(self.name)
+        def status(self):
+            calls.append("status")
+            return {"messages": 2, "open_job_requests": [], "accepted_writers": []}
+        def delivery(self, path):
+            calls.append(Path(path).name)
+            if fail:
+                raise OSError("private details")
+            return {"endpoints": {"a": {"unread_count": 3}}}
+        def close(self):
+            calls.append("close")
+    before = _ledger_snapshot(ledger)
+    for fail in (True, False):
+        calls.clear()
+        rows = workspace.report(ledger, mailbox_factory=Mailbox)["initiatives"]
+        assert calls == ["beta", "status", "delivery", "close", "gamma", "status", "close"]
+        status = {"messages": 2, "open_job_requests": 0, "accepted_writers": 0}
+        assert rows[0]["mailbox"] is None and rows[2]["mailbox"] == status
+        assert rows[1]["mailbox"] == ({"error": "mailbox observation unavailable"} if fail else {**status, "unread": 3})
+        assert _ledger_snapshot(ledger) == before
+
+
+def test_evidence_unsupported_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace, "descriptor_supported", lambda: False)
+    reference = {"path": str(tmp_path / "proof"), "sha256": "0" * 64}
+    _expect_workspace_error(lambda: workspace.verify_evidence(reference), "unsupported_platform")
+
+
+def test_evidence_refusals_close_and_retry(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    proof = root / "proof"
+    content = b"proof"
+    reference = {"path": str(proof), "sha256": hashlib.sha256(content).hexdigest()}
+    monkeypatch.setattr(workspace, "MAX_EVIDENCE_BYTES", len(content))
+    def verify():
+        return workspace.verify_evidence(reference)
+    _expect_workspace_error(verify, "missing")
+    proof.mkdir()
+    _expect_workspace_error(verify, "unsafe_path")
+    proof.rmdir()
+    proof.write_bytes(content + b"!")
+    _expect_workspace_error(verify, "too_large")
+    proof.write_bytes(b"wrong")
+    _expect_workspace_error(verify, "evidence_mismatch")
+    proof.write_bytes(content)
+    attempted = []
+    def fail(fd, size):
+        attempted.append(fd)
+        raise OSError(errno.EIO, "private path")
+    owner = workspace.os
+    monkeypatch.setattr(workspace, "os", SimpleNamespace(**{**vars(owner), "read": fail}))
+    _expect_workspace_error(verify, "io")
+    monkeypatch.setattr(workspace, "os", owner)
+    assert len(attempted) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(attempted[0])
+    assert closed.value.errno == errno.EBADF
+    assert verify() is None
+    with workspace.WorkspaceStore(root) as store:
+        assert store.load().seq == 1
+
+
+def test_evidence_changes_refuse_before_digest(tmp_path, monkeypatch):
+    root = make_store(tmp_path)
+    proof = root / "proof"
+    content = b"a" * 8192
+    reference = {"path": str(proof), "sha256": hashlib.sha256(content).hexdigest()}
+    monkeypatch.setattr(workspace, "MAX_EVIDENCE_BYTES", 8193)
+    owner = workspace.os
+    for change in ("overflow", "append", "replace", "descriptor", "name"):
+        proof.write_bytes(content)
+        reads, digests = [], []
+        def read(fd, size):
+            chunk = os.read(fd, size)
+            reads.append(fd)
+            if len(reads) == 1:
+                if change in ("overflow", "append"):
+                    with proof.open("ab") as stream:
+                        stream.write(b"xy" if change == "overflow" else b"x")
+                elif change == "replace":
+                    replacement = root / "replacement"
+                    replacement.write_bytes(content)
+                    replacement.replace(proof)
+            return chunk
+        def changed(info):
+            return stat_observation(info, info.st_mode ^ stat.S_IXUSR, info.st_uid)
+        def fstat(fd):
+            info = owner.fstat(fd)
+            return changed(info) if reads and fd == reads[0] else info
+        def name(*args, **kwargs):
+            return changed(os.stat(*args, **kwargs))
+        def profile(frame, action, arg):
+            if action == "c_call" and arg.__name__ == "hexdigest":
+                digests.append(True)
+        observed = SimpleNamespace(**{**vars(owner), "read": read,
+                                      "fstat": fstat if change == "descriptor" else owner.fstat,
+                                      "stat": name if change == "name" else owner.stat})
+        monkeypatch.setattr(workspace, "os", observed)
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(profile)
+            _expect_workspace_error(lambda: workspace.verify_evidence(reference),
+                                    "too_large" if change == "overflow" else "invalid_record")
+        finally:
+            sys.setprofile(previous)
+            monkeypatch.setattr(workspace, "os", owner)
+        assert not digests and len(set(reads)) == 1
+        with pytest.raises(OSError) as closed:
+            os.fstat(reads[0])
+        assert closed.value.errno == errno.EBADF
+        proof.write_bytes(content)
+        assert workspace.verify_evidence(reference) is None
+
+
+def test_report_rejects_missing_stored_links():
+    ledger = _initialized_ledger()
+    ledger.apply(event(3, "request", _request_data()))
+    for row, field in ((ledger.initiative("alpha"), "id"), (ledger.request("req-00000003"), "initiative")):
+        row[field] = "absent"
+        before = _ledger_snapshot(ledger)
+        _expect_workspace_error(lambda: workspace.report(ledger))
+        assert _ledger_snapshot(ledger) == before
+        row[field] = "alpha"
+        assert workspace.report(ledger)["capacity"]["queue"][0]["initiative"] == "alpha"
+
+
+def test_noncanonical_stored_request_identity():
+    ledger = _initialized_ledger()
+    for key in ("custom", 17, None):
+        ledger.apply(event(ledger.seq + 1, "request", {**_request_data(), "request_id": key, "holder": str(key)}))
+        retained = ledger.requests[key]
+        assert ledger.request(key) is retained
+        ledger.apply(event(ledger.seq + 1, "withdraw", {"request_id": key, "source": "owner"}))
+        assert ledger.request(key) is retained and retained["state"] == "withdrawn"
+
+
+@pytest.mark.parametrize("kind", ["update", "request", "withdraw", "grant", "release", "merge", "clear_base_moved"])
+def test_retained_reference_refusal_and_replay(tmp_path, kind):
+    root, good = _append_transition_case(kind, tmp_path)
+    if kind == "request":
+        good = {**_request_data(), "request_id": "req-00000009", "holder": "new"}
+    target = {"initiative": "absent"} if "initiative" in good else {"request_id": "req-00000099"}
+    bad = {**good, **target}
+    with workspace.WorkspaceStore(root) as store:
+        ledger = store.load()
+        seq = ledger.seq
+        damaged = event(seq + 1, kind, bad)
+        retained, before = _workspace_rows(ledger), _ledger_snapshot(ledger)
+        history = _event_bytes(root)
+        for call in (lambda: workspace.APPLY[kind](ledger, bad, damaged),
+                     lambda: ledger.apply(damaged), lambda: store.append(ledger, kind, bad)):
+            _expect_workspace_error(call)
+            assert _ledger_snapshot(ledger) == before and _event_bytes(root) == history
+            live = _workspace_rows(ledger)
+            assert all(live[key] is row for key, row in retained.items())
+        appended = store.append(ledger, kind, good)
+        assert appended["seq"] == ledger.seq == seq + 1
+        path = root / "events" / ("%08d.json" % appended["seq"])
+        saved = path.read_bytes()
+        path.write_bytes(workspace.encoded(damaged))
+        broken = _event_bytes(root)
+        for report in (False, True):
+            _expect_workspace_error(lambda: store.load(for_report=report))
+            assert _event_bytes(root) == broken
+        path.write_bytes(saved)
+        for report in (False, True):
+            assert _ledger_snapshot(store.load(for_report=report)) == _ledger_snapshot(ledger)
+
+
+def test_grant_capacity_keeps_bounded_detail_without_overflow_field(tmp_path):
+    rows = [event(1, "init", LIMITS), event(2, "register", INITIATIVE)]
+    for seq in range(3, 105):
+        rows.append(event(seq, "request", {**_request_data(), "request_id": "req-%08d" % seq, "holder": str(seq)}))
+    with workspace.WorkspaceStore(make_store(tmp_path, rows)) as store:
+        code, result = workspace.grant_next(store, "writer")
+        assert code == 0
+        ledger = store.load()
+        assert result["capacity"] == legacy.capacity_view(ledger)
+        assert workspace.report(ledger)["capacity"] == {**result["capacity"], "queue_total": 101}
+
+
+def _future_lease(lane, paths):
+    return team.Lease(lane=lane, role="implementer", owner="holder", claim_id="ab" * 8, gen=1, branch="lane",
+                      paths=(), ts=4_000_000_000, ttl_s=3600, oid="c" * 40, parsed=team_paths.claim_paths(paths))
+
+@pytest.mark.parametrize("kind", ["none", "disjoint", "other", "own", "unreadable"])
+def test_live_lease_overlap_is_a_conflict_that_names_the_lane(tmp_path, monkeypatch, kind):
+    checkout = tmp_path / "clone"
+    checkout.mkdir()
+    ledger = workspace.Ledger()
+    ledger.apply(event(1, "init", LIMITS))
+    ledger.apply(event(2, "register", {**INITIATIVE, "checkouts": [checkout.as_posix()],
+                                       "lanes": ["mine"] if kind == "own" else []}))
+    if kind == "unreadable":
+        found = team.LeaseSet(unreadable=(team.Unreadable("other", "refs/aegis/lanes/other", "d" * 40, "secret\nlease"),))
+    elif kind == "none":
+        found = team.LeaseSet()
+    else:
+        path = "docs/note.py" if kind == "disjoint" else "src/owned.py"
+        found = team.LeaseSet(leases=(_future_lease("mine" if kind == "own" else "other", [path]),))
+    monkeypatch.setattr(team, "read_leases", lambda root, observe=None: found)
+    ports, request = (None, team, team_paths), ["src/owned.py"]
+    before = ledger_state(ledger)
+    code, answer = workspace.check_paths(ledger, "alpha", request, lease_ports=ports)
+    if kind == "other":
+        row = answer["conflicts"][0]
+        assert code == 3 and answer["conflict"] is True and row["lane"] == "other"
+        assert all(type(item) is str for item in row["paths"])
+        assert (code, answer) == legacy.check_paths(ledger, "alpha", request)
+        assert workspace.check_paths(ledger, "alpha", request, lease_ports=ports) == (code, answer)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            paired = list(pool.map(lambda _n: workspace.check_paths(ledger, "alpha", request, lease_ports=ports), (0, 1)))
+        assert paired == [(code, answer), (code, answer)]
+    elif kind == "own":
+        row = answer["own_overlaps"][0]
+        assert code == 0 and answer["conflict"] is False and answer["conflicts"] == [] and row["lane"] == "mine"
+        assert all(type(item) is str for item in row["paths"])
+        assert (code, answer) == legacy.check_paths(ledger, "alpha", request)
+    elif kind == "unreadable":
+        assert code == 3 and answer["conflict"] is True and "secret" not in json.dumps(answer)
+        assert "\n" not in answer["conflicts"][0]["unreadable"]
+    else:
+        assert (code, answer["conflict"], answer["conflicts"], answer["own_overlaps"]) == (0, False, [], [])
+    assert ledger_state(ledger) == before

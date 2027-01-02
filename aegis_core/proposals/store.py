@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from typing import NamedTuple
 import uuid
 
 from aegis_core.errors import LockTimeoutError, PathTraversalError
@@ -26,7 +27,7 @@ from aegis_core.storage import file_lock
 from aegis_core.storage_confined import descriptor_supported
 from aegis_core.workspace.layout import WorkspaceLayout, UserLayout
 from aegis_core.proposals.model import (
-    DECISIONS, TERMINAL, MAX_PROPOSAL_BYTES, Proposal, ProposalError,
+    DECISIONS, TERMINAL, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, Proposal, ProposalError, StoredProposal,
     bounded_tuple, checked_id, checked_key, clean_text, parse_proposal, stored,
 )
 
@@ -239,7 +240,7 @@ def _json(data, code="decision"):
 
 def _validate_row(row):
     required = {"v", "ts", "event", "decision", "proposal_ids", "revisions", "evidence_ids", "operation_id"}
-    allowed = required | {"reason", "rule_id", "rule_digest", "until", "insight_ids"}
+    allowed = required | {"reason", "rule_id", "rule_digest", "until", "insight_ids", "digests"}
     if type(row) is not dict:
         raise ProposalError("decision")
     try:
@@ -254,6 +255,9 @@ def _validate_row(row):
         bounded_tuple(row["evidence_ids"], 256, checked_key)
         if (not ids or type(row["revisions"]) is not dict or set(row["revisions"]) != set(ids)
                 or any(type(v) is not int or not 1 <= v <= 1000000 for v in row["revisions"].values())):
+            raise ProposalError("decision")
+        if "digests" in row and (type(row["digests"]) is not dict or set(row["digests"]) != set(ids)
+                                 or not all(_digest(v) for v in row["digests"].values())):
             raise ProposalError("decision")
         if "insight_ids" in row:
             bounded_tuple(row["insight_ids"], 256, checked_id)
@@ -293,12 +297,51 @@ def _until(value):
     return result
 
 
+class ProposalEntry(NamedTuple):
+    stored: StoredProposal
+    state: str
+    until: str = ""
+    successor: str = ""
+
+
+def _successor(original):
+    parent = original.proposal
+    key = hashlib.sha256((parent.id + "\n" + original.digest).encode()).hexdigest()[:40]
+    # An alphabetic digest cannot resemble a credential token.
+    key = key.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+    prefix = "ins" if parent.source == "insight" else parent.source
+    return dict(id=f"{prefix}-{key}", revision=parent.revision + 1, parent_proposals=(parent.id,))
+
+
+def _check_successor(parent, child):
+    if (child.parent_proposals != (parent.id,) or child.revision != parent.revision + 1
+            or child.candidate_key != parent.candidate_key):
+        raise ProposalError("exists")
+
+
+def _check_place(proposals, public_reason):
+    """Proposal files determine the log, but cannot authorize publishing a reason."""
+    private = any(p.private for p in proposals)
+    if public_reason is not None and public_reason == private:
+        raise ProposalError("reason_place")
+    return private
+
+
+def _check_unchanged(directory, saved):
+    """An editor takes no lock: never answer with a decision for a text that has gone."""
+    for item in saved:
+        raw = _optional_read(directory, item.proposal.id + ".md", MAX_PROPOSAL_BYTES)
+        if raw is None or hashlib.sha256(raw).hexdigest() != item.digest:
+            raise ProposalError("stale")
+
+
 class ProposalStore:
     """Use an owner-selected absolute workspace and optional absolute home root.
 
     ``write`` exclusively creates or compares a digest before replacing a pending
     draft. Identical retries are no-ops. ``decide`` records queue state only, with
-    a required idempotency operation id. ``merge`` unions complete ancestry; it
+    a required idempotency operation id. It counts for the exact text: a proposal
+    file that is edited afterwards is open. ``merge`` unions complete ancestry; it
     creates a pending draft and leaves source decisions to the caller. Multi-file
     rule installation/recovery belongs to the separate acceptance layer.
     """
@@ -414,30 +457,109 @@ class ProposalStore:
             self._ancestry(directory, saved.proposal)
             return saved
 
+    def _snapshot(self, directory):
+        result = [self._read(directory, checked_id(name[:-3])) for name in _names(directory, ".md")]
+        snapshot = {saved.proposal.id: saved.proposal for saved in result}
+        for saved in result:
+            self._ancestry(directory, saved.proposal, snapshot=snapshot)
+        return result
+
     def list(self):
         with self._session() as directory:
-            result = [self._read(directory, checked_id(name[:-3])) for name in _names(directory, ".md")]
-            snapshot = {saved.proposal.id: saved.proposal for saved in result}
-            for saved in result:
-                self._ancestry(directory, saved.proposal, snapshot=snapshot)
-            return result
+            return self._snapshot(directory)
 
-    def _terminal(self, proposal, rows):
+    def _closed(self, proposal, rows):
         return [r for r in rows if r["revisions"].get(proposal.id) == proposal.revision and r["decision"] in TERMINAL]
 
+    def _terminal(self, saved, rows):
+        """Closing rows for exactly this text. A row without digests names no text."""
+        return [r for r in self._closed(saved.proposal, rows)
+                if r.get("digests", {}).get(saved.proposal.id) == saved.digest]
+
     def state(self, proposal_id):
+        return self.entry(proposal_id).state
+
+    def _entry(self, saved, rows, names, today):
+        p = saved.proposal
+        terminal = self._terminal(saved, rows)
+        if not terminal:
+            return ProposalEntry(saved, p.status)
+        row = terminal[-1]
+        if row["decision"] == "snooze" and _until(row["until"]) <= today:
+            child = _successor(saved)["id"]
+            return ProposalEntry(saved, p.status, row["until"], child if child in names else "")
+        state = {"accept": "accepted", "reject": "rejected", "noise": "rejected",
+                 "snooze": "snoozed", "merge-into-rule": "merged"}[row["decision"]]
+        return ProposalEntry(saved, state, row.get("until", ""))
+
+    def entry(self, proposal_id):
+        """Read one revision without following a successor named by the directory."""
         pid = checked_id(proposal_id)
         with self._session() as directory:
-            p = self._read(directory, pid).proposal
-            self._ancestry(directory, p)
-            terminal = self._terminal(p, self._rows(directory))
-            if not terminal:
-                return p.status
-            row = terminal[-1]
-            if row["decision"] == "snooze" and _until(row["until"]) <= datetime.now(timezone.utc).date():
-                return p.status
-            return {"accept": "accepted", "reject": "rejected", "noise": "rejected",
-                    "snooze": "snoozed", "merge-into-rule": "merged"}[row["decision"]]
+            saved = self._read(directory, pid)
+            self._ancestry(directory, saved.proposal)
+            names = {name[:-3] for name in _names(directory, ".md")}
+            return self._entry(saved, self._rows(directory), names, datetime.now(timezone.utc).date())
+
+    def entries(self):
+        """Index the ordered history once, preserving order within each proposal."""
+        with self._session() as directory:
+            saved = self._snapshot(directory)
+            by_id = {item.proposal.id: [] for item in saved}
+            for row in self._rows(directory):
+                for pid in row["revisions"]:
+                    if pid in by_id:
+                        by_id[pid].append(row)
+            today = datetime.now(timezone.utc).date()
+            return [self._entry(item, by_id[item.proposal.id], by_id, today) for item in saved]
+
+    def decision_targets(self, proposal_ids, public_reason=None):
+        """Resolve aliases and check the batch before publishing any resumed draft.
+
+        The history is read once for the whole batch. Pass the digests of the
+        result to ``decide``: a proposal file can change after this call.
+        Pass the intended reason destination here too, or None for no reason.
+        """
+        if public_reason is not None and type(public_reason) is not bool:
+            raise ProposalError("reason")
+        ids = bounded_tuple(proposal_ids, 64, checked_id)
+        with self._session() as directory:
+            names = {name[:-3] for name in _names(directory, ".md")}
+            rows, today = self._rows(directory), datetime.now(timezone.utc).date()
+
+            def resolve(pid):
+                saved = self._read(directory, pid)
+                self._ancestry(directory, saved.proposal)
+                return self._entry(saved, rows, names, today)
+
+            targets = {}
+            for pid in ids:
+                item = resolve(pid)
+                while item.successor:
+                    parent = item.stored.proposal
+                    item = resolve(item.successor)
+                    _check_successor(parent, item.stored.proposal)
+                targets[item.stored.proposal.id] = item
+            _check_place((item.stored.proposal for item in targets.values()), public_reason)
+            expired = [item for item in targets.values() if item.until and item.state != "snoozed"]
+            # With no new drafts, decide must get to reconcile an identical retry.
+            if expired:
+                if any(item.state != item.stored.proposal.status for item in targets.values()):
+                    raise ProposalError("terminal")
+                for attr in ("evidence_ids", "insight_ids"):
+                    union = set()
+                    for item in targets.values():
+                        union.update(getattr(item.stored.proposal, attr))
+                        if len(union) > MAX_EVIDENCE:
+                            raise ProposalError("decision")
+                for item in expired:
+                    draft = replace(item.stored.proposal, **_successor(item.stored))
+                    draft.to_bytes()
+                    self._ancestry(directory, draft)
+                for item in expired:
+                    draft = self._resume(directory, item.stored, rows)
+                    targets[item.stored.proposal.id] = self._entry(draft, rows, names, today)
+            return sorted((item.stored for item in targets.values()), key=lambda saved: saved.proposal.id)
 
     def resume(self, proposal_id):
         """Resume an expired snooze as one deterministic, actionable successor.
@@ -448,39 +570,37 @@ class ProposalStore:
         pid = checked_id(proposal_id)
         with self._session(write=True) as directory:
             original = self._read(directory, pid)
-            parent = original.proposal
-            self._ancestry(directory, parent)
-            terminal = self._terminal(parent, self._rows(directory))
-            if (not terminal or terminal[-1]["decision"] != "snooze"
-                    or _until(terminal[-1]["until"]) > datetime.now(timezone.utc).date()):
-                raise ProposalError("terminal")
-            key = hashlib.sha256((pid + "\n" + original.digest).encode()).hexdigest()[:40]
-            # A generated alphabetic digest cannot resemble a credential token.
-            # User-supplied identities still pass the unchanged redaction refusal.
-            key = key.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
-            prefix = "ins" if parent.source == "insight" else parent.source
-            successor = replace(parent, id=f"{prefix}-{key}",
-                                revision=parent.revision + 1, parent_proposals=(pid,))
-            existing = _optional_read(directory, successor.id + ".md", MAX_PROPOSAL_BYTES)
-            if existing is not None:
-                saved = self._read(directory, successor.id, durable=True)
-                if (saved.proposal.parent_proposals != (pid,) or saved.proposal.revision != successor.revision
-                        or saved.proposal.candidate_key != parent.candidate_key):
-                    raise ProposalError("exists")
-                self._ancestry(directory, saved.proposal)
-                return saved
-            return self._write(directory, successor, None)
+            self._ancestry(directory, original.proposal)
+            return self._resume(directory, original, self._rows(directory))
 
-    def _write(self, directory, proposal, expected_digest, legacy_retry=None):
+    def _resume(self, directory, original, rows):
+        parent = original.proposal
+        terminal = self._terminal(original, rows)
+        if (not terminal or terminal[-1]["decision"] != "snooze"
+                or _until(terminal[-1]["until"]) > datetime.now(timezone.utc).date()):
+            raise ProposalError("terminal")
+        successor = replace(parent, **_successor(original))
+        existing = _optional_read(directory, successor.id + ".md", MAX_PROPOSAL_BYTES)
+        if existing is not None:
+            saved = self._read(directory, successor.id, durable=True)
+            _check_successor(parent, saved.proposal)
+            self._ancestry(directory, saved.proposal)
+            return saved
+        return self._write(directory, successor, None, rows=rows)
+
+    def _write(self, directory, proposal, expected_digest, legacy_retry=None, rows=None):
         raw = proposal.to_bytes()
         canonical = parse_proposal(raw, proposal.id)
-        rows = self._rows(directory)
-        if self._terminal(proposal, rows):
+        rows = self._rows(directory) if rows is None else rows
+        if self._terminal(stored(canonical, raw), rows):
             raise ProposalError("terminal")
         existing = _optional_read(directory, proposal.id + ".md", MAX_PROPOSAL_BYTES)
+        if existing is None and self._closed(proposal, rows):
+            # No file shows an edit here: the store does not reuse a closed revision.
+            raise ProposalError("terminal")
         if existing is not None:
             old = parse_proposal(existing, proposal.id)
-            if self._terminal(old, rows):
+            if self._terminal(stored(old, existing), rows):
                 raise ProposalError("terminal")
             identical = (existing == raw or (set(old.insight_ids) == set(canonical.insight_ids)
                          and replace(old, insight_ids=canonical.insight_ids) == canonical))
@@ -552,17 +672,35 @@ class ProposalStore:
                 insight_ids=tuple(sorted({i for p in parents for i in p.insight_ids})))
             return self._write(directory, proposal, None)
 
-    def decide(self, proposal_ids, *, decision, operation_id, reason=None, rule_id=None, rule_digest=None, until=None):
+    def decide(self, proposal_ids, *, decision, operation_id, reason=None, rule_id=None, rule_digest=None, until=None,
+               expected_digests=None, public_reason=False):
+        """Record one decision for all ids, or none. It names the digest of each text.
+
+        A reason is private unless the caller explicitly sets public_reason=True.
+        A mismatch with the batch's destination refuses as ``reason_place``.
+
+        With ``expected_digests`` (one digest per id) it refuses as ``stale``
+        when a proposal file is no longer the one that the caller resolved.
+        A file that changes during this call is ``stale`` too. When it changes
+        during the publication itself, the decision stays and counts for its own
+        text; the new text is open.
+        """
         if type(decision) is not str or decision not in DECISIONS:
             raise ProposalError("decision")
         ids = bounded_tuple(proposal_ids, 64, checked_id)
         checked_id(operation_id)
         if not ids:
             raise ProposalError("decision")
+        if expected_digests is not None and (
+                type(expected_digests) is not dict or set(expected_digests) != set(ids)
+                or not all(_digest(value) for value in expected_digests.values())):
+            raise ProposalError("invalid")
         if reason is not None:
             reason = clean_text(reason, 300)
             if len(reason) == 0:
                 raise ProposalError("reason")
+        if type(public_reason) is not bool or (public_reason and reason is None):
+            raise ProposalError("reason")
         if decision == "reject" and reason is None:
             raise ProposalError("reason")
         if rule_id is not None:
@@ -576,12 +714,17 @@ class ProposalStore:
         elif until is not None:
             raise ProposalError("decision")
         with self._session(write=True) as directory:
-            proposals = [self._read(directory, pid).proposal for pid in ids]
+            saved = [self._read(directory, pid) for pid in ids]
+            if expected_digests is not None and any(
+                    item.digest != expected_digests[item.proposal.id] for item in saved):
+                raise ProposalError("stale")
+            proposals = [item.proposal for item in saved]
             for p in proposals:
                 self._ancestry(directory, p)
-            private = any(p.private for p in proposals)
+            private = _check_place(proposals, public_reason if reason is not None else None)
             row = {"v": 1, "ts": utc_stamp(), "event": "proposal_decision" if private else "decision", "decision": decision,
                    "proposal_ids": list(ids), "revisions": {p.id: p.revision for p in proposals},
+                   "digests": {item.proposal.id: item.digest for item in saved},
                    "evidence_ids": sorted({e for p in proposals for e in p.evidence_ids}), "operation_id": operation_id}
             if private:
                 row["insight_ids"] = sorted({i for p in proposals for i in p.insight_ids})
@@ -596,12 +739,14 @@ class ProposalStore:
             # authoritative history/quota read through either publication path.
             with self._private(create=True) as (private_dir, name):
                 rows, previous_bytes, private_count = self._rows(directory, reconcile=operation_id, snapshot=True)
+                _check_unchanged(directory, saved)
                 for previous in rows:
                     if previous["operation_id"] == operation_id:
-                        if {k: v for k, v in previous.items() if k != "ts"} != {k: v for k, v in row.items() if k != "ts"}:
+                        if ({k: v for k, v in previous.items() if k != "ts"}
+                                != {k: v for k, v in row.items() if k != "ts"}):
                             raise ProposalError("operation")
                         return previous
-                if any(self._terminal(p, rows) for p in proposals):
+                if any(self._terminal(item, rows) for item in saved):
                     raise ProposalError("terminal")
                 raw = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
                 if len(raw) > MAX_ROW_BYTES:
@@ -619,4 +764,5 @@ class ProposalStore:
                         _names(decisions, ".json", reserve=1)
                         stamp = row["ts"].replace("-", "").replace(":", "")
                         _publish(decisions, stamp + "-" + operation_id + ".json", raw)
+                _check_unchanged(directory, saved)
                 return row

@@ -46,13 +46,20 @@ def test_focused_contract_reaches_default_jit(project_catalog, path, expected):
 
 @pytest.mark.parametrize("path", [
     ".aegis/config.json", "LICENSE", "NOTICE", "PRIVACY.md",
-    "allowed_signers", "server.json", "future/nested/module.py", ".future-config",
+    "allowed_signers", "server.json", "future/nested/notes.txt", ".future-config",
 ])
 def test_metadata_and_future_paths_receive_baseline(project_catalog, path):
     result = scan(project_catalog, changed_files=[path])
     assert "persona-repository-baseline" in [
         rule["name"] for rule in result["relevant_rules"]
     ]
+
+
+def test_future_python_file_receives_three_focused_rules(project_catalog):
+    result = scan(project_catalog, changed_files=["future/nested/module.py"])
+    names = [rule["name"] for rule in result["relevant_rules"]]
+    assert len(names) == 3
+    assert "persona-repository-baseline" not in names
 
 
 @pytest.mark.parametrize("path", [

@@ -59,18 +59,7 @@ EXEMPT_FILE_KEYS = frozenset({
     'tests/contract/legacy_ratchet.json',
     'tests/contract/public_names_4_3_3.json',
 })
-DEFERRED_COUNTS = {
-    '.aegis/rules/boundaries/boundary-' + REQUIRED_WORDS[3] + 's.md': (0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    '.aegis/rules/contracts/contract-integrity-index-canonical-form.md': (0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    '.gitignore': (19, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'MANIFEST.in': (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'NOTICE': (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'REUSE.toml': (0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'aegis_core/workspace/layout.py': (3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/conftest.py': (3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/unit/cli/test_hook_run.py': (2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    'tests/unit/mcp/test_mcp_argument_values.py': (0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-}
+DEFERRED_COUNTS = {}
 ORDINARY_ENTRY_KEYS = frozenset({
     '05bee4e181f5978dcd3c5360cf6a6968a5c225b370e7d13cc9399ad54d6d2d93',
     '09af018d486302ef9ce9f48d54ecb2ce786215680459a819cff29569a512bd3c',
@@ -128,13 +117,16 @@ ORDINARY_ENTRY_KEYS = frozenset({
     '8fd309e0ae368d9434f991218499ec0d81f8201b8b6fef8d803a0917ebbd18b1',
     '9156906c21b6d1b7dd91caf7423116c359c5df82b0b5e27ab09b48d01bc244a2',
     '92f3ef7f1d88223fa57354fabb4a18842ac4728b5a5ef3ad253149c826fbf4a5',
+    '9365334f36e0d23ce1a3668b43650c79a8a00e06355b43c25cfb49b3c0869e20',
     '948eda1ad90ee6a9aec6c17e22da53515b70626e65139858d5f4a2f6ee1a207e',
     '96304aaa4a0a4de5da536b960c6318f44a25904091d55bc6d070eda15b265b30',
     '98af5e7069b04af0122655981db926e122e1655c4d704ab76134fca3e83bfaf0',
     '98c2336b34f6a96ecbfed25a2da9e6f679334df021333b6808d125377c2ff74f',
     '9ed6d76ea4ce738dfa64f64982ff0420168ea80602ae150cdec323b442716313',
     '9f69f898b6c354b19a6e7de6923e18f9c35f2e395faa2646cba50a60fc768ab0',
+    '9fd69cb1901990b09458a4f5d75b21e456e66377eaf7607e2bdd92fa8dcdb614',
     'a2d70f6dcb445b9e3df3f164a5ce899545d5465617de3902837c5af6c0665005',
+    'a6bc2b0ba672ee4e3ce026e5721ab8eddc8c989f08ddf10556bf79fbe4a16065',
     'a95cc65b11f322ee7b9232295d0d50f1642c43387a32b88bd418fddd46643d6e',
     'a991fe033153f71d80210f69ecb5c873ab3789e90ad6ff6d4c8acbfa24f1bf41',
     'aab82d1b157b1f05be1b641fb55f1b4a6080bc6a22f758b1ee3fb03d54af8f21',
@@ -145,6 +137,7 @@ ORDINARY_ENTRY_KEYS = frozenset({
     'be0f5caa3a2757e3d061a3f9332012019d2aec39d0b023810c18fe63b68f4ae5',
     'bec8db55fd20b3f8e0b24df81df7c4ff6bf2f450048a0b7b4dd788a41350c3fe',
     'beef40bd34645e9cb827affe95625eaec5ed3737372102039c0f2d4b2715375c',
+    'c1a28c62fa188a61b5dda6dc9e8736e0c7482713469823487d59bbb98097692e',
     'c36c6d99e32a1e433d5f8d644972579f8d0b1d739cb387d9ef04469ac256d19a',
     'c8521106aa5e0ac5d1479c4e48e2a03ebad7207820de6d0688066798f0171812',
     'c8698409f36303c673e3cca41113727c5e98bd6581f66ea9da951fa66e3a6f04',
@@ -685,18 +678,24 @@ def test_exclusion_keys_can_only_shrink(category):
         check_exclusion_keys(data)
 
 
+def test_nothing_is_deferred_any_more():
+    assert _data()["deferred"] == {}
+    assert DEFERRED_COUNTS == {}
+
+
 def test_exemption_rules_and_deferred_counts_cannot_grow_in_json():
-    for mutation in ("pattern", "entry", "count"):
+    for mutation in ("pattern", "entry", "deferred"):
         data = _data()
         if mutation == "pattern":
             data["ordinary_patterns"].append("new phrase")
         elif mutation == "entry":
             data["ordinary_english"].append(dict(file="new.py", text=REQUIRED_WORDS[0], occurrence=0, counts={REQUIRED_WORDS[0]: 1}, reason="Unreviewed."))
         else:
-            rel = next(iter(data["deferred"]))
-            data["deferred"][rel]["counts"][REQUIRED_WORDS[0]] += 1
-        with pytest.raises(AssertionError, match="grew"):
+            data["deferred"]["README.md"] = {"counts": dict.fromkeys(REQUIRED_WORDS, 0)}
+        with pytest.raises(AssertionError, match="grew") as exc:
             check_exclusion_keys(data)
+        if mutation == "deferred":
+            exc.match("deferred keys grew")
 
 
 @pytest.mark.parametrize("mutation", ["section", "duplicate-history", "duplicate-note", "duplicate-English"])
@@ -760,6 +759,69 @@ def test_exact_text_exemptions_do_not_cover_edited_lines(tmp_path):
     assert file_counts(path, tmp_path, (word,), ordinary=[entry])[word] == 0
     path.write_text("\n" + text + " " + REQUIRED_WORDS[0])
     assert file_counts(path, tmp_path, REQUIRED_WORDS, ordinary=[entry])[REQUIRED_WORDS[0]] == 1
+
+
+def test_the_owner_exceptions_cover_only_their_lines(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = _data()
+    entries = data["ordinary_english"]
+    patterns = data["ordinary_patterns"]
+    layout_rel = "aegis_core/workspace/layout.py"
+    reuse_rel = "REUSE.toml"
+    layout_entries = [entry for entry in entries if entry["file"] == layout_rel]
+    reuse_entries = [entry for entry in entries if entry["file"] == reuse_rel]
+    assert len(layout_entries) == 2
+    assert len(reuse_entries) == 2
+
+    brand = REQUIRED_WORDS[0]
+    line30 = next(entry["text"] for entry in layout_entries if entry["counts"] == {brand: 2})
+    line228 = next(entry["text"] for entry in layout_entries if entry["counts"] == {brand: 1})
+    line12 = next(entry["text"] for entry in reuse_entries if entry["counts"] == {REQUIRED_WORDS[3]: 1})
+    line1179 = next(entry["text"] for entry in reuse_entries if entry["counts"] == {REQUIRED_WORDS[1]: 1})
+
+    layout_source = (REPO / layout_rel).read_text(encoding="utf-8")
+    reuse_source = (REPO / reuse_rel).read_text(encoding="utf-8")
+    layout_copy = tmp_path / layout_rel
+    layout_copy.parent.mkdir(parents=True, exist_ok=True)
+    layout_copy.write_text(layout_source, encoding="utf-8")
+    reuse_copy = tmp_path / reuse_rel
+    reuse_copy.write_text(reuse_source, encoding="utf-8")
+
+    def nonzero(path):
+        counts = file_counts(path, tmp_path, REQUIRED_WORDS, ordinary=entries, patterns=patterns)
+        return {word: count for word, count in counts.items() if count}
+
+    assert nonzero(layout_copy) == {}
+    assert nonzero(reuse_copy) == {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(nonzero, (layout_copy, reuse_copy))) == [{}, {}]
+
+    layout_copy.write_text(layout_source + line30 + "\n", encoding="utf-8")
+    assert nonzero(layout_copy) == {brand: 2}
+    layout_copy.write_text(layout_source + "# " + brand + "\n", encoding="utf-8")
+    assert nonzero(layout_copy) == {brand: 1}
+    layout_copy.write_text(layout_source.replace(line30, line30 + "  # " + brand, 1), encoding="utf-8")
+    assert nonzero(layout_copy) == {brand: 3}
+    layout_copy.write_text(layout_source.replace(line228, line228 + "\n" + line228, 1), encoding="utf-8")
+    assert nonzero(layout_copy) == {brand: 1}
+    layout_copy.write_text(layout_source.replace(line228, line228 + "  # note", 1), encoding="utf-8")
+    assert nonzero(layout_copy) == {brand: 1}
+    layout_copy.write_text(layout_source, encoding="utf-8")
+    assert nonzero(layout_copy) == {}
+
+    reuse_copy.write_text(reuse_source + line12 + "\n", encoding="utf-8")
+    assert nonzero(reuse_copy) == {REQUIRED_WORDS[3]: 1}
+    reuse_copy.write_text(reuse_source + line1179 + "\n", encoding="utf-8")
+    assert nonzero(reuse_copy) == {REQUIRED_WORDS[1]: 1}
+    reuse_copy.write_text(reuse_source.replace(line12, line12 + " # note", 1), encoding="utf-8")
+    assert nonzero(reuse_copy) == {REQUIRED_WORDS[3]: 1}
+    reuse_copy.write_text(reuse_source.replace(line1179, line1179 + " # note", 1), encoding="utf-8")
+    assert nonzero(reuse_copy) == {REQUIRED_WORDS[1]: 1}
+    reuse_copy.write_text(reuse_source + "# " + brand + "\n", encoding="utf-8")
+    assert nonzero(reuse_copy) == {brand: 1}
+    reuse_copy.write_text(reuse_source, encoding="utf-8")
+    assert nonzero(reuse_copy) == {}
 
 
 

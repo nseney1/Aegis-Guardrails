@@ -2115,6 +2115,10 @@ _RUN_ALLOWED_IN = {
     "aegis_core/approval_policy.py": {"remote"},
     # BL-16d: read-only worktree list; test_team.py pins the exact list argv.
     "aegis_core/team.py": {"worktree"},
+    # The fresh-clone check of a team run reads one fixed status query.
+    "aegis_core/team_run_child.py": {"status"},
+    # GM-10a: read-only worktree list and status query; test_team_lane_view.py pins the exact argv of both.
+    "aegis_core/team_lane_view.py": {"worktree", "status"},
 }
 
 
@@ -11493,12 +11497,104 @@ def test_stream_strict_custody_does_not_resolve_git(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gitsafe, "git_executable", resolve)
     monkeypatch.setattr(gitsafe_run, "_bounded_invoke", lambda *_args, **_kwargs: pytest.fail("git ran"))
+    chunks = []
     with gitsafe.custody(scratch=tmp_path, strict_lane=True, worktree_root=tmp_path):
         with pytest.raises(gitsafe.GitError) as caught:
-            gitsafe.stream_bounded_object(tmp_path, "ab" * 20, kind="blob", sink=lambda _chunk: None, max_bytes=1)
+            gitsafe.stream_bounded_object(tmp_path, "ab" * 20, kind="blob", sink=chunks.append, max_bytes=1)
     assert caught.value.code == "git_custody_refused"
+    assert chunks == []
     assert str(caught.value) == "bounded object stream refused"
     assert "\n" not in str(caught.value) and "\r" not in str(caught.value)
+
+
+def test_stream_replacement_custody_keeps_program_environment_and_bounds(repo, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from aegis_core.team_git import object_read_env
+
+    program = shutil.which("git")
+    assert program is not None
+    expected = {}
+    for kind, rev in (("blob", "HEAD:a.py"), ("tree", "HEAD^{tree}")):
+        oid = _git(repo, "rev-parse", rev).strip()
+        expected[kind] = (oid, owned_git(repo, "cat-file", kind, oid))
+    base = object_read_env()
+    base["PATH"] = str(tmp_path / "no-git-on-path")
+    seen = []
+
+    def launch(argv, **options):
+        env = options["env"]
+        kind = env["STREAM_FIXTURE"]
+        assert env == dict(base, STREAM_FIXTURE=kind)
+        assert argv[0] == program and "executable" not in options
+        seen.append((kind, argv[-1]))
+        return subprocess.Popen(argv, **options)
+
+    def read(kind):
+        oid, payload = expected[kind]
+        chunks = []
+        with gitsafe.custody(scratch=tmp_path, env=dict(base, STREAM_FIXTURE=kind),
+                            replace_env=True, program=program, stdout_limit=0):
+            with pytest.raises(gitsafe.GitError) as over:
+                gitsafe.stream_bounded_object(
+                    repo, oid, kind=kind, sink=chunks.append, max_bytes=len(payload) - 1)
+            assert over.value.code == "git_object_limit" and not chunks
+            assert gitsafe.stream_bounded_object(
+                repo, oid, kind=kind, sink=chunks.append, max_bytes=len(payload)) == len(payload)
+        assert b"".join(chunks) == payload
+
+    monkeypatch.setattr(gitsafe_run, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": launch}))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(read, expected, timeout=15))
+    for kind in expected:
+        assert [phase for name, phase in seen if name == kind] == ["--batch-check", "--batch-check", "--batch"]
+
+
+def test_stream_replacement_without_program_does_not_start_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(gitsafe_run, "_bounded_invoke", lambda *_args, **_kwargs: pytest.fail("git ran"))
+    chunks = []
+    with gitsafe.custody(scratch=tmp_path, env={"X": "1"}, replace_env=True, stdout_limit=0):
+        with pytest.raises(gitsafe.GitError) as caught:
+            gitsafe.stream_bounded_object(tmp_path, "ab" * 20, kind="blob", sink=chunks.append, max_bytes=1)
+    assert caught.value.code == "git_custody_refused"
+    assert chunks == []
+    assert str(caught.value) == "bounded object stream refused"
+
+
+def test_stream_replacement_custody_matches_whole_object_safety_environment(repo, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    program = shutil.which("git")
+    assert program is not None
+    oid = _git(repo, "rev-parse", "HEAD:a.py").strip()
+    seen = []
+
+    def launch(argv, **options):
+        seen.append((argv[-1], dict(options["env"])))
+        return subprocess.Popen(argv, **options)
+
+    def phases():
+        return {phase: env for phase, env in seen if phase in ("--batch-check", "--batch")}
+
+    monkeypatch.setattr(gitsafe_run, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": launch}))
+    supplied = {"X": "1"}
+    payload = b"a = 1\n"
+    # read_blobs captures the framed object. The stream reader below keeps a zero capture limit.
+    hold = len(oid) + len(b"blob") + len(str(len(payload))) + len(payload) + 4
+    with gitsafe.custody(scratch=tmp_path, env=dict(supplied), replace_env=True, program=program, stdout_limit=hold):
+        assert gitsafe.read_blobs(repo, [oid], kind="blob") == {oid: payload}
+    reader = phases()
+    seen.clear()
+    chunks = []
+    with gitsafe.custody(scratch=tmp_path, env=dict(supplied), replace_env=True, program=program, stdout_limit=0):
+        proved = gitsafe.stream_bounded_object(repo, oid, kind="blob", sink=chunks.append, max_bytes=10**7)
+    streamed = phases()
+    assert streamed["--batch"] == reader["--batch"]
+    assert streamed["--batch-check"] == reader["--batch"]
+    assert streamed["--batch"]["X"] == "1"
+    assert streamed["--batch"]["GIT_NO_LAZY_FETCH"] == "1"
+    assert streamed["--batch"]["GIT_ALLOW_PROTOCOL"] == ""
+    assert streamed["--batch"]["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert proved == len(b"".join(chunks)) and chunks
 
 
 def test_bound_root_does_not_change_supplied_or_unsupported_strict_lookup(tmp_path, monkeypatch, fresh_git_lookup):

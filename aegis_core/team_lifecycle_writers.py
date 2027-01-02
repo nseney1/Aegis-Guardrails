@@ -11,9 +11,11 @@ from threading import local
 
 from aegis_core import team_decision_envelope as decision_envelope
 from aegis_core import team_lifecycle as domain
+from aegis_core.team_lifecycle_schema import optional_path_check as _optional_path_check
 from aegis_core.team_mailbox import Mailbox
 from aegis_core.team_mailbox_index import Index
 from aegis_core.team_mailbox_primitives import MailboxRefusal, render_mailbox_refusal, safe_path
+from aegis_core.team_mailbox_store import Store
 
 
 __all__ = [
@@ -52,7 +54,7 @@ class _Unpublished(domain.LifecycleRefusal):
     """A capacity/target failure originating in read-only publication preflight."""
 
 
-def _advance(policy, state, record):
+def _advance(policy, state, record, *, path_check=None):
     """Apply exactly the reader contract to a candidate before publication."""
     domain.fields(record, {"schema", "sequence", "previous", "policy_sha256", "at", "envelope", "event_sha256"})
     domain.require(record["schema"] == domain.JOURNAL and type(record["sequence"]) is int
@@ -63,7 +65,10 @@ def _advance(policy, state, record):
     domain.parse_time(record["at"])
     domain.require(record["envelope"]["id"] not in state["receipts"])
     candidate = copy.deepcopy(state)
-    domain.reduce_event(policy, candidate, record["envelope"], record["at"])
+    if path_check is None:
+        domain.reduce_event(policy, candidate, record["envelope"], record["at"])
+    else:
+        domain.reduce_event(policy, candidate, record["envelope"], record["at"], path_check=path_check)
     receipt = Lifecycle.finish(candidate, record)
     if record["envelope"].get("schema") == domain.INITIAL_ENVELOPE and record["sequence"] == 1:
         domain.checkpoint(policy, candidate)
@@ -111,12 +116,17 @@ class InitialBootstrapMissing(domain.LifecycleRefusal):
         super().__init__("initial_genesis_required")
 
 
+def _journal_store(mailbox, store):
+    """The mailbox's store, or the caller's own for a journal that the mailbox's store does not reach."""
+    domain.require(isinstance(mailbox, (Mailbox, Index)) and (store is None or isinstance(store, Store)))
+    return mailbox.store if store is None else store
+
+
 class Lifecycle:
-    """Borrow the mailbox's store; the mailbox context retains ownership."""
+    """Borrow a store, by default the mailbox's; its owner closes it."""
     @domain.boundary(checks={"self": _reader})
-    def __init__(self, root, *, mailbox, clock=None):
-        domain.require(isinstance(mailbox, (Mailbox, Index)))
-        self.root, self.store = domain.safe_path(root), mailbox.store
+    def __init__(self, root, *, mailbox, clock=None, store=None):
+        self.root, self.store = domain.safe_path(root), _journal_store(mailbox, store)
         domain.require(clock is None or callable(clock))
         self.clock = clock or mailbox.timestamp
         self._local = local()
@@ -228,12 +238,14 @@ class Lifecycle:
                 raise domain.LifecycleRefusal("target_changed")
 
     @domain.boundary(checks={"self": _reader, "record": domain.validate_mapping,
-                             "root_fd": _descriptor, "events_fd": _descriptor})
-    def publish(self, record, root_fd, events_fd):
+                             "root_fd": _descriptor, "events_fd": _descriptor, "path_check": _optional_path_check})
+    def publish(self, record, root_fd, events_fd, *, path_check=None):
+        if path_check is not None:
+            record = copy.deepcopy(record)
         try:
             raw = domain.encoded(record, limit=domain.MAX_BYTES - 1) + b"\n"
             domain.strict_json(raw)
-            candidate, _ = _advance(self._local.policy, self._local.state, record)
+            candidate, _ = _advance(self._local.policy, self._local.state, record, path_check=path_check)
             snapshot = [*self._local.snapshot, ("%06d.json" % record["sequence"], hashlib.sha256(raw).hexdigest())]
             try:
                 self.require_target(root_fd, events_fd)
@@ -249,22 +261,27 @@ class Lifecycle:
         self._local.snapshot = snapshot
         self._local.state = candidate
 
-    @domain.boundary(checks={"self": _reader, "envelope": domain.validate_mapping})
-    def record(self, envelope):
+    @domain.boundary(checks={"self": _reader, "envelope": domain.validate_mapping, "path_check": _optional_path_check})
+    def record(self, envelope, *, path_check=None):
         domain.bounded_tree(envelope, limit=domain.MAX_BYTES)
         with self.view(write=True) as (root_fd, events_fd):
             policy, state, _ = self.replay(root_fd, events_fd)
-            return self.record_under_lock(envelope, policy, state)
+            if path_check is None:
+                return self.record_under_lock(envelope, policy, state)
+            return self.record_under_lock(envelope, policy, state, path_check=path_check)
 
     @domain.boundary(checks={"self": _reader, "envelope": domain.validate_mapping,
-                             "policy": domain.validate_mapping, "state": domain.validate_mapping})
-    def record_under_lock(self, envelope, policy, state):
+                             "policy": domain.validate_mapping, "state": domain.validate_mapping,
+                             "path_check": _optional_path_check})
+    def record_under_lock(self, envelope, policy, state, *, path_check=None):
         """The injected observer uses view(write=True) and replay before this call."""
         fds = getattr(self._local, "writer_fds", None)
         domain.require(fds is not None)
         root_fd, events_fd = fds
         domain.bounded_tree(envelope, limit=domain.MAX_BYTES)
         domain.bounded_tree(state, limit=domain.MAX_STATE_BYTES)
+        if path_check is not None:
+            envelope, policy = copy.deepcopy(envelope), copy.deepcopy(policy)
         domain.fields(envelope, {"id", "actor", "generation", "custody", "event"})
         domain.matching(envelope["id"], domain.SLUG, "event id")
         previous = state["receipts"].get(envelope["id"])
@@ -276,13 +293,16 @@ class Lifecycle:
         record = {"schema": domain.JOURNAL, "sequence": state["sequence"] + 1, "previous": state["head"],
                   "policy_sha256": domain.digest(policy), "at": self.clock(), "envelope": envelope,
                   "event_sha256": domain.digest(envelope)}
-        candidate, receipt = _advance(policy, state, record)
+        candidate, receipt = _advance(policy, state, record, path_check=path_check)
         # Check expiry for new approvals. Historical approvals retain their replay semantics.
         event = envelope["event"]
         if event["type"] == "decision" and event["decision"] == "approve":
             request = candidate["requests"][event["request_id"]]["request"]
             domain.require(domain.parse_time(record["at"]) < domain.parse_time(request["continuation"]["expires_at"]))
-        self.publish(record, root_fd, events_fd)
+        if path_check is None:
+            self.publish(record, root_fd, events_fd)
+        else:
+            self.publish(record, root_fd, events_fd, path_check=path_check)
         state.clear()
         state.update(candidate)
         return receipt
@@ -339,11 +359,10 @@ class Lifecycle:
             result["small_change_ready"] = small_change_ready
         return result
 
-@domain.boundary
-def initialize(root, policy, *, mailbox):
-    domain.require(isinstance(mailbox, (Mailbox, Index)))
-    store, root = mailbox.store, safe_path(domain.safe_path(root))
-    domain.validate_policy(policy)
+@domain.boundary(checks={"path_check": _optional_path_check})
+def initialize(root, policy, *, mailbox, store=None, path_check=None):
+    store, root = _journal_store(mailbox, store), safe_path(domain.safe_path(root))
+    domain.validate_policy(policy, path_check=path_check)
     raw = domain.encoded(policy, limit=domain.MAX_BYTES - 1) + b"\n"
     domain.require(len(raw) <= domain.MAX_BYTES)
     with store.evidence_transaction():
@@ -393,13 +412,13 @@ class _ProtectedWriter:
 
 
 @domain.boundary(checks={"policy": domain.validate_mapping, "state": domain.validate_mapping,
-                         "envelope": domain.validate_mapping, "at": _timestamp})
-def prepare_initial(policy, state, envelope, at):
+                         "envelope": domain.validate_mapping, "at": _timestamp, "path_check": _optional_path_check})
+def prepare_initial(policy, state, envelope, at, *, path_check=None):
     domain.require(state["sequence"] < domain.MAX_EVENTS)
     record = {"schema": domain.JOURNAL, "sequence": state["sequence"] + 1, "previous": state["head"],
               "policy_sha256": domain.digest(policy), "at": at, "envelope": envelope,
               "event_sha256": domain.digest(envelope)}
-    _candidate, receipt = _advance(policy, state, record)
+    _candidate, receipt = _advance(policy, state, record, path_check=path_check)
     domain.require(len(domain.encoded(record, limit=domain.MAX_BYTES - 1)) + 1 <= domain.MAX_BYTES)
     return record, receipt
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 import errno
 import getpass
@@ -2355,6 +2356,113 @@ def test_parse_lease_refuses_a_missing_key():
         team.parse_lease(json.dumps(blob).encode(), "docs", "a" * 40)
 
 
+def test_read_leases_preserves_matching_observations_and_reads_only_misses(repo, monkeypatch):
+    lease = team.claim(repo, "docs", ["docs/**"], owner="o@h", now=NOW).lease
+    ref = team.lane_ref("docs")
+    real = gitsafe.run
+    requests = []
+
+    def record(args, cwd, **kwargs):
+        if args[0] == "cat-file":
+            requests.append(args)
+        return real(args, cwd, **kwargs)
+
+    monkeypatch.setattr(gitsafe, "run", record)
+    for hit in (lease, team.Unreadable("docs", ref, lease.oid, "original"), team.Unreadable("docs", ref, lease.oid, "")):
+        found = team.read_leases(repo, observe=lambda root, lane, oid: hit)
+        assert len(found.leases) + len(found.unreadable) == 1
+        if hit is lease:
+            assert found.get("docs") is lease
+        else:
+            assert found.unreadable_lane("docs") is hit
+        assert requests == []
+    assert team.read_leases(repo, observe=lambda root, lane, oid: None) == team.LeaseSet((lease,))
+    assert requests
+
+
+def test_read_leases_rejects_mismatched_observations_without_fallback(repo, monkeypatch):
+    lease = team.claim(repo, "docs", ["docs/**"], owner="o@h", now=NOW).lease
+    ref, oid = team.lane_ref("docs"), lease.oid
+    bad = team.Unreadable("docs", ref, oid, "original")
+    other = "a" * 64 if len(oid) == 40 else "a" * 40
+
+    class OtherLease(team.Lease):
+        pass
+
+    class OtherFailure(team.Unreadable):
+        pass
+
+    class NonString:
+        def __bool__(self):
+            pytest.fail("tested an observation for truth")
+
+        def __eq__(self, value):
+            pytest.fail("compared a non-string field")
+
+    def unexpected(*args):
+        pytest.fail("a non-None observation caused an object read")
+
+    def observe(root, name, listed):
+        calls.append((root, name, listed))
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(gitsafe, "read_object", unexpected)
+    for result in (False, True, NonString(), replace(lease, lane="api"), replace(lease, oid=other),
+                   replace(bad, lane="api"), replace(bad, oid=other), replace(bad, ref=team.lane_ref("api")),
+                   replace(bad, error=None), replace(lease, oid=NonString()), replace(lease, lane=NonString()),
+                   replace(bad, ref=NonString()), OtherFailure("docs", ref, oid, "original"),
+                   OtherLease("docs", lease.role, lease.owner, lease.claim_id, lease.gen, lease.branch,
+                              lease.paths, lease.ts, lease.ttl_s, oid),
+                   ValueError("value"), team.LeaseFormatError("format"), gitsafe.GitError("git")):
+        calls = []
+        error = str(result) if isinstance(result, Exception) else "observation mismatch"
+        assert team.read_leases(repo, observe=observe) == team.LeaseSet(unreadable=(replace(bad, error=error),))
+        assert calls == [(repo, "docs", oid)]
+
+
+def test_read_leases_validates_each_listing_before_observing_and_preserves_order(repo, monkeypatch):
+    last = team.claim(repo, "z", ["z/**"], owner="o@h", now=NOW).lease
+    first = team.claim(repo, "a", ["a/**"], owner="o@h", now=NOW).lease
+    broken = _plant(repo, team.lane_ref("broken"), b"{")
+    cached = team.Unreadable("cached", team.lane_ref("cached"), "b" * 64, "original")
+    foreign = team.lane_ref("docs").replace("lanes", "other")
+    invalid = [team.Unreadable("x/y", team.LANES_REF + "/x/y", first.oid, "not a lane name"),
+               team.Unreadable("docs", foreign, first.oid, "not a lane name")]
+    invalid.extend(team.Unreadable("docs", team.lane_ref("docs"), oid, "invalid object id")
+                   for oid in ("a" * 39, "A" * 40, "x" * 64, "0" * 41, "a" * 40 + "\n", None))
+    pairs = [(bad.ref, bad.oid) for bad in invalid]
+    pairs.extend([(team.lane_ref("z"), last.oid), (cached.ref, cached.oid),
+                  (team.lane_ref("broken"), broken), (team.lane_ref("a"), first.oid)])
+    reads, calls = [], []
+    real = gitsafe.read_object
+
+    def record(root, oid, limit):
+        reads.append(oid)
+        return real(root, oid, limit)
+
+    def observe(root, lane, oid):
+        calls.append((root, lane, oid))
+        return cached if lane == "cached" else None
+
+    def unavailable(root, prefix):
+        raise gitsafe.GitError("listing unavailable")
+
+    monkeypatch.setattr(gitsafe, "read_object", record)
+    monkeypatch.setattr(gitsafe, "list_refs", lambda root, prefix: pairs)
+    found = team.read_leases(repo, observe=observe)
+    assert calls == [(repo, "z", last.oid), (repo, "cached", cached.oid),
+                     (repo, "broken", broken), (repo, "a", first.oid)]
+    assert reads == [last.oid, broken, first.oid]
+    assert found.leases == (last, first)
+    assert found.unreadable == (*invalid, cached, team.Unreadable(
+        "broken", team.lane_ref("broken"), broken, "not a JSON lease"))
+    monkeypatch.setattr(gitsafe, "list_refs", unavailable)
+    with pytest.raises(gitsafe.GitError, match="^listing unavailable$"):
+        team.read_leases(repo, observe=observe)
+
+
 def test_read_leases_separates_readable_from_unreadable_by_lane(repo: Path):
     good = team.claim(repo, "docs", ["docs/**"], owner="o@h", now=NOW)
     wrong_lane = _plant(repo, "refs/aegis/lanes/api", json.dumps(_valid_blob()).encode())
@@ -2828,6 +2936,100 @@ def test_cli_liveness_renew_accepts_existing_branch_without_worktree(repo, lease
     code, payload, err = lease_cli("renew", "docs", "--expect", old.oid)
     assert (code, payload["status"], err) == (0, "renewed", "")
     assert _ref(repo, "docs") == payload["oid"] != old.oid
+
+
+def test_lease_cas_keeps_the_oid_listed_before_a_concurrent_renewal(repo, monkeypatch):
+    real = gitsafe.list_refs
+    for action in ("renew", "gc"):
+        old = team.claim(repo, action, [action + "/**"], owner="o@h", ttl_s=60, now=NOW)
+        replacement = []
+
+        def renew_after_listing(root, prefix):
+            listed = real(root, prefix)
+            monkeypatch.setattr(gitsafe, "list_refs", real)
+            replacement.append(team.renew(repo, action, old.oid, now=NOW + 50).oid)
+            return listed
+
+        monkeypatch.setattr(gitsafe, "list_refs", renew_after_listing)
+        if action == "renew":
+            with pytest.raises(team.LeaseRefused) as caught:
+                team.renew(repo, action, old.oid, now=NOW + 51)
+            assert (caught.value.reason, caught.value.current) == ("stale", replacement[0])
+        else:
+            assert team.gc(repo, now=NOW + 61, caller="o@h") == team.GcResult(
+                kept=((action, "changed after it was read"),))
+        assert _ref(repo, action) == replacement[0]
+        assert team.read_leases(repo).get(action).oid == replacement[0]
+
+
+def test_renew_distinguishes_utf8_descendant_from_bad_branch_output(repo, lease_cli, lease_now, monkeypatch):
+    branch = "refs/heads/lane/docs"
+    _git(repo, "update-ref", branch + "/café", "HEAD")
+    old = team.claim(repo, "docs", ["docs/**"], branch=branch, owner="o@h", now=lease_now)
+    assert team.lease_branch_evidence(repo, "docs", old.oid) == {old.oid: False}
+    before = _events(repo, "lease_claimed")
+    real = gitsafe.run
+    ref = branch.encode()
+
+    def broken(args, cwd, **kwargs):
+        if args[0] == "for-each-ref" and branch in args:
+            if fault == "timeout":
+                raise gitsafe.GitError("private-marker", code="git_timeout")
+            if fault == "nonzero":
+                return subprocess.CompletedProcess(args, 128, b"", b"private-marker")
+            return subprocess.CompletedProcess(args, 0, fault, b"")
+        return real(args, cwd, **kwargs)
+
+    monkeypatch.setattr(gitsafe, "run", broken)
+    for fault in (ref, ref + b"/child", ref + b"\n" + ref + b"/child\n", ref + b"/\n",
+                  ref + b"x\n", b"refs/heads/other\n", ref + b"/a\x00b\n", ref + b"/a\x7fb\n",
+                  ref + b"/a\rb\n", b"\n", "timeout", "nonzero"):
+        code, payload, err = lease_cli("renew", "docs", "--expect", old.oid)
+        assert (code, payload.get("reason"), err) == (1, "liveness_unknown", ""), fault
+        assert "private-marker" not in json.dumps(payload)
+        assert _ref(repo, "docs") == old.oid
+        assert _events(repo, "lease_claimed") == before
+    monkeypatch.setattr(gitsafe, "run", real)
+    assert lease_cli("renew", "docs", "--expect", old.oid)[1]["reason"] == "lease_branch_missing"
+
+
+def test_renew_branch_evidence_uses_one_exact_observation(repo, lease_now, monkeypatch):
+    branch = "refs/heads/lane/docs"
+    old = team.claim(repo, "docs", ["docs/**"], branch="lane/docs", owner="o@h", now=lease_now)
+    real = gitsafe.run
+    probes = []
+
+    def record(args, cwd, **kwargs):
+        if branch in args and args[0] in ("for-each-ref", "symbolic-ref"):
+            probes.append(args[0])
+        return real(args, cwd, **kwargs)
+
+    def check(present, fallback):
+        probes.clear()
+        assert team.lease_branch_evidence(repo, "docs", old.oid) == {old.oid: present}
+        assert probes == (["for-each-ref", "symbolic-ref"] if fallback else ["for-each-ref"])
+
+    monkeypatch.setattr(gitsafe, "run", record)
+    check(False, True)
+    _git(repo, "update-ref", branch, "HEAD")
+    check(True, False)
+    _git(repo, "symbolic-ref", branch, "refs/heads/main")
+    check(True, False)
+    _git(repo, "symbolic-ref", branch, "refs/heads/missing")
+    check(True, True)
+
+
+def test_renew_absent_branch_with_many_descendants(repo, lease_cli, lease_now):
+    branch = "refs/heads/lane/docs"
+    old = team.claim(repo, "docs", ["docs/**"], branch=branch, owner="o@h", now=lease_now)
+    tip = _git(repo, "rev-parse", "HEAD").strip()
+    refs = [f"{branch}/child-{i:04d}" for i in range(5000)]
+    _git(repo, "update-ref", "--stdin", stdin="".join(f"create {ref} {tip}\n" for ref in refs).encode())
+    assert len(_git(repo, "for-each-ref", "--format=%(refname)", branch).encode()) > 2 * team.MAX_LEASE_BYTES
+    assert team.lease_branch_evidence(repo, "docs", old.oid) == {old.oid: False}
+    code, payload, err = lease_cli("renew", "docs", "--expect", old.oid)
+    assert (code, payload["reason"], err) == (1, "lease_branch_missing", "")
+    assert _ref(repo, "docs") == old.oid
 
 
 @pytest.mark.parametrize("age", [0, 120])

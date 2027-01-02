@@ -25,6 +25,8 @@ SPAWN_MODULES = frozenset(api.partition(".")[0] for api in RAW)
 POPEN_POSITIONAL_APIS = {"subprocess." + name for name in ("Popen", "run", "call", "check_call", "check_output")}
 # Coordinator ruling 2026-11-15T04:52:12Z: reviewed sites gate admission independently of resolver precision.
 SELECTOR_SITE_TABLE = (
+    ('aegis_core/team_test_run.py', '<module>', 'escape', 'Supply the mailbox primitives module to Recipes for bounded validation. This binding starts no program.'),
+    ('aegis_core/team_run_child.py', 'start_child', 'reviewed-dynamic', 'One explicit argv with final team environment, checked route and bounded capture or owned handle.'),
     ('aegis_core/team_host_dialects.py', 'command_matches', 'lexer-or-message', 'Recognize planned shell command wrappers in offline evidence analysis; no process is launched.'),
     ('aegis_core/team_write_lock.py', 'case_argv', 'reviewed-dynamic', 'Run fixed isolated Python probe code with cases passed separately as JSON.'),
     ('aegis_core/team_write_lock.py', '_start', 'reviewed-dynamic', 'Only bubblewrap starts the supplied argv or the absolute true probe, with no shell.'),
@@ -215,6 +217,8 @@ SELECTOR_SITE_TABLE = (
      "Construct pytest argv including the sys.executable -m pytest fallback."),
     ("aegis_core/verification/test_runner.py", "run_external_cmd", "reviewed-dynamic",
      "Launch normalized external test argv with forwarded Popen keyword options."),
+    ("aegis_mcp/mail_views.py", "<module>", "escape",
+     "Hand the core's lease reader and path rules to the workspace store's overlap check; no process is started here."),
     ("aegis_mcp/queue_owner.py", "<module>", "lexer-or-message",
      "Module documentation describes the owner-launched Python -m queue MCP command."),
     ("aegis_core/rule_lint.py", "_canonical_head", "lexer-or-message",

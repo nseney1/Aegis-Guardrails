@@ -12,15 +12,19 @@ import re
 
 from aegis_core.git_tree_path import MAX_PATH_BYTES, tree_path_components
 
-__all__ = ["MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "UNPROVEN_WRITERS", "SupervisorError", "landing_key_advice",
+__all__ = ["ALIAS_PATTERN", "MAX_HOSTS", "MAX_WEIGHT", "accounting_schema",
+           "MAX_ROUTE_TIERS", "MAX_ROUTE_TIMESTAMP", "UNPROVEN_WRITERS", "SupervisorError", "landing_key_advice",
            "require_distinct_writers", "route_policy_schema", "validate_input", "writer_boundary_allowed",
-           "writer_destinations"]
+           "writer_destinations", "OWNER_WAIVER"]
 
+MAX_HOSTS = 16
+MAX_WEIGHT = 1000000
 MAX_ROUTE_TIERS = 32
 MAX_ROUTE_TIMESTAMP = 253402300799  # Last second representable as an RFC3339 UTC date.
 UNPROVEN_WRITERS = "policy.write_boundary.unproven_writers"
 
-_IDENT = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+ALIAS_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+_IDENT = re.compile(ALIAS_PATTERN)
 _NATIVE_PATH_TYPE = type(Path())
 
 
@@ -31,6 +35,21 @@ class SupervisorError(ValueError):
         super().__init__(reason)
         self.layer = layer
         self.path = path
+
+
+def _owner_waiver(entry):
+    if entry.keys() != {"person", "signers_sha256"}:
+        raise SupervisorError("invalid value: policy.owner_waiver", path="policy.owner_waiver")
+
+
+OWNER_WAIVER = {
+    "type": "object", "additionalProperties": False, "after": _owner_waiver,
+    "required": ["person", "signers_sha256"],
+    "properties": {
+        "person": {"type": "string", "maxLength": 64, "pattern": _IDENT.pattern},
+        "signers_sha256": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    },
+}
 
 
 def _landing_line(value):
@@ -150,6 +169,15 @@ def require_distinct_writers(listed, refusal):
         raise refusal("duplicate writer kind: " + UNPROVEN_WRITERS, path=UNPROVEN_WRITERS)
 
 
+def accounting_schema(closed, mapping, identifier):
+    """Check row shape before repository policy and host references."""
+    row = closed({
+        "value": {"type": "number", "minimum": 0, "maximum": MAX_WEIGHT},
+        "source": {"type": "string", "maxLength": 128, "pattern": r"(?=.*[!-~])[ -~]+"},
+    })
+    return closed({"baseline_host": identifier, "weights": mapping(row, MAX_HOSTS)})
+
+
 def route_policy_schema(object_schema, array, mapping, identifier, window, chain_limit):
     """Bound and close the profile spelling before binding and route validation."""
     model = {"type": "string", "maxLength": 128, "pattern": r"[A-Za-z0-9_.-]+"}
@@ -173,7 +201,7 @@ def route_policy_schema(object_schema, array, mapping, identifier, window, chain
         "tiers": array(object_schema({
             "name": identifier, "host": identifier, "class": identifier, "effort": identifier,
             "window": {"type": "string", "maxLength": 10, "pattern": window},
-            "weight": {"type": "number", "minimum": 0, "maximum": 1000000},
+            "weight": {"type": "number", "minimum": 0, "maximum": MAX_WEIGHT},
         }), MAX_ROUTE_TIERS),
         "chains": mapping(array(identifier, chain_limit), MAX_ROUTE_TIERS),
         "overrides": array(object_schema({
