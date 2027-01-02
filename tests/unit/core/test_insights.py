@@ -1044,7 +1044,7 @@ def test_round8g_proposal_decision_reason_refuses_before_write_and_recovers(tmp_
         assert snapshot(store.root) == before
 
     def decide(_index):
-        row = store.decide([proposal.id], decision="noise", operation_id="op-safe", reason=short)
+        row = store.decide([proposal.id], decision="noise", operation_id="op-safe", reason=short, public_reason=True)
         assert "[REDACTED_HIENT]" in row["reason"]
         assert all(secret[index:index + 4] not in row["reason"] for index in range(len(secret) - 3))
         return row
