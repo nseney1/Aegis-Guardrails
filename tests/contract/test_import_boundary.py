@@ -212,6 +212,8 @@ CORE_LAYERS: Dict[str, int] = {
     "aegis_core.team_native_probe_runner": 1,
     "aegis_core.team_native_rollout": 0,
     "aegis_core.team_native_session": 1,
+    "aegis_core.team_native_watch_records": 1,
+    "aegis_core.team_native_watch_store": 1,
     "aegis_core.team_native_wire": 0,
     "aegis_core.team_path_guard": 0,
     "aegis_core.team_path_proof": 0,
